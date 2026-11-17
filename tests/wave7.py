@@ -68,12 +68,15 @@ def watch_effects(admin):
 
 def prebuilt_watch_effects(admin, target):
     """WATCH must select the notifying form of a remote prebuilt SET."""
+    from rel11_encoding import WATCH_ENCODINGS, embed_state
     assert admin.must("SELECT", 0) == b"OK"
     if target:
         key, sibling, shard = same_shard_pair(admin, "wave7:prebuilt")
         routes = shards_of(admin, [key, sibling])
         assert routes[0] == routes[1] and routes[0][0] == shard, routes
         owner = routes[0][1]
+        server = info(admin, "server")
+        mode, read_local = server["thread_mode"], int(server["read_local"])
     else:
         key, sibling, owner, shard = "wave7:prebuilt:key", "wave7:prebuilt:sibling", None, None
     writers = []
@@ -96,7 +99,7 @@ def prebuilt_watch_effects(admin, target):
         with connection(admin) as watcher:
             for mask in ("", "K$"):
                 assert admin.must("CONFIG", "SET", "notify-keyspace-events", mask) == b"OK"
-                for size in (513, 1024, 200000):
+                for size in WATCH_ENCODINGS:
                     value = b"p" * size
                     for index, case in enumerate(("sibling", "replace", "nx", "xx-missing", "get")):
                         # Both producers perform actual modifications on a watched
@@ -115,7 +118,9 @@ def prebuilt_watch_effects(admin, target):
                         assert watcher.must("WATCH", watched) == b"OK"
                         count(watcher, admin, 1)
                         tail = ("NX",) if case == "nx" else ("XX",) if case == "xx-missing" else ("GET",) if case == "get" else ()
+                        before = embed_state(admin)[shard] if target else None
                         result = writer.must("SET", key, value, *tail)
+                        after = embed_state(admin)[shard] if target else None
                         expected = None if case in ("nx", "xx-missing") else b"old" if case == "get" else b"OK"
                         assert result == expected, (mask, size, case, result)
                         assert watcher.must("MULTI") == b"OK"
@@ -127,7 +132,22 @@ def prebuilt_watch_effects(admin, target):
                         assert writer.must("GET", key) == wanted
                         assert writer.must("GET", sibling) == b"untouched"
                         if case in ("sibling", "replace", "get"):
-                            assert writer.must("OBJECT", "ENCODING", key) == b"raw"
+                            encoding = writer.must("OBJECT", "ENCODING", key)
+                            assert encoding == WATCH_ENCODINGS[size][int(target)], (size, case, encoding)
+                            if target:
+                                # Every successful owner-side construction >192 B is
+                                # counted by FlatStore::record_string_build. A remote
+                                # fused prebuild is made in l4prebuild_prepare_set and
+                                # installed directly, bypassing those counters. The
+                                # old value is only three bytes, so reuse cannot make
+                                # a normal construction look like that bypass.
+                                builds = sum(after[name] - before[name] for name in
+                                             ("external", "embedded_free", "embedded_budget"))
+                                expected_builds = 0 if mode == "1s" and not read_local and size > 8192 else 1
+                                assert builds == expected_builds, ("prebuilt owner-build counter", mode,
+                                                                   size, case, builds, before, after)
+                                print("PREBUILT-COUNTER", dict(mode=mode, read_local=read_local, size=size, case=case,
+                                      owner_builds=builds, expected=expected_builds), flush=True)
                         outcomes[str((mask, size, case))] = dirty
     finally:
         for writer in writers: writer.close()

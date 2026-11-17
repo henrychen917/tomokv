@@ -111,6 +111,7 @@ struct CoreConcurrencyTest {
             io.self_ = &server.thread(io_id);
             io.lb_controller_armed_ = true;
         }
+        uint32_t drain_owner() { return loops[source].drain_tasks(true); }
         int32_t sid() { return server.thread(source).shards().front()->id(); }
         std::string key(int32_t shard) {
             for (uint32_t i = 0; i < 100000; i++) {
@@ -164,6 +165,7 @@ struct CoreConcurrencyTest {
     }
 
 #include "slowlog_completion_checks.inc"
+#include "cmdtax_checks.inc"
 #include "wave5_dispatch_checks.inc"
 
     static void watch_disconnect() {
@@ -1120,6 +1122,13 @@ struct CoreConcurrencyTest {
 #include "wave13_checks.inc"
 #include "wave14_checks.inc"
 #include "stallfix_checks.inc"
+#include "closefence_checks.inc"
+#include "block11_checks.inc"
+#include "block11_snapshot_checks.inc"
+#include "snapstall11_checks.inc"
+#include "snapstall12_checks.inc"
+#include "collapse11_checks.inc"
+#include "hot8hang11_checks.inc"
 
     static void snapshot_forward() {
         Fixture f;
@@ -1351,6 +1360,104 @@ int main(int argc, char** argv) {
         T::stallfix_cut_fifo();
     } else if (row == "stallfix-planted")
         T::stallfix_lb(true);
+    else if (row == "block11") {
+        T::block11_resume_cut_fifo(1);
+        T::block11_resume_cut_fifo(16);
+    } else if (row == "block11-snapshot" || row.starts_with("block11-snapshot-")) {
+        // One pattern (block11-snapshot-0..3) or all four, each in 1/16 databases and atomic 0/1.
+        const bool one = row != "block11-snapshot";
+        const unsigned only = one ? static_cast<unsigned>(row.back() - '0') : 0;
+        T::require(!one || only < 4, "select block11-snapshot or block11-snapshot-0..3");
+        for (unsigned pattern = one ? only : 0; pattern < (one ? only + 1 : 4); ++pattern)
+            for (unsigned db : {1u, 16u})
+                for (unsigned atomic : {0u, 1u}) T::block11_snapshot_order(db, atomic, pattern);
+    } else if (row == "snapstall11-drain") {
+        // snapstall11 drain bound: a non-shutdown snapshot's cut drain gives up, 2s and 1s.
+        T::snapstall11_drain_bound<false>();
+        T::snapstall11_drain_bound<true>();
+    } else if (row == "snapstall11" || row.starts_with("snapstall11-")) {
+        // chaos11 N3: background snapshot + same-connection atomic MSET cycle, 2s and 1s, 1 and
+        // 16 databases; snapstall11-<2s|1s>-db<1|16> selects one variant.
+        bool ran = false;
+        for (unsigned db : {1u, 16u})
+            for (bool fused : {false, true}) {
+                const std::string name = std::string("snapstall11-") + (fused ? "1s" : "2s") +
+                                         "-db" + std::to_string(db);
+                if (row != "snapstall11" && row != name) continue;
+                ran = true;
+                if (fused)
+                    T::snapstall11_cycle<true>(db);
+                else
+                    T::snapstall11_cycle<false>(db);
+            }
+        T::require(ran, "select snapstall11 or snapstall11-<2s|1s>-db<1|16>");
+    } else if (row == "snapstall12" || row.starts_with("snapstall12-")) {
+        // int4v O8: a save's cut drain vs an admitted EXEC that publication refused, 2s and 1s,
+        // 1 and 16 databases, atomic 0 and 1; snapstall12-<2s|1s>-db<1|16>-a<0|1> selects one.
+        bool ran = false;
+        for (unsigned db : {1u, 16u})
+            for (unsigned atomic : {0u, 1u})
+                for (bool fused : {false, true}) {
+                    const std::string name = std::string("snapstall12-") + (fused ? "1s" : "2s") +
+                                             "-db" + std::to_string(db) + "-a" +
+                                             std::to_string(atomic);
+                    if (row != "snapstall12" && row != name) continue;
+                    ran = true;
+                    if (fused)
+                        T::snapstall12_pending_exec<true>(db, atomic);
+                    else
+                        T::snapstall12_pending_exec<false>(db, atomic);
+                }
+        T::require(ran, "select snapstall12 or snapstall12-<2s|1s>-db<1|16>-a<0|1>");
+    } else if (row.starts_with("collapse11-hunt-")) {
+        // collapse11 evidence (not a gate row): collapse11-hunt-<2s|1s>[-<iterations>] counts
+        // arenas left referenced by lost decrements of a shared owner counter on hardware.
+        const bool fused = row.starts_with("collapse11-hunt-1s");
+        T::require(fused || row.starts_with("collapse11-hunt-2s"),
+                   "select collapse11-hunt-<2s|1s>[-<iterations>]");
+        const std::string tail = row.substr(std::strlen("collapse11-hunt-2s"));
+        const unsigned iterations =
+            tail.size() > 1 && tail[0] == '-' ? static_cast<unsigned>(std::stoul(tail.substr(1)))
+                                              : 20000u;
+        if (fused)
+            T::collapse11_hunt<true>(1, iterations);
+        else
+            T::collapse11_hunt<false>(1, iterations);
+    } else if (row == "collapse11" || row.starts_with("collapse11-")) {
+        // collapse11: MVCC cleanup by two owners after one of a group's shards moved, 2s and 1s,
+        // 1 and 16 databases; collapse11-<2s|1s>-db<1|16> selects one variant.
+        bool ran = false;
+        for (unsigned db : {1u, 16u})
+            for (bool fused : {false, true}) {
+                const std::string name = std::string("collapse11-") + (fused ? "1s" : "2s") +
+                                         "-db" + std::to_string(db);
+                if (row != "collapse11" && row != name) continue;
+                ran = true;
+                if (fused)
+                    T::collapse11_shard_move<true>(db);
+                else
+                    T::collapse11_shard_move<false>(db);
+            }
+        T::require(ran, "select collapse11 or collapse11-<2s|1s>-db<1|16>");
+    }
+    else if (row == "hot8hang11" || row.starts_with("hot8hang11-")) {
+        // hot8hang11: a boundary service runs a connection's younger bare MSET part ahead of its
+        // older one; the two groups then wait for each other forever. 2s and 1s, 1 and 16
+        // databases; hot8hang11-<2s|1s>-db<1|16> selects one variant.
+        bool ran = false;
+        for (unsigned db : {1u, 16u})
+            for (bool fused : {false, true}) {
+                const std::string name = std::string("hot8hang11-") + (fused ? "1s" : "2s") +
+                                         "-db" + std::to_string(db);
+                if (row != "hot8hang11" && row != name) continue;
+                ran = true;
+                if (fused)
+                    T::hot8hang11_cycle<true>(db);
+                else
+                    T::hot8hang11_cycle<false>(db);
+            }
+        T::require(ran, "select hot8hang11 or hot8hang11-<2s|1s>-db<1|16>");
+    }
     else if (row == "drain")
         T::drain_ack();
     else if (row == "route") {

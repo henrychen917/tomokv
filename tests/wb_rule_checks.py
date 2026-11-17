@@ -26,17 +26,19 @@ MUTANTS = {
     "visits-early": ("completion", POLICY, "c.wb_deferrals() < complete_visits", "c.wb_deferrals() < complete_visits - 1", "table", "bounded decision table"),
     "visits-late": ("completion", POLICY, "c.wb_deferrals() < complete_visits", "c.wb_deferrals() <= complete_visits", "table", "bounded decision table"),
     "serve-reset": ("completion", POLICY, "c->wb_deferrals() = 0;", "/* removed serve reset */", "lifetime-serve", "served connection completes again next pipe"),
-    "scatter-exit": ("policy", POLICY, "if (op.zc_ptr && op.zc_shard == Op::kScatterStateMarker) return false;", "/* removed scatter exit */", "markers", "Done scatter enters ordinary serve"),
+    "scatter-exit": ("policy", POLICY, "if (op.zc_ptr && op.zc_shard == Op::kScatterStateMarker) return verdict(Reason::Other);", "/* removed scatter exit */", "markers", "Done scatter enters ordinary serve"),
     "fastpath": ("policy", POLICY, "if (n <= 1)", "if (false)", "fastpath", "fast path reads no staging or slots"),
-    "staged-clause": ("policy", POLICY, "if (bytes >= kWbufInline) return false;\n    const auto head", "if (false) return false;\n    const auto head", "staged", "staged byte threshold"),
+    "staged-clause": ("policy", POLICY, "if (bytes >= kWbufInline) return verdict(Reason::Units);\n    size_t units = bytes;", "if (false) return verdict(Reason::Units);\n    size_t units = bytes;", "staged", "staged byte threshold"),
     "staged-source": ("policy", POLICY, "c.buffered_output_bytes()", "c.fill_buf().size()", "staged", "staged fill/send remainder/segments"),
     "submitted": ("policy", POLICY, "c.send_inflight() ? c.fill_buf().size() : c.buffered_output_bytes()", "c.buffered_output_bytes()", "submitted", "submitted bytes excluded"),
-    "done-bytes": ("policy", POLICY, "bytes += reply_bytes(op);", "bytes += 0;", "bytes", "Done prefix byte threshold"),
+    "done-bytes": ("policy", POLICY, "units += std::min(raw, kWbReplyUnit);", "units += 0;", "bytes", "Done prefix byte threshold"),
+    "unit-clause": ("policy", POLICY, "if (units >= kWbufInline) return verdict(Reason::Units);", "/* removed unit escape */", "bytes", "Done prefix byte threshold"),
+    "large-clause": ("policy", POLICY, "if (bytes >= kWbLargeBytes) return verdict(Reason::Large);", "/* removed large escape */", "bytes", "Done prefix large-byte escape"),
     "spill": ("policy", POLICY, "return op.reply.size() +", "return 0 +", "bytes", "spill/direct/borrow including CRLF"),
     "direct": ("policy", POLICY, "code_bytes(op) : op.direct_len", "code_bytes(op) : 0", "bytes", "spill/direct/borrow including CRLF"),
     "borrow": ("policy", POLICY, "size_t(op.zc_len) + 2", "0", "bytes", "spill/direct/borrow including CRLF"),
     "crlf": ("policy", POLICY, "size_t(op.zc_len) + 2", "size_t(op.zc_len)", "bytes", "spill/direct/borrow including CRLF"),
-    "no-sum": ("policy", POLICY, "bytes += reply_bytes(op);", "bytes = reply_bytes(op);", "bytes", "Done prefix bytes accumulate across slots"),
+    "no-sum": ("policy", POLICY, "units += std::min(raw, kWbReplyUnit);", "units = std::min(raw, kWbReplyUnit);", "accumulation", "Done prefix bytes accumulate across slots"),
     "floor": ("policy", POLICY, "n * kPolicyFraction.num + kPolicyFraction.den - 1", "n * kPolicyFraction.num", "fraction", "bounded hybrid for every n=1..64, prefix and count"),
     "whole": ("policy", POLICY, "(n * kPolicyFraction.num + kPolicyFraction.den - 1) / kPolicyFraction.den", "n", "fraction", "bounded hybrid for every n=1..64, prefix and count"),
     "hole": ("policy", POLICY, "!= OpState::Done) break;", "!= OpState::Done) { ++prefix; continue; }", "holes", "first hole stops fraction and bytes"),
@@ -54,10 +56,9 @@ MUTANTS = {
     "pin": ("phase", POLICY, "loop.pending_serve_.push_back(c);\n                continue;", "c->set_serve_pending(false);\n                loop.pending_serve_.push_back(c);\n                continue;", "fifo", "deferred lifetime pins kept"),
     "capture": ("phase", POLICY, "visits < ready_now", "true", "capture", "callback cannot extend captured visit count"),
     "visit": ("phase", POLICY, "visits < ready_now", "visits <= ready_now", "fifo", "deferred rotation preserves order"),
-    "dead": ("phase", POLICY, "!c->dead() && defer(*c, loop.wb_config_)", "defer(*c, loop.wb_config_)", "dead", "dead entry removed and unpinned"),
+    "dead": ("phase", POLICY, "!c->dead() && defer(*c, loop.wb_config_, &reason)", "defer(*c, loop.wb_config_, &reason)", "dead", "dead entry removed and unpinned"),
     "work": ("phase", POLICY, "work += c->wb_deferrals() != previous_deferrals;", "++work;", "progress", "saturated deferral permits parking"),
-    "split-policy": ("split-phase", POLICY, "!c->dead() && defer(*c, loop.wb_config_)", "false", "split-policy", "2s uses exact composite fraction"),
-    "split-local": ("split-phase", POLICY, "!c->dead() && defer(*c, loop.wb_config_)", "false", "split-local", "2s reader capability shares composite writeback"),
+    "split-policy": ("split-phase", POLICY, "!c->dead() && defer(*c, loop.wb_config_, &reason)", "false", "split-policy", "2s uses exact composite fraction"),
     "split-budget": ("split-phase", POLICY, "const size_t serve_budget = ready_now", "const size_t serve_budget = 16", "split-budget", "exact mode-specific budget"),
     "split-aof": ("split-phase", IO, "if (!aof.reply_gate_ready(aof_gate_target_)) {\n                    aof.register_send_gate_wait(self_->id());\n                    return work;", "if (false) {\n                    aof.register_send_gate_wait(self_->id());\n                    return work;", "split-aof", "AOF refusal precedes composite selection"),
     "split-ex": ("stages", "src/core/ex_loop.h",
@@ -113,10 +114,9 @@ def check(group, build, controls=True):
         else:
             schedules = ((),)
             for extra in schedules:
-                for case in ("split-budget", "split-dead", "split-policy", "split-local", "split-fastpath",
+                for case in ("split-budget", "split-dead", "split-policy", "split-fastpath",
                              "split-fifo", "split-capture", "split-progress", "split-chunk", "split-aof", "split-capture-multi"):
                     run(build / f"wb-rule-{ns}phase-unit", case, extra=extra)
-            if group == "split-phase": run(build / f"wb-rule-{ns}phase-unit", "split-local-sweep")
     for name, (kind, _, _, _, case, assertion) in MUTANTS.items():
         if controls and kind == group:
             for extra in ((),):

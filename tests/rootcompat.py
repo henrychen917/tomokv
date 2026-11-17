@@ -215,7 +215,7 @@ def setpast(c, run, label):
                 assert c.cmd('SET', key, 'old') == b'OK'
                 sub.poll_pushes(.01)
                 assert c.cmd('CONFIG', 'SET', 'notify-keyspace-events', 'E$gx') == b'OK'
-                run.check(label + ' elapsed large SET', c.cmd('SET', key, 'v' * 1024, option, 1), b'OK')
+                run.check(label + ' elapsed large SET', c.cmd('SET', key, 'v' * 8193, option, 1), b'OK')
                 run.check(label + ' elapsed value absent', c.cmd('GET', key), None)
                 events = sub.read_frames_until_quiet(.04, 2)
                 actual = [(row[2], row[3]) for row in events]
@@ -259,16 +259,27 @@ def xsexpiry(c, run, label):
                             assert c.cmd('MSET', keys[0], 'old', keys[1], 'old') == b'OK'
                             sub.poll_pushes(.02)
                             assert c.cmd('CONFIG', 'SET', 'notify-keyspace-events', 'E$gx') == b'OK'
+                            body = ("redis.call('set',KEYS[2],'x','PXAT',1); "
+                                    + ("redis.call('get',KEYS[2]); " if readback else "")
+                                    + "redis.call('set',KEYS[1],'y'); ")
+                            script = body + "return 1"
+                            # 1.1 (claim11b, decision b): a writing multi-shard script claims
+                            # first and never escalates; the lead READ window and escalation
+                            # exist only for a call dispatched from a warm read-only hint. The
+                            # forced attempt therefore runs this conditional twin (same writes,
+                            # same events) after the writer seeds its hint with the non-writing
+                            # call ('r': no effects, no events), and must have used that hint.
+                            hinted = "if ARGV[1] == 'w' then " + body + "end return 1"
+                            forced = force and shape != 'same_shard'
+                            if forced:
+                                assert writer.call('EVAL', hinted, 2, *keys, 'r') == 1
                             before = {} if run.oracle else fields(c, 'STATS')
-                            script = ("redis.call('set',KEYS[2],'x','PXAT',1); "
-                                      + ("redis.call('get',KEYS[2]); " if readback else "")
-                                      + "redis.call('set',KEYS[1],'y'); return 1")
-                            if force and shape != 'same_shard':
+                            if forced:
                                 # FORCE needs a real conflict. Hold the lead READ,
                                 # change its image, and prove RUN has not begun.
                                 assert c.cmd('DEBUG', 'SCRIPT-STAGE-DEFER', 1000000) == b'OK'
                                 try:
-                                    writer.send('EVAL', script, 2, *keys)
+                                    writer.send('EVAL', hinted, 2, *keys, 'w')
                                     deadline = time.monotonic() + .5
                                     current = before
                                     while time.monotonic() < deadline:
@@ -276,7 +287,12 @@ def xsexpiry(c, run, label):
                                         if current[b'script_stage_owner_tasks'] != before[b'script_stage_owner_tasks']:
                                             break
                                         time.sleep(.001)
-                                    assert int(current[b'script_stage_owner_tasks']) == int(before[b'script_stage_owner_tasks']) + 1
+                                    window = (int(current[b'script_stage_owner_tasks']) -
+                                              int(before[b'script_stage_owner_tasks']),
+                                              int(fields(c, 'STATS')[b'script_readonly_hint_uses']) -
+                                              int(before[b'script_readonly_hint_uses']))
+                                    assert window == (1, 1), ('lead READ window did not open '
+                                                              '(stage tasks, hint uses)', window)
                                     assert current[b'script_run_attempts'] == before[b'script_run_attempts']
                                     assert c.cmd('SET', keys[0], 'rival') == b'OK'
                                     # Fence and consume the rival's real event.
@@ -294,7 +310,7 @@ def xsexpiry(c, run, label):
                                 run.check(prefix + ' staged geometry',
                                           int(after[b'script_crossshard_activations']) - int(before[b'script_crossshard_activations']),
                                           0 if shape == 'same_shard' else 1)
-                                if force and shape != 'same_shard':
+                                if forced:
                                     run.check(prefix + ' escalation armed',
                                               int(after[b'script_escalations']) > int(before[b'script_escalations']), True)
                             run.check(prefix + ' expired value', c.cmd('GET', keys[1]), None)

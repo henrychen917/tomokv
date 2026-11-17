@@ -16,6 +16,11 @@
 #include <sys/stat.h>
 
 namespace tomo {
+// This existing cold IO unit also owns the restricted busy-pass instantiations.
+// The definitions and state remain in script_busy.inc; only unit membership moves.
+template void IoLoop::script_busy_connections<false>(Op*, bool, uint64_t);
+template void IoLoop::script_busy_connections<true>(Op*, bool, uint64_t);
+
 namespace {
 constexpr UrKind kListenerAccept = static_cast<UrKind>(18);
 constexpr UrKind kListenerCancel = static_cast<UrKind>(19);
@@ -689,6 +694,26 @@ bool IoLoop::fliplisten_quiet() const {
     return true;
 }
 
+// A borrowed listener still belongs to this issuer after a completed FLIP. These
+// wrappers admit transport events only; cancellation and every control edge remain
+// queued for the ordinary loop. The running worker has acknowledged no role boundary.
+bool IoLoop::script_busy_listener_cqe(io_uring_cqe* cqe) {
+    if (ur_kind(cqe->user_data) != kListenerAccept || accepts_paused() || cqe->res < 0)
+        return false;
+    const auto& listener = *ur_ptr<FlipListenerState::Listener>(cqe->user_data);
+    if (listener.owner != self_->id()) return false;
+    fliplisten_cqe(cqe);
+    return true;
+}
+
+bool IoLoop::script_busy_listener_epoll(uint64_t tag) {
+    if (ur_kind(tag) != kListenerAccept || accepts_paused()) return false;
+    const auto& listener = *ur_ptr<FlipListenerState::Listener>(tag);
+    if (listener.owner != self_->id()) return false;
+    (void)fliplisten_epoll(tag);
+    return true;
+}
+
 void IoLoop::fliplisten_cqe(io_uring_cqe* cqe) {
     const auto kind = ur_kind(cqe->user_data);
     if (kind != kListenerAccept && kind != kListenerCancel) return;
@@ -733,6 +758,7 @@ uint32_t IoLoop::fliplisten_epoll(uint64_t tag) {
             return count;
         }
         srv_->flip_listeners_->admit(*this, fd, listener.kind);
+        if (script_busy_active_ && count >= kRobWindow) return count;
     }
 }
 

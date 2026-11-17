@@ -21,6 +21,7 @@ struct Record {
 };
 
 inline std::atomic<uint64_t> armed{0};
+inline std::atomic<uint64_t> generation{0};
 // Call-site order. The reducer orders records by this stamp, taken at the
 // call site: a "before X" record stamps before X, an "after X" record after.
 inline std::atomic<uint64_t> clock{0};
@@ -53,11 +54,12 @@ inline std::vector<Record>& local() {
 }
 
 inline void event(uint64_t mask, const char* kind, uint64_t id = 0, uint64_t a = 0, uint64_t b = 0,
-                  uint64_t c = 0, uint64_t d = 0) {
+                  uint64_t c = 0, uint64_t d = 0, uint64_t interval = 0) {
     if (!enabled(mask)) return;
     // Announce, then re-check: stop() disarms first and waits for announced writers.
     writers.fetch_add(1, std::memory_order_seq_cst);
-    if (armed.load(std::memory_order_seq_cst) & mask) {
+    if ((armed.load(std::memory_order_seq_cst) & mask) &&
+        (!interval || interval == generation.load(std::memory_order_seq_cst))) {
         const uint64_t at = stamp();
         if (recorded.fetch_add(1, std::memory_order_relaxed) >= max_events) {
             overflow.store(true, std::memory_order_relaxed);
@@ -97,6 +99,7 @@ inline bool start(uint64_t mask, const std::string& path) {
     recorded.store(0, std::memory_order_seq_cst);
     overflow.store(false, std::memory_order_seq_cst);
     armed_mask = mask;
+    generation.fetch_add(1, std::memory_order_seq_cst);
     armed.store(mask, std::memory_order_seq_cst);
     return true;
 }
@@ -142,11 +145,17 @@ struct Scope {
     uint64_t mask;
     const char* end;
     uint64_t id, a;
+    uint64_t interval;
     Scope(uint64_t m, const char* begin, const char* finish, uint64_t i, uint64_t x = 0,
           uint64_t y = 0, uint64_t z = 0, uint64_t w = 0)
-        : mask(m), end(finish), id(i), a(x) {
-        event(m, begin, i, x, y, z, w);
+        : mask(m), end(finish), id(i), a(x),
+          interval(enabled(m) ? generation.load(std::memory_order_seq_cst) : 0) {
+        if (interval) event(m, begin, i, x, y, z, w, interval);
     }
-    ~Scope() { event(mask, end, id, a); }
+    ~Scope() {
+        // A command may outlive STOP. Its end cannot belong to a later ARM.
+        if (interval && interval == generation.load(std::memory_order_seq_cst))
+            event(mask, end, id, a, 0, 0, 0, interval);
+    }
 };
 }

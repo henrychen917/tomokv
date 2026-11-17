@@ -64,7 +64,7 @@ struct Fixture {
     Client c{-1};
     TlsConn tls;
     BIO* writer = nullptr;
-    std::atomic<bool> limits;
+    std::atomic<uint8_t> limits;
     LoopSignals signals;
     uint32_t now = 10, head = 0;
     std::array<io_uring_sqe, 8> sqes{};
@@ -361,7 +361,7 @@ inline void run() {
             std::string payload = "borrowed";
             unsigned releases = 0;
         } state;
-        std::atomic<bool> limits{false};
+        std::atomic<uint8_t> limits{false};
         LoopSignals signals;
         uint32_t now = 10;
         wb.bind(

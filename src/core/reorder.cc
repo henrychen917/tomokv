@@ -1,7 +1,7 @@
-// Priority runtime selection, owner-drain queues and generated role bodies.
+// Armed runtime selection, held inbox admission and generated role bodies.
 // This translation unit isolates their compiler budget from the FIFO loops.
-// Queue debt drains before any shard/role boundary; tasks retain admission order
-// within each connection. tests/r7shadow_sync.py owns the protected envelopes,
+// Held inbox debt prevents shard/role hand-off; admission stays in connection
+// order. tests/r7shadow_sync.py owns the protected envelopes,
 // including the fused boot copied from genthread.cc; edit their source methods.
 #include "genthread.h"
 #include "fused_boot_gate.h"
@@ -19,6 +19,10 @@ __attribute__((noipa)) bool /* TOMO_TOOL_BIND reorder_available */ reorder_avail
     return true;
 }
 namespace /* TOMO_TOOL_BIND r7 */ r7 {
+// Keep the per-command stamp in the parser under the locked TU inliner budget.
+// Its rare shape/hazard arms may call helpers; the agreeing-shape core must not.
+__attribute__((always_inline)) inline void parser_stamp(
+    Task&, const CommandSpec&, const Op&, const ReorderLearn&);
 __attribute__((noipa)) bool /* TOMO_TOOL_BIND shadow_available */ shadow_available() {
     return true;
 }
@@ -27,7 +31,8 @@ __attribute__((noipa)) bool /* TOMO_TOOL_BIND shadow_available */ shadow_availab
 // INFO caller borrows nthreads live atomic counter rows, or passes nullptr for
 // an empty inventory. Relaxed loads report totals without a coherent snapshot;
 // append to the caller's string, aborting if the fixed row buffer truncates.
-void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint32_t nthreads) {
+void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint32_t nthreads,
+                         const r7::HeldOwner* held) {
     TOMO_R7_PATH();
     uint64_t batches = 0, multi_client_runs = 0, permutations = 0;
     uint32_t largest_batch = 0;
@@ -41,14 +46,22 @@ void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint
             largest_batch = std::max(
                 largest_batch, thread_stats.reorder_max_batch.load(std::memory_order_relaxed));
         }
+    uint64_t admissions = 0, peak = 0;
+    if (held)
+        for (uint32_t tid = 0; tid < nthreads; ++tid) {
+            admissions += held[tid].snapshot[r7::HeldAdmissions].load(std::memory_order_relaxed);
+            peak += held[tid].snapshot[r7::HeldPeak].load(std::memory_order_relaxed);
+        }
     char row_buffer[512];
     const int row_length = std::snprintf(
         row_buffer, sizeof(row_buffer),
         "reorder_batches:%llu\r\nreorder_multi_client_runs:%llu\r\n"
-        "reorder_permuted_runs:%llu\r\nreorder_max_batch:%u\r\nreorder_shadow:%u\r\n",
+        "reorder_permuted_runs:%llu\r\nreorder_max_batch:%u\r\nreorder_shadow:%u\r\n"
+        "reorder_held_admissions:%llu\r\nreorder_held_peak:%llu\r\n",
         static_cast<unsigned long long>(batches),
         static_cast<unsigned long long>(multi_client_runs),
-        static_cast<unsigned long long>(permutations), largest_batch, r7::shadow_available());
+        static_cast<unsigned long long>(permutations), largest_batch, r7::shadow_available(),
+        static_cast<unsigned long long>(admissions), static_cast<unsigned long long>(peak));
     if (row_length < 0 || static_cast<size_t>(row_length) >= sizeof(row_buffer)) std::abort();
     body.append(row_buffer, static_cast<size_t>(row_length));
 }
@@ -60,51 +73,458 @@ __attribute__((noinline)) uint32_t ExLoopT<Fused>::r7_drain_tasks(bool unmasked)
     if (!r7::priority_enabled(srv_->cfg().reorder)) {
         return drain_tasks<BatchOps, IofusedPrivateQueue>(unmasked);
     }
-    if (r7::shadow_available())
-        return r7_drain_tasks_impl<true, BatchOps, IofusedPrivateQueue>(unmasked);
-    return r7_drain_tasks_impl<false, BatchOps, IofusedPrivateQueue>(unmasked);
-}
-
-// Active owner thread only, with its inbox/role lifetime held for this drain.
-// Borrows inbox tasks and owns stack-local queue scratch; finish empties it
-// before returning. Execution may publish Done, so no emitted Op is inspected
-// again. If cross-shard retries block execution, append selected tasks to the
-// owner's deferred queue instead. Invalid queue bounds abort; allocations in
-// that deferred queue are not caught here. Returns the number drained.
-template <bool Fused>
-template <bool Shadow, uint32_t BatchOps, bool IofusedPrivateQueue>
-uint32_t ExLoopT<Fused>::r7_drain_tasks_impl(bool unmasked) {
-    TOMO_R7_PATH();
-    std::conditional_t<Shadow, r7::ShadowReorderQueues<BatchOps>, r7::ExReorderQueues<BatchOps>>
-        queues;
-    Task batch[BatchOps];
-    uint32_t held = 0;
-    auto emit = [&](const Task* selected, uint32_t count, ReorderResult witness) {
-        srv_->mode_schedule_stats(self_->id()).note_reorder(count, witness);
-        if (!xshard_retries_.empty()) {
-            for (uint32_t i = 0; i < count; i++) ordered_deferred_.push_back(selected[i]);
-            return;
-        }
-        if (owner_prefetch_enabled(count)) prefetch_owner_batch(selected, count);
-        exec_batch_prefetched<IofusedPrivateQueue>(selected, count);
-    };
+    if (!r7::shadow_available()) return drain_tasks<BatchOps, IofusedPrivateQueue>(unmasked);
+    // Gather in this entry body: no capability-specialized wrapper between the
+    // armed drain and ordinary batch admission. No held debt is flushed here.
+    // Match the ordinary drain: empty polls initialize no Task slots.
+    static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_destructible_v<Task>);
+    alignas(Task) std::byte storage[sizeof(Task) * BatchOps];
+    auto& batch = *reinterpret_cast<Task(*)[BatchOps]>(storage);
+    uint32_t gathered = 0;
+    r7::HeldBatchFold fold;
     auto take = [&](const Task& task) {
-        batch[held++] = task;
-        if (held == BatchOps) {
-            queues.submit(batch, held, emit);
-            held = 0;
+        // Fold the stamped word while copying the task already loaded by drain.
+        std::construct_at(&batch[gathered++], task);
+        fold.add(batch, gathered);
+        if (gathered == BatchOps) {
+            held_batch<IofusedPrivateQueue>(batch, gathered, fold.ranks, fold.multi);
+            gathered = 0; fold = {};
         }
     };
     const uint32_t n = unmasked ? self_->drain_tasks_unmasked<IofusedPrivateQueue>(take)
                                 : self_->drain_tasks<IofusedPrivateQueue>(take);
-    if (held) queues.submit(batch, held, emit);
-    queues.finish(emit);
+    if (gathered) held_batch<IofusedPrivateQueue>(batch, gathered, fold.ranks, fold.multi);
     self_->sig().ops += n;
     return n;
 }
 
+// Admission transfers ownership before execution; never inspect a Task's ROB after
+// the ordinary path has run it. A refusal and all younger work use existing queues.
+template <bool Fused>
+template <bool IofusedPrivateQueue>
+void ExLoopT<Fused>::held_admit_one(unsigned at, r7::HeldCounter reason, bool slot) {
+    auto& held = *srv_->held_owner(self_->id());
+    const auto entry = slot ? held.take_slot(at) : held.take(at);
+    if (reason < r7::HeldCounters) ++held.counts[reason];
+    const uint64_t start = held_clock();
+    held.counts[r7::HeldWaitMaxNs] = std::max(held.counts[r7::HeldWaitMaxNs], start - entry.since);
+    if (!ordered_deferred_.empty()
+#ifdef TOMO_HELD_UNIT
+        && held_test_control_ != 30
+#endif
+    ) {
+        ordered_deferred_.push_back(entry.task);
+        ++held.counts[r7::OrderedAdmissions];
+    } else if (snapshot_owner_state_ != SnapshotOwnerState::None)
+        schedule_snapshot_task<IofusedPrivateQueue>(entry.task);
+    else learn_exec_batch_prefetched<IofusedPrivateQueue>(&entry.task, 1);
+    held.counts[r7::UnitMaxNs] = std::max(held.counts[r7::UnitMaxNs], held_clock() - start);
+}
+
+template <bool Fused>
+void ExLoopT<Fused>::held_admit_unit(uint64_t start) {
+    // Revision 19: consecutive short followers form one ordinary batch.
+    auto& held = *srv_->held_owner(self_->id());
+    if (held.entry(0).task.shard != ~int32_t{1} ||
+        snapshot_owner_state_ != SnapshotOwnerState::None) {
+        held_admit_one(0, r7::HeldAdmissions);
+        return;
+    }
+    Task tasks[kExecBatch];
+    unsigned count = 0;
+    while (held.size && count < kExecBatch) {
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ != 19)
+#endif
+        if (held.entry(0).task.shard != ~int32_t{1}) break;
+        const auto entry = held.take(0);
+        tasks[count++] = entry.task;
+        held.counts[r7::HeldWaitMaxNs] = std::max(held.counts[r7::HeldWaitMaxNs], start - entry.since);
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ == 18) break;
+#endif
+    }
+    held.counts[r7::HeldAdmissions] += count;
+    ++held.counts[r7::FollowerBatches];
+    held.counts[r7::FollowerBatchTasks] += count;
+    // Ordinary prefetch sweeps, sampling individual commands, never the run.
+    // Full run time is charged to the existing service budget.
+    learn_exec_batch_prefetched(tasks, count);
+}
+
+template <bool Fused>
+template <bool IofusedPrivateQueue>
+void ExLoopT<Fused>::held_admit_all(r7::HeldCounter reason, Client* client) {
+    auto* held = srv_->held_owner(self_->id());
+    if (!held) return;
+    const auto before = held->counts[r7::BarrierAdmissions];
+    while (held->size && (!client || held->contains(client))) {
+#ifdef TOMO_HELD_UNIT
+        if (client && held_test_control_ == 32) {
+            unsigned i = held->head;
+            while (held->queue[i].task.client != client) {
+                ++held->counts[r7::AdmissionTouches]; i = held->queue[i].next;
+            }
+            held_admit_one<IofusedPrivateQueue>(i, reason, true);
+            continue;
+        }
+#endif
+        if (client) held_admit_one<IofusedPrivateQueue>(held->first(client), reason, true);
+        else held_admit_one<IofusedPrivateQueue>(0, reason);
+    }
+    if (reason == r7::BarrierAdmissions)
+        held->counts[client ? r7::BarrierConnectionAdmissions : r7::BarrierAllAdmissions] +=
+            held->counts[r7::BarrierAdmissions] - before;
+    held->publish();
+}
+
+template <bool Fused>
+template <bool IofusedPrivateQueue>
+void ExLoopT<Fused>::held_admit_special(const Task& task) {
+    // Connection barriers never impose an order between unrelated clients.
+    auto& held = *srv_->held_owner(self_->id());
+    Client* client = nullptr;
+    if (!held.size) return;
+#ifdef TOMO_HELD_UNIT
+    ++held_test_barrier_classifications_;
+#endif
+    // Resolve scope before membership lookup or walking held entries.
+    if (task.client && task.op_id != UINT64_MAX) {
+        constexpr uint32_t global = CmdFlags::Admin | CmdFlags::AllShards |
+            CmdFlags::ConfigRoute | CmdFlags::PubSub | CmdFlags::FlipAsync;
+        const bool tagged = multi_task_tagged(task);
+        const auto* spec = tagged ? nullptr : task.client->rob().at(task.op_id).spec;
+        const bool connection = tagged ? multi_task_connection_barrier(task) :
+            spec && !(spec->flags & global);
+        if (connection) {
+            if (!held.contains(task.client)) {
+                ++held.counts[r7::BarrierEmptySpecials];
+                return;
+            }
+            client = task.client;
+        }
+    }
+#if defined(TOMO_HELD_REMOVE_CONNECTION_BARRIER)
+    if (client) return;
+#endif
+#if defined(TOMO_HELD_REMOVE_ALL_BARRIER)
+    if (!client) return;
+#endif
+    held_admit_all<IofusedPrivateQueue>(r7::BarrierAdmissions, client);
+}
+
+template <bool Fused>
+template <bool IofusedPrivateQueue>
+void ExLoopT<Fused>::held_batch(const Task* batch, uint32_t n, uint32_t ranks, bool multi) {
+    auto& held = *srv_->held_owner(self_->id());
+#ifdef TOMO_HELD_UNIT
+    if (held_test_control_ == 16) ranks = UINT32_MAX;
+#endif
+    // Callers outside the ordinary armed drain (read-local interleave and units)
+    // fold task words here. The ordinary drain supplies the fold with its copy.
+    if (ranks == UINT32_MAX) {
+        ranks = 0;
+        for (unsigned i = 0; i < n; ++i) {
+#ifdef TOMO_HELD_UNIT
+            ++held_test_scans_;
+#endif
+            ranks |= batch[i].shard < 0 ? static_cast<uint32_t>(~batch[i].shard) : 0;
+            multi |= batch[i].client != batch[0].client;
+        }
+    }
+    ReorderResult evidence{static_cast<uint32_t>(multi), 0};
+    auto note = [&] { srv_->mode_schedule_stats(self_->id()).note_reorder(n, evidence); };
+    auto ordinary = [&](const Task* tasks, unsigned count) {
+#ifdef TOMO_HELD_UNIT
+        ++held_test_calls_;
+#endif
+        if (owner_prefetch_enabled(count)) prefetch_owner_batch(tasks, count);
+        learn_exec_batch_prefetched<IofusedPrivateQueue>(tasks, count);
+    };
+    // Revision 13: constant batch decision after the gather-time task-word fold.
+    // Empty uniform-short batches never inspect Ops, memberships or a clock.
+    if (!held.size) {
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ == 8)
+            for (unsigned i = 0; i < n; ++i) { uint8_t rank; r7::candidate(batch[i], rank); }
+#endif
+        const bool short_rank = ranks & 1u;
+        const bool long_rank = ranks & 2u;
+        bool protect = false;
+        if (long_rank) protect = held.protected_now();
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ == 12) protect = true;
+#endif
+        if (!long_rank || (!protect && !short_rank)) {
+            if (!long_rank) {
+                ++held.counts[r7::UniformBatches];
+                held.snapshot[r7::UniformBatches].store(held.counts[r7::UniformBatches], std::memory_order_relaxed);
+            }
+            if (short_rank) held.last_short_ns = held.rotation_ns;
+            if (long_rank) {
+                // Only stamped longs have the high bit. Unknown tasks contribute zero.
+                unsigned longs = 0;
+                for (unsigned i = 0; i < n; ++i)
+                    longs += batch[i].shard < 0 &&
+                        (static_cast<uint32_t>(~batch[i].shard) & 3) == 2;
+                held.counts[r7::UnprotectedRuns] += longs;
+                held.snapshot[r7::UnprotectedRuns].store(held.counts[r7::UnprotectedRuns], std::memory_order_relaxed);
+            }
+            ordinary(batch, n); note(); return;
+        }
+    }
+    unsigned run = 0, count = 0;
+    auto flush = [&] {
+        if (count) ordinary(batch + run, count);
+        count = 0;
+    };
+    auto runnable = [&](unsigned i) {
+        if (!count) run = i;
+        ++count;
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ == 7) flush();
+#endif
+    };
+    for (unsigned i = 0; i < n; ++i) {
+        const Task task = batch[i];
+        uint8_t rank = 0;
+        const bool candidate = !multi_task_tagged(task) && r7::candidate(task, rank);
+        if (!candidate) {
+            flush();
+#ifdef TOMO_HELD_UNIT
+            if (held_test_control_ != 3)
+#endif
+            held_admit_special<IofusedPrivateQueue>(task);
+            ordinary(&task, 1);
+            continue;
+        }
+        const Op& op = task.client->rob().at(task.op_id);
+        const bool holdable = (op.spec->flags & CmdFlags::Readonly) &&
+            !(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) && !op.atomic_hazard();
+        const bool follower = held.contains(task.client);
+        bool protect = held.protected_now() || held.size || follower;
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ == 12) protect = true;
+#endif
+        if (holdable && ((rank == 2 && protect) || follower)) {
+            flush(); // runnable spans must not include this held task
+            if (!held.make_room()) {
+                held_admit_one<IofusedPrivateQueue>(0, r7::HeldCounters);
+            }
+            if (!held.size && (!long_yield_pending_ || long_yield_pending_->empty()))
+                long_yield_restart(held.service_end, held_clock());
+            if (follower) ++held.counts[r7::FollowerHolds];
+            held.push(task, held_clock());
+        } else {
+            if (holdable && rank == 2 && !protect) ++held.counts[r7::UnprotectedRuns];
+#ifdef TOMO_HELD_UNIT
+            if (held_test_control_ != 2)
+#endif
+            if (follower) {
+                flush();
+                held_admit_all<IofusedPrivateQueue>(r7::ForcedAdmissions, task.client);
+            }
+            if (held.size) {
+                ++held.counts[r7::ShortPassHeld];
+                evidence.permuted_runs = 1;
+            }
+            if (rank != 2) held.last_short_ns = held.rotation_ns;
+            runnable(i);
+        }
+    }
+    flush();
+#ifdef TOMO_HELD_UNIT
+    if (held_test_control_ == 1) held_admit_all<IofusedPrivateQueue>(r7::HeldAdmissions);
+#endif
+    held.publish();
+    note();
+}
+
+template <bool Fused>
+uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context, Ring* prepared
+#ifdef TOMO_SIGNALACCT_WITNESS
+    , void (*submitted)(void*), void* witness
+#endif
+) {
+#ifdef TOMO_HELD_UNIT
+    if (held_test_control_ == 5) return 0;
+#endif
+    auto& held = *srv_->held_owner(self_->id());
+    auto pending = [&] { return held.size || (long_yield_pending_ && !long_yield_pending_->empty()); };
+    if (!pending()) {
+        if (held.deep_active) { held.end_deep(held.service_end); held.publish(); }
+        if (held.capacity > r7::kHeldCap) { held.release_empty(); held.publish(); }
+        return 0;
+    }
+    auto& diagnostics = long_yield_diagnostics;
+    ++diagnostics.calls;
+    if (!diagnostics.rotation_serviced && diagnostics.rotation_pending) ++diagnostics.serviced;
+    diagnostics.rotation_serviced = true;
+    held.service_end = std::max(held.service_end, long_yield_service_end_);
+    const uint64_t now = held_clock();
+    if (long_yield_freeze(held.service_end, held.was_frozen, now, snapshot_blocks_tasks())) {
+        ++diagnostics.frozen; return 1;
+    }
+    if (!held.service_end) held.service_end = long_yield_service_end_ ? long_yield_service_end_ : now;
+    // Armed held units and continuations share one budget: no early kernel entry.
+    // At 70% load the extra entry raised busy share 72->77% and GET p99
+    // 0.69-0.79->0.79-3.58 ms; leave submission to the ordinary IO phase.
+    (void)prepared;
+#ifdef TOMO_SIGNALACCT_WITNESS
+    (void)submitted; (void)witness;
+#endif
+    bool deep = held.size >= r7::kHeldDeep;
+#ifdef TOMO_HELD_UNIT
+    if (held_test_control_ == 6) deep = false;
+#endif
+    const uint32_t rule = deep ? 0 : kLongYieldRule;
+    if (deep) ++held.counts[r7::DeepServices];
+    unsigned multiplier = held.deep_multiplier(now);
+#ifdef TOMO_HELD_UNIT
+    if (held_test_control_ == 9 || held_test_control_ == 10) multiplier = 1;
+#endif
+    // Deep rule A uses only multiplier*Q, independent of short-phase time. Saturate
+    // the cold extreme rather than allowing a wrapped budget to starve service.
+    auto scale = [multiplier](uint64_t value) {
+        return value > UINT64_MAX / multiplier ? UINT64_MAX : value * multiplier;
+    };
+    const auto service = long_yield_service(
+#ifdef TOMO_HELD_UNIT
+        deep && held_test_control_ != 11 ? 0 : scale(now - held.service_end),
+#else
+        deep ? 0 : scale(now - held.service_end),
+#endif
+        scale(long_yield_quantum_ns_),
+        [&] { return held_clock(); }, [&] {
+            if (self_->stop_flag().load(std::memory_order_relaxed)) return false;
+            const uint64_t started = held_clock();
+            if (held.size && (!held.continuation_turn || !long_yield_pending_ || long_yield_pending_->empty())) {
+                held_admit_unit(started);
+                held.continuation_turn = true;
+            } else {
+                learn_long_yield_rotation(false, true);
+                held.continuation_turn = false;
+            }
+            held.counts[r7::UnitMaxNs] = std::max(held.counts[r7::UnitMaxNs], held_clock() - started);
+            return true;
+        }, pending, [&] { return ready ? ready(context) : self_->long_yield_inbound_ready(); }, rule);
+    held.release_empty();
+    if (deep) held.counts[r7::DeepUnits] += service.slices;
+    held.service_end = long_yield_service_end_ = held_clock();
+    if (held.deep_active)
+        held.counts[r7::DeepEpisodeMaxNs] = std::max(held.counts[r7::DeepEpisodeMaxNs],
+                                                 held.service_end - held.deep_since);
+    diagnostics.gave_way += service.gave_way;
+    if (service.slices) ++diagnostics.ran;
+    else if (self_->stop_flag().load(std::memory_order_relaxed)) ++diagnostics.stopped;
+    auto& stats = srv_->long_yield_service_stats(self_->id());
+    stats.rule_slices[rule].fetch_add(service.slices, std::memory_order_relaxed);
+    stats.slices.fetch_add(service.slices, std::memory_order_relaxed);
+    stats.timed.fetch_add(service.timed, std::memory_order_relaxed);
+    stats.drained.fetch_add(service.drained, std::memory_order_relaxed);
+    if (service.elapsed > stats.max_ns.load(std::memory_order_relaxed))
+        stats.max_ns.store(service.elapsed, std::memory_order_relaxed);
+    held.publish();
+    return service.slices + pending();
+}
+
+// The armed boot's snapshot progress hook. Snapshot wait loops (SAVE behind an AOF rewrite,
+// shutdown cancellation, save coordination) drive this owner on the waiting IO thread, so its
+// rotation and the held service it calls do not run. The pass alone holds protected long reads
+// and never admits them: they waited for the whole rewrite (stall11, AUD-D D-S1-1). Each call
+// now gets what one IO rotation gets: one pass, then the held service under its own budget
+// (at least one unit, at most max(S, Q), yielding to inbound work after min(S, Q)).
+template <bool Fused>
+uint32_t ExLoopT<Fused>::r7_fused_progress_pass() {
+    const uint32_t did = r7_fused_baseline_pass();
+    return did + held_owner_service();
+}
+
+
+template void ExLoopT<false>::held_admit_all<false>(r7::HeldCounter, Client*);
+template void ExLoopT<true>::held_admit_all<false>(r7::HeldCounter, Client*);
+template void ExLoopT<true>::held_admit_all<true>(r7::HeldCounter, Client*);
+
 // clang-format off
 // BEGIN R7 GENERATED ENVELOPES
+namespace wb_rule {
+struct HeldPhase2 {
+template <bool HasTls, bool kEp, class Loop, bool Coded = true>
+    __attribute__((always_inline)) static inline uint32_t serve(Loop& loop) {
+        using ServerType = std::remove_pointer_t<decltype(loop.srv_)>;
+        uint32_t work = 0;
+        uint32_t served = 0;
+        const size_t ready_now = loop.pending_serve_.size();
+        const size_t serve_budget = ready_now;
+        size_t visits = 0;
+        while (served < serve_budget && visits < ready_now && !loop.pending_serve_.empty()) {
+            Client* c = loop.pending_serve_.front();
+            loop.pending_serve_.pop_front();
+            ++visits;
+            auto visit = [&]<bool Marked>() __attribute__((always_inline)) {
+                [[maybe_unused]] auto cleanup = [&] { if constexpr (Marked) return HeldRetireMarks(*c); else return 0; }();
+                const uint8_t previous_deferrals = c->wb_deferrals();
+                Reason reason = Reason::Other;
+                const bool held = !c->dead() && ([&] { if constexpr (Marked) return held_defer(*c, loop.wb_config_, &reason); else return defer(*c, loop.wb_config_, &reason); }());
+                if (!c->dead()) {
+                    if constexpr (requires { loop.wb_note_reason(reason); }) loop.wb_note_reason(reason);
+                }
+                if (held) {
+                    // Only advancing the bounded completion counter requires an
+                    // immediate next visit. Split IO supplies its learned grace.
+                    work += c->wb_deferrals() != previous_deferrals;
+                    // Keep the lifetime pin; a younger eligible connection may pass this head.
+                    loop.pending_serve_.push_back(c);
+                    return;
+                }
+                c->wb_deferrals() = 0;  // served or dead: leaving the FIFO
+                c->set_serve_pending(false);
+                // Closing conns MUST still be served -- their ROB has to drain before quiesce can let
+                // loop.close_client finish. Only corpses (freed-pending) are skippable.
+                if (c->dead()) return;
+                served++;
+                // CLIENT REPLY OFF/SKIP. ONE predicted-false test per SERVED CONNECTION -- not per
+                // operation: a p32 batch amortises it over 32 replies. The suppressed drain lives in
+                // the cold object and discards bytes instead of staging them.
+                if (__builtin_expect((loop.climon_armed_cached_ &
+                                      (ServerType::kClimonReply | ServerType::kClimonTracking)) != 0,
+                                     false) &&
+                    loop.climon_reply_suppressed(c)) {
+                    work += loop.climon_serve_suppressed(c);
+                    if constexpr (kEp)
+                        if (loop.wb_.take_send_failure()) loop.epoll_close_now(c);
+                    return;
+                }
+                if constexpr (HasTls) {
+                    if (auto* tls = loop.tls_engine(c)) {
+                        if (loop.wb_.template serve_tls<kEp, false, Coded>(*c, *tls)) work++;
+                        if (tls->socket_userspace() && tls->has_pinned_plain())
+                            loop.template arm_tls_socket_poll<kEp>(c, tls->wanted());
+                        if (tls->failed())
+                            loop.close_client(c, tls->output_pending() || c->send_inflight());
+                    } else if (auto* slot = loop.tls_slot_conn(c); slot && slot->ktls()) {
+                        if (loop.wb_.template serve_ktls<kEp, false, Coded>(*c)) work++;
+                    } else if (loop.wb_.template serve<kEp, false, Coded>(*c)) {
+                        work++;
+                    }
+                } else if (loop.wb_.template serve<kEp, false, Coded>(*c)) {
+                    work++;
+                }
+                // A synchronous send has no CQE to report a fatal errno through, so the engine latches
+                // it and the decision to tear the connection down is taken here instead. Consuming it
+                // per served connection is deliberate: a bit left set would close the NEXT one.
+                if constexpr (kEp)
+                    if (loop.wb_.take_send_failure()) loop.epoll_close_now(c);
+            };
+            if (__builtin_expect(c->reorder_long_slots() != 0, false)) visit.template operator()<true>();
+            else visit.template operator()<false>();
+        }
+        work += served;
+        return work;
+    }
+};
+}
+
 class IoLoop::r7_ReadLocalDemotionPlan {
     private:
         enum class ReadKind : uint8_t { Ordinary, Scatter, Error };
@@ -372,9 +792,7 @@ class IoLoop::r7_ReadLocalDemotionPlan {
         void commit_reads() {
             if (!loop_) return;
             Rob<kRobWindow>& rob = client_->rob();
-                    r7::ShadowDemotionDispatch shadow_dispatch(
-            *client_, count_ ? storage_->ids[count_ - 1] : rob.flush_id());
-        bool completed_locally = false;
+            bool completed_locally = false;
             for (uint32_t i = 0; i < count_; i++) {
                 Op& op = rob.at(storage_->ids[i]);
                 if (storage_->kinds[i] == ReadKind::Error) {
@@ -404,7 +822,7 @@ class IoLoop::r7_ReadLocalDemotionPlan {
                 } else {
                     const uint32_t worker = loop_->srv_->worker_of_shard(op.shard);
                     loop_->srv_->thread(worker).post_task_reserved_quiet(
-                        loop_->self_->id(), shadow_dispatch.task(client_, storage_->ids[i]),
+                        loop_->self_->id(), r7::learn_stamped(Task{client_, storage_->ids[i], -1, nullptr}, loop_->srv_->reorder_learning()),
                         loop_->self_->sig());
                     consume(worker);
                     loop_->touch_worker(worker);
@@ -520,10 +938,211 @@ class IoLoop::r7_ReadLocalDemotionPlan {
     };
 
 template <bool Fused>
+ template <bool IofusedPrivateQueue>
+ void ExLoopT<Fused>::learn_exec_batch_prefetched(const Task* batch, uint32_t n) {
+    auto dispatch = [&](const Task* tasks, uint32_t count) {
+#ifdef TOMO_HELD_UNIT
+        ++held_test_exec_spans_;
+#endif
+        exec_batch_prefetched<IofusedPrivateQueue>(tasks, count);
+    };
+    learning_ = srv_->reorder_learning();
+    auto& worker = learning_->workers[self_->id()];
+    if (!ordered_deferred_.empty()) {
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ != 30)
+#endif
+        {
+            for (unsigned i = 0; i < n; ++i) ordered_deferred_.push_back(batch[i]);
+            if (auto* held = srv_->held_owner(self_->id()))
+                held->counts[r7::OrderedAdmissions] += n;
+            return;
+        }
+    }
+    if (worker.countdown >= n) {
+        worker.countdown -= n;
+        dispatch(batch, n);
+        return;
+    }
+    const unsigned prefix = worker.countdown;
+    worker.countdown = 0;
+    if (prefix) dispatch(batch, prefix);
+    auto ticket = r7_learning_sample(batch[prefix]);
+    if (!ticket.worker) {
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ != 33 && held_test_control_ != 36)
+#endif
+        {
+            if (auto* held = srv_->held_owner(self_->id()))
+                ++held->counts[r7::UnsampledBatches];
+            worker.countdown -= std::min<uint64_t>(worker.countdown, n - prefix - 1);
+            dispatch(batch + prefix, n - prefix);
+            return;
+        }
+    }
+    auto sample_clock = [this] {
+#ifdef TOMO_HELD_UNIT
+        return held_clock();
+#else
+        return now_ns();
+#endif
+    };
+    if (ticket.worker) ticket.start(*ticket.worker, ticket.cell, sample_clock);
+    dispatch(batch + prefix, 1);
+    ticket.finish(xshard_retries_.empty(), sample_clock);
+    if (prefix + 1 < n) {
+        worker.countdown -= std::min<uint64_t>(worker.countdown, n - prefix - 1);
+        dispatch(batch + prefix + 1, n - prefix - 1);
+    }
+ }
+
+
+template <bool Fused>
+uint32_t ExLoopT<Fused>::learn_long_yield_rotation(bool abandon, bool oldest) {
+    if (abandon) held_admit_all(r7::BarrierAdmissions);
+    if (!long_yield_pending_) return 0;
+    if (long_yield_pending_->empty()) {
+        if (abandon) { delete long_yield_pending_; long_yield_pending_ = nullptr; }
+        return 0;
+    }
+    Server::ClientWorkScope work(*srv_, self_->id());
+    uint32_t n = 0;
+    for (auto it = long_yield_pending_->begin(); it != long_yield_pending_->end();) {
+        auto& p = *it;
+        auto& stats = p.scan ? srv_->long_yield_scan_stats(self_->id())
+                             : srv_->long_yield_stats(self_->id());
+        if (!abandon && !oldest && p.rotation == long_yield_rotation_id_) { ++it; continue; }
+        // BITCOUNT owns immutable bytes; SCAN must wait through a snapshot's
+        // task freeze before consulting the live table again.
+        if (!abandon && snapshot_blocks_tasks() && (oldest || p.scan)) {
+            if (oldest) {
+                long_yield_freeze(long_yield_service_end_, long_yield_was_frozen_,
+                                  now_ns(), true);
+                return n;
+            }
+            ++it; continue;
+        }
+        if (!abandon) {
+            const uint64_t stamp = now_ns();
+            auto& d = long_yield_diagnostics;
+            const uint64_t gap = stamp - p.last_slice_ns;
+            if (p.resumed) {
+            d.gap_max_ns = std::max(d.gap_max_ns, gap);
+            d.gap_max_rotations = std::max(d.gap_max_rotations,
+                                          long_yield_rotation_id_ - p.last_slice_rotation);
+            unsigned bucket = 0;
+            for (uint64_t limit = 1000; bucket < 5 && gap > limit; limit *= 10) ++bucket;
+            ++d.gap_hist[bucket];
+            }
+            p.resumed = true;
+            p.last_slice_ns = stamp;
+            p.last_slice_rotation = long_yield_rotation_id_;
+        }
+        p.rotation = long_yield_rotation_id_;
+        ++n;
+        // ExDrain cannot hand off a store until this sidecar is empty.
+        if (srv_->worker_of_shard(p.task.shard) != self_->id()) std::abort();
+        auto sample = abandon ? r7::LearnTicket{} : r7_learning_sample(p.task);
+        if (sample.worker) sample.start(*sample.worker, sample.cell, [] { return now_ns(); });
+        const uint64_t started = p.arm.latency_tracking ? latency_tracking_start() : 0;
+        bool finished = abandon;
+        if (!abandon) {
+            stats.resumptions.fetch_add(1, std::memory_order_relaxed);
+            stats.slices.fetch_add(1, std::memory_order_relaxed);
+#ifndef TOMO_LONG_YIELD_NO_PROGRESS
+            if (p.scan) {
+#ifndef TOMO_SCAN_YIELD_NO_PROGRESS
+                Shard& sh = srv_->shard(p.task.shard);
+                sh.set_cached_now_ms(cached_now_ms_, cached_lru_clock_);
+                finished = long_yield_scan_step(sh,
+                    p.task.client->rob().at(p.task.op_id), p.scan_state);
+                sh.publish_size();
+#endif
+            } else finished = long_yield_step(p);
+#endif
+        }
+        sample.finish(!abandon, [] { return now_ns(); });
+        if (p.arm.latency_tracking && !abandon)
+            latency_tracking_part(self_->id(), p.task.client->rob().at(p.task.op_id), started);
+        if (!finished) {
+            if (oldest) return n;
+            ++it; continue;
+        }
+        Op& op = p.task.client->rob().at(p.task.op_id);
+        if (abandon) reply_err(op.sink(), "ERR server shutting down");
+        else if (p.scan) long_yield_scan_reply(op, p.scan_state);
+        else reply_int(op.sink(), p.count);
+        if (p.pin) {
+            p.store->unborrow(p.pin);
+            stats.pins.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (p.arm.armed())
+            slowlog_record(self_->id(), p.task.client->id(), op, now_ns() - p.started,
+                           p.now_ms, p.arm, true, p.started);
+        if (p.arm.latency_tracking) {
+            if (abandon) latency_tracking_forget(op);
+            else latency_tracking_retire(self_->id(), op);
+        }
+        Client* client = p.task.client;
+        const bool scan = p.scan;
+        // Erase all borrowed state before Done permits the IO owner to retire.
+        it = long_yield_pending_->erase(it);
+        long_yield_diagnostics.pending = long_yield_pending_->size();
+        if (scan && !abandon && aof_manager_ && aof_manager_->defer_completion(self_->id(), op, client)) {
+            if (oldest) return n;
+            continue;
+        }
+        op.state.store(OpState::Done, std::memory_order_release);
+        notify_sender(client);
+        if (oldest) return n;
+    }
+    if (abandon) { delete long_yield_pending_; long_yield_pending_ = nullptr; }
+    return n;
+}
+
+template <bool Fused>
+template <bool IofusedPrivateQueue>
+    uint32_t ExLoopT<Fused>::r7_drain_tasks_read_local_interleaved(bool unmasked, bool& owner_work_remains) {
+        // A byte array supplies implicit-lifetime array storage in C++20.
+        // Only received slots contain Tasks; their trivial lifetime may be
+        // replaced when a full batch is reused. Empty polls initialize nothing.
+        static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_destructible_v<Task>);
+        alignas(Task) std::byte storage[sizeof(Task) * kReadLocalOwnerTaskChunkOps];
+        auto& batch = *reinterpret_cast<Task(*)[kReadLocalOwnerTaskChunkOps]>(storage);
+        uint32_t held = 0;
+        r7::HeldBatchFold fold;
+        uint32_t local_work = 0;
+        auto take = [&](const Task& task) {
+            std::construct_at(&batch[held++], task);
+            fold.add(batch, held);
+            if (held != kReadLocalOwnerTaskChunkOps) return false;
+            held_batch<IofusedPrivateQueue>(batch, held, fold.ranks, fold.multi);
+            held = 0; fold = {};
+            return true;
+        };
+        auto local_turn = [&] {
+            // A local read must not run between a last-owner install and this batch's epoch
+            // publication. This boundary still batches every group in the preceding owner chunk.
+            flush_xshard_commits();
+            local_work += drain_local_read_owner_boundary();
+        };
+        const uint32_t n = self_->drain_task_producer_chunks<IofusedPrivateQueue>(
+            kReadLocalOwnerTaskChunkOps, take, local_turn, unmasked);
+        if (held) {
+            held_batch<IofusedPrivateQueue>(batch, held, fold.ranks, fold.multi);
+            local_turn();
+        }
+        owner_work_remains =
+            self_->notified_task_depth_capped(1) != 0 || fairlane_owner_debt_pending();
+        self_->sig().ops += n;
+        return n + local_work;
+    }
+
+template <bool Fused>
 uint32_t  ExLoopT<Fused>::/* TOMO_TOOL_BIND r7_fused_baseline_pass */r7_fused_baseline_pass() {
+    if (auto* held = srv_->held_owner(self_->id())) ++held->counts[r7::ProgressPasses];
     TOMO_R7_PATH();
         static_assert(Fused);
-        if (srv_->thread_mode() == ThreadMode::Split) return split_read_local_pass();
         if (read_local_enabled()) return /* TOMO_TOOL_BIND r7_fused_pass_impl */r7_fused_pass_impl<kGenthreadExBatchOps, true, false, true>();
         return r7_fused_pass_impl<kGenthreadExBatchOps, true>();
     }
@@ -625,7 +1244,7 @@ template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue,
                         if (snapshot_owner_state_ == SnapshotOwnerState::None) {
                             if (fairlane_turn)
                                 did +=
-                                    drain_tasks_read_local_interleaved<IofusedPrivateQueue>(
+                                    r7_drain_tasks_read_local_interleaved<IofusedPrivateQueue>(
                                         false, owner_work_remains);
                             else
                                 did += r7_drain_tasks<BatchOps, IofusedPrivateQueue>();
@@ -653,6 +1272,7 @@ template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue,
         }
         if (read_local_enabled()) {
             did += read_local_impl().deferred.drain_ready();
+            note_rl_drain_turn();
             // One rotation of the lane-admission pressure window has elapsed.
             if (__builtin_expect(read_local_impl().lane_pressure != 0, false))
                 read_local_impl().lane_pressure--;
@@ -680,7 +1300,7 @@ template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue,
         }
         if constexpr (!ConsumeTasks) return 0;
         if (lb_frozen) return 0;
-        if (++fused_idle_spins_ < kExSpinBudget) return 0;
+        if (idle_spin_again(fused_idle_spins_, srv_->idle_stats(self_->id()))) return 0;
         fused_idle_spins_ = 0;
         if constexpr (InterleaveLocalReads) {
             did = fairlane_turn ? /* TOMO_TOOL_BIND r7_sweep */r7_sweep<BatchOps, ConsumeTasks, IofusedPrivateQueue, true>()
@@ -699,7 +1319,6 @@ template <bool Fused>
 uint32_t  ExLoopT<Fused>::/* TOMO_TOOL_BIND r7_fused_baseline_sweep */r7_fused_baseline_sweep() {
     TOMO_R7_PATH();
         static_assert(Fused);
-        if (srv_->thread_mode() == ThreadMode::Split) return split_read_local_pass();
         if (read_local_enabled())
             return /* TOMO_TOOL_BIND r7_fused_sweep_impl */r7_fused_sweep_impl<kGenthreadExBatchOps, true, false, true>();
         return r7_fused_sweep_impl<kGenthreadExBatchOps, true>();
@@ -742,7 +1361,10 @@ template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue,
         } else {
             did += drain_local_reads() + r7_sweep<BatchOps, ConsumeTasks, IofusedPrivateQueue>();
         }
-        if (read_local_enabled()) did += read_local_impl().deferred.drain_ready();
+        if (read_local_enabled()) {
+            did += read_local_impl().deferred.drain_ready();
+            note_rl_drain_turn();
+        }
         if (ring_.completion_service_needed()) {
             ring_.submit_and_reap();
             ++did;
@@ -770,7 +1392,7 @@ template <uint32_t BatchOps, bool ConsumeTasks,
                 if (xshard_retries_.empty() && ordered_deferred_.empty()) {
                     if (snapshot_owner_state_ == SnapshotOwnerState::None) {
                         if constexpr (InterleaveLocalReads)
-                            n += drain_tasks_read_local_interleaved<IofusedPrivateQueue>(
+                            n += r7_drain_tasks_read_local_interleaved<IofusedPrivateQueue>(
                                 true, owner_work_remains);
                         else
                             n += r7_drain_tasks<BatchOps, IofusedPrivateQueue>(true);
@@ -798,15 +1420,22 @@ template <uint32_t BatchOps, bool ConsumeTasks,
         return n;
     }
 
-template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
+template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
     void  IoLoop::/* TOMO_TOOL_BIND r7_run_loop */r7_run_loop() {
     TOMO_R7_PATH();
+        struct BusyBinding {
+            BusyBinding(IoLoop* loop) {
+                script_bind_busy_pass(loop, [](void* raw, Op* op, bool function, uint64_t generation) {
+                    static_cast<IoLoop*>(raw)->script_busy_connections<kEp>(op, function, generation);
+                });
+            }
+            ~BusyBinding() { script_bind_busy_pass(nullptr, nullptr); }
+        } busy_binding(this);
         // Phase 1: bind tenure state, read-local publication, and listener receives.
-        static_assert(!SplitLocal || Fused);
         LoopSignals& sig = self_->sig();
         IoTenure tenure(sig);
     // Bind once at armed fused IO role entry.
-    if constexpr (Fused) if (srv_->read_local_enabled() && r7::shadow_available())
+    if constexpr (Fused) if (fused_executor_ && srv_->read_local_enabled() && r7::shadow_available())
         fused_executor_->bind_read_local_demotion(this,
             [](void* p, Client* client, const uint64_t* probed,
                const ReadLocalFallbackReason* fallbacks, uint32_t count, uint32_t& demoted) {
@@ -814,9 +1443,9 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                     client, probed, fallbacks, count, demoted);
             });
 
-        Ring::RegisteredFd registered_io(Fused && !SplitLocal ? &ring_ : nullptr);
+        Ring::RegisteredFd registered_io(Fused ? &ring_ : nullptr);
         Ring::RegisteredFd registered_ex(
-            Fused && !SplitLocal && fused_executor_ ? &fused_executor_->ring() : nullptr);
+            Fused && fused_executor_ ? &fused_executor_->ring() : nullptr);
         // Thread identity is fixed for this run. Hoist hint addressing out of
         // both boundaries rather than rediscovering it through the executor.
         const auto* const owner_bell = &fused_owner_bells[self_->id()];
@@ -824,7 +1453,6 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
         Server::DebugSleepWorker sleep_worker(srv_->debug_sleep_coordinator(), self_->id());
         if constexpr (Fused) {
             if (srv_->read_local_enabled()) {
-                // A split EX tenure is permanently parked: it never probes the local lane.
                 // Resume BEFORE sampling the epoch, as at the network-wait boundary.
                 if (ThreadCtx::read_local_publication_parked(self_->read_local_publication()))
                     self_->resume_read_local_tick();
@@ -842,6 +1470,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
             const uint64_t pass_ns = tenure.pass();
+            if constexpr (Fused) if (fused_executor_) fused_executor_->r7_learning_beat(pass_ns);
             Server::DatabaseWorkScope database_work(*srv_, self_->id());
 #ifdef TOMO_MDBQSBR_TEST
             if (DatabaseMapTestHooks::loop_pass) {
@@ -872,6 +1501,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
             }
             client_cron_was_armed_ = client_cron_armed;
             sig.iterations++;
+            if constexpr (Fused) if (fused_executor_) fused_executor_->long_yield_begin_rotation();
             reap_dead();  // free clients dead for a full iteration -- see close_client
             scatter_pool_.reap_deferred();
 
@@ -925,8 +1555,8 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                 did += drain_client_transfers<kEp>();
                 did += scatter_pool_.refresh_snapshot_floor(*srv_, self_->id());
                 if constexpr (HasUnix) did += flush_handoffs();
-                if constexpr (Fused && !SplitLocal) {
-                    if (owner_bell->runnable.load(std::memory_order_relaxed))
+                if constexpr (Fused) {
+                    if (fused_executor_ && owner_bell->runnable.load(std::memory_order_relaxed))
                         did += fused_executor_->fused_owner_turn<true>();
                 }
                 did += multi_owner_pass_entry(*this);
@@ -945,7 +1575,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                 if constexpr (Fused) {
                     if (__builtin_expect(!routing_forward_.empty(), false))
                         client_routing_cleanup_pass();
-                    did += /* TOMO_TOOL_BIND r7_flush_ready */r7_flush_ready<HasTls, kEp, true, HasUnix, false, SplitLocal>();
+                    did += /* TOMO_TOOL_BIND r7_flush_ready */r7_flush_ready<HasTls, kEp, true, HasUnix, false>();
                 } else {
                     wb_completions = collect_retire_work<HasUnix, kEp>();
                     did += wb_completions;
@@ -953,8 +1583,17 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                         client_routing_cleanup_pass();
                     did += r7_flush_ready<HasTls, kEp>();
                 }
-                if constexpr (Fused && !SplitLocal) {
-                    if (owner_bell->runnable.load(std::memory_order_relaxed))
+                if constexpr (Fused)
+                    if (fused_executor_) did += fused_executor_->r7_learning_owner_service([](void* context) {
+                        auto& loop = *static_cast<IoLoop*>(context);
+                        return loop.self_->long_yield_inbound_ready(true) || loop.ring_.long_yield_completion_ready();
+                    }, this, &ring_
+#ifdef TOMO_SIGNALACCT_WITNESS
+                    , [](void* witness) { static_cast<IoTenure<>*>(witness)->did_submit(); }, &tenure
+#endif
+                    );
+                if constexpr (Fused) {
+                    if (fused_executor_ && owner_bell->runnable.load(std::memory_order_relaxed))
                         did += fused_executor_->fused_owner_turn<true>();
                 }
                 // Phase 4: advance role/load control and deadline-driven maintenance.
@@ -1005,11 +1644,12 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
             // Mask-independent sweep before parking. The mask is a hint for the hot path; it must
             // not be the only thing that can find queued work, or one lost bit wedges a connection
             // forever. Runs only when this thread has already concluded it has nothing to do.
+            IdleStats::note(srv_->idle_stats(self_->id()).empty_passes);
             uint32_t sweep_work = 0;
             // The sweep's resume visits recompute this: true iff a connection still holds a
             // frame the global atomic window refused (script_window_resume).
             self_->atomic_admission_state().credit_wait = false;
-            sweep_work = r7_sweep<HasUnix, HasTls, kEp, Fused, SplitLocal>();
+            sweep_work = r7_sweep<HasUnix, HasTls, kEp, Fused>();
             if (sweep_work) {
                 {
                     ring_.submit_and_reap();
@@ -1058,10 +1698,12 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                 // shutdown depend on a connection arriving.
                 if constexpr (Fused) {
                     if (!credit_room && !blocking_owed && !retry_ready &&
-                        !self_->any_fused_inbound()) {
+                        !self_->any_fused_inbound() &&
+                        (!fused_executor_ || !fused_executor_->long_yield_park_pending())) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         r7_epoll_pass<HasUnix, HasTls, Fused>(wait_ms);
                         database_work.resume();
@@ -1070,6 +1712,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
 #ifdef TOMO_SIGNALACCT_WITNESS
                     tenure.park();
 #endif
+                    IdleStats::note(srv_->idle_stats(self_->id()).parks);
                     database_work.park();
                     r7_epoll_pass<HasUnix, HasTls, false>(wait_ms);
                     database_work.resume();
@@ -1077,10 +1720,12 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
             } else {
                 if constexpr (Fused) {
                     if (!credit_room && !blocking_owed && !retry_ready &&
-                        !self_->any_fused_inbound()) {
+                        !self_->any_fused_inbound() &&
+                        (!fused_executor_ || !fused_executor_->long_yield_park_pending())) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         ring_.submit_and_wait(1, wait_ms);
                         database_work.resume();
@@ -1091,6 +1736,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         ring_.submit_and_wait(1, wait_ms);
                         database_work.resume();
@@ -1109,6 +1755,9 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
                 }
             }
             self_->clear_blocked();
+        }
+        if constexpr (Fused) {
+            if (fused_executor_) fused_executor_->long_yield_rotation(true);
         }
         // Phase 7: end the tenure, park read-local state, and finish deferred reclamation.
         const auto io_tenure = tenure.finish(self_->role() != Role::Ifid,
@@ -1142,7 +1791,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
         reap_dead();
     }
 
-template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
+template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
     uint32_t  IoLoop::r7_sweep() {
     TOMO_R7_PATH();
         uint32_t work = 0;
@@ -1150,7 +1799,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
         if constexpr (Fused) {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
                     flush_borrow_releases() +
-                    r7_flush_ready<HasTls, kEp, true, HasUnix, true, SplitLocal>();
+                    r7_flush_ready<HasTls, kEp, true, HasUnix, true>();
         } else {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
                     flush_borrow_releases() + collect_retire_work<HasUnix, kEp>(true) +
@@ -1163,9 +1812,10 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused, bool SplitLocal>
     }
 
 template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
-              bool SweepPass, bool SplitLocal>
+              bool SweepPass>
     uint32_t  IoLoop::r7_flush_ready() {
     TOMO_R7_PATH();
+        script_busy_replay_ends();
         uint32_t work = 0;
         backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
         if (backstop_pass_) flush_tick_ = 0;
@@ -1282,26 +1932,26 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
                     if constexpr (HasTls) {
                         if (c->is_tls())
                             dispatch_result = /* TOMO_TOOL_BIND r7_parse_and_dispatch */r7_parse_and_dispatch < true,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                         else
                             dispatch_result = r7_parse_and_dispatch < false,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     } else {
                         dispatch_result = r7_parse_and_dispatch < false,
-                        Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                        Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     }
                     if (conn.rpos() != rpos_before) work++;
                 } else {
                     if constexpr (HasTls) {
                         if (c->is_tls())
                             dispatch_result = r7_parse_and_dispatch < true,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                         else
                             dispatch_result = r7_parse_and_dispatch < false,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     } else {
                         dispatch_result = r7_parse_and_dispatch < false,
-                        Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                        Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     }
                     if (__builtin_expect(dispatch_result != DispatchResult::NeedInput, true))
                         work++;
@@ -1347,14 +1997,17 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
                 // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
                 // so two closing IOs could each prevent the other's captured epoch from ending.
                 if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
+                    note_close_fence_wait(c);
                     idx++;
                 } else {
                     c->set_in_active(false);
                     active_.erase_at(idx);
                     close_client(c);
                 }
-            } else
+            } else {
+                if (c->closing() && !tls_output) note_close_fence_wait(c);
                 idx++;
+            }
         }
         // Phase 2: process deferred closes outside the active-set traversal.
         // The epoll engine's deferred closes. A synchronous recv/send discovers a dead peer several
@@ -1371,7 +2024,7 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
         }
 
         // Phase 3: run one fused executor pass and collect its completions: the owner batch
-        // in 1s, or split_read_local_pass with no owner work in SplitLocal.
+        // in 1s.
         // The fused loop rotates whole streams: finish the bounded IFID phase above, execute one
         // batch, collect its local self-lane completions, then enter the write-back phase.
         if constexpr (Fused) {
@@ -1402,7 +2055,7 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
         } else {
             aof_gate_target_ = 0;
         }
-        return work + wb_rule::Phase2::serve<HasTls, kEp, IoLoop, Fused>(*this);
+        return work + wb_rule::HeldPhase2::serve<HasTls, kEp, IoLoop, Fused>(*this);
     }
 
 template <bool kEp, bool Fused>
@@ -1568,9 +2221,12 @@ template <bool kEp, bool Fused>
 template <bool kEp, bool Fused>
     void  IoLoop::r7_arm_tls_recv(Client* c) {
     TOMO_R7_PATH();
+        ScriptBusyTransportGuard busy_failure{*this, c};
+        if (__builtin_expect(script_busy_active_, false) &&
+            (!script_busy_eligible(c) || c->rob().full())) return;
         if (c->recv_armed() || c->closing()) return;
         TlsConn* tls = tls_engine(c);
-        if (!tls || !tls->memory_bio()) return;
+        if (!tls || tls->input_ended || !tls->memory_bio()) return;
         // Any engine output is submitted before another socket read. This is the memory-BIO
         // flush-before-read rule that prevents WANT_READ from hiding a required write.
         if (tls->output_pending()) {
@@ -1594,7 +2250,8 @@ template <bool kEp, bool Fused>
             }
             tls->abandon_input();
             if (n == 0) {
-                epoll_request_close(c);
+                if (!tls->handshaking()) receive_tls_end(c);
+                else epoll_request_close(c);
                 return;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -1619,8 +2276,10 @@ template <bool kEp, bool Fused>
 template <bool kEp, bool Fused>
     bool  IoLoop::r7_drive_tls(Client* c) {
     TOMO_R7_PATH();
+        ScriptBusyTransportGuard busy_failure{*this, c};
         TlsConn* tls = tls_slot_conn(c);
         if (!tls) return false;
+        if (tls->input_ended) return true;
         if (tls->ktls()) return true;
 
         if (tls->handshaking() && tls->fd_handshake()) {
@@ -1725,19 +2384,9 @@ template <bool kEp, bool Fused>
                     arm_tls_socket_poll<kEp>(c, result.op);
                 else
                     (void)wb_.pump_tls<kEp, false>(*c, *tls);
-            } else if (result.op == TlsOp::GracefulEof) {
-                (void)tls->shutdown();
-                (void)wb_.pump_tls<kEp, false>(*c, *tls);
-                close_client(c, tls->output_pending() || c->send_inflight());
-                return false;
             } else {
-                if (!tls->last_error().empty())
-                    std::fprintf(stderr, "TLS client %llu: %s\n",
-                                 static_cast<unsigned long long>(c->id()),
-                                 tls->last_error().c_str());
-                (void)wb_.pump_tls<kEp, false>(*c, *tls);
-                close_client(c, tls->output_pending() || c->send_inflight());
-                return false;
+                // Do not send close_notify before accepted application work has drained.
+                receive_tls_end(c);
             }
             break;
         }
@@ -1771,18 +2420,21 @@ template <bool kEp, bool Fused>
             }
             taken++;
             r7_admit_fd<kEp, Fused>(fd, kind);
+            if (__builtin_expect(script_busy_active_, false) && taken >= kRobWindow) return taken;
         }
     }
 
 template <bool HasUnix, bool HasTls, bool Fused>
     uint32_t  IoLoop::r7_epoll_pass(int timeout_ms) {
     TOMO_R7_PATH();
-        const int n = ep_.wait(timeout_ms);
-        if (n <= 0) return 0;
+        std::vector<epoll_event> deferred;
+        deferred.swap(script_busy_epoll_);
+        const int n = ep_.wait(deferred.empty() ? timeout_ms : 0);
+        if (n <= 0 && deferred.empty()) return 0;
         self_->sig().epoll_events += static_cast<uint64_t>(n);
         uint32_t work = 0;
-        for (int i = 0; i < n; i++) {
-            const epoll_event& ev = ep_.event(i);
+        for (size_t i = 0; i < size_t(n) + deferred.size(); i++) {
+            const epoll_event& ev = i < deferred.size() ? deferred[i] : ep_.event(i - deferred.size());
             switch (ur_kind(ev.data.u64)) {
                 case UrKind::Accept:
                     work += r7_epoll_accept<true, Fused>(UrKind::Accept);
@@ -1821,7 +2473,7 @@ template <bool HasUnix, bool HasTls, bool Fused>
                     // EPOLLERR/EPOLLHUP are folded into the read side on purpose: the recv that
                     // follows returns 0 or the real errno, and close_client is then reached through
                     // the one path that already knows how to tear a connection down.
-                    if ((ev.events & EPOLLRDHUP) && !c->is_tls()) receive_fin(c, false);
+                    if ((ev.events & EPOLLRDHUP) && (!c->is_tls() || !tls_engine(c))) receive_fin(c, false);
                     if (ev.events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
                         c->set_recv_armed(false);
                     if (ev.events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) enqueue_serve(c);
@@ -1854,6 +2506,8 @@ template <bool HasUnix, bool HasTls, bool Fused>
 template <bool kEp, bool Fused>
     void  IoLoop::/* TOMO_TOOL_BIND r7_on_accept */r7_on_accept(io_uring_cqe* cqe, UrKind kind) {
     TOMO_R7_PATH();
+        io_uring_cqe saved = *cqe;
+        cqe = &saved;
         const uint64_t generation = reinterpret_cast<uintptr_t>(ur_ptr<void>(cqe->user_data));
         if (generation != accept_generation_ || self_->role() != Role::Ifid) {
             fliplisten_stale(cqe, kind);
@@ -2027,7 +2681,7 @@ template <bool HasTls, bool kEp, bool Fused>
             } else {
                 // Rollback normally re-arms reception. EOF already released the
                 // original kernel pin; hold admission across that rollback.
-                const bool eof = res == 0 && !c->is_tls() && !c->closing();
+                const bool eof = res == 0 && !c->closing();
                 if (eof) c->set_recv_armed(true);
                 cancel_client_transfer<kEp>(c);
                 if (eof)
@@ -2053,7 +2707,9 @@ template <bool HasTls, bool kEp, bool Fused>
             connreset::note(*c, self_->id(), res == 0 ? "recv_eof" : "recv_error",
                             std::source_location::current(), res);
 #endif
-            if (res == 0 && !c->is_tls() && !c->closing())
+            if (!c->closing() && c->is_tls() && (res == 0 || res == -EIO))
+                receive_tls_end(c);
+            else if (res == 0 && !c->closing())
                 receive_fin(c, true);
             else
                 close_client(c);
@@ -2095,7 +2751,10 @@ template <bool kEp, bool Fused>
         }
         if (res <= 0) {
             tls->abandon_input();
-            close_client(c);
+            if (res == 0 && !tls->handshaking())
+                receive_tls_end(c);
+            else
+                close_client(c);
             return;
         }
         if (!tls->commit_input(static_cast<size_t>(res))) {
@@ -2130,28 +2789,34 @@ template <bool kEp, bool Fused>
         mark_active(c);
     }
 
-template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
+template <bool NoBorrow, uint32_t BatchOps>
     IoLoop::DispatchResult   IoLoop::r7_parse_and_dispatch(Client* c) {
     // PAD A delegates to the inherited parser before any shadow scratch or scan.
     if (!r7::shadow_available())
-        return parse_and_dispatch<NoBorrow, BatchOps, SplitLocal>(c);
-    // Only R7 touches the otherwise uninitialized Client padding. The first
-    // parser entry precedes every publication; migration retains Client + ROB.
-    if (c->rob().dispatch_id() == 0) r7::ShadowLongIndex::initialize(*c);
-    r7::LazyShadowDispatch shadow_dispatch(c->rob().dispatch_id());
+        return parse_and_dispatch<NoBorrow, BatchOps>(c);
+    // Command bytes resolve static fallback and holdability before publication.
+    auto* learning = srv_->reorder_learning();
 
     TOMO_R7_PATH();
+        // H1 candidate: while any thread's script is past busy-reply-threshold every thread
+        // answers through the restricted busy parser (BUSY / allow-busy commands only).
+        if (__builtin_expect(script_busy_active_, false) ||
+            __builtin_expect(script_busy_global_->load(std::memory_order_relaxed) != 0, false))
+            return script_busy_parse(c);
         // Phase 1: snapshot connection limits, controller gates, and the pass read cut.
         // Split readers and fused batches need the same ROB hazards, MGET fence,
         // admission, and demotion protocol as the baseline fused reader.
-        static constexpr bool Fused = SplitLocal || (BatchOps == kGenthreadIfidBatchOps);
+        static constexpr bool Fused = (BatchOps == kGenthreadIfidBatchOps);
         [[maybe_unused]] const bool read_local_enabled =
             Fused && __builtin_expect(read_local_bookkeeping_, false);
         Client& conn = *c;
         if (__builtin_expect(query_buffer_exceeded(conn), false)) {
-            close_client(c);  // Redis query-buffer overflow closes without a protocol reply.
+            force_close_client(c);  // Redis query-buffer overflow closes without a protocol reply.
             return DispatchResult::Error;
         }
+        if constexpr (Fused)
+            if (read_local_enabled && !fused_executor_->read_local_parse_slice())
+                return DispatchResult::Progress;
         Rob<kRobWindow>& rob = c->rob();
         LoopSignals& sig = self_->sig();
         const uint32_t pass_rpos = conn.rpos();
@@ -2231,6 +2896,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             if constexpr (Fused)
                 if (read_local_enabled && rob.local_mget_fence_pending()) break;
             Op* op;
+            bool immediate_stream = false;
             if constexpr (Fused) {
                 op = read_local_enabled ? rob.acquire_read_local(conn.op_route_flags())
                                         : rob.acquire<true>(conn.op_route_flags());
@@ -2239,10 +2905,15 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             } else {
                 op = rob.acquire<false>(conn.op_route_flags());  // 2s keeps the byte path
             }
-            if (!op) break;  // window full: backpressure; let replies drain first
+            if (!op) [[unlikely]] break;  // window full: backpressure; let replies drain first
             using DemotionPlan =
                 std::conditional_t<Fused, r7_ReadLocalDemotionPlan, EmptyReadLocalDemotionPlan>;
-            [[maybe_unused]] DemotionPlan read_local_demotion;
+            [[maybe_unused]] std::optional<DemotionPlan> read_local_demotion;
+            if constexpr (Fused)
+                if (read_local_enabled) {
+                    read_local_demotion.emplace();
+                    ++read_local_plan_constructions_;
+                }
             [[maybe_unused]] bool read_local_owner_conflict = false;
             [[maybe_unused]] ReadLocalFallbackReason read_local_owner_conflict_reason =
                 ReadLocalFallbackReason::None;
@@ -2287,11 +2958,11 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             }
             security_check |= acl_active;
 
-            if (pr == ParseResult::Empty) {
+            if (pr == ParseResult::Empty) [[unlikely]] {
                 conn.advance_parse(pos - conn.rpos());
                 continue;
             }
-            if (pr == ParseResult::Incomplete) {
+            if (pr == ParseResult::Incomplete) [[unlikely]] {
                 if (pos < pass_rlen && pass_rbuf[pos] == '*') conn.suspend_multibulk();
                 if (pass_rlen == UINT32_MAX) {
                     finish_locally(c, *op, "ERR command exceeds receive buffer limit");
@@ -2305,7 +2976,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 if (conn.rpos() == pass_rpos) result = DispatchResult::NeedInput;
                 break;
             }
-            if (pr == ParseResult::Error) {
+            if (pr == ParseResult::Error) [[unlikely]] {
                 if (op->reply.size())
                     finish_prebuilt(c, *op);
                 else {
@@ -2325,7 +2996,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
 
             // Phase 3: validate command grammar, choose handlers, and stamp the database map.
             const CommandSpec* spec = command_lookup(op->cmd_name());
-            if (!spec) {
+            if (!spec) [[unlikely]] {
                 conn.advance_parse(consumed);
                 // Redis names the command and echoes the first arguments; client libraries and
                 // humans both read this line to tell a typo from an unsupported command. The
@@ -2438,8 +3109,8 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             // Phase 4: plan local-read admission/demotion before any stateful command hooks.
 #include "read_local_parse.inc"
             if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion.active() &&
-                    read_local_demotion.partial()) {
+                if (read_local_enabled && read_local_demotion->active() &&
+                    read_local_demotion->partial()) {
                     if (__builtin_expect(flip_pause_this_pass, false) &&
                         !(spec->flags & CmdFlags::FlipAsync) &&
                         !(!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))) {
@@ -2450,7 +3121,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     // still unconsumed, the FLIP fence above admitted publication, and it has not
                     // crossed MONITOR/tracking or ACL, so it can be reparsed after the bounded wave
                     // without replaying stateful hooks.
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                     break;
                 }
             }
@@ -2484,10 +3155,10 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 // Tasks. Non-point routes may touch any key, so move every unresolved local read
                 // before any of their lowering paths can publish.
                 if (read_local_enabled && read_local_commit_before_lowering) {
-                    if (read_local_demotion.active() && !read_local_write_hazard) {
+                    if (read_local_demotion->active() && !read_local_write_hazard) {
                         rob.extend_current_read_local_owner();
                     }
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                 }
             }
             if (__builtin_expect((spec->flags & CmdFlags::Transaction) != 0, false) ||
@@ -2610,7 +3281,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                         else
                             reply_err(op->sink(), error.c_str());
                         op->state.store(OpState::Done, std::memory_order_release);
-                        r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                        rob.publish();
                         enqueue_serve(c);
                         mark_active(c);
                         continue;
@@ -2618,13 +3289,14 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     flip_client_ = c;
                     flip_op_id_ = rob.dispatch_id();
                     flip_epoch_local_ = srv_->flip_epoch();
-                    r7::ShadowLongIndex::record(*c, *op); rob.publish();  // sole unfinished op on the coordinator connection
+                    rob.publish();  // sole unfinished op on the coordinator connection
                     mark_active(c);
                     break;
                 }
                 // DEBUG SLEEP orders behind older replies, then retains its ROB slot while
                 // every worker rendezvouses and pauses. Other DEBUG forms use their own handler path.
                 if (__builtin_expect((spec->flags & CmdFlags::DebugSleep) != 0, false)) {
+                    if (prepare_long_yield_diagnostic(op)) goto ordinary_shard_ready;
                     if (op->argc() == 2 && op->arg(1).eq_icase("rehash-state")) {
                         // This diagnostic reads mutable table counters. ConfigRoute normally
                         // executes on the connection's IO thread, even though it passes shard 0
@@ -2650,7 +3322,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                             conn.advance_parse(consumed);
                             self_->note_command(spec->id);
                             flip_fingerprint_note(*spec, *op);
-                            r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                            rob.publish();
                             c->set_blocked(true);
                             // As with WAIT, retirement releases the barrier only after the timer's
                             // reply has been staged and the ROB becomes quiescent.
@@ -2672,7 +3344,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                         self_->note_command(spec->id);
                         flip_fingerprint_note(*spec, *op);
                         op->state.store(OpState::Done, std::memory_order_release);
-                        r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                        rob.publish();
                         enqueue_serve(c);
                         mark_active(c);
                         continue;
@@ -2700,7 +3372,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                             conn.advance_parse(consumed);
                             self_->note_command(spec->id);
                             flip_fingerprint_note(*spec, *op);
-                            r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                            rob.publish();
                             c->set_blocked(true);
                             // Released by the quiescence backstop, not here: a parked WAIT's own
                             // completion (deferred_timer_pass) fires before its op retires, and
@@ -2721,7 +3393,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     self_->note_command(spec->id);
                     flip_fingerprint_note(*spec, *op);
                     op->state.store(OpState::Done, std::memory_order_release);
-                    r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                    rob.publish();
                     enqueue_serve(c);
                     mark_active(c);
                     continue;
@@ -2755,7 +3427,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 snapshot_bind_io(nullptr, nullptr);
                 command_set_local_context(nullptr, nullptr);
                 op->state.store(OpState::Done, std::memory_order_release);
-                r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                rob.publish();
                 enqueue_serve(c);
                 mark_active(c);
                 if (c->closing()) {
@@ -2787,8 +3459,25 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             // it. They need no cut anyway -- a blocking command is a whole-connection barrier
             // (it waits to be ROB head and stops the parse pass), so nothing younger on this
             // connection is even prepared until it has finished.
-            if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite | CmdFlags::Blocking))) {
-                if (__builtin_expect(!pass_hold, false) && rob.in_flight() != 0) {
+            // The one exception is XREAD's immediate form (the form that cannot park): it
+            // answers in this pass like any read, so it joins the ordinary read cut/hold.
+            immediate_stream = (spec->flags & CmdFlags::Blocking) &&
+                (spec->flags & CmdFlags::StreamRoute) && !blocking_wants_dispatch(*op);
+#ifdef TOMO_TORNREG_OFF
+            // Keep independent scatter/script and local-read cuts and holds intact.
+            if (read_local_eligible ||
+                (spec->flags & (CmdFlags::AllShards | CmdFlags::MultiShard |
+                                CmdFlags::ConfigRoute | CmdFlags::ScriptRoute)))
+#endif
+            if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
+                (__builtin_expect(!(spec->flags & CmdFlags::Blocking) || immediate_stream, true))) {
+                if (__builtin_expect(
+#ifdef TOMO_TORNREG_PER_READ
+                        true,
+#else
+                        !pass_hold,
+#endif
+                        false) && rob.in_flight() != 0) [[unlikely]] {
                     auto& hold = rob.plain_hold();
                     pass_read_cut = scatter_pool_.plain_hold_begin(
                         *srv_, hold, pass_read_cut, static_cast<uint16_t>(rob.dispatch_id()),
@@ -2797,12 +3486,12 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     pass_hold = true;
                 }
                 op->set_read_cut(pass_read_cut);
+                if (immediate_stream) srv_->s1a_note(self_id, 0);
             }
 
-            if (spec->flags & CmdFlags::Blocking) {
-                // XREAD is registered as blocking so the ordinary GET/SET branch remains
-                // byte-for-byte the established hot gate. Its immediate form skips this lowering.
-                if ((spec->flags & CmdFlags::StreamRoute) && !blocking_wants_dispatch(*op))
+            if (spec->flags & CmdFlags::Blocking) [[unlikely]] {
+                // Only forms that may park need blocking lowering and its connection barrier.
+                if (immediate_stream)
                     goto nonblocking_dispatch;
                 // A blocking command is a connection barrier, including against older frames.
                 // Waiting to issue it until the ROB head preserves same-connection program order
@@ -2835,7 +3524,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 const uint64_t op_id = rob.dispatch_id();
                 op->attach_blocking_state(dispatch.state);
                 blocking_start(dispatch.state, dispatch.nshards);
-                r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                rob.publish();
                 for (uint32_t i = 0; i < dispatch.nshards; i++) {
                     const int32_t sid = blocking_dispatch_shard(dispatch, i);
                     const uint32_t tid = srv_->worker_of_shard(sid);
@@ -2888,7 +3577,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 const ScatterPrepare scatter_prepared = xshard_prepare(
                     *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
-                if (scatter_prepared == ScatterPrepare::Error) {
+                if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);
                     finish_prebuilt(c, *op);
                     if constexpr (Fused)
@@ -2898,13 +3587,13 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                                                                     true);
                     continue;
                 }
-                if (scatter_prepared == ScatterPrepare::Backpressure) {
+                if (scatter_prepared == ScatterPrepare::Backpressure) [[unlikely]] {
                     // Leave this frame unconsumed and retry it when a window slot retires. TCP framing
                     // naturally keeps younger frames behind it; no ROB-quiescence barrier is needed.
                     c->set_atomic_backpressure(true);
                     break;
                 }
-                if (scatter_prepared == ScatterPrepare::Ready) {
+                if (scatter_prepared == ScatterPrepare::Ready) [[likely]] {
                     // scatter_dispatch.barrier covers second-wave scatters and all-shard commands.
                     // Second-wave owner tasks originate on an EX producer channel
                     // (publish_phase2 destination installs, LMPOP/ZMPOP
@@ -2917,7 +3606,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     // waiting, and arm the barrier against younger frames after publication. Plain
                     // single-wave scatters such as MGET, MSET/DEL groups and direct RENAME post every
                     // task from this IO and do not need this barrier.
-                    if (scatter_dispatch.barrier && rob.in_flight() != 0) {
+                    if (scatter_dispatch.barrier && rob.in_flight() != 0) [[unlikely]] {
                         xshard_abandon_unpublished(scatter_dispatch.state, scatter_pool_, self_id);
                         break;
                     }
@@ -2954,7 +3643,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                         }
                         const uint64_t op_id = rob.dispatch_id();
                         op->attach_scatter_state(scatter_dispatch.state);
-                        r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                        rob.publish();
                         pass_hold_end = rob.dispatch_id();
                         for (uint32_t i = 0; i < scatter_dispatch.nshards; i++) {
                             const int32_t sid = xshard_dispatch_shard(scatter_dispatch, i);
@@ -2982,11 +3671,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                         continue;
                     }
 
-                    r7::ShadowLongIndex::record(*c, *op);
-            if (!dispatch_atomic_scatter(c, *op, scatter_dispatch)) {
-                r7::ShadowLongIndex::unpublish(*c);
-                break;
-            }
+                    if (!dispatch_atomic_scatter(c, *op, scatter_dispatch)) break;
                     self_->note_command(
                         spec->id);  // one public command, not one count per shard task
                     flip_fingerprint_note(*spec, *op);
@@ -3003,7 +3688,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             // The ordinary key position is registry metadata. Container children and the other
             // special routes refine it in the CursorShard hook below.
             if (spec->flags & CmdFlags::CursorShard) {
-                if (!command_prepare_scan_route(*srv_, *op)) {
+                if (!command_prepare_scan_route(*srv_, *op, self_->id(), c->id())) {
                     conn.advance_parse(consumed);
                     finish_prebuilt(c, *op);
                     continue;
@@ -3034,10 +3719,10 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                     // prepare() reserved the selected reads and this operation before any stateful
                     // parser hook. Publish the reads first; the retained current credit makes the
                     // ordinary owner append below infallible and preserves SPSC FIFO.
-                    if (read_local_demotion.active() && !read_local_write_hazard) {
+                    if (read_local_demotion->active() && !read_local_write_hazard) {
                         rob.extend_current_read_local_owner();
                     }
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                 }
                 // The shared classifier sets this exactly for armed GET/MGET. No intervening
                 // path changes spec; reuse that result instead of testing its flags again.
@@ -3062,7 +3747,7 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                         else
                             rob.mark_current_read_local_hash(op_id, op->hash);
                         if (read_local_mget_candidate) rob.arm_current_local_mget_fence();
-                        r7::ShadowLongIndex::record(*c, *op); rob.publish();
+                        rob.publish();
                         pass_hold_end = rob.dispatch_id();
                         // Room was proved by local_read_lane_has_room(read_local_lane_demand)
                         // above for this very op (run extension at the top of the frame, run head
@@ -3085,9 +3770,10 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
             // Phase 7: publish an ordinary owner task, rolling back a refused queue push.
             const uint32_t worker_id = srv_->worker_of_shard(op->shard);
             ThreadCtx& worker = srv_->thread(worker_id);
-            if constexpr (Fused && !SplitLocal) {
+            if constexpr (Fused) {
                 if (spec->id == g_hot_command_specs.set->id && op->arg(2).n > kEmbedThreshold &&
-                    worker_id != self_id && srv_->thread_mode() == ThreadMode::Fused)
+                    worker_id != self_id &&
+                    !read_local_enabled)
                     l4prebuild_prepare_set(*op);
             }
 
@@ -3108,23 +3794,26 @@ template <bool NoBorrow, uint32_t BatchOps, bool SplitLocal>
                 }
             }
             Task t{c, rob.dispatch_id(), -1, nullptr};
-        shadow_dispatch.stamp(t);
-            r7::ShadowLongIndex::record(*c, *op); rob.publish();
+            r7::parser_stamp(t, *spec, *op, *learning);
+            rob.publish();
             bool posted = false;
             if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion.current_reserved()) {
-                    read_local_demotion.post_current(t, worker_id);
+                if (read_local_enabled && read_local_demotion->current_reserved()) {
+                    read_local_demotion->post_current(t, worker_id);
                     posted = true;
                 }
             }
             if (!posted && !post_task_quiet(worker, t)) {
-                rob.unpublish(); r7::ShadowLongIndex::unpublish(*c);  // a refused push must leave NO trace -- including in the ROB
-                if constexpr (Fused && !SplitLocal) l4prebuild_discard_set(*op);
+                rob.unpublish();  // a refused push must leave NO trace -- including in the ROB
+                if constexpr (Fused) l4prebuild_discard_set(*op);
                 // A refused push leaves both the ROB publication frontier and parse cursor untouched.
                 // Consuming bytes without queuing an operation would lose its reply. Leave this frame
                 // for a later parse pass after the owner inbox has room.
                 break;
             }
+                        if (t.shard == ~int32_t{2} && (spec->flags & CmdFlags::Readonly) &&
+                !(spec->flags & (r7::kExReorderSpecial | CmdFlags::Write | CmdFlags::SnapshotWrite)))
+                c->reorder_mark_long(t.op_id);
             pass_hold_end = rob.dispatch_id();
 #ifdef TOMO_CORE_CONCURRENCY_TEST
             if (test_owner_publication_) test_owner_publication_(t);
@@ -3337,7 +4026,7 @@ static int  run_fused_server_reordered(
                         });
                 self.bind_fused_executor_hooks(
                     &executors[tid],
-                    [](void* p) { return static_cast<FusedExLoop*>(p)->fused_baseline_pass(); },
+                    [](void* p) { return static_cast<FusedExLoop*>(p)->r7_fused_progress_pass(); },
                     [](void* p, SnapshotManager* manager) {
                         static_cast<FusedExLoop*>(p)->fused_snapshot_start(manager);
                     });
@@ -3429,11 +4118,6 @@ static int  run_fused_server_reordered(
 }
 // END R7 GENERATED ENVELOPES
 // clang-format on
-
-void IoLoop::run_split_read_local() {
-    // ExLoopT<true> is also the split read-local executor; it does not imply 1s.
-    return run_split_read_local_baseline();
-}
 
 // Main-thread choice before worker launch. Borrow all arguments through the
 // chosen boot routine's join; that routine owns listener transfer and failure

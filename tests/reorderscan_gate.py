@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standing RO1/RO2 bounds, real parser witnesses and old-algorithm controls."""
+"""Held task-word scan and lazy storage bounds, parser witnesses and deletion controls."""
 import subprocess
 
 
@@ -17,5 +17,5 @@ def run(binary, args=(), failure=None):
 for suffix in ("", "-db0"):
     run(f"build/reorderscan{suffix}-unit")
     run(f"build/reorderscan{suffix}-quadratic", failure="prefix only once")
-    run(f"build/reorderscan{suffix}-eager", failure="non-dispatch passes did shadow work")
+    run(f"build/reorderscan{suffix}-eager", failure="uniform fold allocated storage")
     run(f"build/reorderscan{suffix}-paths", ["post"])

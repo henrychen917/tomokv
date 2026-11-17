@@ -165,6 +165,8 @@ def main():
         legs=[('redis','oracle',16,1,0)] if oracle else itertools.product(('1s','2s'),('uring','epoll'),(1,16),(0,1),(0,1))
         variants=('foo','') if args.case==ROOTS[3] else ('foo',)
         for (mode,engine,db,atomic,local),key in itertools.product(legs,variants):
+            if mode == '2s' and local:
+                continue
             label=f'{mode}-{engine}-db{db}-a{atomic}-r{local}'
             if args.case==ROOTS[3]:label+='-'+('foo' if key else 'empty-key')
             extra=['--enable-debug-command','yes']

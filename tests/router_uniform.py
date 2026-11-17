@@ -56,11 +56,12 @@ def unpacked(value):
     return value
 
 
-def options(data, aof=False, active=False):
+def options(data, aof=False, active=False, mode='2s'):
     return ['--dir', str(data.resolve()), '--hash', 'mix64', '--shards', str(SHARDS),
             '--appendonly', 'yes' if aof else 'no', '--appendfsync', 'always',
             '--auto-aof-rewrite-percentage', '0', '--key-lb', '1' if active else '0',
-            '--client-lb', '1' if active else '0', '--read-local', '1' if active else '0']
+            '--client-lb', '1' if active else '0',
+            '--read-local', '1' if active and mode == '1s' else '0']
 
 
 def distribution(c, data, output):
@@ -184,7 +185,7 @@ def run(a):
             destination.write_bytes(gzip.decompress(source.read_bytes()))
         for phase in ('load', 'restart', 'rewrite-restart'):
             with server(a.binary, a.output / f'{kind}-{phase}', a.port, a.cores, a.mode,
-                        a.engine, extra=options(restored, aof=kind == 'aof', active=True)):
+                        a.engine, extra=options(restored, aof=kind == 'aof', active=True, mode=a.mode)):
                 with Client(a.port) as c:
                     check(c, checks)
                     assert c.cmd('SELECT', 0) == b'OK'

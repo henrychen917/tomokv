@@ -1,7 +1,7 @@
 # Control plane
 
 TomoKV separates ownership changes from ordinary command execution. The
-[architecture overview](../architecture.md) describes the full request path;
+[architecture overview](../ARCHITECTURE.md) describes the full request path;
 the [configuration reference](../configuration.md) lists operator controls.
 
 ## Ownership and load balancing
@@ -30,12 +30,14 @@ not use the same verify/revert loop. The implementation is in
 
 ## Fused scheduling
 
-The boot-only `reorder` switch defaults to `0` and is resolved to `0` in split
+The boot-only `reorder` switch defaults to `0` and `reorder 1` is refused in split
 mode. In fused mode it selects the scheduler in
-[reorder.cc](../../src/core/reorder.cc). Only a connection's eligible head can
-be selected. The scheduler ranks short and long tasks while tracking shadows,
-and an oldest-task quota bounds delay in selection picks. This is not a
-wall-clock latency guarantee. Admission rejects oversized batches.
+[reorder.cc](../../src/core/reorder.cc). The scheduler learns long-read service
+costs and can hold eligible long reads while preserving connection barriers.
+BITCOUNT and fused SCAN also yield through built-in sliced service. Ready
+sends and wakeups are submitted before long service. These mechanisms do not
+promise a wall-clock latency bound; see the
+[architecture guide](../ARCHITECTURE.md#command-and-reply-path).
 
 Connection reply order is preserved independently by the
 [reorder buffer](../../src/net/rob.h), including when commands execute on

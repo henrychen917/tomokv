@@ -113,8 +113,8 @@ public:
     MaskedSpscArray(const MaskedSpscArray&) = delete;
     MaskedSpscArray& operator=(const MaskedSpscArray&) = delete;
 
-    // Called by the physical consumer after pinning.  Construction writes every Task and thus
-    // first-touches every slot from the consumer's NUMA/L3-local CPU.
+    // Called by the physical consumer after pinning. Slot pages remain untouched until a
+    // producer publishes work; NUMA placement now follows that first producer write.
     bool init_local(uint32_t producers, uint32_t slots_per_thread, const std::vector<uint32_t>& io,
                     const std::vector<uint32_t>& ex) {
         if (slots_ || !producers || producers > MaxProducers ||
@@ -565,6 +565,10 @@ public:
 
     uint32_t total_slots() const { return total_slots_; }
 
+    size_t reserved_bytes() const { return mapping_bytes(size_t(total_slots_) * sizeof(T)); }
+    size_t touched_bytes() const { return mapping_resident_bytes(slots_, reserved_bytes()); }
+    const void* storage_address() const { return slots_; } // cold residency inspection
+
     MaskedQueueDiagnostics diagnostics() const {
         MaskedQueueDiagnostics out;
         for (uint32_t p = 0; p < producers_; p++) {
@@ -598,16 +602,15 @@ private:
 
     static T* allocate(uint32_t count) {
         const size_t bytes = static_cast<size_t>(count) * sizeof(T);
-        void* raw = ::operator new[](bytes, std::align_val_t{kMaskedQueueCacheLine}, std::nothrow);
+        void* raw = lazy_mapping(bytes);
         if (!raw) return nullptr;
-        T* slots = static_cast<T*>(raw);
-        std::uninitialized_default_construct_n(slots, count);
-        return slots;
+        // Byte-array lifetime creation supplies implicit-lifetime T objects without running
+        // Task's default member initializers. No slot is read before release publication.
+        ::new (raw) std::byte[bytes];
+        return reinterpret_cast<T*>(raw);
     }
     static void destroy(T* slots, uint32_t count) {
-        if (!slots) return;
-        std::destroy_n(slots, count);
-        ::operator delete[](slots, std::align_val_t{kMaskedQueueCacheLine});
+        if (slots) ::munmap(slots, static_cast<size_t>(count) * sizeof(T));
     }
     bool allocate_slots(uint32_t count) {
         slots_ = allocate(count);

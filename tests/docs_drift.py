@@ -122,15 +122,26 @@ def regenerate_encodings(source, document):
         "`EncodingConfig` by `python3 tests/docs_drift.py --write`. The drift guard checks\n"
         "their exact agreement with the source.\n") + document[last:]
     first = document.index("Aliases share canonical CONFIG storage")
-    last = document.index("\n## Security,", first)
+    last = document.index("\n## ", first)
     document = document[:first] + ("Aliases share canonical CONFIG storage. Integer sets have an independent\n"
         "`set-max-intset-entries` limit. Fresh sets prefer intset, then listpack, then\n"
         "hashtable according to the first member and size hint. An existing intset\n"
         "exceeding its integer ceiling goes directly to hashtable; a non-integer\n"
         "insertion can instead select listpack when both listpack limits fit. Removal\n"
-        "does not demote an encoding. All eight defaults match the pinned Redis 7.4.10\n"
-        "oracle; its hash entry default is **512**, not 128.\n") + document[last:]
-    return regenerate_writeback(source, document)
+        "does not demote hashes, sets or sorted sets. Lists can return to listpack\n"
+        "after shrinking; see the measured cases below. All eight defaults match the\n"
+        "pinned Redis 7.4.10 oracle; its hash entry default is **512**, not 128.\n") + document[last:]
+    return regenerate_string_contract(regenerate_writeback(source, document))
+
+
+def regenerate_string_contract(document):
+    from rel11_encoding import encoding_contract_markdown
+    begin, end = "<!-- rel11-encoding-contract -->", "<!-- /rel11-encoding-contract -->"
+    if document.count(begin) != 1 or document.count(end) != 1:
+        raise ValueError("missing or duplicate measured string encoding contract")
+    first = document.index(begin) + len(begin)
+    last = document.index(end, first)
+    return document[:first] + "\n" + encoding_contract_markdown() + document[last:]
 
 
 def check(header, document):
@@ -179,6 +190,9 @@ def self_test(header, document):
              markdown, None),
             ("encoding default drift", source,
              re.sub(r'(^\| `set-max-intset-entries` \|.*?)`512`', r'\g<1>`128`', markdown, flags=re.M),
+             "encoding rows/defaults drifted"),
+            ("string encoding expectation drift", source,
+             markdown.replace("raw / embstr / embstr", "raw / raw / raw", 1),
              "encoding rows/defaults drifted"),
             ("writeback default drift", source,
              re.sub(r'(^\| `wb-small-pipe` \|.*?)`16`', r'\g<1>`8`', markdown, flags=re.M),

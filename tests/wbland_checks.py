@@ -26,6 +26,7 @@ DETECTOR_TOKENS = (
     'wb_policy.publish(', 'wb_adaptive', 'wb_thread_', 'struct Window', 'struct Published')
 RULE_TOKENS = ('now_ns(', 'clock_gettime', 'cfg(', 'new ', 'malloc(', 'make_unique', 'build_arm')
 SERVE = 'wb_rule::Phase2::serve<HasTls, kEp, IoLoop, Fused>(*this)'
+ARMED_SERVE = SERVE.replace('Phase2::', 'HeldPhase2::')
 SERVE_GUARD = '''
     if (!pending_serve_.empty()) {
         AofManager& aof = srv_->aof();
@@ -58,9 +59,13 @@ PLUMBING = (
     ('run_loop', IDLE_GRACE, 1),
     ('run_loop', IDLE_PARK, 1),
     ('', 'friend struct wb_rule::Phase2;', 1),
+    ('', 'friend struct wb_rule::HeldPhase2;', 1),
     ('', 'wb_rule::Settings wb_config_;', 1),
     ('init', 'cache_writeback_config();', 1),
     ('', 'void cache_writeback_config() {', 1),
+    ('', 'void wb_note_reason(wb_rule::Reason reason) {', 1),
+    ('wb_note_reason', '''auto& counter = srv_->wb_byte_row(self_->id()).reasons[static_cast<unsigned>(reason)];
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);''', 1),
     ('cache_writeback_config', '''wb_config_ = {static_cast<uint8_t>(srv_->cfg().wb_policy),
                       static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
                       static_cast<uint8_t>(srv_->cfg().wb_complete_visits)};''', 1),
@@ -142,7 +147,8 @@ def envelope(path, expected_calls, plumbing, guarded):
     text = cpp.read(ROOT / path)
     code = cpp_tokens(text)
     calls = []
-    for i in occurrences(code, cpp_tokens('wb_rule::Phase2::')):
+    for i in sorted(occurrences(code, cpp_tokens('wb_rule::Phase2::')) +
+                    occurrences(code, cpp_tokens('wb_rule::HeldPhase2::'))):
         j = i + 4
         while j < len(code) and code[j] not in ('(', ';', '{', '}'): j += 1
         assert j < len(code) and code[j] == '(', f'{path}: malformed Phase2 call'
@@ -182,27 +188,24 @@ def envelope(path, expected_calls, plumbing, guarded):
 # Change actual production code, keep the oracle. Exact assertion + exit 1 required.
 MUTANTS = {
     'flushall': ('endpoints', 'zero serves every prefix',
-                 'if (policy == 0) return false;', 'if (policy == 0) policy = 1;'),
+                 'if (policy == 0) return verdict(Reason::Other);', 'if (policy == 0) policy = 1;'),
     'half': ('endpoints', 'policy one is exact bounded hybrid',
              'std::ratio<1, 2>', 'std::ratio<1, 1>'),
     'empty': ('exits', 'nothing in flight exits under half rule',
-              'if (n <= 1) return false;', 'if (n == 0) return true; if (n == 1) return false;'),
+              'if (n <= 1) return verdict(Reason::Single);', 'if (n == 0) return true; if (n == 1) return false;'),
+    'large-limit': ('exits', '16384 bytes open half pipe',
+                    'if (bytes >= kWbLargeBytes) return verdict(Reason::Large);',
+                    '/* removed large escape */'),
     'byte-limit': ('exits', '512 bytes open half pipe',
-                   'kWbufInline', '(8 * kWbufInline)'),
+                   'if (units >= kWbufInline) return verdict(Reason::Units);', '/* removed unit escape */'),
 }
 
 
 def emit(name, output):
     _, _, old, new = MUTANTS[name]
-    # The existing safe overlay builder handles every include transitively.
-    if name != 'byte-limit':
-        legacy.MUTANTS[name] = ('clauses', POLICY, old, new, '', '')
-        legacy.emit(name, output)
-    else:
-        text = cpp.read(ROOT / POLICY)
-        assert text.count(old) == 2
-        legacy.MUTANTS[name] = ('clauses', POLICY, text, text.replace(old, new, 2), '', '')
-        legacy.emit(name, output)
+    # Each escape has its own exact production mutation site.
+    legacy.MUTANTS[name] = ('clauses', POLICY, old, new, '', '')
+    legacy.emit(name, output)
 
 
 def source():
@@ -211,7 +214,11 @@ def source():
     no_tokens(POLICY, cpp.read(ROOT / POLICY), RULE_TOKENS)
     envelope(WB, (), (), ())
     envelope(IO, (SERVE,), PLUMBING, (('flush_ready', SERVE_GUARD),))
-    envelope(R7, (SERVE,), R7_PLUMBING, (('r7_flush_ready', SERVE_GUARD),))
+    import r7shadow_sync
+    r7shadow_sync.ROOT = ROOT
+    armed_phase = cpp.function(r7shadow_sync.envelopes()[0], 'serve')
+    envelope(R7, (ARMED_SERVE,), (*R7_PLUMBING, ('', armed_phase, 1)),
+             (('r7_flush_ready', SERVE_GUARD.replace(SERVE, ARMED_SERVE)),))
     envelope(FLIP, (), FLIP_PLUMBING, ())
     subprocess.run([sys.executable, '-B', 'tests/r7shadow_sync.py'], cwd=ROOT, check=True)
     print('PASS wbland source: anchored calls/guards, no stray policy references or detector, R7 parity')
@@ -259,7 +266,7 @@ SOURCE_CONTROLS = {
                         f'{IO}: unanchored writeback reference cache_writeback_config'),
     'rule-config-read': (POLICY, 'int policy = cfg.policy;', 'int policy = loop.srv_->cfg().wb_policy;',
                          f'{POLICY}: banned token cfg('),
-    'reorder-arguments': (R7, SERVE, SERVE.replace('Fused>', 'true>'),
+    'reorder-arguments': (R7, ARMED_SERVE, ARMED_SERVE.replace('Fused>', 'true>'),
                           f'{R7}: Phase2 call set (count/arguments)'),
     'reorder-unrelated': (R7, '', '\n// Unrelated boot-banner documentation edit.\n', None),
     'io-extra-call': (IO, 'return work + ' + SERVE + ';', SERVE + '; return work + ' + SERVE + ';',
@@ -270,7 +277,7 @@ SOURCE_CONTROLS = {
     'io-stray-rule': (IO, 'void enqueue_serve(Client* c) {',
                       'void enqueue_serve(Client* c) { wb_rule::defer(*c);',
                       f'{IO}: unanchored writeback reference wb_rule'),
-    'rule-clock': (POLICY, 'if (policy == 0) return false;',
+    'rule-clock': (POLICY, 'if (policy == 0) return verdict(Reason::Other);',
                    '(void)now_ns(); if (policy == 0) return false;', f'{POLICY}: banned token now_ns('),
     'rule-allocation': (POLICY, 'char line[128];', 'char line[128]; (void)new char;',
                         f'{POLICY}: banned token new'),
@@ -278,13 +285,15 @@ SOURCE_CONTROLS = {
                  f'{IO}:flush_ready: banned token now_ns('),
     'engine-clock': (WB, '', '\ninline auto wbland_clock() { return now_ns(); }\n',
                      f'{WB}: banned token now_ns('),
-    'rule-equivalent': (POLICY, 'if (n <= 1) return false;', 'if (n < 2) return false;', None),
+    'rule-equivalent': (POLICY, 'if (n <= 1) return verdict(Reason::Single);', 'if (n < 2) return false;', None),
 }
 
 
 def source_controls(work):
     rows = []
-    inputs = (POLICY, WB, IO, R7, FLIP, 'src/core/server.h', 'src/core/ex_loop.h',
+    # ex_long_yield.inc: the generator reads it since the armed service took the early kernel
+    # entry from the ordinary long-command service (the overlay must hold every generator input)
+    inputs = (POLICY, WB, IO, R7, FLIP, 'src/core/server.h', 'src/core/ex_loop.h', 'src/core/ex_long_yield.inc',
               'src/core/genthread.cc', 'tests/r7shadow_sync.py', 'tools/reorder_sync.py', 'tools/source_tokens.py', 'tests/source_tokens.py', 'tools/source_anchors.json')
     with tempfile.TemporaryDirectory(prefix='wbland-source-', dir=work) as temporary:
         overlay = Path(temporary)
@@ -343,7 +352,7 @@ def check(group, build, proofs=None):
             binary = build/f'wb-rule-{ns}phase-unit'
             for extra in ((), ('r7',)): run(binary, 'wbland-fused', extra=extra, prefix='wb-rule')
             for extra in ((),):
-                for case in ('wbland-split', 'wbland-local'):
+                for case in ('wbland-split',):
                     run(binary, case, extra=extra, prefix='wb-rule')
     for name, (kind, _, _, _, case, assertion) in legacy.MUTANTS.items():
         if kind == 'completion' and (case in ('table', 'knobs')) == (group == 'clauses'):

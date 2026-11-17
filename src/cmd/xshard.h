@@ -34,7 +34,8 @@ XshardStringStoreResult xshard_store_string_notify(Shard& shard, Slice key, uint
                                                    bool integer_encode = true,
                                                    bool reserve_ttl_slot = false);
 KvObj* xshard_make_string(Slice key, Slice value, int64_t expire_at_ms = -1,
-                          bool integer_encode = true, bool reserve_ttl_slot = false);
+                          bool integer_encode = true, bool reserve_ttl_slot = false,
+                          FlatStore* store = nullptr, bool free_only = false);
 KvObj* xshard_make_atomic_string(Shard& shard, Slice key, Slice value, int64_t expire_at_ms = -1,
                                  bool integer_encode = true, bool reserve_ttl_slot = false);
 
@@ -113,7 +114,10 @@ private:
     void defer_destroy(ScatterState* state);
 
 public:
-    uint32_t reap_deferred();
+    static constexpr uint32_t kReapBudget = 32;
+    uint32_t reap_deferred(uint32_t budget = kReapBudget);
+    size_t deferred_waiting() const { return deferred_destroy_.size(); }
+    uint32_t deferred_last_examined() const { return deferred_last_examined_; }
     uint32_t refresh_snapshot_floor(Server& server, uint32_t owner_io);
     // `limit` is the per-IO-thread snapshot window; the script engine passes its own.
     bool can_register_snapshot(uint32_t limit = 8) const;
@@ -127,6 +131,11 @@ public:
     uint64_t plain_hold_begin(Server& server, PlainReadHold& hold, uint64_t cut,
                               uint16_t next_id, uint8_t& bucket, uint32_t owner_io);
     static void plain_hold_cover(PlainReadHold& hold, uint8_t bucket, uint16_t end) {
+#ifdef TOMO_TORNREG_PER_READ
+        // Negative control: each registration already names its own exclusive end.
+        (void)hold; (void)bucket; (void)end;
+        return;
+#endif
         if (!bucket) return;
         uint16_t& previous = bucket == 1 ? hold.a_end : hold.b_end;
         if (static_cast<int16_t>(end - previous) > 0) previous = end;
@@ -135,6 +144,7 @@ public:
                            bool quiesced, uint32_t owner_io);
     void plain_hold_discard(Server& server, PlainReadHold& hold, uint32_t owner_io);
     uint64_t confirmed_snapshot_cut() const { return confirmed_snapshot_cut_; }
+    const PlainReadHolds& plain_hold_stats() const { return holds_; }
 
 private:
     void publish_snapshot_floor(Server& server, uint32_t owner_io);
@@ -145,13 +155,38 @@ private:
     // and arbitrary removal O(1) without weakening the exact published floor.
     std::vector<SnapshotCut*> unresolved_snapshots_;
     std::vector<ScatterState*> deferred_destroy_;
+    size_t deferred_cursor_ = 0;
+    uint32_t deferred_last_examined_ = 0;
     uint64_t observed_snapshot_completions_ = 0;
     uint64_t unresolved_snapshot_floor_ = UINT64_MAX;
     uint32_t unresolved_floor_refs_ = 0;
     uint64_t published_snapshot_floor_ = UINT64_MAX;
     PlainReadHolds holds_;
+#ifdef TOMO_TORNREG_PER_READ
+    // Negative-control image only. Production uses the ROB's two bounded buckets.
+    struct PerReadHold { PlainReadHold* connection; uint16_t slot, end; };
+    std::vector<PerReadHold> per_read_holds_;
+#endif
     uint64_t confirmed_snapshot_cut_ = 0;
 };
+
+// The already-bound carrier distinguishes opaque blocking payloads. Task identity
+// and payload type are checked before inspecting published unit metadata.
+bool xshard_weave_unit(const Task& task, const Op& op);
+
+struct WeaveKey { uint64_t hash; Slice key; uint32_t value_size; bool write; bool unit = false; };
+// Copies published wave metadata or immutable EXEC claims; no store lookup.
+// A null output counts keys without copying slices.
+// Optional keyless (initialized false by caller) marks deliberately empty unit
+// visits for admission; missing groups/disabled hints never set it.
+uint32_t xshard_weave_keys_impl(const Task&, const Op&, int32_t, WeaveKey*, uint32_t, bool*);
+inline uint32_t xshard_weave_keys(const Task& task, const Op& op, int32_t shard,
+                                 WeaveKey* keys, uint32_t cap, bool* keyless = nullptr) {
+#ifdef TOMO_EX_WEAVE_WRONG_SHARD
+    ++shard; // Negative control: accessor selects a different fragment.
+#endif
+    return xshard_weave_keys_impl(task, op, shard, keys, cap, keyless);
+}
 
 struct ScatterDispatch {
     ScatterState* state = nullptr;
@@ -243,6 +278,8 @@ struct PlainForeignReadScope {
 bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_conn_id,
                           PlainForeignReadScope& foreign_scope);
 void xshard_plain_finish(Shard& shard, PlainForeignReadScope& foreign_scope);
+// Same-owner diagnostic surface, counting script activations that prepare versions.
+uint64_t xshard_script_unit_prepares();
 uint64_t xshard_plain_stale_cuts();  // DEBUG bug counter; must remain zero.
 uint32_t xshard_cleanup_shard(Server& server, Shard& shard, uint32_t budget = 8);
 uint32_t xshard_cleanup_shard_at(Shard& shard, uint64_t floor, uint64_t cleanup_cutoff,

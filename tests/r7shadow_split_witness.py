@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serverless split no-op witness, including real-path and transient-allocation controls."""
+"""Serverless split FIFO witness, including real-path and transient-allocation controls."""
 import argparse
 import hashlib
 import json
@@ -31,39 +31,36 @@ def main():
     assert set(os.sched_getaffinity(0)) <= set(range(112, 128)), 'use the compile CPUs'
     # Split role entries are direct baseline calls, including both FLIP owner paths.
     # These checks complement the 169-body machine-code audit, not replace it.
-    for file in ('src/main.cc', 'src/core/rl2s.cc'):
+    for file in ('src/main.cc',):
         text = (ROOT / file).read_text()
         assert 'r7_' not in text and 'run_owner[' not in text, file
     import r7shadow_sync as sync
-    assert 'reorder' not in sync.function((ROOT / 'src/core/io_loop.h').read_text(), 'run').replace(
-        '// This is a split-role entry, including after FLIP. It has no R7 arm.', '')
-    split_local = sync.function((ROOT / 'src/core/reorder.cc').read_text(),
-                                'IoLoop::run_split_read_local', False)
-    assert 'cfg().reorder' not in split_local and 'return run_split_read_local_baseline();' in split_local
+    assert not any('reorder' in token for token in sync.cpp.tokens(sync.cpp.function(
+        sync.cpp.read(ROOT / 'src/core/io_loop.h'), 'run')))
     positive = run(args.binary, 'positive')
     assert positive.returncode == 0 and 'positive control' in positive.stdout, positive.stdout
     rows = []
-    for read_local in (0, 1):
+    for read_local in (0,):
         baseline = witness(run(args.binary, 0, read_local))
         assert baseline['paths'] == baseline['reorder_allocations'] == 0
-        for requested in (0, 1):
+        for requested in (0,):
             observed = witness(run(args.binary, requested, read_local))
             assert observed == baseline, (read_local, requested, baseline, observed)
             rows.append(dict(read_local=read_local, requested=requested, **observed))
-        print(f'PASS split read-local={read_local}: raw 0/1, zero paths/state, identical allocations')
+        print(f'PASS split read-local={read_local}: reorder=0, zero paths/state, stable allocations')
         for leak in ('parse',):
-            negative = run(args.binary, 1, read_local, leak)
+            negative = run(args.binary, 0, read_local, leak)
             assert negative.returncode == 1 and 'reorder-specific path executed' in negative.stdout, negative.stdout
         # This mutant frees its sidecar before inspection. The whole allocation
         # trace, not the final pointer/counter, must detect the extra allocation.
-        allocation = witness(run(args.binary, 1, read_local, 'allocation'))
+        allocation = witness(run(args.binary, 0, read_local, 'allocation'))
         assert allocation != baseline and allocation['heap_calls'] == baseline['heap_calls'] + 1, (
             baseline, allocation)
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
     args.receipt.write_text(json.dumps(dict(binary=str(args.binary),
         sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(), rows=rows, positive=True,
         rejected=['parse', 'transient allocation']), indent=2) + '\n')
-    print('PASS split witness: 8 cells and 8 forbidden-path/allocation negative controls')
+    print('PASS split witness: 1 cell and 2 forbidden-path/allocation negative controls')
 
 
 if __name__ == '__main__':

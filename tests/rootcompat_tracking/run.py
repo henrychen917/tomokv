@@ -32,7 +32,7 @@ def main():
             for engine in (['redis'] if oracle else ['uring', 'epoll']):
                 for databases in ([16] if oracle else [1, 16]):
                     for atomic in ([0] if oracle else [0, 1]):
-                        for read_local in ([0] if oracle else [0, 1]):
+                        for read_local in ([0] if oracle or mode == '2s' else [0, 1]):
                             srv.GEOMETRY = dict(mode=mode, engine=engine, databases=databases,
                                                 atomic=atomic, read_local=read_local)
                             label = 'redis' if oracle else f'{mode}-{engine}-db{databases}-a{atomic}-rl{read_local}'

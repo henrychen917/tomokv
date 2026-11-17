@@ -95,7 +95,7 @@ if constexpr (Fused) {
                     (rob.has_pending_read_local() &&
                      (!point_write_exact || rob.read_local_pending_may_touch(op->hash)));
                 if (needs_demotion_plan &&
-                    !read_local_demotion.prepare(*this, c, op->hash, point_write_exact, op->shard,
+                    !read_local_demotion->prepare(*this, c, op->hash, point_write_exact, op->shard,
                                                  ReadLocalFallbackReason::InflightWrite,
                                                  reserve_owner_fenced_current))
                     break;
@@ -118,13 +118,13 @@ if constexpr (Fused) {
                 }
                 const bool keyset_precise = rob.refine_current_write_keyset(filter, key_count);
                 if (keyset_precise) op->mark_read_local_precise_write();
-                if (!read_local_demotion.prepare(*this, c, 0, false, -1,
+                if (!read_local_demotion->prepare(*this, c, 0, false, -1,
                                                  ReadLocalFallbackReason::InflightWrite, false,
                                                  nullptr, nullptr, 0, keyset_precise ? op : nullptr,
                                                  keyset_precise && intersect_filter_miss))
                     break;
                 read_local_commit_before_lowering = true;
-            } else if (!read_local_demotion.prepare(*this, c, 0, false, -1,
+            } else if (!read_local_demotion->prepare(*this, c, 0, false, -1,
                                                     ReadLocalFallbackReason::InflightWrite)) {
                 break;
             } else {
@@ -257,7 +257,7 @@ if constexpr (Fused) {
                 if (mget) {
                     // The MGET admission fence above reparses instead of reaching here
                     // with any older pending local read, so the intersect set is empty.
-                    if (!read_local_demotion.prepare(*this, c, 0, false, -1,
+                    if (!read_local_demotion->prepare(*this, c, 0, false, -1,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
                                                      false, nullptr, nullptr, 0, op, true))
                         break;
@@ -266,7 +266,7 @@ if constexpr (Fused) {
                     const bool reserve_owner_fenced_current =
                         read_local_owner_conflict &&
                         (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
-                    if (!read_local_demotion.prepare(*this, c, op->hash, true, op->shard,
+                    if (!read_local_demotion->prepare(*this, c, op->hash, true, op->shard,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
                                                      reserve_owner_fenced_current))
                         break;
@@ -288,7 +288,7 @@ if constexpr (Fused) {
             const bool reserve_owner_fenced_current =
                 read_local_owner_conflict && point_route &&
                 (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
-            if (!read_local_demotion.prepare(*this, c, point_route ? op->hash : 0, point_route,
+            if (!read_local_demotion->prepare(*this, c, point_route ? op->hash : 0, point_route,
                                              point_route ? op->shard : -1,
                                              point_route ? ReadLocalFallbackReason::ContextOwnerKey
                                                          : ReadLocalFallbackReason::ContextRoute,

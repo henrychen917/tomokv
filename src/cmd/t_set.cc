@@ -139,10 +139,15 @@ SetMemberTable::InsertResult SetMemberTable::insert(Slice value, uint64_t hash) 
         return InsertResult::Oom;
     }
     if (!ensure_insert_capacity()) return InsertResult::Oom;
-    try {
-        live_slots_.reserve(static_cast<size_t>(live_) + 1);
-    } catch (const std::bad_alloc&) {
-        return InsertResult::Oom;
+    // Reserve before mutating the slot so push_back below cannot throw. Grow geometrically:
+    // std::vector::reserve(n) allocates exactly n, so reserving live_ + 1 on every insert
+    // reallocated and moved the whole dense index each time (O(n) per SADD into a large set).
+    if (live_slots_.size() == live_slots_.capacity()) {
+        try {
+            live_slots_.reserve(std::max<size_t>(8, live_slots_.capacity() * 2));
+        } catch (const std::bad_alloc&) {
+            return InsertResult::Oom;
+        }
     }
 
     bool exists = false;

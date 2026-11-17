@@ -21,6 +21,7 @@ void require(bool yes, const char* why) {
 thread_local size_t fail_size = 0;
 thread_local unsigned fail_occurrence = 0;
 thread_local bool allocation_failed = false;
+thread_local bool persistent_allocation_failure = false;
 thread_local bool audit_allocations = false;
 // Unscored owner-thread allocator witness; no counters enter production objects.
 struct RecycleAllocationAudit {
@@ -93,7 +94,8 @@ extern "C" void* __wrap_mallocx(size_t n, int flags) {
 #endif
     recycle_alloc.mallocs++;
     if (fail_size == n && fail_occurrence && --fail_occurrence == 0) {
-        fail_size = 0;
+        if (persistent_allocation_failure) fail_occurrence = 1;
+        else fail_size = 0;
         allocation_failed = true;
         return nullptr;
     }
@@ -204,8 +206,12 @@ struct Fixture {
         config.save.clear();
         require(server.prepare_boot(config) && server.init(config), "16-shard fixture initialized");
         require(server.nthreads() == 8, "fixture needs exactly eight allowed CPUs");
-        source = fused ? 0 : 6;
-        destination = fused ? 1 : 7;
+        // Placement assigns role IDs from the allowed CPU topology, not the ratio's
+        // textual order. In split mode the executors need not be IDs 6 and 7.
+        const auto& owners = server.placement().ex_threads();
+        require(owners.size() >= 2, "fixture has two executor roles");
+        source = owners[0];
+        destination = owners[1];
         require(
             !server.thread(source).shards().empty() && !server.thread(destination).shards().empty(),
             "two owners have shards");
@@ -342,11 +348,15 @@ struct Request {
             fail_size = fail_bytes;
             fail_occurrence = occurrence;
             allocation_failed = false;
+            // Armed allocation releases reserve and retries once after mallocx refusal.
+            // An abort test must refuse the retry too; release's transient-OOM test does not.
+            persistent_allocation_failure = true;
             audit_allocations = true;
             require(xshard_execute(Task{&client, 0, sid, state}, f.server.shard(sid), op, tid) ==
                         ScatterTaskResult::Complete,
                     "owner pass completed");
             audit_allocations = false;
+            persistent_allocation_failure = false;
             require(!fail_bytes || allocation_failed,
                     "requested allocation failure actually fired");
             fail_size = 0;
@@ -432,12 +442,18 @@ void aborts(Fixture& f) {
         Request seed(f, {"MSET", a, old, b, old, c, old, d, old});
         seed.finish();
     }
+    auto empty_reserve = [&] {
+        if (!f.armed) return;
+        for (unsigned tid : {f.source, f.destination})
+            f.workers[tid]->call([&] { f.queues[tid].sink()->block_cache->release_all(); });
+    };
     // Fail each of the first/second headers/payloads on each owner. A later-owner failure must
     // roll back already installed private values as well as reclaim the unlinked candidate span.
     // Inspect the ledger AFTER Request destruction so IO-owned anchors cannot hide a leak.
     for (bool payload_failure : {false, true}) {
         for (unsigned failing_group : {0u, 1u}) {
             for (unsigned occurrence : {1u, 2u}) {
+                empty_reserve();
                 allocation_audit.start(header_bytes, payload_bytes);
                 {
                     Request request(f, {"MSET", a, fresh, b, fresh, c, fresh, d, fresh});
@@ -461,6 +477,9 @@ void aborts(Fixture& f) {
                     request.expect(d, &old);
                 }
                 const unsigned complete_values = 2 * failing_group + occurrence - 1;
+                // Abort reclamation may retain eligible blocks after grace. Explicit
+                // owner release makes the original no-leak ledger check final frees.
+                empty_reserve();
                 allocation_audit.finish(complete_values + payload_failure, complete_values);
             }
         }
@@ -469,6 +488,7 @@ void aborts(Fixture& f) {
     require(good_size(kvobj_alloc_size(absent.size(), fresh.size(), false, Enc::Extern)) ==
                 header_bytes,
             "NX candidate uses the audited header class");
+    empty_reserve();
     allocation_audit.start(header_bytes, payload_bytes);
     {
         Request nx(f, {"MSETNX", absent, fresh, c, fresh});
@@ -480,6 +500,7 @@ void aborts(Fixture& f) {
         nx.expect(absent, nullptr);
         nx.expect(c, &old);
     }
+    empty_reserve();
     allocation_audit.finish(1, 1);
 }
 

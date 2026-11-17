@@ -249,7 +249,7 @@ def shape(run, mode, label, extra):
 
 def execution_paths(run, mode, label, extra):
     armed = extra + ['--latency-tracking', 'yes', '--enable-debug-command', 'yes']
-    if not run.oracle:
+    if not run.oracle and mode == '1s':
         armed += ['--read-local', '1']
     with Server(run, label + '-paths', mode, extra=armed) as server, server.client() as c:
         keys = ['latencyfix:cross:' + str(i) for i in range(24)]

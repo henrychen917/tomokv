@@ -1,15 +1,15 @@
 # Configuration
 
-Regenerated from `src/core/config.h` (Config, `parse_config_args`, and
-`EncodingConfig::settings`) and [tomokv.conf](../tomokv.conf), checked against
-`src/cmd/t_server.cc:308` for CONFIG and `src/cmd/t_server.cc:2013` for INFO.
-The tables cover **68 canonical CONFIG entries, seven additional boot directives,
-and nine encoding aliases**. Each accepted spelling has its own row.
-`tests/docs_drift.py` compares these names with the parser; it does not validate
-the prose, defaults, grammar, or INFO mappings.
+The native option tables follow `src/core/config.h`, the runtime CONFIG table
+in `src/cmd/t_server.cc`, and [tomokv.conf](../tomokv.conf). The compatibility
+inventory below also covers `src/core/redis_config_compat.inc`: accepting a
+Redis name does not imply that its feature exists. Each direct parser spelling
+has its own row. `tests/docs_drift.py` checks those names and the generated
+encoding/writeback rows; the included compatibility metadata is audited
+separately. INFO definitions are in [info.md](info.md).
 
 Pass the config file as the **first positional argument**, then CLI overrides:
-`./build/tomokv local.conf --port 7000` (`src/main.cc:164`). File lines use
+`./build/tomokv local.conf --port 7000`. File lines use
 `name value...`; only a trimmed line beginning with `#` is a comment. Single and
 double quotes follow the loader's Redis-style token grammar; double quotes
 recognize escapes including `\xHH`. Physical lines have no length cap and no
@@ -24,45 +24,39 @@ of complete Redis equivalence. **T** marks a TomoKV-only directive/alias.
 **Live** means CONFIG SET is supported; **Boot/GET** means CONFIG GET reports it
 but SET refuses it; **Boot** means absent from the CONFIG table. INFO `—` means
 no direct setting field; where useful, a row explicitly labels a related counter.
-INFO server mappings are at `src/cmd/t_server.cc:2029`; persistence counters at
-`:2209`, slowlog/latency counters at `:2356`, and `wb_policy` at
-`src/core/wb_rule.h:31`. Use CONFIG GET for values without an INFO setting field.
+Use CONFIG GET for values without an INFO setting field.
 
 Grammar shorthand: **u32** = unsigned decimal 0..4294967295; **u64** = unsigned
 decimal 0..18446744073709551615; **i64** = signed decimal -9223372036854775808..
 9223372036854775807. **Memory** = decimal bytes (optional `b`), decimal `k/m/g`,
 or binary `kb/mb/gb`, case-insensitive. It accepts no signs or surrounding
-whitespace; overflow follows the parser's unsigned saturation/multiply behavior
-(`src/core/config.h:70`, `:452`, `:464`, `:479`). Encoding and stream exceptions
+whitespace; overflow follows the parser's unsigned saturation/multiply behavior. Encoding and stream exceptions
 are specified below. Use Redis's yes/no spellings for shared boolean settings;
-CONFIG SET also accepts 0/1 (`src/cmd/t_server.cc:505`).
+CONFIG SET also requires yes/no for these boolean settings.
 
 ## Threads, placement, and execution
 
-Defaults: `src/core/config.h:292`, `:329`, `:350`, `:366`, `:375`, `:387`, `:427`;
-annotated reference: `tomokv.conf:105`. Placement validation additionally checks
-the allowed CPU set and complete SMT sibling units (`src/core/placement.h:73`).
-
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `thread-mode` | T | `2s` or `1s`; aliases `split`, `fused` | `2s` | Boot/GET | `thread_mode` | Separate IO/executor roles or both on each thread; `src/core/config.h:783`. |
-| `ratio` | T | Positive `io:ex` counts | Unset; even split in 2s | Boot | `io_threads`, `ex_threads` (current) | Whole-server role counts; rejected in 1s; `src/core/config.h:810`, `:1163`. |
-| `place` | T | Comma-separated `ifid@CPU` / `ex@CPU` | Derived from allowed CPUs | Boot | `thread_cpus` | Explicit placement; mutually exclusive with ratio within a source, CLI replaces file choice; `src/core/config.h:1063`. |
-| `shards` | T | `-1` or integer 1..256 | `-1` → min(8 × executors, 256) | Boot | `shards` | Initial migration units; resolved before recovery; `src/core/config.h:441`, `:826`. |
-| `shard-home` | T | Complete comma-separated `shard:executor_tid` map | Round-robin | Boot | `shard_home`; `shard_owners` (current) | Dense placement thread IDs, not CPU IDs; empty owners allowed; `src/core/config.h:1055`, `src/core/placement.h:178`. |
-| `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning; `src/core/config.h:1056`. |
-| `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET on the parsing thread in both modes; `src/core/config.h:801`, `src/main.cc:325`. |
-| `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s shadow priority; 2s resolves to 0; `src/core/config.h:437`, `:836`. |
-| `wb-policy` | T | Literal `0` or `1` | `1` | Boot/GET | `wb_policy` (Writeback) | Flush-all or composite half rule; `src/core/config.h:843`, `src/core/wb_rule.h:25`. |
-| `wb-small-pipe` | T | Canonical decimal 0..64 | `16` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule, no completion; measured default, ledger addendum 12; `src/core/config.h:628`. |
-| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | 0 = unbounded completion; measured default, ledger addendum 12; `src/core/config.h:629`. |
-| `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership; `src/core/config.h:851`, `src/core/server.h:1272`. |
-| `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. |
-| `client-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `client_lb` | Census client demand and move connections between IO owners; `src/core/config.h:857`, `src/core/server.h:529`. |
-| `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1; `src/core/config.h:863`, `:1168`. |
-| `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation; `src/core/config.h:1057`. |
-| `zc-min` | T | u32 bytes | `16384` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy; see the lifetime constraint below. |
-| `atomic` | T | u32, 0 or 1 | `0` | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. |
+| `thread-mode` | T | `2s` or `1s`; aliases `split`, `fused` | `2s` | Boot/GET | `thread_mode` | Separate IO/executor roles or both on each thread Source: `src/core/config.h:1464`. |
+| `ratio` | T | Positive `io:ex` counts | Unset; even split in 2s | Boot | `io_threads`, `ex_threads` (current) | Whole-server role counts; rejected in 1s Source: `src/core/config.h:1483`. |
+| `place` | T | Comma-separated `ifid@CPU` / `ex@CPU` | Derived from allowed CPUs | Boot | `thread_cpus` | Explicit placement; mutually exclusive with ratio within a source, CLI replaces file choice Source: `src/core/config.h:1800`. |
+| `shards` | T | `-1` or integer 1..256 | `-1` → min(8 × executors, 256) | Boot | `shards` | Initial migration units; resolved before recovery Source: `src/core/config.h:1504`. |
+| `shard-home` | T | Complete comma-separated `shard:executor_tid` map | Round-robin | Boot | `shard_home`; `shard_owners` (current) | Dense placement thread IDs, not CPU IDs; empty owners allowed Source: `src/core/config.h:1786`. |
+| `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning Source: `src/core/config.h:1788`. |
+| `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET on the parsing thread, `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
+| `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s scheduler for long reads (held admission; see [Long commands](ARCHITECTURE.md#long-commands)); `reorder 1` with 2s is refused at boot Source: `src/core/config.h:1513`. |
+| `wb-policy` | T | Literal `0` or `1` | `1` | Boot/GET | `wb_policy` (Writeback) | Flush-all, or the composite rule: small-pipeline completion, half prefix, 512 reply units (a reply counts at most 71 bytes) or 16,384 raw bytes Source: `src/core/config.h:1519`. |
+| `wb-small-pipe` | T | Canonical decimal 0..64 | `16` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule, no completion; measured default, ledger addendum 12; `src/core/config.h:829`. |
+| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | 0 = unbounded completion; measured default, ledger addendum 12; `src/core/config.h:831`. |
+| `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership Source: `src/core/config.h:1538`. |
+| `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
+| `client-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `client_lb` | Census client demand and move connections between IO owners Source: `src/core/config.h:1548`. |
+| `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1 Source: `src/core/config.h:1553`. |
+| `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation Source: `src/core/config.h:1790`. |
+| `zc-min` | T | u32 bytes | `8192` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
+| `embed-budget` | T | u32 percent, 0..100 | `25` | Live | `embed_budget_shard_N` (Server); DEBUG EMBED-FIT STATE | Allocator-rounded extra allowance for newly built strings of 193..1024 bytes without maxmemory. Zero permits free embedding. Any memory limit forces new strings over 192 bytes external, including recovery. Existing objects retain layout until rebuilt; see string layout below. Source: `src/core/config.h:1765`. |
+| `atomic` | T | u32, 0 or 1 | `0` | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. Source: `src/core/config.h:1781`. |
 
 `INFO stats`'s `atomic_window_stalls` counts failed **attempts** at
 `Server::atomic_try_admit` whose credit result is `Full`. It is neither elapsed
@@ -76,82 +70,42 @@ not identify a particular command family. Observe `atomic_credit_pool` and
 retains the pre-check and existing fast polling behaviour; it does not claim to
 measure all admission backpressure (AT4.11).
 
-Each write EXEC is one version-ordered unit. Its version is fixed at first
-admission and retained across placement restarts; all its writes publish under
-one commit ticket. Units place read/write claims for their complete key sets.
-An older unit can wound a younger unit only while it is placing claims. Once
-execution begins it is immune. CONFIG and other irreversible handlers therefore
-run once, after placement. The global exclusive fallback and
-`DEBUG TXN-OCC-LIMIT` have been removed.
+Write EXEC and ordinary writing cross-shard scripts claim their declared key
+sets before running commands. EXEC retains an arrival barrier in both modes,
+then waits for all placements and WATCH validations. Cross-shard scripts keep
+the one-wave PLACE path; their split-mode Lua body runs on the connection's
+IO thread. Read-only/hinted script calls can use optimistic validation. A
+crossing blind group can force placement to restart, so continuous contention
+has no completion-time bound. See [Ordering and atomicity](ARCHITECTURE.md#ordering-and-atomicity).
 
-Plain writers wait on an executing unit's keys (D1). They hold no key while
-waiting. A writer that meets a claim leaves a fairness mark so newly arriving
-units cannot keep overtaking it. WATCH validation claims block writers from
-validation, preserving the previous WATCH contract. A whole-shard read inside a
-write unit takes a whole-shard read hold; this can stall every writer on that
-shard until the unit decides. Claims affect writers and other write units;
-ordinary readers continue to resolve immutable predecessors without retries.
-The current implementation has a confirmed wait cycle between retained writer
-marks, placing units and WATCH validation claims; the archived design audit records its deterministic reproduction.
-Transaction liveness is not accepted until that design conflict is resolved.
-
-Read-only EXEC takes one registered cut across all participating shards,
-including separate local GET commands, and stamps its children with that cut.
-A single-shard read-only EXEC samples the safe watermark on its owner. It places
-no claims or read intents and does not wait on writers. This is the existing
-MGET contract: the cut selects retained MVCC versions; it does not cause a plain
-writer on an unversioned key to create history. It is therefore not a general
-snapshot guarantee against unversioned plain writes. Write units read newest
-committed values under their claims and wait for publication when needed.
-
-At `atomic 1`, read-dependent bare groups (including MSETNX and movers) use the
-same version arbitration. Blind MSET/DEL/UNLINK groups wait on every unit claim.
-A blind group that crosses between a unit's arrival and placement scans can
-restart that unit before execution; `atomic_txn_blind_restarts` counts this D3
-residual. Finite blind traffic gives finite restarts; continuous adversarial
-blind traffic has no restart bound. Blind groups carry no fairness marks.
-Cross-shard script APPLY yields and restages when it meets a claim; after the
-existing eight restages it returns TRYAGAIN. A unit may cancel undecided script
-candidates while reading or writing. `atomic 0` still permits EXEC and scripts.
-
-Only the final attempt supplies replies, notifications, tracking invalidations
-and AOF effects; their retirement order is unchanged. WATCH registrations
-survive placement wounds. INFO hit/miss accounting can include discarded
-attempts. `atomic_txn_dooms`, `atomic_group_dooms` and
-`atomic_txn_order_violations` are zero-valued falsifiers, not activity counters.
-`DEBUG TXN-LAST-ATTEMPTS` reports the previous EXEC's attempt count on that
-connection; `DEBUG TXN-PLACE-DEFER us` is a one-shot placement test hook (zero
-disables it).
-
-Two separate limitations remain: active expiry and eviction do not consult the
-new claim registry (an executing unit's read-only keys can still be removed by
-maintenance), and blind-group AOF staging order is the separate aoforder lane
-(F3). Eviction skips keys with live records/intents, but read claims alone are
-not pins. This implementation does not claim to close either path. The transaction and persistence batteries in `tests/` cover their respective contracts.
+At `atomic 0`, ordinary multi-shard mutations still lack group-wide atomic
+visibility, even when an MSET races a claim-first script. Use `atomic 1` for
+that guarantee. EXEC and scripts retain their own admission machinery at
+both settings. During a background save, a connection's later multi-key tasks
+wait behind its earlier held writes on each owner.
 
 The file-only spelling `pin yes` leaves the default alone; `pin no` translates
-to the valueless `--no-pin`. A later `pin yes` does not undo an earlier `pin no`
-(`src/core/config.h:1342`). `--help` prints usage and exits; it is not a knob.
+to the valueless `--no-pin`. A later `pin yes` does not undo an earlier `pin no`. `--help` prints usage and exits; it is not a knob.
 
-Read-local works in both modes; split IO remains shard-less
-(`src/core/rl2s.cc:72`, `:213`). A quota refusal or full lane **defers the frame,
-never demotes it**: bytes remain unconsumed until lane work drains
-(`src/core/io_loop.h:3443`). Safety/ordering failures can still require owner
+Read-local works in fused mode only; `--read-local 1` with `--thread-mode 2s` is
+refused at boot. A quota refusal or full lane **defers the frame,
+never demotes it**: bytes remain unconsumed until lane work drains. Safety/ordering failures can still require owner
 execution. RYOW uses the connection's live write-ring predicate, including its
-arming fence, precise hashes/keysets and conservative overflow generation
-(`src/net/rob.h:557`, `:644`). See [Local reads](ARCHITECTURE.md#local-reads).
+arming fence, precise hashes/keysets and conservative overflow generation. See [Local reads](ARCHITECTURE.md#local-reads).
 
 `reorder_retired=1` in 2s describes mode restriction, not removal of the 1s
-mechanism (`src/cmd/t_server.cc:2038`). Neither writeback deferrals nor reorder's
-pick bound is a wall-time latency guarantee; see `src/core/wb_rule.h:75` and
-`src/core/reorder.h:441`.
+mechanism. Split mode accepts only `reorder 0`; it
+refuses `reorder 1` at boot, before the offline-twin normalization. Neither writeback deferrals nor reorder's
+service budget is a wall-time latency guarantee; see `src/core/wb_rule.h:75` and
+the header comment of `src/core/reorder_held.h`.
 
 ## Network and TLS
 
 The default cipher lists retain the complete OpenSSL/system default set, with AES-GCM
 first. TLS session caching follows Redis 7.4 defaults (enabled, 20480 sessions,
-300 seconds). TLS authentication policy is mutable; the context settings remain boot-only; optional Redis TLS key/password,
-client identity, DH-file and session-cache configuration knobs are not implemented.
+300 seconds). TLS authentication policy is mutable; the context settings remain boot-only; Redis TLS key/password,
+client identity, DH-file and session-cache compatibility knobs are stored only.
+Changing those compatibility values does not reconfigure the TLS context.
 TomoKV attempts kernel TLS offload automatically and falls back to OpenSSL; there is no `tls-ktls` switch. TLS 1.2
 can offload both TX and RX. TLS 1.3 retains OpenSSL's receive record layer so
 KeyUpdate and other post-handshake messages cannot enter the RESP parser. TomoKV
@@ -180,37 +134,30 @@ offload for TLS 1.2, with TLS 1.3 RX and KeyUpdate handled by OpenSSL.” Do not
 claim TomoKV implements TLS 1.3 RX offload with re-key handling. See
 [tls.cc](../src/net/tls.cc) and the directed [KeyUpdate witness](../tests/ktls_keyupdate.cc).
 Unterminated inline requests have Redis's fixed 64 KiB `PROTO_INLINE_MAX_SIZE` bound and close with `ERR Protocol error: too big inline request`. Redis 7.4 does not expose a `proto-max-inline` CONFIG option. TomoKV's receive cursors remain 32-bit even when `client-query-buffer-limit` is set above that representation limit.
-Defaults: `src/core/config.h:316`, `:395`; reference: `tomokv.conf:27`.
-`tls-auth-clients` is mutable for subsequent handshakes; other TLS fields are boot-only. A nonzero TLS port needs a certificate and key;
-client-auth yes/optional also needs a CA file or directory. Enabled TCP and TLS
-ports must differ (`src/core/config.h:1182`). Empty TLS protocol/cipher settings
-select the built-in defaults, not the example file paths in tomokv.conf
-(`src/net/tls.cc:37`, `:148`).
-
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `port` | R | Integer 0..65535 | `6379` | Boot/GET/SET | `tcp_port` | Plain TCP listener; 0 disables it; `src/core/config.h:603`. |
-| `bind` | R | Single address string | `127.0.0.1` | Boot/GET/SET | — | Single IPv4 bind address, not Redis's address list; `src/core/config.h:646`, `src/core/io_loop.h:162`. |
-| `unixsocket` | R | Path string | Unset | Boot/GET | — | Optional Unix listener; `src/core/config.h:647`. |
-| `unixsocketperm` | R | Octal mode 0..777 | `0` | Boot/GET | — | 0 preserves umask; otherwise chmod the socket; `src/core/config.h:125`, `:648`. |
-| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence; `src/core/config.h:445`, `:974`. |
-| `maxclients` | R | Integer 1..4294967295 | `10000` | Live | — | Accept admission ceiling; concurrent acceptors can overshoot; `src/core/config.h:654`, `tomokv.conf:59`. |
-| `timeout` | R | Integer 0..2147483647 seconds | `0` | Live | — | Idle normal-client timeout, 0 off; blocked/pubsub exempt; `src/core/config.h:660`, `tomokv.conf:64`. |
-| `hz` | R | Integer 0..2147483647, clamped to 1..500 | `10` | Live | — | Client cron beats per second and per-beat client share; Redis 7.4 grammar and clamp; `src/core/client_hz.h`. |
-| `dynamic-hz` | R | yes/no | `yes` | Live | — | Double effective hz while clients/hz exceeds 200, capped at 500; CONFIG reports the configured hz; `src/core/client_hz.h`. |
-| `tcp-keepalive` | R | Integer 0..2147483647 seconds | `300` | Live | — | TCP keepalive for newly accepted clients; 0 off; `src/core/config.h:666`. |
-| `tcp-backlog` | R | Integer 0..2147483647 | `511` | Boot/GET | — | listen backlog, kernel may cap it; `src/core/config.h:672`, `src/cmd/t_server.cc:615`. |
-| `client-output-buffer-limit` | R | Repeated `class hard soft seconds`; memory bytes, seconds 0..2147483647 | `normal 0 0 0`; `replica 256mb 64mb 60`; `pubsub 32mb 8mb 60` | Live | — | Classes normal, replica/slave, pubsub; replica round-trips as slave but is inert; `src/core/config.h:182`, `:678`. |
-| `tls-port` | R | Integer 0..65535 | `0` | Boot/GET | — | Independent TLS listener; 0 allocates no TLS context; `src/core/config.h:611`. |
-| `tls-cert-file` | R | PEM path | Unset | Boot/GET | — | Server certificate chain; `src/core/config.h:619`. |
-| `tls-key-file` | R | PEM path | Unset | Boot/GET | — | Server private key; `src/core/config.h:620`. |
-| `tls-ca-cert-file` | R | PEM path | Unset | Boot/GET | — | Trusted client CA file; `src/core/config.h:621`. |
-| `tls-ca-cert-dir` | R | CA directory path | Unset | Boot/GET | — | Trusted client CA directory; `src/core/config.h:622`. |
-| `tls-auth-clients` | R | `yes`, `no`, `optional` (case-insensitive) | `yes` | Boot/GET/SET | — | Require, omit, or optionally verify client certificates; `src/core/config.h:623`. |
-| `tls-protocols` | R | Quoted space-separated TLSv1/TLSv1.1/TLSv1.2/TLSv1.3, case-insensitive | Empty → TLSv1.2 + TLSv1.3 | Boot/GET | — | Allowed protocol versions; `src/core/config.h:634`, `src/net/tls.cc:37`. |
-| `tls-ciphers` | R | OpenSSL cipher-list string | Empty → OpenSSL defaults, AES-GCM first | Boot/GET | — | TLS ≤1.2 cipher list; `src/core/config.h:635`, `src/net/tls.cc:150`. |
-| `tls-ciphersuites` | R | OpenSSL TLS 1.3 suite-list string | Empty → OpenSSL defaults, AES-GCM first | Boot/GET | — | TLS 1.3 suites; `src/core/config.h:636`, `src/net/tls.cc:157`. |
-| `tls-prefer-server-ciphers` | R | `yes` or `no` (case-insensitive) | `no` | Boot/GET | — | Prefer server cipher order; `src/core/config.h:637`. |
+| `port` | R | Integer 0..65535 | `6379` | Boot/GET/SET | `tcp_port` | Plain TCP listener; 0 disables it Source: `src/core/config.h:1187`. |
+| `bind` | R | Whitespace-separated address list at boot; one distinct IPv4 address | `127.0.0.1` | Boot/GET/SET | `bind_ipv6_addresses_skipped` | Boot skips IPv6 addresses with a warning; multiple distinct IPv4 addresses, or no supported IPv4 address, fail. Live rebind uses the supported IPv4 listener. Source: `src/core/config.h:1237`. |
+| `unixsocket` | R | Path string | Unset | Boot/GET | — | Optional Unix listener Source: `src/core/config.h:1265`. |
+| `unixsocketperm` | R | Octal mode 0..777 | `0` | Boot/GET | — | 0 preserves umask; otherwise chmod the socket Source: `src/core/config.h:1267`. |
+| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one Source: `src/core/config.h:1690`. |
+| `maxclients` | R | Integer 1..4294967295 | `10000` | Live | — | Accept admission ceiling; concurrent acceptors reserve a shared slot atomically before adopting a client. Source: `src/core/config.h:1273`. |
+| `timeout` | R | Integer 0..2147483647 seconds | `0` | Live | — | Idle normal-client timeout, 0 off; blocked/pubsub exempt, Source: `src/core/config.h:1278`. |
+| `hz` | R | Integer 0..2147483647, clamped to 1..500 | `10` | Live | — | Client cron beats per second and per-beat client share; Redis 7.4 grammar and clamp; `src/core/client_hz.h`. Source: `src/core/config.h:1283`. |
+| `dynamic-hz` | R | yes/no | `yes` | Live | — | Double effective hz while clients/hz exceeds 200, capped at 500; CONFIG reports the configured hz; `src/core/client_hz.h`. Source: `src/core/config.h:1290`. |
+| `tcp-keepalive` | R | Integer 0..2147483647 seconds | `300` | Live | — | TCP keepalive for newly accepted clients; 0 off Source: `src/core/config.h:1300`. |
+| `tcp-backlog` | R | Integer 0..2147483647 | `511` | Boot/GET | — | listen backlog, kernel may cap it Source: `src/core/config.h:1306`. |
+| `client-output-buffer-limit` | R | Repeated `class hard soft seconds`; memory bytes, seconds 0..2147483647 | `normal 0 0 0`; `replica 256mb 64mb 60`; `pubsub 32mb 8mb 60` | Live | — | Classes normal, replica/slave, pubsub; replica round-trips as slave but is inert Source: `src/core/config.h:1312`. |
+| `tls-port` | R | Integer 0..65535 | `0` | Boot/GET | — | Independent TLS listener; 0 allocates no TLS context Source: `src/core/config.h:1194`. |
+| `tls-cert-file` | R | PEM path | Unset | Boot/GET | — | Server certificate chain Source: `src/core/config.h:1201`. |
+| `tls-key-file` | R | PEM path | Unset | Boot/GET | — | Server private key Source: `src/core/config.h:1203`. |
+| `tls-ca-cert-file` | R | PEM path | Unset | Boot/GET | — | Trusted client CA file Source: `src/core/config.h:1205`. |
+| `tls-ca-cert-dir` | R | CA directory path | Unset | Boot/GET | — | Trusted client CA directory Source: `src/core/config.h:1207`. |
+| `tls-auth-clients` | R | `yes`, `no`, `optional` (case-insensitive) | `yes` | Boot/GET/SET | — | Require, omit, or optionally verify client certificates Source: `src/core/config.h:1209`. |
+| `tls-protocols` | R | Quoted space-separated TLSv1/TLSv1.1/TLSv1.2/TLSv1.3, case-insensitive | Empty → TLSv1.2 + TLSv1.3 | Boot/GET | — | Allowed protocol versions Source: `src/core/config.h:1221`. |
+| `tls-ciphers` | R | OpenSSL cipher-list string | Empty → OpenSSL defaults, AES-GCM first | Boot/GET | — | TLS ≤1.2 cipher list Source: `src/core/config.h:1223`. |
+| `tls-ciphersuites` | R | OpenSSL TLS 1.3 suite-list string | Empty → OpenSSL defaults, AES-GCM first | Boot/GET | — | TLS 1.3 suites Source: `src/core/config.h:1225`. |
+| `tls-prefer-server-ciphers` | R | `yes` or `no` (case-insensitive) | `no` | Boot/GET | — | Prefer server cipher order Source: `src/core/config.h:1227`. |
 
 Output limits count TomoKV's growable buffers and retained borrow segments;
 hard closes at `>=`, soft closes after a continuous interval `> seconds`,
@@ -221,38 +168,33 @@ and zero disables each threshold (`tomokv.conf:94`, `src/core/io_loop.h:5306`).
 The Redis-compatible default is `databases 16`. Paper and benchmark launches set
 `databases 1` explicitly to select the single-database image.
 
-Defaults: `src/core/config.h:342`, `:360`, `:371`; reference: `tomokv.conf:187`,
-`:246`, `:292`. `dir`, `dbfilename`, and `tcp-backlog` are explicitly rejected
-by CONFIG SET even though their table entries lack the immutable flag
-(`src/cmd/t_server.cc:615`).
-
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `dir` | R | Nonempty directory path | `.` | Boot/GET | — | Persistence directory; `src/core/config.h:953`, `:1211`. |
-| `dbfilename` | R | Nonempty filename without `/` | `dump.tomo` | Boot/GET | — | Snapshot filename; `<dir>/<dbfilename>` auto-loads at boot when AOF recovery supplied no base or increment plan; `src/core/config.h:954`, `src/main.cc:249`. |
-| `save` | R | Repeatable positive seconds / u64 changes pairs; empty string disables | `3600 1 300 100 60 10000` | Live | Related: `rdb_changes_since_last_save`, `rdb_scheduled_saves` | Periodic snapshot clauses; first clause in a new source replaces prior source's schedule; `src/core/config.h:145`, `:905`. |
-| `shutdown-on-sigint` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGINT shutdown policy; default follows the configured persistence policy, force permits exit after a failed final save; `src/core/config.h:337`, `:1142`. |
-| `shutdown-on-sigterm` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGTERM shutdown policy, with the same modifier grammar as SIGINT. As on Redis, a command already running delays the shutdown until it completes; `src/core/config.h:337`, `:1142`. |
-| `appendonly` | R | `yes` or `no` (case-insensitive) | `no` | Live | `aof_enabled` | ON starts an initial background rewrite; OFF drains, fsyncs and closes. Active atomic/persistence/topology transitions currently refuse the switch; see `docs/cfgfix/inventory.md`. |
-| `appendfsync` | R | `always`, `everysec`, `no` (case-insensitive) | `everysec` | Live | Related: `aof_fsyncs` | AOF batch sync policy; `src/core/config.h:964`, `tomokv.conf:273`. |
-| `appendfilename` | R | Nonempty name without `/` | `appendonly.aof` | Boot/GET | — | AOF name prefix; `src/core/config.h:983`, `:1216`. |
-| `appenddirname` | R | Nonempty name without `/` | `appendonlydir` | Boot/GET | — | Multipart AOF subdirectory under dir; `src/core/config.h:984`, `:1216`. |
-| `auto-aof-rewrite-percentage` | R | u32 percent | `100` | Live | Related: `aof_auto_rewrite_triggers` | Growth trigger, 0 disables automatic rewrite; `src/core/config.h:985`. |
-| `auto-aof-rewrite-min-size` | R | Memory, u64 bytes | `64mb` (67108864) | Live | Related: `aof_current_size` | Minimum size for automatic rewrite; `src/core/config.h:991`. |
-| `aof-use-rdb-preamble` | R | Only `yes` (case-insensitive) | `yes` | Live, fixed value | — | Base is a TomoKV snapshot, not a Redis RDB; `no` refused; `src/core/config.h:997`, `src/cmd/t_server.cc:609`. |
-| `aof-timestamp-enabled` | R | `yes` or `no` (case-insensitive) | `no` | Live | — | Write AOF timestamp annotations; `src/core/config.h:1004`. |
-| `aof-load-truncated` | R | `yes` or `no` (case-insensitive) | `yes` | Live, next AOF load | — | Discard only an incomplete final increment tail, or refuse recovery; older increments remain strict. CONFIG SET stores the next-load policy and CONFIG REWRITE persists it; `src/core/config.h:1048`, `tomokv.conf:287`. |
-| `locale-collate` | R | Locale name (empty selects environment) | `""` | Boot/GET/SET | `locale_collate` | SORT ALPHA without STORE; a locale snapshot per comparison context. |
-| `databases` | R | Integer 1..256 | `16` | Boot/GET | Related: `dbN` (Keyspace) | Logical namespaces in the shared store; SELECT 0..N−1; `src/core/config.h:933`, `src/cmd/t_server.cc:395`. |
-| `proto-max-bulk-len` | R | Memory, 1048576..9223372036854775807 bytes | `512mb` (536870912) | Live | — | Redis configuration range; individual frames remain bounded by TomoKV's 32-bit Slice ABI; `src/core/config.h:140`, `:941`. |
-| `client-query-buffer-limit` | R | Memory syntax, 1048576..9223372036854775807; zero is rejected | `1gb` (1073741824) | Live | — | Bound on pending input plus queued MULTI arguments; overflow closes the connection without a reply, before AUTH too; `src/core/config.h:965`, `tomokv.conf:306`. |
-| `maxmemory` | R | Memory, u64 bytes | `0` | Live | — | Store memory ceiling, 0 unlimited; not a process RSS cap. Enabling it (0 to N) builds each store's OBJECT IDLETIME clock; if a store cannot allocate its clock the change still succeeds (like Redis) and never aborts, and that store's OBJECT IDLETIME reads 0 (eviction is unaffected); `src/core/config.h:869`. |
-| `maxmemory-policy` | R | `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`, `volatile-lru`, `volatile-lfu`, `volatile-random`, `volatile-ttl` | `noeviction` | Live | — | Eviction policy; `src/core/config.h:875`, `src/store/eviction.h:36`. |
-| `maxmemory-samples` | R | Integer 1..64 | `5` | Live | — | Eviction sample width; `src/core/config.h:882`. |
+| `dir` | R | Nonempty directory path | `.` | Boot/GET | — | Persistence directory Source: `src/core/config.h:1648`. |
+| `dbfilename` | R | Nonempty filename without `/` | `dump.tomo` | Boot/GET | — | Snapshot filename; `<dir>/<dbfilename>` auto-loads at boot when AOF recovery supplied no base or increment plan Source: `src/core/config.h:1650`. |
+| `save` | R | Repeatable positive seconds / u64 changes pairs; empty string disables | `3600 1 300 100 60 10000` | Live | Related: `rdb_changes_since_last_save`, `rdb_scheduled_saves` | Periodic snapshot clauses; first clause in a new source replaces prior source's schedule Source: `src/core/config.h:1590`. |
+| `shutdown-on-sigint` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGINT shutdown policy; default follows the configured persistence policy, force permits exit after a failed final save Source: `src/core/config.h:1652`. |
+| `shutdown-on-sigterm` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGTERM shutdown policy, with the same modifier grammar as SIGINT. Runtime Lua checks shutdown at its VM hook; a native handler must return before cooperative shutdown proceeds Source: `src/core/config.h:1653`. |
+| `appendonly` | R | `yes` or `no` (case-insensitive) | `no` | Live | `aof_enabled` | ON starts an initial background rewrite; OFF drains, fsyncs and closes. Active atomic/persistence/topology transitions currently refuse the switch; see the persistence restrictions above. Source: `src/core/config.h:1668`. |
+| `appendfsync` | R | `always`, `everysec`, `no` (case-insensitive) | `everysec` | Live | Related: `aof_fsyncs` | AOF batch sync policy, Known limitation with `always`: an EXEC that contains PUBLISH, SPUBLISH or SUBSCRIBE, and FUNCTION LOAD, DELETE, FLUSH and RESTORE, reply (and publish) before their record is synced, so a crash in that window can undo an acknowledged change. Ordinary write completion observes the durable frontier; see the release limitations before relying on mixed EXEC effects. Source: `src/core/config.h:1678`. |
+| `appendfilename` | R | Nonempty name without `/` | `appendonly.aof` | Boot/GET | — | AOF name prefix Source: `src/core/config.h:1700`. |
+| `appenddirname` | R | Nonempty name without `/` | `appendonlydir` | Boot/GET | — | Multipart AOF subdirectory under dir Source: `src/core/config.h:1702`. |
+| `auto-aof-rewrite-percentage` | R | u32 percent | `100` | Live | Related: `aof_auto_rewrite_triggers` | Growth trigger, 0 disables automatic rewrite Source: `src/core/config.h:1704`. |
+| `auto-aof-rewrite-min-size` | R | Memory, u64 bytes | `64mb` (67108864) | Live | Related: `aof_current_size` | Minimum size for automatic rewrite Source: `src/core/config.h:1711`. |
+| `aof-use-rdb-preamble` | R | Only `yes` (case-insensitive) | `yes` | Live, fixed value | — | Base is a TomoKV snapshot, not a Redis RDB; `no` refused Source: `src/core/config.h:1717`. |
+| `aof-timestamp-enabled` | R | `yes` or `no` (case-insensitive) | `no` | Live | — | Write AOF timestamp annotations Source: `src/core/config.h:1725`. |
+| `aof-load-truncated` | R | `yes` or `no` (case-insensitive) | `yes` | Live, next AOF load | — | Discard only an incomplete final increment tail, or refuse recovery; older increments remain strict. CONFIG SET stores the next-load policy and CONFIG REWRITE persists it, Source: `src/core/config.h:1735`. |
+| `locale-collate` | R | Locale name (empty selects environment) | `""` | Boot/GET/SET | `locale_collate` | SORT ALPHA without STORE; a locale snapshot per comparison context. Source: `src/core/config.h:1634`. |
+| `databases` | R | Integer 1..256 | `16` | Boot/GET | Related: `dbN` (Keyspace) | Logical namespaces in the shared store; SELECT 0..N−1 Source: `src/core/config.h:1619`. |
+| `proto-max-bulk-len` | R | Memory, 1048576..9223372036854775807 bytes | `512mb` (536870912) | Live | — | Redis configuration range; individual frames remain bounded by TomoKV's 32-bit Slice ABI Source: `src/core/config.h:1637`. |
+| `client-query-buffer-limit` | R | Memory syntax, 1048576..9223372036854775807; zero is rejected | `1gb` (1073741824) | Live | — | Bound on pending input plus queued MULTI arguments; overflow closes the connection without a reply, before AUTH too, Source: `src/core/config.h:1626`. |
+| `maxmemory` | R | Memory, u64 bytes | `0` | Live | — | Per-shard store budget, not a process RSS cap. Nonzero values force newly built strings over 192 bytes external. Idle-clock creation can fail without aborting the update; an unavailable clock reads zero. Existing larger embedded objects are excluded from clock population, but a shared page can still supply a timestamp. Source: `src/core/config.h:1558`. |
+| `maxmemory-policy` | R | `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`, `volatile-lru`, `volatile-lfu`, `volatile-random`, `volatile-ttl` | `noeviction` | Live | — | Eviction policy Source: `src/core/config.h:1563`. |
+| `maxmemory-samples` | R | Integer 1..64 | `5` | Live | — | Eviction sample width Source: `src/core/config.h:1569`. |
 
 Recovery uses AOF first when enabled; when no AOF base or increment recovery
 plan exists, startup tries `<dir>/<dbfilename>`. Missing snapshot means empty startup; unreadable or invalid
-snapshot fails startup (`src/main.cc:236`, `:249`). Choose a fresh directory for
+snapshot fails startup. Choose a fresh directory for
 an empty example. The save schedule describes periodic saves; it alone does not
 establish shutdown durability (see `src/cmd/server_tail.cc:249`, `src/main.cc:65`).
 
@@ -266,7 +208,7 @@ batch's count. `DBSIZE NOW` is TomoKV's exact-on-demand extension; it scatters t
 all owners and counts the selected logical database after earlier dispatched
 work. Neither mode reaps expired-but-resident keys merely to count them.
 
-INFO emits `dbN:keys=K,expires=E,avg_ttl=T` for each nonempty logical database. `keys` and
+INFO emits `dbN:keys=K,expires=E,avg_ttl=T,subexpiry=S` for each nonempty logical database. `keys` and
 `expires` have the same one-boundary publication lag. `avg_ttl` is a nonnegative
 millisecond estimate: with `databases 1`, the owner's existing millisecond beat
 inspects at most eight owned shards and samples at most one volatile shard
@@ -293,6 +235,7 @@ The multi-DB TTL estimate subtracts wall time from the published mean deadline,
 clamping at zero. SWAPDB relabels the same physical counters; MOVE and FLUSHDB
 account only for their affected namespaces. See the accounting tests in `tests/storesize.py`.
 
+The published path currently emits `subexpiry=0`; it is not a hash-field TTL census.
 The INFO field definitions and section routing are in [info.md](info.md).
 
 ## Collection encodings
@@ -308,61 +251,219 @@ at u32; a CONFIG update does not eagerly rebuild existing collections.
 
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `hash-max-listpack-entries` | R | Count64 | `512` | Live | — | Compact hash entry ceiling; `src/core/config.h:391`. |
-| `hash-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact hash field/value byte ceiling; `src/core/config.h:392`. |
-| `list-max-listpack-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | -1..-5: 4/8/16/32/64 KiB; smaller negatives clamp to 64 KiB; nonnegative count with 8 KiB ceiling, 0 allows one element; `src/core/config.h:393`. |
-| `set-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact string-set entry ceiling; `src/core/config.h:394`. |
-| `set-max-listpack-value` | R | Count64, no memory suffix | `64` | Live | — | Compact string-set element byte ceiling; `src/core/config.h:395`. |
-| `zset-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact sorted-set entry ceiling; `src/core/config.h:396`. |
-| `zset-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact sorted-set member byte ceiling; `src/core/config.h:397`. |
-| `set-max-intset-entries` | R | Count64 | `512` | Live | — | Integer-set entry ceiling; 0 disables intsets; internal cap 1073741824; `src/core/config.h:398`. |
-| `hash-max-ziplist-entries` | R | Count64 | `512` | Live | — | Alias of hash-max-listpack-entries; `src/core/config.h:391`. |
-| `hash-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of hash-max-listpack-value; `src/core/config.h:392`. |
-| `list-max-ziplist-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | Alias of list-max-listpack-size; `src/core/config.h:393`. |
-| `zset-max-ziplist-entries` | R | Count64 | `128` | Live | — | Alias of zset-max-listpack-entries; `src/core/config.h:396`. |
-| `zset-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of zset-max-listpack-value; `src/core/config.h:397`. |
-| `hash-max-compact-entries` | T | u32 decimal | `512` | Live | — | Legacy alias of hash-max-listpack-entries; `src/core/config.h:391`. |
-| `hash-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of hash-max-listpack-value; `src/core/config.h:392`. |
-| `zset-max-compact-entries` | T | u32 decimal | `128` | Live | — | Legacy alias of zset-max-listpack-entries; `src/core/config.h:396`. |
-| `zset-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of zset-max-listpack-value; `src/core/config.h:397`. |
-| `hll-sparse-max-bytes` | R | Memory, 0..4294967295 bytes | `3000` | Boot/GET | — | Sparse HLL promotion cutoff; 0 forces dense on sparse growth; `src/core/config.h:1022`, `tomokv.conf:333`. |
-| `stream-node-max-bytes` | R | Memory, 0..4294967295; empty/bare unit = 0 | `4096` | Live | — | Stream macro-node byte rollover, 0 disables this axis; `src/core/config.h:503`, `:1031`, `src/store/typeval.h:50`. |
-| `stream-node-max-entries` | R | Canonical decimal 0..4294967295 | `100` | Live | — | Stream macro-node entry rollover, 0 disables this axis; `src/core/config.h:1031`, `src/store/typeval.h:50`. |
+| `hash-max-listpack-entries` | R | Count64 | `512` | Live | — | Compact hash entry ceiling; `src/core/config.h:520`. |
+| `hash-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact hash field/value byte ceiling; `src/core/config.h:522`. |
+| `list-max-listpack-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | -1..-5: 4/8/16/32/64 KiB; smaller negatives clamp to 64 KiB; nonnegative count with 8 KiB ceiling, 0 allows one element; `src/core/config.h:523`. |
+| `set-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact string-set entry ceiling; `src/core/config.h:524`. |
+| `set-max-listpack-value` | R | Count64, no memory suffix | `64` | Live | — | Compact string-set element byte ceiling; `src/core/config.h:525`. |
+| `zset-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact sorted-set entry ceiling; `src/core/config.h:526`. |
+| `zset-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact sorted-set member byte ceiling; `src/core/config.h:528`. |
+| `set-max-intset-entries` | R | Count64 | `512` | Live | — | Integer-set entry ceiling; 0 disables intsets; internal cap 1073741824; `src/core/config.h:529`. |
+| `hash-max-ziplist-entries` | R | Count64 | `512` | Live | — | Alias of hash-max-listpack-entries; `src/core/config.h:520`. |
+| `hash-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of hash-max-listpack-value; `src/core/config.h:522`. |
+| `list-max-ziplist-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | Alias of list-max-listpack-size; `src/core/config.h:523`. |
+| `zset-max-ziplist-entries` | R | Count64 | `128` | Live | — | Alias of zset-max-listpack-entries; `src/core/config.h:526`. |
+| `zset-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of zset-max-listpack-value; `src/core/config.h:528`. |
+| `hash-max-compact-entries` | T | u32 decimal | `512` | Live | — | Legacy alias of hash-max-listpack-entries; `src/core/config.h:520`. |
+| `hash-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of hash-max-listpack-value; `src/core/config.h:522`. |
+| `zset-max-compact-entries` | T | u32 decimal | `128` | Live | — | Legacy alias of zset-max-listpack-entries; `src/core/config.h:526`. |
+| `zset-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of zset-max-listpack-value; `src/core/config.h:528`. |
+| `hll-sparse-max-bytes` | R | Memory, 0..4294967295 bytes | `3000` | Boot/GET | — | Sparse HLL promotion cutoff; 0 forces dense on sparse growth, Source: `src/core/config.h:1745`. |
+| `stream-node-max-bytes` | R | Memory, 0..4294967295; empty/bare unit = 0 | `4096` | Live | — | Stream macro-node byte rollover, 0 disables this axis Source: `src/core/config.h:1754`. |
+| `stream-node-max-entries` | R | Canonical decimal 0..4294967295 | `100` | Live | — | Stream macro-node entry rollover, 0 disables this axis Source: `src/core/config.h:1755`. |
 
 Aliases share canonical CONFIG storage. Integer sets have an independent
 `set-max-intset-entries` limit. Fresh sets prefer intset, then listpack, then
 hashtable according to the first member and size hint. An existing intset
 exceeding its integer ceiling goes directly to hashtable; a non-integer
 insertion can instead select listpack when both listpack limits fit. Removal
-does not demote an encoding. All eight defaults match the pinned Redis 7.4.10
-oracle; its hash entry default is **512**, not 128.
+does not demote hashes, sets or sorted sets. Lists can return to listpack
+after shrinking; see the measured cases below. All eight defaults match the
+pinned Redis 7.4.10 oracle; its hash entry default is **512**, not 128.
+
+## OBJECT ENCODING and string layout
+
+TomoKV 1.1 reports the object's **current physical layout**: `int` holds a
+canonical signed 64-bit integer, `raw` has a separate value allocation, and
+`embstr` stores bytes inside the object allocation. Redis 7.4.10 also exposes
+its representation, but retains the `raw` form selected by a previous modifying
+write when a later command changes only its TTL. Thus its answer also reflects
+how the value was written. Neither answer is a portable classification of the
+value's bytes.
+
+The recorded no-memory-limit release battery, [tests/rel11_encoding.py](../tests/rel11_encoding.py), compares
+both thread modes and atomic settings against Redis 7.4.10. The complete case
+table, exact binary digest, commands and limits of the checks are in
+the release report kept in the development archive. Fused and split agreed at
+each atomic setting. **The report separately flags an unresolved atomic-setting
+difference for 1,024-byte cross-shard COPY/RENAME.** It remains a limitation: with no memory limit and budget 25, the grouped
+COPY/RENAME clone can remain raw while the ungrouped form embeds. The original
+report predates the memory-limit rule below; its pressure-switch observations
+are not the stabilized behavior.
+
+For newly built noninteger strings, values through 192 bytes fit inside the
+object. With `maxmemory 0`, from 193 through 1,024 bytes, the allocator-rounded single-block cost
+is compared with the rounded header-plus-payload cost. `embed-budget` permits
+the stated percentage of extra bytes; zero permits only a free embedding. Key
+length, namespace and reserved TTL space are part of the object, so there is no
+universal length-only boundary in that interval. Above 1,024 bytes the value
+has a separate allocation. With the battery's keys and default budget 25, the
+tested lengths 0, 1, 44, 45, 192, 193, 512, 513 and 1,024 report `embstr`;
+1,025, 8,191, 8,192, 8,193 and 1 MiB report `raw`. Redis changes from `embstr`
+to `raw` between 44 and 45 bytes. Both servers report `int` for the tested
+canonical integer forms, including both signed 64-bit limits; they report
+`embstr` for the tested overflow and noncanonical forms (` 5`, `05`, `-0`,
+`+5`, `5 `, `5.0`, `5e0` and the 20-digit unsigned maximum).
+
+At boot budgets 0, 25 and 100, 192 bytes stays embedded and 1,025 stays external.
+At budget 0, the tested 193- and 513-byte allocations embed for free, while
+256, 512 and 1,024 bytes are external; budgets 25 and 100 embed all five.
+CONFIG SET changes the rule for subsequent construction. In the measured live
+transitions existing objects retained their representation, including a second
+SET of the same value when its allocation was reusable; deleting and setting
+the key exercised the new budget.
+
+With **any nonzero `maxmemory`**, newly constructed strings above 192 bytes
+are external regardless of budget, key length or current usage. This rule is
+installed before snapshot/AOF loading. Changing the limit does not recode
+existing objects; rebuilding them applies the current rule. Larger embedded
+objects created before enabling the limit are excluded from idle-clock
+population, but shared clock pages can still yield a nonzero OBJECT IDLETIME.
+There is no memory-pressure hysteresis and DEBUG EMBED-FIT no longer exposes
+`memory_short` or `memory_changes`. The length examples and generated table
+below describe the recorded unlimited-memory setup, not a memory-limited boot.
+
+Construction and mutation matter as well as length. SET variants, SETEX,
+PSETEX, SETNX, MSET, GETSET, GETDEL followed by SET, a script's SET, EXEC's SET,
+RESTORE and the tested snapshot/AOF reloads can build embedded values larger
+than Redis's 44-byte limit. APPEND on a missing key follows fresh construction;
+APPEND on an existing key, nonempty SETRANGE, SETBIT and writing BITFIELD
+materialize `raw` at the default budget, including the tested writes which
+change no bit. Empty SETRANGE and read-only BITFIELD retain the existing form.
+A TTL update that reuses an aligned reserved deadline word can retain the
+encoding. In the explicitly raw-seeded reconstruction cases, EXPIRE, PEXPIRE, EXPIREAT and GETEX with
+EX/PX/EXAT/PXAT rebuilt eligible values into `embstr` without changing the
+bytes. GETEX without options retained `raw`. PERSIST and GETEX PERSIST on a
+raw object already carrying TTL storage retained `raw`; in CD4.15, PEXPIRE
+first rebuilt the object and PERSIST retained that new `embstr` form. A second
+SET changed a one-byte raw value to `embstr`, but retained a reusable raw
+513-byte allocation. An encoding name therefore cannot prove that a specific
+execution path ran.
+
+The principal differences outside the detailed gate table are:
+
+| Case (measured lengths) | Redis 7.4.10 | TomoKV 1.1 | Reason |
+| --- | --- | --- | --- |
+| Fresh SET and the constructing commands above, 45/193/513/1,024 bytes | raw | embstr | Larger single-block allocation range. |
+| Fresh SET, 192/512 bytes; also the tested snapshot/AOF reloads | raw | embstr | Same allocation rule on reconstruction. |
+| BITOP OR producing 1/45/193/513/1,024 bytes | raw | embstr | The result is constructed using TomoKV's layout rule. |
+| Raw seed, EXPIRE/PEXPIRE/EXPIREAT or GETEX EX/PX/EXAT/PXAT, 1/45/193/513/1,024 bytes | raw | embstr | TTL reconstruction selects the current layout. |
+| AOF reload of the tested shrunken hash or noninteger set | hashtable | listpack | TomoKV reconstructs the retained value compactly; Redis replays the expansion. |
+| AOF reload of the tested shrunken integer set | hashtable | intset | Same reconstruction/replay distinction. |
+| AOF reload of the tested shrunken sorted set | skiplist | listpack | Same reconstruction/replay distinction. |
+| AOF reload of the tested list created with size setting -3, then shrunk | quicklist | listpack | The replayed construction and the retained value select different forms under the new boot's default -2. |
+
+The following table is generated from the **same literal measured expectations**
+used by CD4.15 and CD4.9. CD4.15's seeds are missing, empty, `a`, integer `5`,
+and 200 `x` bytes. It lists every differing probe, with the three sequential
+encoding observations; the remaining probes retain exact oracle comparison.
+`python3 tests/docs_drift.py --self-test` rejects a changed table cell.
+
+<!-- rel11-encoding-contract -->
+| Case | Redis 7.4.10 | TomoKV 1.1 | Reason |
+| --- | --- | --- | --- |
+| CD4.15 missing: `SETRANGE 0 a` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 missing: `SETBIT 0 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 missing: `SETBIT 0 1` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 missing: `BITFIELD SET u8 0 97` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 missing: `BITFIELD OVERFLOW FAIL INCRBY u8 0 999` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `APPEND ` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `APPEND z` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `SETRANGE 0 a` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `SETBIT 0 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `SETBIT 0 1` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `BITFIELD SET u8 0 97` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 empty: `BITFIELD OVERFLOW FAIL INCRBY u8 0 999` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `APPEND ` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `APPEND z` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `SETRANGE 0 a` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `SETBIT 0 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `SETBIT 0 1` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `BITFIELD SET u8 0 97` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 a: `BITFIELD OVERFLOW FAIL INCRBY u8 0 999` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `APPEND ` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `APPEND z` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `SETRANGE 0 a` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `SETBIT 0 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `SETBIT 0 1` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `BITFIELD SET u8 0 97` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 int5: `BITFIELD OVERFLOW FAIL INCRBY u8 0 999` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `APPEND ` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `APPEND z` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `SETRANGE 0 ` (write / PEXPIRE / PERSIST) | raw / raw / raw | embstr / embstr / embstr | Wider initial embedding; this command does not materialize a raw value. |
+| CD4.15 200: `SETRANGE 0 a` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `SETBIT 0 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `SETBIT 0 1` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `BITFIELD GET u8 0` (write / PEXPIRE / PERSIST) | raw / raw / raw | embstr / embstr / embstr | Wider initial embedding; this command does not materialize a raw value. |
+| CD4.15 200: `BITFIELD SET u8 0 97` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.15 200: `BITFIELD OVERFLOW FAIL INCRBY u8 0 999` (write / PEXPIRE / PERSIST) | raw / raw / raw | raw / embstr / embstr | TTL reheader rebuilds the external value into its object block. |
+| CD4.9 successful SET, 513 bytes | raw | embstr | Owner builds inside the object block; below the prebuild boundary. |
+| CD4.9 successful SET, 1024 bytes | raw | embstr | Owner builds inside the object block; below the prebuild boundary. |
+<!-- /rel11-encoding-contract -->
+
+Clients must not infer a string's length, memory usage, past modifications or
+prebuilt execution path from `embstr` versus `raw`, nor assume an encoding name
+survives a TTL operation, configuration change followed by reconstruction, or
+restart. The release battery checks values, lengths/cardinalities, types,
+command replies and TTL observations against Redis for its enumerated cases.
+CD4.15 additionally compares every probe's value and command reply and checks
+expiry assignment/removal; CD4.9 compares write/WATCH effects and independently
+checks the written values. These checks do not claim universal equality for
+every other command or option.
+
+For collections, both servers agreed at every tested count/value boundary and
+after removal. Hashes, sets and sorted sets retained their expanded form after
+shrinking. Both compacted them after a snapshot restart, but only TomoKV did so
+after the tested AOF restart; the differing names are listed above. Lists
+returned to listpack after the tested shrinks at byte settings -1 through -5
+and count setting 3; setting 0 retained quicklist. Snapshot reloads agreed for
+all tested lists; AOF reloads agreed except for the -3 case above. Reloads use
+the configuration at the new boot: the large retained list elements from
+settings -4/-5 remained quicklists under the default -2 in both servers and
+both restart forms. Streams agreed throughout, reporting `stream` on both
+sides of the 100-entry and 4,096-byte node limits, after removal and after
+both restarts. The byte-rollover check disables the independent entry-count
+limit and requires XINFO to report one node before growth and two afterwards;
+payload lengths alone are not its boundary witness. These observations are in
+the collection and restart report rows.
+
+The larger embedding range avoids a separate value allocation when the
+allocator-rounded cost fits the configured budget. Performance: measured on
+the reference machine: see the paper benchmark.
 
 ## Security, notifications, and observability
 
-Defaults: `src/core/config.h:333`, `:383`, `:389`, `:411`;
-reference: `tomokv.conf:202`, `:344`, `:376`.
-
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `requirepass` | R | String | Empty | Live | — | Default-user password; existing connections keep their authentication latch until RESET; `src/core/config.h:704`, `tomokv.conf:346`. |
-| `protected-mode` | R | `yes`, `no` (case insensitive) | `yes` | Live | — | Refuse non-loopback clients without a configured password; GET emits yes/no; `src/core/config.h:762`. |
-| `enable-debug-command` | R | `no`, `yes`, `local` (boot literals) | `no` | Boot/GET | — | DEBUG access policy; local allows loopback/Unix clients; `src/core/config.h:773`. |
-| `aclfile` | R | Path string | Unset | Boot/GET | — | ACL LOAD/SAVE path; mutually exclusive with inline users; `src/core/config.h:705`, `:1203`. |
-| `user` | R | Repeatable `name rule...` | No inline definitions | Boot | — | Redis root ACL rules; selectors are unsupported; use ACL SETUSER live. CONFIG REWRITE writes the live ACL registry in ACL LIST form, or no user lines when `aclfile` owns the users; `src/core/config.h:706`, `tomokv.conf:356`. |
-| `acl-pubsub-default` | R | `allchannels` or `resetchannels` (case-insensitive) | `resetchannels` | Live | — | Channel permission of new/reset users; `src/core/config.h:724`. |
-| `acllog-max-len` | R | u64 | `128` | Live | — | ACL LOG capacity per IO thread; 0 disables storage; `src/core/config.h:733`. |
-| `notify-keyspace-events` | R | Flag string: `K E g $ l s h z x e t d m n A`; empty off | Empty | Live | — | K/E channel kinds, event classes; A expands to g$lshzxetd and excludes m/n; `src/core/config.h:889`, `src/cmd/notify.h:66`. |
-| `tracking-table-max-keys` | R | u64 | `1000000` | Boot/GET | — | Remembered-key bound per IO owner, 0 unlimited; allocated on CLIENT TRACKING use; `src/core/config.h:899`, `src/cmd/t_server.cc:391`. |
-| `slowlog-log-slower-than` | R | i64 microseconds ≥-1 | `10000` | Live | Related: `slowlog_batches_timed`, `slowlog_entries_recorded` | -1 disables log, 0 logs all; default arms batch timing; `src/core/config.h:739`, `src/cmd/slowlog.h:27`. |
-| `slowlog-max-len` | R | u64 | `128` | Live | — | Entries per recording thread; SLOWLOG LEN may exceed this number; 0 retains none; `src/core/config.h:747`, `tomokv.conf:393`. |
-| `latency-monitor-threshold` | R | Canonical decimal 0..4294967295 milliseconds | `0` | Live | Related: `latency_events_recorded` | Command latency samples, 0 off; shares timing arming with slowlog; `src/core/config.h:753`, `src/cmd/slowlog.h:27`. |
-| `latency-tracking` | R | `yes` / `no` | `no` | Live; file; REWRITE | Per-executor command histograms | Deliberate default deviation from Redis 7.4 (`yes`). Records command execution only; disabled tracking allocates no histograms. |
-| `latency-tracking-info-percentiles` | R | Space-separated percentiles in [0,100]; empty string allowed | `50 99 99.9` | Live; file; REWRITE | INFO latencystats | Redis 7.4 grammar, ordering, duplicates and decimal formatting; empty list omits percentile values. |
+| `requirepass` | R | String | Empty | Live | — | Default-user password; existing connections keep their authentication latch until RESET, Source: `src/core/config.h:1337`. |
+| `protected-mode` | R | `yes`, `no` (case insensitive) | `yes` | Live | — | Refuse non-loopback clients without a configured password; GET emits yes/no Source: `src/core/config.h:1442`. |
+| `enable-debug-command` | R | `no`, `yes`, `local` (boot literals) | `no` | Boot/GET | — | DEBUG access policy; local allows loopback/Unix clients Source: `src/core/config.h:1452`. |
+| `aclfile` | R | Path string | Unset | Boot/GET | — | ACL LOAD/SAVE path; mutually exclusive with inline users Source: `src/core/config.h:1345`. |
+| `user` | R | Repeatable `name rule...` | No inline definitions | Boot | — | Redis root ACL rules; selectors are unsupported; use ACL SETUSER live. CONFIG REWRITE writes the live ACL registry in ACL LIST form, or no user lines when `aclfile` owns the users, Source: `src/core/config.h:1347`. |
+| `acl-pubsub-default` | R | `allchannels` or `resetchannels` (case-insensitive) | `resetchannels` | Live | — | Channel permission of new/reset users Source: `src/core/config.h:1366`. |
+| `acllog-max-len` | R | u64 | `128` | Live | — | ACL LOG capacity per IO thread; 0 disables storage Source: `src/core/config.h:1377`. |
+| `notify-keyspace-events` | R | Flag string: `K E g $ l s h z x e t d m n A`; empty off | Empty | Live | — | K/E channel kinds, event classes; A expands to g$lshzxetd and excludes m/n Source: `src/core/config.h:1575`. |
+| `tracking-table-max-keys` | R | u64 | `1000000` | Boot/GET | — | Remembered-key bound per IO owner, 0 unlimited; allocated on CLIENT TRACKING use Source: `src/core/config.h:1584`. |
+| `slowlog-log-slower-than` | R | i64 microseconds ≥-1 | `10000` | Live | Related: `slowlog_batches_timed`, `slowlog_entries_recorded` | -1 disables log, 0 logs all; default arms batch timing Source: `src/core/config.h:1382`. |
+| `slowlog-max-len` | R | u64 | `128` | Live | — | Entries per recording thread; SLOWLOG LEN may exceed this number; 0 retains none, Source: `src/core/config.h:1389`. |
+| `latency-monitor-threshold` | R | Canonical decimal 0..4294967295 milliseconds | `0` | Live | Related: `latency_events_recorded` | Command latency samples, 0 off; shares timing arming with slowlog Source: `src/core/config.h:1434`. |
+| `latency-tracking` | R | `yes` / `no` | `no` | Live; file; REWRITE | Command execution histograms | Deliberate default deviation from Redis 7.4 (`yes`). Disabled tracking allocates no histograms. A tracking off/on switch during a script can leave its parent sample without nested-command samples in this checkout; see the release limitations. Source: `src/core/config.h:1394`. |
+| `latency-tracking-info-percentiles` | R | Space-separated percentiles in [0,100]; empty string allowed | `50 99 99.9` | Live; file; REWRITE | INFO latencystats | Redis 7.4 grammar, ordering, duplicates and decimal formatting; empty list omits percentile values. Source: `src/core/config.h:1404`. |
 
 ## CONFIG and limits of this reference
 
 CONFIG GET/SET use the table in `src/cmd/t_server.cc:308`. REWRITE requires a
-startup file (`src/cmd/server_tail.cc:674`), preserves its directives outside
+startup file, preserves its directives outside
 that table (`:681`) except inline `user` lines, which it replaces with the live
 ACL registry as Redis's rewriteConfigUserOption does (none when `aclfile` is
 set), canonicalizes encoding aliases (`:694`), and quotes/escapes
@@ -426,6 +527,241 @@ ALPHA without STORE. It is accepted at boot and by CONFIG GET/SET/REWRITE. Runti
 updates publish a locale object; each sort retains its own comparison context.
 STORE continues to compare binary strings, as in Redis 7.4.
 
+## Script controls and shutdown
+
+`busy-reply-threshold` and `lua-time-limit` are live aliases, in milliseconds,
+canonical integer 0..LONG_MAX, default `5000`. Zero disables busy eligibility;
+negative values are rejected. Runtime Lua has no instruction-count cap and is
+not aborted merely for crossing this threshold. Every IO thread then answers
+eligible new requests with BUSY. Requests already dispatched to the busy owner,
+or behind unfinished connection work, may wait until the script ends or is
+killed. The hook checks every 1,000 VM instructions; it cannot interrupt a
+native command before that command returns.
+
+SCRIPT KILL targets EVAL; FUNCTION KILL targets functions. A written body
+returns UNKILLABLE even if the kill command names the wrong kind. An eligible
+read-only body returns OK to its matching kill command; the wrong kind returns
+BUSY naming the correct command. No eligible activation returns NOTBUSY.
+SHUTDOWN NOSAVE remains available while busy. FUNCTION STATS reports
+`running_script` name/command/duration_ms for a busy function and returns BUSY
+for a busy EVAL. FUNCTION LOAD has a separate fixed 500 ms deadline. TomoKV
+also uses it for FUNCTION RESTORE and first-use library materialization on a
+thread; snapshot/AOF boot compilation uses no deadline. There is no option
+restoring v1.0's instruction ceiling.
+
+`shutdown-timeout` is live, seconds, canonical integer 0..2147483647, default
+`0`. It bounds a final shutdown save; zero has no total deadline while progress
+continues. At zero, cooperative waits fail after 10 seconds without progress,
+including cancellation/drain waits. Positive values select a configured
+coordination deadline instead; cancellation of an existing save and starting
+the final save establish their own deadlines. Checks are cooperative, not a
+wall-time interrupt of a native handler. A failed unforced shutdown leaves the
+server running; logs explain whether it timed out, stalled or failed IO.
+Redis defaults to 10 and uses this name for replica catch-up, not a final-save
+budget. TomoKV has no replication. NOW permits SHUTDOWN from a deny-blocking context such as EXEC; it does not
+remove the final-save work. FORCE permits exit after a save failure. NOSAVE
+omits the final snapshot.
+
+## Accepted Redis compatibility settings
+
+A stock Redis 7.4 configuration is the supported migration starting point,
+not a promise that every deployment's redis.conf will boot. Of the included
+metadata names, 59 accept only their normalized inert defaults; `replicaof`
+and `slaveof` accept `no one` as that empty state. Non-default replication
+backlogs, credentials, priorities or cluster/module settings can refuse boot.
+
+Policy **Active** has behavior described above. **Stored** validates and
+round-trips the value but does not implement its Redis mechanism. **Inert**
+accepts only the listed default after normalization. **Caution** is stored
+without its apparent safety guarantee: `stop-writes-on-bgsave-error yes` does
+not put writes into Redis's MISCONF state after a failed BGSAVE. Inspect
+`rdb_last_bgsave_status`; this default is not a write-admission guarantee.
+
+A non-default Stored/Caution value warns and increments
+`redis_ignored_config_options`; an accepted default is normally silent.
+Boot/GET entries refuse CONFIG SET before value validation. Hidden entries
+need an exact CONFIG GET name and are excluded from wildcard lookup. Integer
+grammar is canonical decimal; enum matching ignores case. Memory suffixes
+follow the grammar above. The OOM-score triple accepts three tokens, quoted
+or separate at boot, without validating each element as an integer. On the
+CLI, the next `--option` ends a multiword argument. At CONFIG SET, send the
+multiword value as one argument. Hyphen/underscore CPU-list aliases share
+storage, but none of them changes affinity.
+
+Stored controls have these operational limits:
+
+- `client-default-resp` and `req-res-logfile` do not change the initial RESP
+  version or enable request/reply logging; they are hidden boot settings.
+- Replication, cluster and module controls cannot enable those features.
+- Defragmentation, expiry effort, LFU factors and eviction tenacity do not tune
+  the corresponding TomoKV mechanisms. `maxmemory-clients` does not implement
+  aggregate client eviction; `list-compress-depth` does not compress quicklists.
+- Loader cadence and per-cycle connection limits do not change scheduling.
+  `io-threads`/`io-threads-do-reads` do not select thread count or mode: use
+  `thread-mode`, affinity, `ratio` or `place`.
+- TLS session-cache controls leave the native enabled/20480-session/300-second
+  cache unchanged. TLS password, client identity and DH-file entries are stored.
+- Socket marks, THP/OOM policy, CPU lists, logos, process-title controls,
+  watchdog/save-delay and Redis lazy-free/fsync/rehash controls are stored.
+- `rdbchecksum` does not disable native snapshot checksums.
+  `lua-enable-deprecated-api` does not add deprecated globals.
+  `enable-protected-configs` does not make dir/dbfilename mutable.
+
+The following inventory includes every entry in the compatibility metadata.
+INT_MAX = 2147483647, UINT_MAX = 4294967295, INT_MIN = -2147483648;
+LONG_MAX/LLONG_MAX = 9223372036854775807 on the supported 64-bit build.
+
+<!-- docs11-compatibility-inventory -->
+| Policy | Name | Default | Accepted grammar before inert restriction | Change |
+| --- | --- | --- | --- | --- |
+| Stored | `rdbchecksum` | `yes` | yes, no | Boot/GET |
+| Stored | `io-threads-do-reads` | `no` | yes, no | Boot/GET |
+| Stored | `always-show-logo` | `no` | yes, no | Boot/GET |
+| Stored | `rdbcompression` | `yes` | yes, no | Live |
+| Stored | `rdb-del-sync-files` | `no` | yes, no | Live |
+| Stored | `activerehashing` | `yes` | yes, no | Live |
+| Caution | `stop-writes-on-bgsave-error` | `yes` | yes, no | Live |
+| Stored | `set-proc-title` | `yes` | yes, no | Boot/GET |
+| Stored | `lazyfree-lazy-eviction` | `no` | yes, no | Live |
+| Stored | `lazyfree-lazy-expire` | `no` | yes, no | Live |
+| Stored | `lazyfree-lazy-server-del` | `no` | yes, no | Live |
+| Stored | `lazyfree-lazy-user-del` | `no` | yes, no | Live |
+| Stored | `lazyfree-lazy-user-flush` | `no` | yes, no | Live |
+| Inert | `repl-disable-tcp-nodelay` | `no` | yes, no | Live |
+| Inert | `repl-diskless-sync` | `yes` | yes, no | Live |
+| Stored | `aof-rewrite-incremental-fsync` | `yes` | yes, no | Live |
+| Stored | `no-appendfsync-on-rewrite` | `no` | yes, no | Live |
+| Inert | `cluster-require-full-coverage` | `yes` | yes, no | Live |
+| Stored | `rdb-save-incremental-fsync` | `yes` | yes, no | Live |
+| Inert | `cluster-replica-no-failover` | `no` | yes, no | Live |
+| Inert | `cluster-slave-no-failover` | `no` | yes, no | Live |
+| Inert | `replica-lazy-flush` | `no` | yes, no | Live |
+| Inert | `slave-lazy-flush` | `no` | yes, no | Live |
+| Inert | `replica-serve-stale-data` | `yes` | yes, no | Live |
+| Inert | `slave-serve-stale-data` | `yes` | yes, no | Live |
+| Inert | `replica-read-only` | `yes` | yes, no | Live |
+| Inert | `slave-read-only` | `yes` | yes, no | Live |
+| Inert | `replica-ignore-maxmemory` | `yes` | yes, no | Live |
+| Inert | `slave-ignore-maxmemory` | `yes` | yes, no | Live |
+| Stored | `jemalloc-bg-thread` | `yes` | yes, no | Live |
+| Stored | `activedefrag` | `no` | yes, no | Live |
+| Inert | `cluster-enabled` | `no` | yes, no | Boot/GET |
+| Inert | `cluster-allow-reads-when-down` | `no` | yes, no | Live |
+| Inert | `cluster-allow-pubsubshard-when-down` | `yes` | yes, no | Live |
+| Stored | `crash-log-enabled` | `yes` | yes, no | Live |
+| Stored | `crash-memcheck-enabled` | `yes` | yes, no | Live |
+| Stored | `use-exit-on-panic` | `no` | yes, no | Live; hidden |
+| Stored | `disable-thp` | `yes` | yes, no | Boot/GET |
+| Inert | `cluster-allow-replica-migration` | `yes` | yes, no | Live |
+| Inert | `replica-announced` | `yes` | yes, no | Live |
+| Stored | `aof-disable-auto-gc` | `no` | yes, no | Live; hidden |
+| Inert | `replica-ignore-disk-write-errors` | `no` | yes, no | Live |
+| Stored | `hide-user-data-from-log` | `no` | yes, no | Live |
+| Stored | `lua-enable-deprecated-api` | `no` | yes, no | Boot/GET; hidden |
+| Inert | `replica-announce-ip` | `""` | String | Live |
+| Inert | `slave-announce-ip` | `""` | String | Live |
+| Inert | `masteruser` | `""` | String | Live |
+| Inert | `cluster-announce-ip` | `""` | String | Live |
+| Inert | `cluster-config-file` | `nodes.conf` | String | Boot/GET |
+| Inert | `cluster-announce-hostname` | `""` | String | Live |
+| Inert | `cluster-announce-human-nodename` | `""` | String | Live |
+| Stored | `server-cpulist` | `""` | String | Boot/GET |
+| Stored | `server_cpulist` | `""` | String | Boot/GET |
+| Stored | `bio-cpulist` | `""` | String | Boot/GET |
+| Stored | `bio_cpulist` | `""` | String | Boot/GET |
+| Stored | `aof-rewrite-cpulist` | `""` | String | Boot/GET |
+| Stored | `aof_rewrite_cpulist` | `""` | String | Boot/GET |
+| Stored | `bgsave-cpulist` | `""` | String | Boot/GET |
+| Stored | `bgsave_cpulist` | `""` | String | Boot/GET |
+| Stored | `ignore-warnings` | `""` | String | Live |
+| Stored | `proc-title-template` | `{title} {listen-addr} {server-mode}` | String | Live |
+| Stored | `bind-source-addr` | `""` | String | Live |
+| Stored | `req-res-logfile` | `""` | String | Boot/GET; hidden |
+| Inert | `masterauth` | `""` | String | Live |
+| Inert | `repl-diskless-load` | `disabled` | disabled, on-empty-db, swapdb | Live |
+| Stored | `oom-score-adj` | `no` | no, yes, relative, absolute | Live |
+| Stored | `sanitize-dump-payload` | `no` | no, yes, clients | Live |
+| Stored | `enable-protected-configs` | `no` | no, yes, local | Boot/GET |
+| Inert | `enable-module-command` | `no` | no, yes, local | Boot/GET |
+| Inert | `cluster-preferred-endpoint-type` | `ip` | ip, hostname, unknown-endpoint | Live |
+| Stored | `propagation-error-behavior` | `ignore` | ignore, panic, panic-on-replicas | Live |
+| Stored | `io-threads` | `1` | Integer 1..128 | Boot/GET |
+| Inert | `cluster-replica-validity-factor` | `10` | Integer 0..INT_MAX | Live |
+| Inert | `cluster-slave-validity-factor` | `10` | Integer 0..INT_MAX | Live |
+| Inert | `cluster-migration-barrier` | `1` | Integer 0..INT_MAX | Live |
+| Stored | `active-defrag-cycle-min` | `1` | Integer 1..99 | Live |
+| Stored | `active-defrag-cycle-max` | `25` | Integer 1..99 | Live |
+| Stored | `active-defrag-threshold-lower` | `10` | Integer 0..1000 | Live |
+| Stored | `active-defrag-threshold-upper` | `100` | Integer 0..1000 | Live |
+| Stored | `lfu-log-factor` | `10` | Integer 0..INT_MAX | Live |
+| Stored | `lfu-decay-time` | `1` | Integer 0..INT_MAX | Live |
+| Inert | `replica-priority` | `100` | Integer 0..INT_MAX | Live |
+| Inert | `slave-priority` | `100` | Integer 0..INT_MAX | Live |
+| Inert | `repl-diskless-sync-delay` | `5` | Integer 0..INT_MAX | Live |
+| Stored | `maxmemory-eviction-tenacity` | `10` | Integer 0..100 | Live |
+| Inert | `replica-announce-port` | `0` | Integer 0..65535 | Live |
+| Inert | `slave-announce-port` | `0` | Integer 0..65535 | Live |
+| Inert | `cluster-port` | `0` | Integer 0..65535 | Boot/GET |
+| Inert | `cluster-announce-bus-port` | `0` | Integer 0..65535 | Live |
+| Inert | `cluster-announce-port` | `0` | Integer 0..65535 | Live |
+| Inert | `cluster-announce-tls-port` | `0` | Integer 0..65535 | Live |
+| Inert | `repl-timeout` | `60` | Integer 1..INT_MAX | Live |
+| Inert | `repl-ping-replica-period` | `10` | Integer 1..INT_MAX | Live |
+| Inert | `repl-ping-slave-period` | `10` | Integer 1..INT_MAX | Live |
+| Stored | `list-compress-depth` | `0` | Integer 0..INT_MAX | Live |
+| Stored | `rdb-key-save-delay` | `0` | Integer INT_MIN..INT_MAX | Live; hidden |
+| Stored | `active-expire-effort` | `1` | Integer 1..10 | Live |
+| Inert | `min-replicas-to-write` | `0` | Integer 0..INT_MAX | Live |
+| Inert | `min-slaves-to-write` | `0` | Integer 0..INT_MAX | Live |
+| Inert | `min-replicas-max-lag` | `10` | Integer 0..INT_MAX | Live |
+| Inert | `min-slaves-max-lag` | `10` | Integer 0..INT_MAX | Live |
+| Stored | `watchdog-period` | `0` | Integer 0..INT_MAX | Live; hidden |
+| Active | `shutdown-timeout` | `0` | Integer 0..INT_MAX | Live |
+| Inert | `repl-diskless-sync-max-replicas` | `0` | Integer 0..INT_MAX | Live |
+| Stored | `socket-mark-id` | `0` | Integer 0..UINT_MAX | Boot/GET |
+| Stored | `max-new-connections-per-cycle` | `10` | Integer 1..1000 | Live |
+| Stored | `max-new-tls-connections-per-cycle` | `1` | Integer 1..1000 | Live |
+| Stored | `client-default-resp` | `2` | Integer 2..3 | Boot/GET; hidden |
+| Stored | `active-defrag-max-scan-fields` | `1000` | Integer 1..LONG_MAX | Live |
+| Active | `busy-reply-threshold` | `5000` | Integer 0..LONG_MAX | Live |
+| Active | `lua-time-limit` | `5000` | Integer 0..LONG_MAX | Live |
+| Inert | `cluster-node-timeout` | `15000` | Integer 0..LLONG_MAX | Live |
+| Inert | `cluster-ping-interval` | `0` | Integer 0..LLONG_MAX | Live; hidden |
+| Inert | `repl-backlog-size` | `1048576` | Memory 1..LLONG_MAX | Live |
+| Inert | `cluster-link-sendbuf-limit` | `0` | Memory 0..ULLONG_MAX | Live |
+| Stored | `active-defrag-ignore-bytes` | `104857600` | Memory 1..LLONG_MAX | Live |
+| Stored | `maxmemory-clients` | `0` | Memory 0..INT64_MAX or 0..100% | Live |
+| Inert | `repl-backlog-ttl` | `3600` | Integer 0..LONG_MAX | Live |
+| Stored | `loading-process-events-interval-bytes` | `2097152` | Integer 1024..INT_MAX | Live; hidden |
+| Stored | `tls-session-cache-size` | `20480` | Integer 0..INT_MAX | Live |
+| Stored | `tls-session-cache-timeout` | `300` | Integer 0..INT_MAX | Live |
+| Inert | `tls-cluster` | `no` | yes, no | Live |
+| Inert | `tls-replication` | `no` | yes, no | Live |
+| Stored | `tls-session-caching` | `yes` | yes, no | Live |
+| Stored | `tls-key-file-pass` | `""` | String | Live |
+| Stored | `tls-client-cert-file` | `""` | String | Live |
+| Stored | `tls-client-key-file` | `""` | String | Live |
+| Stored | `tls-client-key-file-pass` | `""` | String | Live |
+| Stored | `tls-dh-params-file` | `""` | String | Live |
+| Stored | `oom-score-adj-values` | `0 200 800` | 3 tokens | Live |
+| Inert | `replicaof` | `""` (`no one`) | 2 tokens | Boot/GET |
+| Inert | `slaveof` | `""` (`no one`) | 2 tokens | Boot/GET |
+<!-- /docs11-compatibility-inventory -->
+
+## Redis directives that are recognized and refused
+
+These directives are commented out in the supported stock Redis configuration.
+When one of them is present, in a file or on the command line, the server names it and exits
+instead of ignoring it: starting without the included file's settings, with a command that
+was meant to be renamed away still callable, or without a module the deployment depends on
+would be worse than not starting. The parser is in `src/core/config.h`.
+
+| Knob | Origin | Grammar | Default | Lifetime | Field | Notes |
+|---|---|---|---|---|---|---|
+| `include` | R | Path | — | Refused at boot | — | Not implemented: Redis expands included files in order and recursively, and TomoKV's reader takes one file. Put the settings in the one file or on the command line. Source: `src/core/config.h:1881`. |
+| `rename-command` | R | `name newname` | — | Refused at boot | — | Not implemented: it would need the command registry and the ACL command lists remapped. Use ACL rules to hide a command. Source: `src/core/config.h:1881`. |
+| `loadmodule` | R | Path and arguments | — | Refused at boot | — | TomoKV has no module support. Source: `src/core/config.h:1882`. |
+
 ## Process and logging
 
 Logging and daemon setup run before worker creation. `loglevel` changes the existing
@@ -443,3 +779,59 @@ Pidfiles are removed on orderly exit. Hidden settings require an exact CONFIG GE
 | `pidfile` | R | String | Empty | Boot/GET | Process sidecar | PID file; daemon default `/var/run/redis.pid`. |
 | `supervised` | R | upstart, systemd, auto, no | `no` | Boot/GET | Process sidecar | Supervisor readiness; successful supervision suppresses daemonization. |
 | `key-load-delay` | R | Integer INT_MIN..INT_MAX | `0` | Boot/GET/SET, hidden | Process sidecar | Positive values delay each loaded key/command by that many microseconds. Negative values sample a one-microsecond delay with probability 1/abs(value); zero disables. |
+
+## Changed control replies and diagnostics in 1.1
+
+BUSY is a reply to another command, not an automatic timeout of the running
+body. Kill acceptance replies OK; the original script request then returns an
+error. These strings describe the wire replies; boot configuration failures
+print a diagnostic and exit instead of sending a RESP error.
+
+| Trigger | Reply / observable result |
+| --- | --- |
+| Busy EVAL; also FUNCTION KILL against that read-only EVAL | `BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.` |
+| Busy function; also SCRIPT KILL against that read-only function | `BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.` |
+| Kill after a body has written | `UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.` |
+| No activation eligible for kill | `NOTBUSY No scripts in execution right now.` |
+| Killed activation | `ERR Script killed by user with SCRIPT KILL... script: <tag>, on @<chunk>:<line>.` The text retains SCRIPT KILL for function activations too. |
+| Library-load deadline | `ERR Error registering functions: ERR FUNCTION LOAD timeout` |
+| EXEC refused by the restricted busy path, with no WATCH cleanup pending | `EXECABORT Transaction discarded because of: <BUSY reason>` |
+| MULTI argument/queue allocation fails | `ERR out of memory`; this is distinct from queue-time maxmemory admission, which is missing in this checkout. |
+| Expiry-index allocation fails while adding a TTL | `ERR out of memory` on expiry updates; insertion can use `OOM command not allowed when used memory > 'maxmemory'.` even when an allocation, rather than the configured limit, failed. Existing value/deadline remains unchanged. |
+| Disallowed script command | `ERR command '<name>' is not allowed from scripts`; MGET, MSET, PUBLISH and multi-key DEL remain unsupported. |
+| Undeclared key / write in read-only script | `ERR Script attempted to access an undeclared key` / `ERR Write commands are not allowed from read-only scripts.` |
+| Final shutdown save fails, exceeds its budget or stalls | `ERR Errors trying to SHUTDOWN. Check logs.`; server remains alive unless FORCE was used. |
+| Suspended long command abandoned on shutdown | `ERR server shutting down` |
+| Busy parser sees an invalid frame, unknown command or wrong arity | Existing protocol/unknown-command/arity error is returned before BUSY where that check applies. |
+
+CONFIG SET failures use
+`ERR CONFIG SET failed (possibly related to argument '<name>') - <reason>`.
+The compatibility validator's reasons are listed below. Immutable rejection
+precedes parsing, so an immutable setting with an invalid value still reports
+`can't set immutable config`. Multi-parameter SET validates before applying.
+
+| Condition | Reason |
+| --- | --- |
+| Noncanonical or unparseable integer | `argument couldn't be parsed into an integer` |
+| Integer/memory out of the setting's bounds | `argument must be between <minimum> and <maximum> inclusive` |
+| Invalid boolean | `argument must be 'yes' or 'no'` |
+| Invalid enumerated word | `argument(s) must be one of the following: <choices>` |
+| Invalid memory or memory/percent value | `argument must be a memory value` / `argument must be a memory or percent value` |
+| Percent above 100 | `percentage argument must be less or equal to 100` |
+| Invalid multiword arity | `wrong number of arguments` |
+| Non-inert replication, cluster or module setting | `TomoKV is single-node: replication, cluster and modules are unsupported; only the inert Redis default is accepted` |
+
+Protected DEBUG diagnostics also gained these argument errors. They remain
+subject to `enable-debug-command` and are not application commands.
+
+| Diagnostic | Reply for invalid input |
+| --- | --- |
+| DEBUG LONG-YIELD-DIAGNOSTICS [shard] | `ERR invalid diagnostic shard` |
+| DEBUG EXEC-POLL [0 or 1] | `ERR expected 0 or 1` |
+| DEBUG RL-DRAIN | `ERR RL-DRAIN takes no arguments` |
+| DEBUG REORDER-LEARN TABLE/STATS | `ERR REORDER-LEARN expects TABLE` followed by the literal separator `\|` and `STATS` |
+| DEBUG EMBED-FIT STATE | `ERR EMBED-FIT expects STATE` |
+| Diagnostic without a bound server context | `ERR no server context` |
+
+DEBUG EMBED-FIT STATE reports per-shard `budget_percent`, `external`,
+`embedded_free` and `embedded_budget`; it has no pressure-switch fields.

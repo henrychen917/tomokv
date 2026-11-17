@@ -11,8 +11,10 @@ verdict, never re-rolled.
 
 cases (--case):
   retry     F1  IO retry lane: EXEC with PUBLISH (served, delivered; also with a hot owner),
-                EXEC with SUBSCRIBE, contended cross-owner EXEC retries and forced script
-                escalation, one call outstanding; every call under --deadline-ms.
+                EXEC with SUBSCRIBE, contended cross-owner EXEC retries and a forced script
+                retry (1.1: an older EXEC held by DEBUG TXN-PLACE-DEFER wounds a claim-first
+                script, whose next attempt its IO thread redispatches), one call outstanding;
+                every call under --deadline-ms.
   script    F2  one-executor split boot: a blocker EVAL holds the executor while >= 300
                 cross-shard RPOPLPUSH and two-key EVALs queue; the own EX->EX lane fills
                 ("second hop queue is full") and a script wave is refused. Every reply in 5 s.
@@ -278,24 +280,60 @@ def case_retry(a, leg):
             lambda replies: isinstance(replies[3], list) and len(replies[3]) == 2)
         retries = stat(admin, 'atomic_txn_retries') - before
         out['exec_contended'] = dict(summary(samples, a.deadline_ms), retries=retries)
-        # D. Forced script escalation (at412's opposite-order rivals): each escalated attempt is
-        # handed to the IO lane by its executor.
+        # D. Forced script retry: each retried attempt is handed to the IO lane by its executor.
+        # v1.0 forced an optimistic script to escalate (SCRIPT-ESCALATE-FORCE, script_escalations).
+        # In 1.1 a writing two-owner script claims first and never escalates; its retry is a WOUND
+        # (claim11b, decision a). An older EXEC is held by the one-shot DEBUG TXN-PLACE-DEFER: it
+        # places its front shard and parks the other. The younger script on the same two owners
+        # places that other shard and waits on the front one; when the hold expires the EXEC
+        # wounds it (script_onewave_wounds, atomic_group_wounds) and the wounded attempt goes back
+        # to its IO thread's retry lane (script_escalate_handoff: multi_enqueue_node + conditional
+        # wake), which redispatches it -- the same hand-off v1.0's escalation used. Every EXEC and
+        # script reply is under the deadline and every round is serial (either order is legal).
         if leg.get('escalate', True):
             e1, e2 = keys_on_distinct_owners(admin, 'pw:e', 2)
             admin.must('MSET', e1, 0, e2, 0)
-            admin.must('DEBUG', 'SCRIPT-ESCALATE-FORCE', 1)
-            admin.must('DEBUG', 'SCRIPT-STAGE-DEFER', 3000)
-            before = stat(admin, 'script_escalations')
+            names = ('script_onewave_wounds', 'atomic_group_wounds', 'script_claim_first_starts',
+                     'script_claim_first_commits')
+            before = {name: stat(admin, name) for name in names}
             script = "return {redis.call('INCR', KEYS[1]), redis.call('INCR', KEYS[2])}"
-            samples = parallel_calls(s, 2, max(1, a.calls // 4), lambda i, conn: conn.send(
-                'EVAL', script, 2, *((e1, e2) if i % 2 == 0 else (e2, e1))), 1,
-                lambda replies: isinstance(replies[0], list) and len(replies[0]) == 2)
-            escalations = stat(admin, 'script_escalations') - before
-            admin.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
-            admin.must('DEBUG', 'SCRIPT-ESCALATE-FORCE', 0)
-            out['escalation'] = dict(summary(samples, a.deadline_ms), escalations=escalations)
-            if escalations <= 0:
-                leg['reasons'].append('vacuous: no script escalation happened')
+            holder, rival = s.conn(), s.conn()
+            samples, orders = [], dict(exec_first=0, script_first=0)
+            try:
+                for i in range(max(1, a.calls // 4)):
+                    gap(i)
+                    admin.must('DEBUG', 'TXN-PLACE-DEFER', a.wound_hold_us)  # next EXEC only
+                    t0 = time.monotonic_ns()
+                    holder.raw(encode('MULTI') + encode('INCR', e1) + encode('INCR', e2) +
+                               encode('EXEC'))
+                    time.sleep(0.0005)  # let the EXEC draw the older age and place first
+                    ordered = (e1, e2) if i % 2 == 0 else (e2, e1)
+                    rival.send('EVAL', script, 2, *ordered)
+                    head = [holder.read() for _ in range(4)]
+                    t1 = time.monotonic_ns()
+                    got = rival.read()
+                    t2 = time.monotonic_ns()
+                    require(head[:3] == [b'OK', b'QUEUED', b'QUEUED'] and isinstance(head[3], list)
+                            and len(head[3]) == 2, f'EXEC reply {head!r}')
+                    require(isinstance(got, list) and len(got) == 2, f'script reply {got!r}')
+                    held, ran = head[3], (got if i % 2 == 0 else got[::-1])
+                    if ran == [held[0] + 1, held[1] + 1]:
+                        orders['exec_first'] += 1
+                    elif held == [ran[0] + 1, ran[1] + 1]:
+                        orders['script_first'] += 1
+                    else:
+                        raise AssertionError(f'round {i} is not serial: EXEC {held!r}, '
+                                             f'script {got!r} on {ordered!r}')
+                    samples += [(t1 - t0) / 1e6, (t2 - t0) / 1e6]
+            finally:
+                admin.must('DEBUG', 'TXN-PLACE-DEFER', 0)
+                holder.close()
+                rival.close()
+            moved = {name: stat(admin, name) - before[name] for name in names}
+            out['escalation'] = dict(summary(samples, a.deadline_ms), orders=orders, **moved)
+            if moved['script_onewave_wounds'] <= 0:
+                leg['reasons'].append('vacuous: no claim-first script was wounded and retried '
+                                      f'through the IO lane ({moved}, {orders})')
         if retries <= 0:
             leg['notes'].append('no contended EXEC retry happened (form C unarmed this leg)')
         c.close()
@@ -763,6 +801,8 @@ def main():
     p.add_argument('--databases', default='16,1')
     p.add_argument('--calls', type=int, default=200)
     p.add_argument('--deadline-ms', type=float, default=20.0)
+    p.add_argument('--wound-hold-us', type=int, default=3000,
+                   help='retry form D: DEBUG TXN-PLACE-DEFER hold of the older EXEC')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--movers', type=int, default=300)
     p.add_argument('--conn-timeout', type=float, default=30.0)

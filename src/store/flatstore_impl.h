@@ -21,6 +21,7 @@ KvObj* FlatStore::expire_found(int t, uint64_t h, Slice key) {
 }
 
 inline bool FlatStore::insert_into(int t, uint64_t h, KvObj* o, bool fresh) {
+    // Fresh volatile values were registered by insert() before any old-table erase.
     if (__builtin_expect(read_local_enabled_, false)) return insert_into_read_local(t, h, o, fresh);
     const uint16_t tag = tag_of(h);
     const Slice key = o->key();
@@ -29,6 +30,7 @@ inline bool FlatStore::insert_into(int t, uint64_t h, KvObj* o, bool fresh) {
     for (uint32_t probes = 0; probes <= cap_[t]; probes++) {
         const uint64_t w = tab_[t][i];
         if (w == 0) {
+            if (fresh && o->expire_at_ms() < 0) untrack_expire(h);
             if (first_tomb >= 0) {
                 tab_[t][first_tomb] = make_word(tag, o);
                 tombs_[t]--;
@@ -39,7 +41,6 @@ inline bool FlatStore::insert_into(int t, uint64_t h, KvObj* o, bool fresh) {
             if (fresh) {
                 if constexpr (!kSingleDatabase) storesize_replace(nullptr, o);
                 obj_bytes_ += kvobj_size(o);
-                (void)this->track_expire(h, o);
             }
             return true;
         }
@@ -51,11 +52,11 @@ inline bool FlatStore::insert_into(int t, uint64_t h, KvObj* o, bool fresh) {
         // A full comparison follows a 15-bit tag match (replacement or collision); it compares
         // the same key bytes as key_eq. read_local_capture_in uses the same call-based policy.
         else if (tag_of_word(w) == tag && cur->key().key_mem_eq(key)) {
+            if (fresh && o->expire_at_ms() < 0) untrack_expire(h);
             if (fresh && deadline_elapsed(h, cur, cached_now_ms_) && expired_counter_)
                 (*expired_counter_)++;
             if (fresh) {
                 if constexpr (!kSingleDatabase) storesize_replace(cur, o);
-                (void)this->track_expire(h, o);
             }
             retire_obj(cur, o);  // replace in place; live_ unchanged
             tab_[t][i] = make_word(tag, o);
@@ -89,7 +90,7 @@ inline bool FlatStore::erase_in(int t, uint64_t h, Slice key, bool* was_expired,
                 *was_expired = deadline_elapsed(h, o, cached_now_ms_);
             }
             if constexpr (!kSingleDatabase) storesize_replace(o, nullptr);
-            untrack_expire(h);
+            if (!replacement || replacement->expire_at_ms() < 0) untrack_expire(h);
             if (replacement)
                 retire_obj(o, replacement);
             else
@@ -108,8 +109,21 @@ inline FlatStore::TtlResult FlatStore::rewrite_expire(uint64_t h, KvObj* old,
                                                       int64_t expire_at_ms) {
     if (__builtin_expect(read_local_enabled_, false))
         return rewrite_expire_read_local(h, old, expire_at_ms);
-    KvObj* replacement = kvobj_reheader(old, expire_at_ms);
-    if (!replacement) return TtlResult::Oom;
+    // Register before building the replacement. A later failure withdraws it, so no stale
+    // entry outlives the command (stall11 S4).
+    const bool registers = register_new_deadline(h, old, expire_at_ms);
+    if (registers && !expires_.insert(h, expire_at_ms)) return TtlResult::Oom;
+    StringBuildCosts costs;
+    const int embed = old->is_type(Type::String) && !old->is_int()
+        ? string_should_embed(old->key(), old->vlen, old->has_ttl_slot() || expire_at_ms >= 0, false, &costs)
+        : -1;
+    KvObj* replacement = kvobj_reheader(old, expire_at_ms, embed);
+    if (embed >= 0)
+        record_string_build(old->vlen, replacement, costs);
+    if (!replacement) {
+        if (registers) (void)expires_.erase(h);
+        return TtlResult::Oom;
+    }
     if (maxmemory_enabled_) replacement->set_eviction_meta(old->eviction_meta());
 
     const bool moves_collection =
@@ -125,6 +139,7 @@ inline FlatStore::TtlResult FlatStore::rewrite_expire(uint64_t h, KvObj* old,
             replacement->flags &= static_cast<uint8_t>(~KvObjFlags::OwnsExtern);
         }
         kvobj_free(replacement);
+        if (registers) (void)expires_.erase(h);
         return inserted == InsertResult::MaxmemoryOom ? TtlResult::MaxmemoryOom : TtlResult::Oom;
     }
     return TtlResult::Updated;
@@ -325,6 +340,8 @@ inline FlatStore::InsertResult FlatStore::insert_read_local(uint64_t h, KvObj* o
             if (o->eviction_meta() == 0) initialize_meta_read_local(o);
         }
     }
+    // Removing the old-table copy must not lose the only value before registration can fail.
+    if (o->expire_at_ms() >= 0 && !track_expire(h, o)) return InsertResult::MaxmemoryOom;
     const bool moves_from_old = rehashing() && find_in(1, h, o->key()) != nullptr;
     ReadLocalTableGuard table_move(*this, moves_from_old);
     if (rehashing()) {
@@ -517,6 +534,7 @@ inline void FlatStore::install_empty_table_read_local(int t, uint64_t* table, ui
 }
 
 inline bool FlatStore::insert_into_read_local(int t, uint64_t h, KvObj* o, bool track_expire) {
+    // insert_read_local() pre-registers fresh volatile values; migrations retain their entry.
     const uint16_t tag = tag_of(h);
     const Slice key = o->key();
     uint32_t i = slot_start(t, h);
@@ -524,6 +542,7 @@ inline bool FlatStore::insert_into_read_local(int t, uint64_t h, KvObj* o, bool 
     for (uint32_t probes = 0; probes <= cap_[t]; probes++) {
         const uint64_t w = tab_[t][i];
         if (w == 0) {
+            if (track_expire && o->expire_at_ms() < 0) untrack_expire(h);
             if (first_tomb >= 0) {
                 read_local_slot_store(&tab_[t][first_tomb], make_word(tag, o));
                 tombs_[t]--;
@@ -535,7 +554,6 @@ inline bool FlatStore::insert_into_read_local(int t, uint64_t h, KvObj* o, bool 
             obj_bytes_ += added_bytes;
             if (track_expire) {
                 if constexpr (!kSingleDatabase) storesize_replace(nullptr, o);
-                (void)this->track_expire(h, o);
                 if (o->expire_at_ms() < 0) {
                 }
             }
@@ -547,13 +565,13 @@ inline bool FlatStore::insert_into_read_local(int t, uint64_t h, KvObj* o, bool 
         }
         // Match insert_into's call-based byte comparison to limit probe-loop register pressure.
         else if (tag_of_word(w) == tag && cur->key().key_mem_eq(key)) {
+            if (track_expire && o->expire_at_ms() < 0) untrack_expire(h);
             if (track_expire && deadline_elapsed(h, cur, cached_now_ms_) && expired_counter_)
                 (*expired_counter_)++;
             // An acquiring reader that starts after the retirement stamp must no longer be
             // able to acquire the displaced pointer.
             if (track_expire) {
                 if constexpr (!kSingleDatabase) storesize_replace(cur, o);
-                (void)this->track_expire(h, o);
             }
             read_local_slot_store(&tab_[t][i], make_word(tag, o));
             retire_obj_read_local(cur, o);
@@ -582,7 +600,7 @@ inline bool FlatStore::erase_in_read_local(int t, uint64_t h, Slice key, bool* w
                 *was_expired = deadline_elapsed(h, o, cached_now_ms_);
             }
             if constexpr (!kSingleDatabase) storesize_replace(o, nullptr);
-            untrack_expire(h);
+            if (!replacement || replacement->expire_at_ms() < 0) untrack_expire(h);
             read_local_slot_store(&tab_[t][i], kTombBit);
             retire_obj_read_local(o, replacement);
             live_[t]--;
@@ -594,10 +612,76 @@ inline bool FlatStore::erase_in_read_local(int t, uint64_t h, Slice key, bool* w
     return false;
 }
 
+// Claim suppression is owner-local; publication counters belong to this store.
+// Snapshot serialization and all versioned/claimed paths retain immutable replacement.
+inline FlatStore::OverwriteResult FlatStore::try_publish_int(uint64_t h, KvObj* o,
+                                                             int64_t value) {
+    // Reject armed unaligned words before TLS, pending state, allocation or counters.
+    if (read_local_enabled_ && o && !o->int_word_aligned())
+        return OverwriteResult::NotPossible;
+    if (word_publish_suppressed || !o || !o->is_int() ||
+        atomic_has_records() || snapshot_active_)
+        return OverwriteResult::NotPossible;
+    if (!atomic_ensure_pending()) return OverwriteResult::NotPossible;
+    if (maxmemory_enabled_) {
+        if (!make_room_for(o->key(), kvobj_size(o) + object_idle_allocation_bytes(o)))
+            return OverwriteResult::MaxmemoryOom;
+        if (!object_idle_install(h, o)) return OverwriteResult::NotPossible;
+        // A fresh replacement starts with zero metadata; initialize only under the same
+        // admission conditions, rather than touching the old object's LFU frequency.
+        o->set_eviction_meta(0);
+        initialize_meta(o);
+    }
+    if (read_local_enabled_) word_publish_store(o->val_ptr(), value);
+    else o->set_int_value(value);
+    ++storesize_state()->word_publish_incr;
+    return OverwriteResult::Updated;
+}
+
+inline FlatStore::TtlResult FlatStore::try_publish_deadline(uint64_t h, KvObj* o, int64_t value) {
+    if (word_publish_suppressed || !o->has_ttl_slot() ||
+        atomic_has_records() || snapshot_active_)
+        return TtlResult::NoChange;
+    char* slot = o->tail() + o->klen_ext_bytes();
+    if (!word_publish_aligned(slot)) {
+        ++storesize_state()->word_publish_unaligned;
+        return TtlResult::NoChange;
+    }
+    if (maxmemory_enabled_) {
+        if (!make_room_for(o->key(), kvobj_size(o) + object_idle_allocation_bytes(o)))
+            return TtlResult::MaxmemoryOom;
+        if (!object_idle_install(h, o)) return TtlResult::Oom;
+        if (o->eviction_meta() == 0) initialize_meta_read_local(o);
+    }
+    // A key that becomes volatile is registered before its deadline is published: a failed
+    // index allocation fails the command with the object untouched (stall11 S4, AUD-C C3).
+    const bool registers = register_new_deadline(h, o, value);
+    if (registers && !expires_.insert(h, value)) return TtlResult::Oom;
+    if constexpr (!kSingleDatabase) storesize_deadline(o, value);
+    word_publish_store(slot, value);
+    if (!registers) (void)track_expire(h, o);
+    ++storesize_state()->word_publish_ttl;
+    return TtlResult::Updated;
+}
+
 inline FlatStore::TtlResult FlatStore::rewrite_expire_read_local(uint64_t h, KvObj* old,
                                                                  int64_t expire_at_ms) {
-    KvObj* replacement = kvobj_reheader(old, expire_at_ms);
-    if (!replacement) return TtlResult::Oom;
+    const TtlResult published = try_publish_deadline(h, old, expire_at_ms);
+    if (published != TtlResult::NoChange) return published;
+    // As in rewrite_expire: register first, withdraw on a later failure (stall11 S4).
+    const bool registers = register_new_deadline(h, old, expire_at_ms);
+    if (registers && !expires_.insert(h, expire_at_ms)) return TtlResult::Oom;
+    StringBuildCosts costs;
+    const int embed = old->is_type(Type::String) && !old->is_int()
+        ? string_should_embed(old->key(), old->vlen, old->has_ttl_slot() || expire_at_ms >= 0, false, &costs)
+        : -1;
+    KvObj* replacement = kvobj_reheader(old, expire_at_ms, embed);
+    if (embed >= 0)
+        record_string_build(old->vlen, replacement, costs);
+    if (!replacement) {
+        if (registers) (void)expires_.erase(h);
+        return TtlResult::Oom;
+    }
     if (maxmemory_enabled_) replacement->set_eviction_meta(old->eviction_meta());
 
     const bool moves_collection =
@@ -618,6 +702,7 @@ inline FlatStore::TtlResult FlatStore::rewrite_expire_read_local(uint64_t h, KvO
                                                   static_cast<uint8_t>(~KvObjFlags::OwnsExtern)));
         }
         kvobj_free(replacement);
+        if (registers) (void)expires_.erase(h);
         return inserted == InsertResult::MaxmemoryOom ? TtlResult::MaxmemoryOom : TtlResult::Oom;
     }
     return TtlResult::Updated;
@@ -637,6 +722,23 @@ inline void FlatStore::retire_obj_read_local(KvObj* object, const KvObj* replace
     const size_t capacity = kvobj_capacity(object);
     const size_t bytes = capacity + retiring_external_bytes(object, replacement);
     obj_bytes_ -= bytes;
+#ifndef TOMO_RLWRITE_RECLAIM_READS
+    const Enc encoding = object->encoding();
+    if (object->is_type(Type::String) &&
+        (encoding == Enc::Raw || encoding == Enc::Int || encoding == Enc::Extern)) {
+        auto& sink = read_local_store_state_armed().retire_sink;
+        auto* record = sink.block_cache->acquire_retirement();
+        record->capacity = capacity;
+        record->cache = sink.block_cache;
+        record->external = encoding == Enc::Extern && (object->flags & KvObjFlags::OwnsExtern)
+            ? object->external_ptr() : nullptr;
+        record->external_bytes = encoding == Enc::Extern ? good_size(object->vlen) : 0;
+        record->borrow = encoding == Enc::Int ? nullptr : object->str_data();
+        sink.retire(this, object, reinterpret_cast<size_t>(record),
+                    &FlatStore::read_local_reclaim_string);
+        return;
+    }
+#endif
     read_local_store_state_armed().retire_sink.retire(this, object, capacity,
                                                       &FlatStore::read_local_reclaim_object);
 }
@@ -789,6 +891,33 @@ inline void FlatStore::write_object_flags_read_local(KvObj* object, uint8_t flag
 
 inline void FlatStore::read_local_reclaim_table(void*, void* payload, size_t) {
     std::free(payload);
+}
+
+// All decisions here use owner metadata captured before retirement. Wire borrows
+// still retain the intact object until unborrow; collections keep their typed destructor.
+inline void FlatStore::read_local_reclaim_string(void* owner, void* payload, size_t auxiliary) {
+    auto* store = static_cast<FlatStore*>(owner);
+    auto* object = static_cast<KvObj*>(payload);
+    auto* record = reinterpret_cast<KvBlockCache::StringRetirement*>(auxiliary);
+    const auto saved = *record;
+    saved.cache->release_retirement(record);
+    if (store->outstanding_borrows_ && saved.borrow) {
+        const uint32_t at = store->borrow_find(saved.borrow);
+        if (at != kNoBorrow) {
+            store->borrows_[at].retired = object;
+            store->pending_bytes_ += saved.capacity + saved.external_bytes;
+            return;
+        }
+    }
+    auto* cache = store->read_local_store_state_armed().retire_sink.block_cache;
+    const size_t ceiling = store->obj_bytes_ ? KvBlockCache::kMaxBytes : 0;
+    if (saved.external && !cache->put(saved.external, saved.external_bytes, ceiling))
+        cache->dispose(saved.external, saved.external_bytes);
+#ifdef TOMO_RLWRITE_RECLAIM_STORE_WITNESS
+    TOMO_RLWRITE_RECLAIM_STORE_WITNESS(object, saved.capacity);
+#endif
+    if (!cache->put(object, saved.capacity, ceiling)) cache->dispose(object, saved.capacity);
+    cache->count(KvBlockCache::StringReclaims);
 }
 
 inline void FlatStore::read_local_reclaim_object(void* owner, void* payload, size_t capacity) {

@@ -124,6 +124,8 @@ struct CmdFlags {
     // CLIENT and MULTI preserve Redis's one-shot CLIENT CACHING choice.
     // Internal registry metadata; never exposed as a COMMAND flag.
     static constexpr uint32_t PreserveCaching = 1u << 29;
+    // Owner continuations are implemented only for BITCOUNT and SCAN.
+    static constexpr uint32_t YieldEligible = 1u << 30;
 };
 
 using CmdHandler = void (*)(Shard&, Op&);
@@ -141,6 +143,9 @@ struct CommandSpec {
     uint32_t flags;
     // Boot-stamped scheduler metadata in the existing alignment hole before handler.
     uint8_t length_class = 0;
+    // Boot-stamped script allow set, in existing alignment padding.
+    bool script_allowed = false;
+    bool script_extended = false;  // same registry padding; newly admitted by the rule
     CmdHandler handler;
 
     // Key range within argv: [first_key, last_key] stepping by key_step.
@@ -419,7 +424,7 @@ bool command_glob_match(Slice pattern, Slice text, bool nocase = false);
 bool command_parse_scan_cursor(Slice text, uint64_t& cursor);
 
 // Special routing helpers. Validation writes a complete error reply into op on failure.
-bool command_prepare_scan_route(Server& server, Op& op);
+bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker = UINT32_MAX, uint64_t connection_id = 0);
 // SubcmdRoute resolution for containers whose generated child row decides whether a key exists.
 // Returns false after writing a complete reply into op — the IO caller then retires it without
 // dispatching.
@@ -446,7 +451,13 @@ bool command_config_routes_all_shards(Op& op, bool execution_boundary = false);
 bool command_validate_config_set(Op& op);
 bool command_config_apply_reply(Op& op);
 bool command_prepare_script_route(Server& server, Op& op);
-bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count);
+// Stack-owned route output; the digest prefix is copied before the cache reference expires.
+struct ScriptRouteMetadata {
+    bool can_write = false;
+    char eval_digest[16] = {};
+};
+bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count,
+                                   ScriptRouteMetadata* metadata = nullptr);
 bool command_script_key_range(const Op& op, uint32_t& first, uint32_t& count);
 void scripting_bind_server(Server* server);
 

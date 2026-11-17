@@ -103,53 +103,104 @@ def enclosing(tokens, stop):
     not a C++ parser: unusual declarators can be given a better parser later,
     but must never be silently mapped to an invented function.
     """
-    stack, begin = [], 0
     control = {'if', 'constexpr', 'for', 'while', 'switch', 'catch', 'sizeof', 'alignof', 'decltype',
-               'noexcept', 'static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast'}
-    for index, token in enumerate(tokens[:stop]):
-        if token.text == '{':
-            head = tokens[begin:index]
-            words = [t.text for t in head]
-            scope, kind = '', 'block'
-            if words and words[0] in ('namespace', 'class', 'struct', 'union'):
-                kind = 'scope'
-                scope = words[1] if len(words) > 1 else '(anonymous)'
-                if words[0] == 'namespace':
-                    scope = ''.join(words[1:]) or '(anonymous)'
+               'noexcept', 'static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast', 'alignas'}
+
+    def opening(words):
+        scope, kind = '', 'block'
+        if words and words[0] in ('namespace', 'class', 'struct', 'union'):
+            kind = 'scope'
+            # Alignment specifiers and standard attributes precede the class name.
+            # Consume balanced tokens: alignas may contain nested type expressions.
+            rest = list(words[1:])
+            while rest:
+                if rest[:2] == ['alignas', '(']:
+                    depth, end = 1, 2
+                    while end < len(rest) and depth:
+                        depth += (rest[end] == '(') - (rest[end] == ')')
+                        end += 1
+                    if depth:
+                        raise ValueError('unterminated alignment specifier')
+                    rest = rest[end:]
+                elif rest[:2] == ['[', '[']:
+                    depth, end = 2, 2
+                    while end < len(rest) and depth:
+                        depth += (rest[end] == '[') - (rest[end] == ']')
+                        end += 1
+                    if depth:
+                        raise ValueError('unterminated class attribute')
+                    rest = rest[end:]
+                else:
+                    break
+            scope = rest[0] if rest else '(anonymous)'
+            if words[0] == 'namespace':
+                scope = ''.join(rest) or '(anonymous)'
+        else:
+            depth = 0
+            for j, word in enumerate(words):
+                if word == '(':
+                    if depth == 0 and j:
+                        first = j - 1
+                        if j >= 2 and words[j - 2:j] == ('operator', '='):
+                            first = j - 2
+                        elif re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', words[j - 1]) and words[j - 1] not in control:
+                            if first and words[first - 1] == '~':
+                                first -= 1
+                        else:
+                            depth += 1
+                            continue
+                        while first >= 2 and words[first - 1] == '::':
+                            first -= 2
+                        scope, kind = ''.join(words[first:j]), 'function'
+                        break
+                    depth += 1
+                elif word == ')':
+                    depth -= 1
+        return scope, kind
+
+    # Keep alternative preprocessing paths, not the concatenation of mutually
+    # exclusive braces. Identical states coalesce at each token. A following site
+    # must have one unambiguous function across all paths; never guess an #if value.
+    states = {((), ())}  # (scope stack, unfinished declaration)
+    branches = []
+    for token in tokens[:stop]:
+        if token.kind == 'directive':
+            if token.text in ('if', 'ifdef', 'ifndef'):
+                branches.append([states.copy(), set(), False])
+            elif token.text in ('elif', 'else'):
+                if not branches:
+                    raise ValueError('unmatched conditional branch')
+                entry, ends, _ = branches[-1]
+                ends.update(states)
+                states = entry.copy()
+                branches[-1][2] |= token.text == 'else'
+            elif token.text == 'endif':
+                if not branches:
+                    raise ValueError('unmatched conditional end')
+                entry, ends, has_else = branches.pop()
+                states |= ends
+                if not has_else:
+                    states |= entry
+            continue
+        updated = set()
+        for stack, head in states:
+            if token.kind != 'literal' and token.text == '{':
+                updated.add((stack + (opening(head),), ()))
+            elif token.kind != 'literal' and token.text == '}':
+                updated.add((stack[:-1], ()))
+            elif token.kind != 'literal' and token.text == ';':
+                updated.add((stack, ()))
             else:
-                depth = 0
-                for j, word in enumerate(words):
-                    if word == '(':
-                        if depth == 0 and j:
-                            first = j - 1
-                            # Assignment operators and destructors occur in the
-                            # intrusive claim nodes; retain their exact names.
-                            if j >= 2 and words[j - 2:j] == ['operator', '=']:
-                                first = j - 2
-                            elif re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', words[j - 1]) and words[j - 1] not in control:
-                                if first and words[first - 1] == '~':
-                                    first -= 1
-                            else:
-                                depth += 1
-                                continue
-                            while first >= 2 and words[first - 1] == '::':
-                                first -= 2
-                            scope, kind = ''.join(words[first:j]), 'function'
-                            break
-                        depth += 1
-                    elif word == ')':
-                        depth -= 1
-            stack.append((scope, kind))
-            begin = index + 1
-        elif token.text == '}':
-            if stack:
-                stack.pop()
-            begin = index + 1
-        elif token.text == ';':
-            begin = index + 1
-    if not any(kind == 'function' for _, kind in stack):
-        raise ValueError('assertion is not inside a recognized function')
-    return '::'.join(name for name, _ in stack if name)
+                updated.add((stack, head + (token.text,)))
+        states = updated
+    functions = set()
+    for stack, _ in states:
+        if not any(kind == 'function' for _, kind in stack):
+            raise ValueError('assertion is not inside a recognized function')
+        functions.add('::'.join(name for name, _ in stack if name))
+    if len(functions) != 1:
+        raise ValueError('assertion has ambiguous conditional function scopes')
+    return functions.pop()
 
 
 @dataclass(frozen=True)
@@ -169,7 +220,17 @@ def scan_file(path, root):
             if any(t.kind != 'literal' and t.text in MACROS for t in lex(directive)):
                 raise ValueError(f'{path.relative_to(root)}:{start}: assertion wrappers hide source sites; call TOMO_ASSERT directly')
     excluded = {line for start, end, _ in directives(source) for line in range(start, end + 1)}
-    tokens = [t for t in lex(source) if t.line not in excluded]
+    conditionals = {}
+    for start, _, directive in directives(source):
+        match = re.match(r'#\s*(if|ifdef|ifndef|elif|else|endif)\b', directive)
+        if match:
+            conditionals[start] = match[1]
+    tokens = []
+    for token in lex(source):
+        if token.line not in excluded:
+            tokens.append(token)
+        elif token.text == '#' and token.line in conditionals:
+            tokens.append(Token(conditionals[token.line], token.line, 'directive'))
     sites = []
     for i, token in enumerate(tokens):
         if token.kind == 'literal' or token.text not in MACROS:

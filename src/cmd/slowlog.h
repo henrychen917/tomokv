@@ -150,7 +150,8 @@ void latency_tracking_retry(const Op& previous, const Op& next);
 void latency_tracking_forget(const Op& op);
 void latency_tracking_forget_client(Client& client);
 void latency_tracking_discard_pending();
-void latency_tracking_script_begin(const Op& parent);
+// `executor` names the store the activation's nested calls are recorded in.
+void latency_tracking_script_begin(uint32_t executor, const Op& parent);
 void latency_tracking_script_part(uint32_t executor, const Op& parent, const Op& child,
                                   uint64_t started);
 struct LatencyTrackingPart {
@@ -194,7 +195,8 @@ void slowlog_set_max_len(uint64_t max_len);
 // Mechanism counters. The vacuous-validation rule is load-bearing: a test that cannot see the
 // recorder FIRE proves nothing, so these are published in INFO and asserted by tests/slowlog.py.
 void slowlog_note_escalation();
-void slowlog_note_batch_timed();
+// One physical worker writes each slot; INFO reads their sum.
+void slowlog_note_batch_timed(uint32_t thread_id);
 uint64_t slowlog_entries_recorded();
 uint64_t slowlog_escalations();
 uint64_t slowlog_batches_timed();

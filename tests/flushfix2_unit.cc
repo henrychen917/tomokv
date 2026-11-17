@@ -64,7 +64,7 @@ static void aof_groups() {
     std::puts("PASS flushfix2 GroupFlush all-or-none GCMT, namespace and legacy Flush replay");
 }
 int main() {
-    static_assert(sizeof(AtomicEntry) == 144 && sizeof(AtomicPendingState) == 1352);
+    static_assert(sizeof(AtomicEntry) == 144 && sizeof(AtomicPendingState) == 1416);
     for (bool armed : {false, true})
         for (bool all : {false, true})
             for (bool abort_post : {false, true})

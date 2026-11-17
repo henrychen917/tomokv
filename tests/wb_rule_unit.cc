@@ -89,7 +89,8 @@ static void submitted() {
 }
 static void reply_bytes() {
     for (unsigned source = 0; source < 3; ++source)
-        for (size_t bytes : {kWbufInline - 1, kWbufInline, kWbufInline + 1, 2 * kWbufInline + 9}) {
+        for (size_t bytes : {kWbufInline - 1, kWbufInline, kWbufInline + 1,
+                             wb_rule::kWbLargeBytes - 1, wb_rule::kWbLargeBytes, wb_rule::kWbLargeBytes + 1}) {
             Client c(-1);
             fill(c, 32, 1);
             Op& op = c.rob().at(c.rob().flush_id());
@@ -105,13 +106,25 @@ static void reply_bytes() {
                 op.zc_shard = 0;
             }
             require(wb_rule::reply_bytes(op) == bytes, "spill/direct/borrow including CRLF");
-            require(wb_rule::defer(c) == (bytes < kWbufInline), "Done prefix byte threshold");
+            require(wb_rule::defer(c) == (bytes < wb_rule::kWbLargeBytes), "Done prefix large-byte escape");
         }
+    // The original byte clause now counts capped units. A staged partial unit
+    // plus one small Done reply isolates its exact boundary from accumulation.
+    for (size_t staged : {size_t(440), size_t(441)}) {
+        Client boundary(-1);
+        fill(boundary, 32, 1);
+        std::string pending(staged, 's'), reply(71, 'r');
+        boundary.fill_buf().append(pending.data(), pending.size());
+        boundary.rob().at(0).reply.append(reply.data(), reply.size());
+        require(wb_rule::defer(boundary) == (staged == 440), "Done prefix byte threshold");
+    }
+}
+static void accumulation() {
     Client c(-1);
-    fill(c, 32, 2);
+    fill(c, 32, 8);
     std::string half(kWbufInline / 2, 'x');
-    c.rob().at(0).reply.append(half.data(), half.size());
-    c.rob().at(1).reply.append(half.data(), half.size());
+    for (unsigned i = 0; i < 8; ++i)
+        c.rob().at(i).reply.append(half.data(), half.size());
     require(!wb_rule::defer(c), "Done prefix bytes accumulate across slots");
 }
 static void holes() {
@@ -256,8 +269,12 @@ int main(int argc, char** argv) {
         staged();
     else if (name == "submitted")
         submitted();
-    else if (name == "bytes")
+    else if (name == "bytes") {
         reply_bytes();
+        accumulation();
+    }
+    else if (name == "accumulation")
+        accumulation();
     else if (name == "holes")
         holes();
     else if (name == "markers")

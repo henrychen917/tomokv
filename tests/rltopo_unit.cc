@@ -225,7 +225,7 @@ struct CoreConcurrencyTest {
             require(okay, ("readreply " + label + ": " + contract).c_str());
         };
         std::string value("raw\0\r\npayload", 13);
-        if (state == "external") value = std::string(513, 'x') + "\r\n";
+        if (state == "external") value = std::string(1025, 'x') + "\r\n";
         if (state == "empty") value.clear();
         if (state == "integer") value = "-9223372036854775808";
         // Fixture now is 1000; a key is expired only once now > deadline (Redis keyIsExpired).
@@ -514,11 +514,10 @@ struct CoreConcurrencyTest {
 int main(int argc, char** argv) {
     using T = tomo::CoreConcurrencyTest;
     T::require((argc == 2 || (argc == 5 && std::string(argv[2]) == "readreply")) &&
-                   (std::string(argv[1]) == "1s" || std::string(argv[1]) == "2s"),
-               "usage: rltopo-unit 1s|2s [readreply GET|MGET STATE]");
+                   std::string(argv[1]) == "1s",
+               "usage: rltopo-unit 1s [readreply GET|MGET STATE]");
     T::require(tomo::command_registry_init(false), "command registry");
-    const auto mode =
-        std::string(argv[1]) == "1s" ? tomo::ThreadMode::Fused : tomo::ThreadMode::Split;
+    const auto mode = tomo::ThreadMode::Fused;
     if (argc == 5)
         T::readreply_case(mode, 1, std::string(argv[3]) == "MGET", argv[4]);
     else

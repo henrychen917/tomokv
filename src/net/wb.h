@@ -80,7 +80,7 @@ public:
     }
 
     void bind(Ring* ring, void* release_ctx, ReleaseFn release_fn, void* retire_ctx,
-              RetireFn retire_fn, const std::atomic<bool>* limit_armed, void* limit_ctx,
+              RetireFn retire_fn, const std::atomic<uint8_t>* limit_armed, void* limit_ctx,
               LimitFn limit_fn, const uint32_t* cached_now_s, LoopSignals* tls_signals) {
         if (!ring || !release_fn || !retire_fn || !limit_armed || !limit_fn || !cached_now_s ||
             !tls_signals)
@@ -156,13 +156,23 @@ public:
         return bytes;
     }
 
+    // Class bits share the existing live armed byte. Read on every serve, so CONFIG SET
+    // cannot leave an unlimited decision cached across its committed publication.
+    __attribute__((always_inline)) bool output_limit_armed(const Client& c) {
+        const uint8_t armed = limit_armed_->load(std::memory_order_acquire);
+        const bool enabled = armed & (c.subscriber_mode() ? 2 : 1);
+        if (enabled) ++stats_.limit_checks;
+        else ++stats_.limit_bypasses;
+        return enabled;
+    }
+
     // Retire the completed in-order prefix, stage its bytes and try sending on the connection's
     // IO owner. Both ROB frontiers belong to that owner; workers publish individual Done states.
     // Return whether retirement, deferred-frame flushing, limit handling or sending did work.
     template <bool kEp = false, bool ClassifySend = false, bool Coded = false>
     bool serve(Client& c) {
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_impl<true, false, kEp, true, ClassifySend, Coded>(c);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_output_limited<false, kEp, true, ClassifySend, Coded>(c);
         return serve_impl<false, false, kEp, true, ClassifySend, Coded>(c);
     }
 
@@ -171,8 +181,8 @@ public:
     template <bool kEp = false, bool Coded = false>
     bool prepare(Client& c, bool& submit_allowed) {
         submit_allowed = true;
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_impl<true, false, kEp, false, false, Coded>(c, &submit_allowed);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_output_limited<false, kEp, false, false, Coded>(c, &submit_allowed);
         return serve_impl<false, false, kEp, false, false, Coded>(c, &submit_allowed);
     }
 
@@ -180,16 +190,16 @@ public:
     // enforces/counts the TLS no-borrow contract; plaintext clients pay no TLS mode test.
     template <bool kEp = false, bool ClassifySend = false, bool Coded = false>
     bool serve_ktls(Client& c) {
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_impl<true, true, kEp, true, ClassifySend, Coded>(c);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_output_limited<true, kEp, true, ClassifySend, Coded>(c);
         return serve_impl<false, true, kEp, true, ClassifySend, Coded>(c);
     }
 
     template <bool kEp = false, bool Coded = false>
     bool prepare_ktls(Client& c, bool& submit_allowed) {
         submit_allowed = true;
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_impl<true, true, kEp, false, false, Coded>(c, &submit_allowed);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_output_limited<true, kEp, false, false, Coded>(c, &submit_allowed);
         return serve_impl<false, true, kEp, false, false, Coded>(c, &submit_allowed);
     }
 
@@ -197,16 +207,16 @@ public:
     // plaintext clients use serve()/pump(), and kTLS uses the no-borrow specialization above.
     template <bool kEp = false, bool ClassifySend = false, bool Coded = false>
     bool serve_tls(Client& c, TlsConn& tls) {
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_tls_impl<true, kEp, true, ClassifySend, Coded>(c, tls);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_tls_output_limited<kEp, true, ClassifySend, Coded>(c, tls);
         return serve_tls_impl<false, kEp, true, ClassifySend, Coded>(c, tls);
     }
 
     template <bool kEp = false, bool Coded = false>
     bool prepare_tls(Client& c, TlsConn& tls, bool& submit_allowed) {
         submit_allowed = true;
-        if (__builtin_expect(limit_armed_->load(std::memory_order_relaxed), false))
-            return serve_tls_impl<true, kEp, false, false, Coded>(c, tls, &submit_allowed);
+        if (__builtin_expect(output_limit_armed(c), false))
+            return serve_tls_output_limited<kEp, false, false, Coded>(c, tls, &submit_allowed);
         return serve_tls_impl<false, kEp, false, false, Coded>(c, tls, &submit_allowed);
     }
 
@@ -221,6 +231,10 @@ public:
         send_failed_ = false;
         return failed;
     }
+
+    // An IO reentry scope temporarily owns this existing one-slot latch. Restore
+    // an enclosing transport's failure after its restricted work has returned.
+    void restore_send_failure(bool failed) { send_failed_ |= failed; }
 
     // CLIENT REPLY OFF/SKIP and CLIENT TRACKING use the cold climon serving path when armed.
     // serve() uses its separate template instantiations without consulting these per-op marks.
@@ -267,7 +281,10 @@ private:
                                                                 bool retire_plain) {
         stats_.serves++;
         Client& conn = c;
-        conn.start_obuf_tracking();
+        const bool track_output = output_limit_armed(c);
+        if (track_output) conn.start_obuf_tracking();
+        else conn.stop_obuf_tracking();
+        bool limit_refresh = false;
         draining_ = &c;
         const uint32_t retired = c.rob().drain([&](Op& op) {
             // A retire hook may stage THIS op's own bytes before the skip is consulted: cross-
@@ -279,8 +296,10 @@ private:
             // A tracking connection retires every op through the hook, so even a small GET
             // enrolls its read at retirement, in connection order. Every other connection
             // keeps the special-only contract shared with the hot serve body.
-            if (op.zc_ptr || retire_plain)
+            if (op.zc_ptr || retire_plain) {
                 retire_fn_(retire_ctx_, conn, op);
+                limit_refresh = true;
+            }
             if (op.reply_skip()) {
                 if (op.zc_ptr && op.zc_shard >= 0) release(op.zc_shard, op.zc_ptr);
                 // Everything past the frontier is this op's reply -- except the seal, which moved
@@ -326,7 +345,7 @@ private:
         if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);
         bool did = retired != 0;
         did |= flush_deferred_oob(conn);
-        if (limit_fn_(limit_ctx_, c)) {
+        if ((track_output || (limit_refresh && output_limit_armed(c))) && limit_fn_(limit_ctx_, c)) {
             if (submit_allowed) *submit_allowed = false;
             stats_.retired += retired;
             return true;
@@ -736,6 +755,8 @@ public:
         uint64_t short_writes = 0;
         uint64_t send_errors = 0;
         uint64_t peer_aborts = 0;  // peer closed mid-send; expected under kill/disconnect
+        uint64_t limit_checks = 0;    // owner-local debug surface: selected checked decisions
+        uint64_t limit_bypasses = 0;  // owner-local debug surface: class decisions with no limit
         uint64_t serves = 0;
         uint64_t serves_empty = 0;  // serve() retired nothing: a wake with no head-ready
         uint64_t bytes_sent = 0;
@@ -770,7 +791,7 @@ private:
     }
 
     // Coded is the loop's Fused template choice: flush_ready passes Fused to Phase2::serve.
-    // run_fused (1s) and rl2s's SplitLocal run_loop (2s read-local) both instantiate Fused=true;
+    // run_fused (1s) instantiates Fused=true;
     // plain 2s does not. if constexpr removes code handling when false.
     // This avoids a runtime forwarding boundary that changes inlining of the retirement body.
     // The macro shares retirement, staging, OOB flushing, limits and accounting inside the original
@@ -778,6 +799,8 @@ private:
     // no runtime choice and preserves each specialization.
     // BeforeRetire, StageBorrow and the final pump are the only transport-specific statements.
     // Retire hooks materialize cross-shard state before examining the resulting borrow. Seal
+    // A cold retire hook can run EXEC connection-local effects, including CONFIG SET.
+    // Recheck class arming after such hooks even when this serve started unlimited.
     // older fill bytes before segments; direct bytes precede spills; coded replies render at
     // the fill frontier or materialize into the current segment.
 #define TOMO_WB_SERVE_BODY(BeforeRetire, StageBorrow, ...)                                       \
@@ -787,10 +810,13 @@ private:
         conn.start_obuf_tracking();                                                              \
     else                                                                                         \
         conn.stop_obuf_tracking();                                                               \
+    bool limit_refresh = false;                                                                 \
     draining_ = &c;                                                                              \
     const uint32_t retired = c.rob().drain([&](Op& op) {                                         \
-        BeforeRetire if (op.zc_ptr)                                                           \
+        BeforeRetire if (op.zc_ptr) {                                                         \
             retire_fn_(retire_ctx_, conn, op);                                                 \
+            if constexpr (!TrackOutput) limit_refresh = true;                                  \
+        }                                                                                      \
         if (op.zc_ptr) {                                                                         \
             conn.seal_fill_segment();                                                            \
             if constexpr (Coded)                                                                 \
@@ -836,7 +862,7 @@ private:
     if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);                    \
     bool did = retired != 0;                                                                     \
     did |= flush_deferred_oob(conn);                                                             \
-    if constexpr (TrackOutput) {                                                                 \
+    if (TrackOutput || (limit_refresh && output_limit_armed(c))) {                               \
         if (limit_fn_(limit_ctx_, c)) {                                                          \
             if (submit_allowed) *submit_allowed = false;                                         \
             stats_.retired += retired;                                                           \
@@ -848,6 +874,17 @@ private:
     stats_.retired += retired;                                                                   \
     if (!retired) stats_.serves_empty++;                                                         \
     return did;
+
+    template <bool TlsNoBorrow, bool kEp, bool Submit, bool ClassifySend, bool Coded>
+    [[gnu::cold]] [[gnu::noinline]]
+    bool serve_output_limited(Client& c, bool* submit_allowed = nullptr) {
+        return serve_impl<true, TlsNoBorrow, kEp, Submit, ClassifySend, Coded>(c, submit_allowed);
+    }
+    template <bool kEp, bool Submit, bool ClassifySend, bool Coded>
+    [[gnu::cold]] [[gnu::noinline]]
+    bool serve_tls_output_limited(Client& c, TlsConn& tls, bool* submit_allowed = nullptr) {
+        return serve_tls_impl<true, kEp, Submit, ClassifySend, Coded>(c, tls, submit_allowed);
+    }
 
     // Ordinary/kTLS retirement on the IO owner or joined shutdown coordinator: acquire Done
     // Ops through drain, run special-state hooks,
@@ -1015,7 +1052,7 @@ private:
     void* retire_ctx_ = nullptr;
     RetireFn retire_fn_ = nullptr;
     PlainHoldFn plain_hold_fn_ = nullptr;
-    const std::atomic<bool>* limit_armed_ = nullptr;
+    const std::atomic<uint8_t>* limit_armed_ = nullptr;
     void* limit_ctx_ = nullptr;
     LimitFn limit_fn_ = nullptr;
     const uint32_t* cached_now_s_ = nullptr;

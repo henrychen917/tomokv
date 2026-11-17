@@ -84,7 +84,8 @@ std::atomic<uint64_t> g_slowlog_next_id{0};
 
 std::atomic<uint64_t> g_entries_recorded{0};
 std::atomic<uint64_t> g_escalations{0};
-std::atomic<uint64_t> g_batches_timed{0};
+struct alignas(64) BatchCounter { std::atomic<uint64_t> value{0}; };
+std::array<BatchCounter, kMaxThreads> g_batches_timed{};
 std::atomic<uint64_t> g_latency_events{0};
 
 // ---- LATENCY -----------------------------------------------------------------------------------
@@ -694,7 +695,10 @@ void slowlog_record_captured(uint32_t thread_id,
 }
 
 void slowlog_note_escalation() { g_escalations.fetch_add(1, std::memory_order_relaxed); }
-void slowlog_note_batch_timed() { g_batches_timed.fetch_add(1, std::memory_order_relaxed); }
+void slowlog_note_batch_timed(uint32_t thread_id) {
+    auto& count = g_batches_timed[thread_id].value;
+    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
 
 void slowlog_configure(const Config& config) {
     g_slowlog_max_len.store(config.slowlog_max_len, std::memory_order_release);
@@ -718,7 +722,11 @@ void slowlog_set_max_len(uint64_t max_len) {
 
 uint64_t slowlog_entries_recorded() { return g_entries_recorded.load(std::memory_order_relaxed); }
 uint64_t slowlog_escalations() { return g_escalations.load(std::memory_order_relaxed); }
-uint64_t slowlog_batches_timed() { return g_batches_timed.load(std::memory_order_relaxed); }
+uint64_t slowlog_batches_timed() {
+    uint64_t total = 0;
+    for (auto& slot : g_batches_timed) total += slot.value.load(std::memory_order_relaxed);
+    return total;
+}
 uint64_t latency_events_recorded() { return g_latency_events.load(std::memory_order_relaxed); }
 
 void slowlog_note_client(uint64_t client_id, const char* addr) {

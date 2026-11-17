@@ -30,9 +30,9 @@
 // policy), and cases 7, 8 and 11 drive it there, case 11 for four ring capacities in a row.
 //
 // DELIBERATELY BROKEN VARIANTS MUST FAIL THIS TEST, AND THE UNMUTATED TREE MUST PASS IT. A table
-// where every mutation fails proves nothing unless the control passes, so scratchpad/ringsize/
-// mutate.sh runs the unmutated tree first and then these six, and each line below is what it
-// actually prints:
+// where every mutation fails proves nothing unless the control passes. Historical driver:
+// `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:scratchpad/ringsize/mutate.sh`
+// It ran the unmutated tree first, then these six; each line below is what it printed:
 //   M1  ring back to sixteen slots            -> refused at compile time, by BOTH the sidecar
 //                                                sizeof lock and the Rob's structural assert
 //   M1b same, sizeof lock removed             -> still refused, by the structural assert alone

@@ -1,14 +1,15 @@
-// scripting.cc — EVAL/EVALSHA and the process-wide SHA1 script cache.
+// scripting.cc — EVAL/EVALSHA and the generation-validated SHA1 script cache.
 //
 // Routing validates the declared KEYS range on IO. Execution is one ordinary task on that shard's
 // owner, so Lua and every redis.call handler obey the ownership law without locks around a shard.
-// The cache is the only cross-thread scripting object and is protected independently of shard data.
+// Immutable sources are borrowed from thread-local indexes; misses and mutation lock the store.
 #include "command.h"
 #include "slowlog.h"
 #include "cmdmeta.h"
 #include "auth.h"
 #include "notify.h"
 #include "scripting.h"
+#include "script_source_cache.h"
 #include "blocking.h"
 #include "../base/numeric.h"
 
@@ -49,8 +50,13 @@ extern "C" {
 // The instruction cap raises past any pending message handler. luaD_pcall restores the
 // enclosing handler when its protected call unwinds. Defined once, beside Lua's private state.
 void tomo_lua_drop_message_handler(lua_State* state) { state->errfunc = 0; }
+// Owner-only change to an existing C closure: cached Lua references retain identity.
+void tomo_lua_set_cfunction(lua_State* state, int index, lua_CFunction function) {
+    clvalue(index2adr(state, index))->c.f = function;
+}
 #endif
 void tomo_lua_drop_message_handler(lua_State*);
+void tomo_lua_set_cfunction(lua_State*, int, lua_CFunction);
 int luaopen_cjson(lua_State*);
 int luaopen_cmsgpack(lua_State*);
 int luaopen_bit(lua_State*);
@@ -71,10 +77,10 @@ namespace tomo {
 namespace {
 
 constexpr uint32_t kScriptMaxBytes = 1024 * 1024;
-constexpr uint64_t kInstructionLimit = 100000;  // fixed existing default; no runtime selector
 constexpr int kHookInterval = 1000;
 constexpr uint32_t kReplyMaxDepth = 32;
-constexpr uint32_t kReplyMaxElements = 100000;
+// Lua 5.1 raw integer indices and table hints are signed int.
+constexpr uint32_t kReplyMaxElements = INT_MAX - 1;
 
 Server* g_script_server = nullptr;
 char g_hook_context_key;
@@ -84,180 +90,15 @@ std::atomic<uint64_t> g_compile_hits{0};
 std::atomic<uint64_t> g_compile_misses{0};
 std::atomic<uint64_t> g_state_rebuilds{0};
 std::atomic<uint64_t> g_ro_rejections{0};
-// The two counters that make the no-undo contract testable rather than assumed. `g_effect_writes`
+// The two counters that make the no-undo contract testable rather than assumed. `effect_writes`
 // counts nested Write-flagged commands that answered without an error, i.e. keyspace effects a
 // script has already applied. `g_failed_after_effects` counts activations that then FAILED with at
 // least one such effect standing — precisely the interleave the deleted undo log used to reverse.
 // A regression that never advances the second counter has not exercised the fix at all.
-std::atomic<uint64_t> g_effect_writes{0};
+
 std::atomic<uint64_t> g_failed_after_effects{0};
 
-uint32_t rotl32(uint32_t value, uint32_t bits) { return (value << bits) | (value >> (32 - bits)); }
-
-std::string sha1_hex(const char* input, size_t length) {
-    uint32_t h0 = 0x67452301u, h1 = 0xefcdab89u, h2 = 0x98badcfeu, h3 = 0x10325476u,
-             h4 = 0xc3d2e1f0u;
-    const uint64_t bit_length = static_cast<uint64_t>(length) * 8;
-    const size_t padded = (length + 9 + 63) & ~size_t{63};
-    std::vector<uint8_t> bytes(padded, 0);
-    if (length) std::memcpy(bytes.data(), input, length);
-    bytes[length] = 0x80;
-    for (uint32_t i = 0; i < 8; i++)
-        bytes[padded - 1 - i] = static_cast<uint8_t>(bit_length >> (i * 8));
-
-    for (size_t block = 0; block < padded; block += 64) {
-        uint32_t words[80];
-        for (uint32_t i = 0; i < 16; i++) {
-            const uint8_t* p = bytes.data() + block + i * 4;
-            words[i] = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-                       (static_cast<uint32_t>(p[2]) << 8) | p[3];
-        }
-        for (uint32_t i = 16; i < 80; i++)
-            words[i] = rotl32(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
-        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
-        for (uint32_t i = 0; i < 80; i++) {
-            uint32_t f, k;
-            if (i < 20) {
-                f = (b & c) | ((~b) & d);
-                k = 0x5a827999u;
-            } else if (i < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ed9eba1u;
-            } else if (i < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8f1bbcdcu;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xca62c1d6u;
-            }
-            const uint32_t next = rotl32(a, 5) + f + e + k + words[i];
-            e = d;
-            d = c;
-            c = rotl32(b, 30);
-            b = a;
-            a = next;
-        }
-        h0 += a;
-        h1 += b;
-        h2 += c;
-        h3 += d;
-        h4 += e;
-    }
-    const uint32_t digest[5] = {h0, h1, h2, h3, h4};
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string result(40, '0');
-    for (uint32_t i = 0; i < 20; i++) {
-        const uint8_t byte = static_cast<uint8_t>(digest[i / 4] >> (24 - (i % 4) * 8));
-        result[i * 2] = hex[byte >> 4];
-        result[i * 2 + 1] = hex[byte & 15];
-    }
-    return result;
-}
-
-std::string sha1_hex(Slice input) { return sha1_hex(input.p, input.n); }
-
-// Metadata is immutable after insertion. The original bytes own both the source
-// index and the diagnostic digest; shebang stripping never changes its hash.
-struct ScriptSource {
-    std::string source;
-    std::string sha;
-    uint32_t flags;
-    uint32_t body_offset;
-};
-using ScriptSourceRef = std::shared_ptr<const ScriptSource>;
-
-struct SourceHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view source) const noexcept {
-        return std::hash<std::string_view>{}(source);
-    }
-};
-
-class ScriptCache {
-public:
-    bool store(Slice body, uint32_t flags, uint32_t offset, std::string& sha) {
-        try {
-            auto entry = std::make_shared<ScriptSource>(
-                ScriptSource{std::string(body.p, body.n), sha1_hex(body), flags, offset});
-            sha = entry->sha;
-            std::lock_guard<std::mutex> lock(mu_);
-            // An already cached digest keeps the same compiled identity.
-            if (scripts_.find(std::string_view(sha)) != scripts_.end()) return true;
-            const auto inserted = sources_.emplace(std::string_view(entry->source), entry);
-            try {
-                scripts_.emplace(entry->sha, entry);
-            } catch (...) {
-                if (inserted.second) sources_.erase(inserted.first);
-                throw;
-            }
-            return true;
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-    }
-
-    ScriptSourceRef find(Slice sha) const {
-        std::lock_guard<std::mutex> lock(mu_);
-        const auto it = lookup(sha);
-        return it == scripts_.end() ? ScriptSourceRef{} : it->second;
-    }
-
-    ScriptSourceRef source(Slice body) const {
-        std::lock_guard<std::mutex> lock(mu_);
-        const auto it = sources_.find(std::string_view(body.p, body.n));
-        return it == sources_.end() ? ScriptSourceRef{} : it->second;
-    }
-
-    bool exists(Slice sha) const {
-        std::lock_guard<std::mutex> lock(mu_);
-        return lookup(sha) != scripts_.end();
-    }
-
-    void flush() {
-        std::lock_guard<std::mutex> lock(mu_);
-        sources_.clear();
-        scripts_.clear();
-    }
-
-    uint64_t size() const {
-        std::lock_guard<std::mutex> lock(mu_);
-        return sources_.size();
-    }
-
-private:
-    mutable std::mutex mu_;
-    // Views point into the immutable value, which stays owned until both indexes
-    // and all active invocations release it. No source copy on a warm activation.
-    using Digests = std::unordered_map<std::string, ScriptSourceRef, SourceHash, std::equal_to<>>;
-    mutable Digests scripts_;
-    std::unordered_map<std::string_view, ScriptSourceRef, SourceHash, std::equal_to<>> sources_;
-
-    Digests::const_iterator lookup(Slice sha) const {
-        const std::string_view spelling(sha.p, sha.n);
-        const auto found = scripts_.find(spelling);
-        if (found != scripts_.end() || sha.n != 40) return found;
-        return remember_alias(spelling);
-    }
-
-    __attribute__((cold, noinline)) Digests::const_iterator remember_alias(
-        std::string_view spelling) const {
-        // Only a new spelling takes this cold path. Canonical digests and warm
-        // uppercase/mixed-case aliases use the same allocation-free lookup.
-        char normalized[40];
-        for (unsigned i = 0; i < 40; ++i) {
-            const char ch = spelling[i];
-            normalized[i] = ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
-        }
-        const auto canonical = scripts_.find(std::string_view(normalized, sizeof(normalized)));
-        if (canonical == scripts_.end()) return canonical;
-        try {
-            return scripts_.emplace(std::string(spelling), canonical->second).first;
-        } catch (const std::bad_alloc&) {
-            // Caching an alias is optional; the already-present script remains usable.
-            return canonical;
-        }
-    }
-};
+using namespace scriptcost;
 
 ScriptCache g_scripts;
 
@@ -445,9 +286,11 @@ struct ScriptContext {
     Op* parent = nullptr;
     uint32_t key_first = 0;
     uint32_t key_count = 0;
-    uint64_t instructions = 0;
+    uint64_t started_ns = 0;
+    uint64_t busy_pass_ns = 0;
+    uint32_t worker = 128;
     uint32_t call_index = 0;
-    bool timed_out = false;
+    bool killed = false;
     uint8_t script_resp = 2;
     // Set per call from the handler variant that entered (clean vs notify registry row). The
     // sandbox closures are built once per persistent state, so notify-variance is a runtime flag
@@ -474,6 +317,17 @@ struct ScriptContext {
     union {
         uint32_t monitor_multi_order;
     };
+    lua_State* hook_root = nullptr; // bound to the actual protected-call state before hooks
+    // Library bodies only (script_pcall_library): monotonic deadline, zero for every other
+    // activation, which therefore never reads the clock for it.
+    uint64_t load_deadline_ns = 0;
+    bool load_timeout = false;
+    // H1 candidate: this activation is counted in the process-wide busy word.
+    bool global_busy = false;
+    bool global_function = false;
+    // Long KEYS lists only (mark_declared_indexed): this activation's key in the thread's
+    // declared-key index cache; zero until a nested call needs it.
+    uint64_t declared_index_id = 0;
 };
 
 // Persistent per-thread engine. Building luaL_newstate + the sandbox + recompiling the source on
@@ -507,6 +361,12 @@ struct ScriptCrossBinding {
     uint32_t count = 0;
 };
 thread_local ScriptCrossBinding t_script_cross;
+thread_local Op* t_busy_carrier = nullptr;
+thread_local void* t_busy_context = nullptr;
+thread_local ScriptBusyPass t_busy_pass = nullptr;
+thread_local uint32_t t_script_worker = 128; // bound once at physical worker entry
+thread_local uint64_t t_script_publication = 0; // owner-only ABA prevention, even with a coarse clock
+thread_local const bool* t_script_memory_admission = nullptr;
 std::atomic<uint64_t> g_script_flushes{0};
 
 ScriptContext* lua_context(lua_State* state) {
@@ -517,28 +377,144 @@ ScriptContext* lua_context(lua_State* state) {
     return slot ? *slot : nullptr;
 }
 
+int redis_call(lua_State* state);
+int redis_pcall(lua_State* state);
+int redis_call_guarded(lua_State* state);
+int redis_pcall_guarded(lua_State* state);
+
+// Only hooked activations change dispatch. Mutating the closure itself also reaches
+// locals/coroutines that cached redis.call before the first count hook.
+void script_kill_dispatch(lua_State* state, bool guarded) {
+    lua_getfield(state, LUA_REGISTRYINDEX, "tomo_eval_redis");
+    lua_getfield(state, -1, "call");
+    tomo_lua_set_cfunction(state, -1, guarded ? redis_call_guarded : redis_call);
+    lua_pop(state, 1);
+    lua_getfield(state, -1, "pcall");
+    tomo_lua_set_cfunction(state, -1, guarded ? redis_pcall_guarded : redis_pcall);
+    lua_pop(state, 2);
+}
+
+// H1 candidate: the activation leaves the process-wide busy word where it unpublishes (root
+// return hook, error/kill path).
+inline void script_busy_global_end(ScriptContext& context) {
+    if (__builtin_expect(context.global_busy, false)) {
+        context.global_busy = false;
+        g_script_server->script_busy_leave(context.global_function);
+    }
+}
+
+// Cold: runs once per long FCALL/FCALL_RO, at its first count hook, so FUNCTION STATS on any
+// thread can name the busy function and its command as Redis does.
+__attribute__((noinline, cold)) void script_publish_running_command(uint32_t worker, uint64_t start,
+                                                                   const Op& op) {
+    std::vector<std::string> argv;
+    try {
+        argv.reserve(op.argc());
+        for (uint32_t i = 0; i < op.argc(); ++i) argv.emplace_back(op.arg(i).p, op.arg(i).n);
+    } catch (const std::bad_alloc&) {
+        argv.clear();  // FUNCTION STATS then reports no running function
+    }
+    g_script_server->script_publish_running(worker, start, std::move(argv));
+}
+
 void instruction_hook(lua_State* state, lua_Debug* debug) {
     ScriptContext* context = lua_context(state);
     if (!context) return;
     if (debug->event == LUA_HOOKCOUNT) {
-        context->instructions += kHookInterval;
-    } else if (!context->timed_out) {
+        if (!context->started_ns) {
+            const uint64_t now = std::max(now_ns() & ~uint64_t(15), t_script_publication + 16);
+            t_script_publication = now;
+            context->started_ns = now;
+            lua_sethook(state, instruction_hook, LUA_MASKCOUNT | LUA_MASKRET, kHookInterval);
+            if (state != context->hook_root)
+                lua_sethook(context->hook_root, instruction_hook, LUA_MASKCOUNT | LUA_MASKRET, kHookInterval);
+            auto* thread = command_local_thread();
+            context->worker = t_script_worker < 128 ? t_script_worker : thread ? thread->id()
+                : context->shard && g_script_server
+                    ? g_script_server->worker_of_shard(context->shard->id()) : 128;
+            if (g_script_server) {
+                script_kill_dispatch(state, true);
+                // Library bodies belong to FUNCTION as well: FUNCTION KILL, not SCRIPT KILL.
+                const bool function = !context->parent || function_is_fcall(*context->parent);
+                if (function && context->parent)
+                    script_publish_running_command(context->worker, now, *context->parent);
+                g_script_server->script_publish(context->worker, now, context->write_dirty, function);
+            }
+        }
+        if (g_script_server && context->parent && (t_busy_pass || !context->global_busy)) {
+            const uint64_t now = now_ns();
+            const int64_t limit = g_script_server->script_time_limit(context->worker);
+            const bool past = limit > 0 && now >= context->started_ns &&
+                              (now - context->started_ns) / 1000000 >= uint64_t(limit);
+            // H1 candidate: Redis answers BUSY to every client from the threshold on
+            // (processCommand). Count the busy period once, process-wide; every IO thread then
+            // answers like this thread's busy pass. Executor-run bodies read the clock here only
+            // until they cross (one read per count hook, every 1,000 VM instructions).
+            if (past && !context->global_busy) {
+                context->global_busy = true;
+                context->global_function = function_is_fcall(*context->parent);
+                g_script_server->script_busy_enter(context->global_function);
+            }
+            if (past && t_busy_pass && now - context->busy_pass_ns >= 1000000) {
+                context->busy_pass_ns = now;
+                t_busy_pass(t_busy_context, t_busy_carrier ? t_busy_carrier : context->parent,
+                            function_is_fcall(*context->parent), context->started_ns);
+            }
+        }
+        if (g_script_server) {
+            const bool requested = g_script_server->script_requested(context->worker);
+            const bool stopping = context->worker < g_script_server->nthreads() &&
+                g_script_server->thread(context->worker).stop_flag().load(std::memory_order_relaxed);
+            if (stopping && !requested && !context->killed)
+                g_script_server->script_shutdown_unwind(context->worker);
+            context->killed |= requested || stopping;
+        }
+        // Redis checks its library-load deadline from a count hook too (function_lua.c
+        // luaEngineLoadHook). Only library bodies set it; others skip this clock read.
+        if (__builtin_expect(context->load_deadline_ns != 0, false) &&
+            now_ns() >= context->load_deadline_ns)
+            context->load_timeout = true;
+    } else if ((debug->event == LUA_HOOKRET || debug->event == LUA_HOOKTAILRET) &&
+               context->started_ns &&
+               state == context->hook_root) {
+        lua_Debug caller;
+        if (lua_getstack(state, 1, &caller)) return;
+        if (g_script_server) {
+            script_kill_dispatch(state, false);
+            const bool requested = g_script_server->script_unpublish(context->worker);
+            context->killed |= requested;
+            if (requested) g_script_server->script_killed(context->worker);
+            script_busy_global_end(*context);
+        }
+        context->started_ns = 0;
+        if (!context->killed && !context->load_timeout) return;
+    } else if (!context->killed && !context->load_timeout) {
+        if ((debug->event == LUA_HOOKRET || debug->event == LUA_HOOKTAILRET) &&
+            context->started_ns) return;
         // Each Lua thread owns its hook. A coroutine kept by a function library can still carry
-        // the line hook of an earlier activation that reached the cap; count this one normally.
+        // the line hook of an earlier activation that was killed; count this one normally.
         lua_sethook(state, instruction_hook, LUA_MASKCOUNT, kHookInterval);
         return;
     }
-    if (context->instructions > kInstructionLimit) {
-        context->timed_out = true;
+    if (context->killed || context->load_timeout) {
         // pcall, xpcall and coroutine.resume catch an error raised from a COUNT hook, and a loop
-        // around them would retry forever. Once the cap trips, every later line, loop iteration
+        // around them would retry forever. Once a kill is accepted, every later line, loop iteration
         // and call raises again until the activation unwinds, as Redis's luaMaskCountHook does
         // after SCRIPT KILL. No message handler runs: an xpcall handler would otherwise execute
         // with hooks disabled (the raise happens inside this hook) and could loop unbounded.
+        // A library-load timeout uses the same terminal line hook, as luaEngineLoadHook does.
         lua_sethook(state, instruction_hook, LUA_MASKLINE, 0);
         tomo_lua_drop_message_handler(state);
-        luaL_error(state, "script exceeded the %llu instruction limit",
-                   static_cast<unsigned long long>(kInstructionLimit));
+        lua_Debug frame;
+        if (lua_getstack(state, 0, &frame) && lua_getinfo(state, "l", &frame))
+            context->error_line = frame.currentline;
+        if (context->killed) luaL_error(state, "Script killed by user with SCRIPT KILL...");
+        // Redis raises luaPushError's table: {err = "ERR FUNCTION LOAD timeout"}.
+        lua_createtable(state, 0, 1);
+        lua_pushliteral(state, "err");
+        lua_pushliteral(state, "ERR FUNCTION LOAD timeout");
+        lua_rawset(state, -3);
+        lua_error(state);
     }
 }
 
@@ -565,107 +541,20 @@ bool command_name_is(const CommandSpec& spec, const char* expected) {
     return std::strcmp(spec.name, expected) == 0;
 }
 
-bool script_name_whitelisted(const CommandSpec& spec) {
-    // Deliberately explicit: command-table shape alone does not prove determinism (SPOP and
-    // HRANDFIELD are both single-key). New commands remain unavailable until this list is audited.
-    static constexpr const char* allowed[] = {
-        "APPEND",
-        "BITCOUNT",
-        "BITPOS",
-        "DECR",
-        "DECRBY",
-        "DEL",
-        "EXISTS",
-        "GET",
-        "GETBIT",
-        "GETRANGE",
-        "GETSET",
-        "HDEL",
-        "HEXISTS",
-        "HGET",
-        "HGETALL",
-        "HINCRBY",
-        "HINCRBYFLOAT",
-        "HKEYS",
-        "HLEN",
-        "HMGET",
-        "HSET",
-        "HSETNX",
-        "HSTRLEN",
-        "HVALS",
-        "INCR",
-        "INCRBY",
-        "INCRBYFLOAT",
-        "LINDEX",
-        "LINSERT",
-        "LLEN",
-        "LPOP",
-        "LPOS",
-        "LPUSH",
-        "LPUSHX",
-        "LRANGE",
-        "LREM",
-        "LSET",
-        "LTRIM",
-        "PFADD",
-        "PERSIST",
-        "RPOP",
-        "RPUSH",
-        "RPUSHX",
-        "SADD",
-        "SCARD",
-        "SISMEMBER",
-        "SMEMBERS",
-        "SMISMEMBER",
-        "SREM",
-        "SET",
-        "SETBIT",
-        "SETNX",
-        "SETRANGE",
-        "STRLEN",
-        "TOUCH",
-        "TYPE",
-        "UNLINK",
-        "ZADD",
-        "ZCARD",
-        "ZCOUNT",
-        "ZINCRBY",
-        "ZLEXCOUNT",
-        "ZPOPMAX",
-        "ZPOPMIN",
-        "ZRANGE",
-        "ZRANGEBYLEX",
-        "ZRANGEBYSCORE",
-        "ZRANK",
-        "ZREM",
-        "ZREMRANGEBYLEX",
-        "ZREMRANGEBYRANK",
-        "ZREMRANGEBYSCORE",
-        "ZREVRANGE",
-        "ZREVRANGEBYLEX",
-        "ZREVRANGEBYSCORE",
-        "ZREVRANK",
-        "ZSCORE",
-    };
-    for (const char* name : allowed)
-        if (command_name_is(spec, name)) return true;
-    return false;
-}
 
-bool script_command_allowed(const CommandSpec& spec, uint32_t argc) {
-    const uint32_t forbidden = CmdFlags::Admin | CmdFlags::ConnLocal | CmdFlags::AllShards |
-                               CmdFlags::RandomShard | CmdFlags::CursorShard |
-                               CmdFlags::ConfigRoute | CmdFlags::ScriptRoute | CmdFlags::NoScript;
-    if ((spec.flags & forbidden) || !script_name_whitelisted(spec)) return false;
-    if (spec.flags & CmdFlags::MultiShard) {
-        return argc == 2 && (command_name_is(spec, "DEL") || command_name_is(spec, "UNLINK") ||
-                             command_name_is(spec, "EXISTS") || command_name_is(spec, "TOUCH"));
-    }
-    if (spec.first_key <= 0 || spec.last_key != spec.first_key || spec.key_step != 1) return false;
+bool script_command_allowed(const CommandSpec& spec, const Op& nested) {
+    const uint32_t argc = nested.argc();
+    // A workbench retains value encoding but not owner eviction clocks/policy.
+    if (spec.script_extended && command_name_is(spec, "OBJECT") && argc > 1 &&
+        (nested.arg(1).eq_icase("idletime") || nested.arg(1).eq_icase("freq"))) return false;
+    if (!spec.script_allowed) return false;
+    // These direct handlers accept a variadic key range. Until nested multi-key
+    // accounting is implemented, only their one-key form may run.
+    if (spec.flags & CmdFlags::MultiShard) return argc == 2;
     return true;
 }
 
-bool mark_declared(ScriptContext& context, Slice key, uint8_t bits) {
+bool mark_declared_scan(ScriptContext& context, Slice key, uint8_t bits) {
     bool declared = false;
     for (uint32_t i = 0; i < context.key_count; i++) {
         if (context.parent->arg(context.key_first + i) != key) continue;
@@ -673,6 +562,55 @@ bool mark_declared(ScriptContext& context, Slice key, uint8_t bits) {
         if (context.cross_access && i < context.cross_access_count) context.cross_access[i] |= bits;
     }
     return declared;
+}
+
+// A long KEYS list: every nested call scanned all declared keys (twice for a write), so N
+// calls over N declared keys cost O(N^2) byte compares (10,000 keys: 62.6 us per call). Build
+// a sorted (byte hash, index) table once per activation instead; duplicates stay marked.
+// The table lives in a thread-local cache keyed by a per-activation id, so ScriptContext stays
+// trivial and activations with few keys never touch it.
+struct DeclaredIndexCache {
+    uint64_t id = 0;
+    uint64_t next_id = 0;
+    std::vector<std::pair<uint64_t, uint32_t>> entries;
+};
+thread_local DeclaredIndexCache t_declared_index;
+
+__attribute__((noinline)) bool mark_declared_indexed(ScriptContext& context, Slice key, uint8_t bits) {
+    auto byte_hash = [](Slice s) { return std::hash<std::string_view>{}(std::string_view(s.p, s.n)); };
+    auto& cache = t_declared_index;
+    auto& index = cache.entries;
+    if (!context.declared_index_id || context.declared_index_id != cache.id) {
+        try {
+            index.clear();
+            index.reserve(context.key_count);
+            for (uint32_t i = 0; i < context.key_count; i++)
+                index.emplace_back(byte_hash(context.parent->arg(context.key_first + i)), i);
+            std::sort(index.begin(), index.end());
+        } catch (const std::bad_alloc&) {
+            index.clear();
+            cache.id = 0;
+            return mark_declared_scan(context, key, bits);
+        }
+        context.declared_index_id = cache.id = ++cache.next_id;
+    }
+    const uint64_t hash = byte_hash(key);
+    bool declared = false;
+    for (auto it = std::lower_bound(index.begin(), index.end(), std::pair<uint64_t, uint32_t>{hash, 0});
+         it != index.end() && it->first == hash; ++it) {
+        const uint32_t i = it->second;
+        if (context.parent->arg(context.key_first + i) != key) continue;
+        declared = true;
+        if (context.cross_access && i < context.cross_access_count) context.cross_access[i] |= bits;
+    }
+    return declared;
+}
+
+bool mark_declared(ScriptContext& context, Slice key, uint8_t bits) {
+    // Scripts declare few keys; below this the scan is cheapest and unchanged.
+    if (__builtin_expect(context.key_count > 16, false))
+        return mark_declared_indexed(context, key, bits);
+    return mark_declared_scan(context, key, bits);
 }
 
 bool parse_decimal_line(const char* data, size_t size, size_t& pos, int64_t& value) {
@@ -863,8 +801,27 @@ __attribute__((noinline)) void script_monitor_context(ScriptContext& context) {
                                       : UINT32_MAX;
 }
 
+__attribute__((always_inline)) inline void script_nested_handler(ScriptContext& context, Op& nested,
+                                                                 const CommandSpec& spec) {
+    if (spec.script_extended && command_name_is(spec, "TIME")) {
+        // All owner handlers use this activation's pinned millisecond cut. Do
+        // not sample CLOCK_REALTIME again on either the owner or workbench.
+        const uint64_t ms = static_cast<uint64_t>(context.shard->now_ms());
+        char seconds[24], micros[24];
+        auto sink = nested.sink();
+        reply_array_header(sink, 2);
+        reply_bulk(sink, Slice(seconds, u64_to_dec(seconds, ms / 1000)));
+        reply_bulk(sink, Slice(micros, u64_to_dec(micros, (ms % 1000) * 1000)));
+        script_cost_note(4);
+        return;
+    }
+    if (spec.script_extended) script_cost_note(3);
+    spec.handler(*context.shard, nested);
+}
+
 // Return whether the command reached its handler; admission errors must not
 // produce a MONITOR line. The clean caller discards the result at compile time.
+template <bool Guarded = false>
 __attribute__((always_inline)) inline bool script_nested_execute(ScriptContext& context, Op& nested,
                                                                  const CommandSpec& spec) {
     const bool logical_write = (spec.flags & CmdFlags::Write) && command_metadata_write(nested);
@@ -878,30 +835,44 @@ __attribute__((always_inline)) inline bool script_nested_execute(ScriptContext& 
         reply_maxmemory_oom(nested);
         return false;
     }
+    if constexpr (Guarded) {
+        if (spec.flags & CmdFlags::Write) {
+            if (!g_script_server->script_mark_written(context.worker)) {
+                context.killed = true;
+                reply_err(nested.sink(), "ERR Script killed by user with SCRIPT KILL...");
+                return false;
+            }
+            // Redis marks dirty after admission and before invoking the write handler.
+            // Written is irreversible; later native calls use the original entry points.
+            script_kill_dispatch(context.hook_root, false);
+        }
+    }
     if (spec.flags & CmdFlags::Write) context.write_dirty = true;
     if (logical_write) context.persistence_write_started = true;
     if (__builtin_expect(server && server->latency_tracking(), false)) {
         const uint32_t executor = server->worker_of_shard(context.shard->id());
         LatencyTrackingScriptCall latency(executor, *context.parent, nested);
-        spec.handler(*context.shard, nested);
+        script_nested_handler(context, nested, spec);
     } else
-        spec.handler(*context.shard, nested);
+        script_nested_handler(context, nested, spec);
     return true;
 }
 
+template <bool Guarded = false>
 __attribute__((noinline)) void script_nested_notified(ScriptContext& context, Op& nested,
-                                                      const CommandSpec& spec, Slice key) {
+                                                      const CommandSpec& spec, Slice key, bool has_key) {
     notify_execute_source(*context.shard, nested, context.call_index++ * 0x10000u);
-    if (script_nested_execute(context, nested, spec)) {
+    if (script_nested_execute<Guarded>(context, nested, spec)) {
         notify_monitor_script(*context.shard, *context.parent, nested, context.monitor_multi_order);
         // CLIENT TRACKING enrolls the key of each read-only command the script runs. A tracked
         // activation always takes this armed path (the IO selected the notify variant).
-        if ((spec.flags & CmdFlags::Readonly) && !(spec.flags & CmdFlags::Write))
+        if (has_key && (spec.flags & CmdFlags::Readonly) && !(spec.flags & CmdFlags::Write))
             tracking_note_script_read(*context.parent, key);
     }
     notify_execute_source(*context.shard, *context.parent, 0);
 }
 
+template <bool Guarded = false>
 int redis_dispatch(lua_State* state, bool protected_call) {
     auto* slot = static_cast<ScriptContext**>(lua_touserdata(state, lua_upvalueindex(1)));
     ScriptContext* context = slot ? *slot : nullptr;
@@ -968,7 +939,7 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                                : "ERR Unknown Redis command called from script");
             failed = true;
         }
-        if (!failed && !script_command_allowed(*spec, nested.argc())) {
+        if (!failed && !script_command_allowed(*spec, nested)) {
             std::snprintf(deferred_error, sizeof(deferred_error),
                           "ERR command '%s' is not allowed from scripts", spec->name);
             failed = true;
@@ -984,11 +955,12 @@ int redis_dispatch(lua_State* state, bool protected_call) {
         }
         if (!failed) {
             const uint32_t key_arg = static_cast<uint32_t>(spec->first_key);
+            const bool has_key = key_arg > 0 && key_arg < nested.argc();
             nested.db = context->parent->db;
             nested.physical_db = context->parent->physical_db;
-            nested.set_arg_namespace(key_arg, nested.physical_db);
-            const Slice key = nested.arg(key_arg);
-            if (!mark_declared(*context, key, 1)) {
+            if (has_key) nested.set_arg_namespace(key_arg, nested.physical_db);
+            const Slice key = has_key ? nested.arg(key_arg) : Slice{};
+            if (has_key && !mark_declared(*context, key, 1)) {
                 std::snprintf(deferred_error, sizeof(deferred_error),
                               "ERR Script attempted to access an undeclared key");
                 failed = true;
@@ -1005,13 +977,13 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                 // PRE already branches on this source-routing flag. Put the
                 // complete armed execution behind it, including MONITOR work.
                 if (context->notify)
-                    script_nested_notified(*context, nested, *spec, key);
+                    script_nested_notified<Guarded>(*context, nested, *spec, key, has_key);
                 else
-                    script_nested_execute(*context, nested, *spec);
+                    script_nested_execute<Guarded>(*context, nested, *spec);
                 // A Write row that answered without an error has already changed the keyspace.
                 // Nothing later in this activation may reverse it, so record it here: this is the
                 // quantity a regression asserts on, not "no exception was thrown".
-                if (spec->flags & CmdFlags::Write) {
+                if (has_key && (spec->flags & CmdFlags::Write)) {
                     const bool errored =
                         !nested.zc_ptr && nested.reply.size() && nested.reply.data()[0] == '-';
                     // A command can report an error after a partial effect (for
@@ -1023,9 +995,13 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                             2 | (modified ? kScriptModified : 0) |
                                 kScriptFunctionAdmitted);
                         context->effect_writes++;
-                        g_effect_writes.fetch_add(1, std::memory_order_relaxed);
+                        script_cost_note(0);
                     }
                 }
+                // PFCOUNT is logically readonly but can replace cached-cardinality
+                // bytes. Preserve that physical image on the workbench as well.
+                if (has_key && (spec->flags & CmdFlags::SnapshotWrite) && modified)
+                    mark_declared(*context, key, 2 | kScriptModified | kScriptFunctionAdmitted);
                 if (nested.zc_ptr) {
                     try {
                         std::string borrowed(nested.zc_ptr, nested.zc_len);
@@ -1080,8 +1056,10 @@ int redis_dispatch(lua_State* state, bool protected_call) {
     return lua_error(state);
 }
 
-int redis_call(lua_State* state) { return redis_dispatch(state, false); }
-int redis_pcall(lua_State* state) { return redis_dispatch(state, true); }
+int redis_call(lua_State* state) { return redis_dispatch<false>(state, false); }
+int redis_call_guarded(lua_State* state) { return redis_dispatch<true>(state, false); }
+int redis_pcall(lua_State* state) { return redis_dispatch<false>(state, true); }
+int redis_pcall_guarded(lua_State* state) { return redis_dispatch<true>(state, true); }
 
 int redis_setresp(lua_State* state) {
     auto* slot = static_cast<ScriptContext**>(lua_touserdata(state, lua_upvalueindex(1)));
@@ -1776,8 +1754,9 @@ std::string script_clean_error(const char* text, size_t length) {
     return clean_error(text, length);
 }
 
-int script_pcall_library(lua_State* state) {
+int script_pcall_library(lua_State* state, uint32_t timeout_ms) {
     ScriptContext context;
+    context.hook_root = state;
     ScriptContext* current = &context;
     // Redis exposes helpers to FUNCTION callbacks, but not to the registration
     // body executed by FUNCTION LOAD. Keep each table rooted below the callable
@@ -1801,6 +1780,8 @@ int script_pcall_library(lua_State* state) {
     lua_pushlightuserdata(state, &current);
     lua_rawset(state, LUA_REGISTRYINDEX);
     lua_sethook(state, instruction_hook, LUA_MASKCOUNT, kHookInterval);
+    // Redis starts the load clock immediately before the body runs (luaEngineCreate).
+    if (timeout_ms) context.load_deadline_ns = now_ns() + uint64_t{timeout_ms} * 1000000ull;
     int status = lua_pcall(state, 0, 0, 0);
     lua_sethook(state, nullptr, 0, 0);
     lua_pushlightuserdata(state, &g_hook_context_key);
@@ -1812,20 +1793,48 @@ int script_pcall_library(lua_State* state) {
         set_global_raw(state, helpers[i]);
         lua_remove(state, helper_base + i);
     }
-    if (context.timed_out) {
+    if (status != 0 && context.started_ns && g_script_server) {
+        script_kill_dispatch(state, false);
+        const bool requested = g_script_server->script_unpublish(context.worker);
+        context.killed |= requested;
+        if (requested) g_script_server->script_killed(context.worker);
+    }
+    if (context.killed) {
         if (status != 0) lua_pop(state, 1);
-        lua_pushliteral(state, "ERR function library exceeded the instruction limit");
+        // run_library_body prefixes a string error with "ERR " exactly once; pushing the code
+        // here as well produced "ERR Error registering functions: ERR ERR Script killed...".
+        lua_pushliteral(state, "Script killed by user with SCRIPT KILL...");
         status = LUA_ERRRUN;
     }
     return status;
 }
 
-bool FunctionMemoryScope::admit(Shard& shard, Slice protected_key) {
+void script_memory_admission(const bool* admitted) { t_script_memory_admission = admitted; }
+
+void script_latency_begin(Shard& shard, Op& op) {
+    // Nested calls record into the store of the activation shard's owner (script_nested_call).
+    if (__builtin_expect(shard.server() && shard.server()->latency_tracking(), false))
+        latency_tracking_script_begin(shard.server()->worker_of_shard(shard.id()), op);
+}
+
+// Keep EVAL's unlimited arm at its call site even under the reference inliner
+// budget. The FUNCTION entry shares exactly the same owner/workbench decision.
+__attribute__((always_inline)) inline bool script_memory_admit(Shard& shard, Slice protected_key) {
+    // A run that is not on the owner (claim-first, front run) carries the owner's decision.
+    if (t_script_memory_admission) return *t_script_memory_admission;
     // A scatter callback runs on a private workbench with the coordinator's shard
     // id. Inspect the real owner shard rather than the uncapped private copy.
     FlatStore& admission =
         shard.server() ? shard.server()->shard(shard.id()).store() : shard.store();
+    if (!admission.maxmemory_enabled()) {
+        script_cost_note(5);
+        return true;
+    }
     return admission.budget_admit(protected_key);
+}
+
+bool FunctionMemoryScope::admit(Shard& shard, Slice protected_key) {
+    return script_memory_admit(shard, protected_key);
 }
 
 FunctionMemoryScope::FunctionMemoryScope(FlatStore& store, bool admitted)
@@ -1837,16 +1846,40 @@ FunctionMemoryScope::~FunctionMemoryScope() {
     if (store_) store_->script_exchange_memory_limit(previous_);
 }
 
+Op* script_busy_carrier(Op* carrier) {
+    auto* previous = t_busy_carrier;
+    t_busy_carrier = carrier;
+    return previous;
+}
+
+void script_bind_busy_pass(void* context, ScriptBusyPass pass) {
+    t_busy_context = context;
+    t_busy_pass = pass;
+}
+
+void script_bind_worker(uint32_t tid) { t_script_worker = tid; }
+
+void script_kill_reply(Op& op, bool function_kill) {
+    const int result = g_script_server
+        ? g_script_server->script_kill(function_kill ? ScriptKillKind::Function : ScriptKillKind::Eval)
+        : 0;
+    if (result == 1) reply_ok(op.sink());
+    else if (result < 0)
+        reply_text_error(op, "UNKILLABLE", "Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.");
+    // Redis scriptKill: SCRIPT KILL on a function names FUNCTION KILL, and the converse.
+    else if (result == 2) reply_err(op.sink(), function_kill ? kScriptBusyEval : kScriptBusyFunction);
+    else reply_text_error(op, "NOTBUSY", "No scripts in execution right now.");
+}
+
 void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
     struct PublicationScope {
         bool previous = blocking_defer_plain_publication(true);
         ~PublicationScope() { blocking_script_publication_finished(previous); }
     } publication_scope;
-    if (__builtin_expect(shard.server() && shard.server()->latency_tracking(), false))
-        latency_tracking_script_begin(op);
     LuaEngine& engine = call.style == ScriptArgStyle::Params ? t_function_engine : t_lua_engine;
     lua_State* state = engine.state;
     ScriptContext context;
+    context.hook_root = state;
     context.shard = &shard;
     context.parent = &op;
     context.key_first = call.key_first;
@@ -1879,11 +1912,18 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
     lua_sethook(state, instruction_hook, LUA_MASKCOUNT, kHookInterval);
     const int status = lua_pcall(state, arguments, 1, handler_index);
     lua_sethook(state, nullptr, 0, 0);
-    if (status != 0 || context.timed_out) {
+    if (status != 0 || context.killed) {
+        if (context.started_ns && g_script_server) {
+            script_kill_dispatch(state, false);
+            const bool requested = g_script_server->script_unpublish(context.worker);
+            context.killed |= requested;
+            if (requested) g_script_server->script_killed(context.worker);
+        }
+        if (g_script_server) script_busy_global_end(context);
         const std::string error =
-            context.timed_out ? std::string{} : script_runtime_error(state, context, call);
+            context.killed ? std::string{} : script_runtime_error(state, context, call);
         bool accounted = false;
-        if (!context.timed_out && lua_istable(state, -1)) {
+        if (!context.killed && lua_istable(state, -1)) {
             result_raw_field(state, -1, "ignore_error_stats_update");
             accounted = lua_toboolean(state, -1);
             lua_pop(state, 1);
@@ -1894,11 +1934,12 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
         // atomic modes take this same arm, which is what makes the two modes byte-identical to the
         // oracle for a failing activation.
         script_note_failure(context.effect_writes);
-        if (context.timed_out) {
-            char busy[96];
-            std::snprintf(busy, sizeof(busy), "script exceeded the %llu instruction limit",
-                          static_cast<unsigned long long>(kInstructionLimit));
-            reply_text_error(op, "BUSY", busy);
+        if (context.killed) {
+            char tail[1024];
+            std::snprintf(tail, sizeof(tail), "Script killed by user with SCRIPT KILL... script: %.*s, on @%s:%d.",
+                          static_cast<int>(std::min<uint32_t>(call.tag.n, 512)), call.tag.p,
+                          call.chunk, context.error_line > 0 ? context.error_line : 1);
+            reply_text_error(op, "ERR", tail);
         } else
             reply_raw_error(op, error, accounted);
         return;
@@ -1987,7 +2028,7 @@ bool run_eval(Shard& shard, Op& op, const ScriptSourceRef& owner, bool notify, b
     }
     const bool memory_admitted =
         (flags & (EvalNoWrites | EvalAllowOom)) ||
-        FunctionMemoryScope::admit(shard, key_count ? op.arg(key_first) : Slice{});
+        script_memory_admit(shard, key_count ? op.arg(key_first) : Slice{});
     if (!(flags & EvalLegacy) && !memory_admitted) {
         reply_text_error(op, "OOM",
                          "allow-oom flag is not set on the script, "
@@ -2039,8 +2080,10 @@ bool run_eval(Shard& shard, Op& op, const ScriptSourceRef& owner, bool notify, b
 
 template <bool kNotify, bool kSha, bool kReadonly, typename Prepare>
 bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare) {
-    auto source = kSha ? g_scripts.find(op.arg(1)) : g_scripts.source(op.arg(1));
-    if (!source) {
+    script_latency_begin(shard, op);
+    auto cached_source = kSha ? g_scripts.find(op.arg(1)) : g_scripts.source(op.arg(1));
+    ScriptSourceRef private_source;
+    if (!cached_source) {
         if constexpr (kSha) {
             reply_text_error(op, "NOSCRIPT", "No matching script. Please use EVAL.");
             return true;
@@ -2055,7 +2098,7 @@ bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare) {
                 return true;
             }
             try {
-                source = std::make_shared<ScriptSource>(ScriptSource{
+                private_source = std::make_shared<ScriptSource>(ScriptSource{
                     std::string(op.arg(1).p, op.arg(1).n), sha1_hex(op.arg(1)), flags, offset});
             } catch (const std::bad_alloc&) {
                 reply_text_error(op, "ERR", "out of memory");
@@ -2065,7 +2108,8 @@ bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare) {
     }
     // WATCH observes writes independently of notification/monitor routing.
     const bool notify = kNotify && (op.spec->flags & CmdFlags::NotifySelected);
-    return run_eval(shard, op, source, notify, kReadonly, std::forward<Prepare>(prepare));
+    return run_eval(shard, op, cached_source ? cached_source.owner() : private_source, notify,
+                    kReadonly, std::forward<Prepare>(prepare));
 }
 
 template <bool kNotify, bool kSha, bool kReadonly>
@@ -2091,8 +2135,8 @@ void reply_script_help(Op& op) {
         "FLUSH [ASYNC|SYNC]",
         "    Drop every cached script. Both modes are synchronous here.",
         "KILL",
-        "    Terminate the running script. Scripts are bounded by an instruction limit and",
-        "    always terminate on their own, so this reports NOTBUSY.",
+        "    Terminate eligible running scripts that have not executed a write;",
+        "    eligible after busy-reply-threshold; writes make a script UNKILLABLE.",
         "LOAD <script>",
         "    Compile a script and add it to the script store, returning its sha1.",
         "HELP",
@@ -2149,10 +2193,7 @@ void cmd_script(Shard&, Op& op) {
             reply_script_wrong_args(op, "kill");
             return;
         }
-        // Scripts run to completion inside one owner task under a hard instruction limit, so no
-        // activation is ever observable from another connection. NOTBUSY is therefore not a
-        // placeholder — it is the only reachable answer.
-        reply_text_error(op, "NOTBUSY", "No scripts in execution right now.");
+        script_kill_reply(op, false);
         return;
     }
     if (subcommand.eq_icase("debug")) {
@@ -2213,9 +2254,27 @@ ScriptStats script_stats() {
     stats.flush_generation = g_script_flushes.load(std::memory_order_relaxed);
     stats.state_rebuilds = g_state_rebuilds.load(std::memory_order_relaxed);
     stats.ro_rejections = g_ro_rejections.load(std::memory_order_relaxed);
-    stats.effect_writes = g_effect_writes.load(std::memory_order_relaxed);
+    stats.source_cache_hits = script_cost_total(1);
+    stats.source_cache_misses = script_cost_total(2);
+    stats.effect_writes = script_cost_total(0);
+    stats.nested_calls = script_cost_total(3);
+    stats.frozen_time_calls = script_cost_total(4);
+    stats.unlimited_admissions = script_cost_total(5);
     stats.failed_after_effects = g_failed_after_effects.load(std::memory_order_relaxed);
     return stats;
+}
+
+uint64_t script_hint_identity(Slice digest) {
+    uint64_t identity = 0;
+    if (digest.n < 16) return identity;
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned ch = static_cast<unsigned char>(digest.p[i]);
+        const unsigned lower = ch | 32;
+        const unsigned digit = ch >= '0' && ch <= '9' ? ch - '0' : lower - 'a' + 10;
+        if (digit > 15) return 0;
+        identity = (identity << 4) | digit;
+    }
+    return identity;
 }
 
 bool command_script_key_range(const Op& op, uint32_t& first, uint32_t& count) {
@@ -2243,6 +2302,23 @@ bool script_metadata_write(const Op& op) {
     return !eval_header(input, body, flags, error) || !(flags & EvalNoWrites);
 }
 
+bool script_metadata_deny_oom(const Op& op) {
+    if (op.argc() < 2) return false;
+    const Slice input = op.arg(1);
+    uint32_t flags = EvalLegacy;
+    if (op.cmd_name().eq_icase("evalsha") || op.cmd_name().eq_icase("evalsha_ro")) {
+        const auto cached = g_scripts.find(input);
+        if (!cached) return false;
+        flags = cached->flags;
+    } else {
+        // Only the header is classified; the source is neither digested nor cached here.
+        Slice body;
+        std::string error;
+        if (!eval_header(input, body, flags, error)) return false;
+    }
+    return !(flags & (EvalLegacy | EvalNoWrites | EvalAllowOom));
+}
+
 // THE SCRIPT STORE IS MAINTAINED ON THE IO THREAD, in connection parse order.
 //
 // It has to be. The store is a process-wide side effect that one command produces (EVAL) and
@@ -2257,11 +2333,18 @@ bool script_metadata_write(const Op& op) {
 // Compilation on the IO thread costs one throwaway lua_State per DISTINCT script, process-wide:
 // the second EVAL of the same source finds its sha already stored and skips it, exactly as
 // SCRIPT LOAD has always done.
-static bool script_route_store(Op& op) {
+static bool script_route_store(Op& op, ScriptRouteMetadata* metadata) {
     const char* name = op.spec ? op.spec->name : "";
-    if (std::strncmp(name, "EVAL", 4)) return true;  // FCALL / FCALL_RO own no source
+    if (std::strncmp(name, "EVAL", 4)) {
+        if (metadata) metadata->can_write = function_metadata_write(op);
+        return true;  // FCALL / FCALL_RO own no source
+    }
     if (!std::strncmp(name, "EVALSHA", 7)) {
-        if (g_scripts.exists(op.arg(1))) return true;
+        // Borrow the TLS lookup lease for validation and optional dispatch metadata.
+        if (const auto cached = g_scripts.find(op.arg(1))) {
+            if (metadata) metadata->can_write = !(cached->flags & EvalNoWrites);
+            return true;
+        }
         reply_text_error(op, "NOSCRIPT", "No matching script. Please use EVAL.");
         return false;
     }
@@ -2270,7 +2353,13 @@ static bool script_route_store(Op& op) {
         reply_text_error(op, "ERR", "script exceeds the 1 MiB limit");
         return false;
     }
-    if (g_scripts.source(source)) return true;
+    if (const auto cached = g_scripts.source(source)) {
+        if (metadata) {
+            metadata->can_write = !(cached->flags & EvalNoWrites);
+            std::memcpy(metadata->eval_digest, cached->sha.data(), 16);
+        }
+        return true;
+    }
     std::string compile_error;
     uint32_t flags = 0, offset = 0;
     if (!validate_source(source, compile_error, flags, offset)) {
@@ -2282,10 +2371,15 @@ static bool script_route_store(Op& op) {
         reply_text_error(op, "ERR", "out of memory caching script");
         return false;
     }
+    if (metadata) {
+        metadata->can_write = !(flags & EvalNoWrites);
+        std::memcpy(metadata->eval_digest, ignored.data(), 16);
+    }
     return true;
 }
 
-bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count) {
+bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count,
+                                   ScriptRouteMetadata* metadata) {
     first = 0;
     count = 0;
     bool negative = false;
@@ -2307,7 +2401,9 @@ bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count) {
     }
     // After the numkeys grammar, before routing: Redis reports a bad key count ahead of a compile
     // error, and this keeps that precedence.
-    return script_route_store(op);
+    // Local calls and explicit read-only forms need no dispatch metadata.
+    return script_route_store(op, count > 1 && (op.spec->flags & CmdFlags::Write)
+                                      ? metadata : nullptr);
 }
 
 bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*)) {

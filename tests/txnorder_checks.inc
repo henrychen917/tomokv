@@ -100,7 +100,8 @@ void txnorder_checks(Server& server, const std::string& name) {
         require(!older->watch_refs.load() && !middle->watch_refs.load() &&
                     !younger->watch_refs.load() && !shard.has_watches(),
                 "execfair all pins drained");
-    } else if (name == "txnorder_claims") {
+    } else if (name == "txnorder_claims" || name == "txnorder_claims_legacy" ||
+               name == "txnorder_claims_no_hold") {
         std::unique_ptr<MultiExecState> state(
             fixture_allocate_state(server, client, 0, MultiStateKind::Execute));
         std::vector<MultiQueuedCommand> queue;
@@ -111,17 +112,53 @@ void txnorder_checks(Server& server, const std::string& name) {
             queue.emplace_back();
             require(queued_copy(request.op, queue.back()), "claim command queued");
         }
+        auto& scan_stats = server.scan_spread_stats(client.ifid_thread());
+        const auto walks_before = scan_stats.walks.load();
+        const auto spread_before = scan_stats.spread.load();
         require(prepare_commands(server, *state, queue) && !state->read_only,
                 "write unit classified");
-        bool source = false, destination = false, whole = false;
-        for (const auto& claim : state->claims[0]) {
+        // SCAN holds the shard it actually visits, not necessarily the shard
+        // of GET/SORT. Fused cursor starts spread by connection ID; split starts
+        // retain shard zero. Derive the expected route independently of the Op.
+        const uint32_t scan_shard = server.thread_mode() == ThreadMode::Fused
+                                        ? (client.id() - 1) % server.nshards()
+                                        : 0;
+        require(state->commands[2]->kind == MultiCommandKind::Scan &&
+                    state->commands[2]->op->shard == static_cast<int32_t>(scan_shard),
+                "SCAN uses connection spread only in fused mode");
+        require(scan_stats.walks.load() == walks_before + 1 &&
+                    scan_stats.spread.load() == spread_before +
+                        (server.thread_mode() == ThreadMode::Fused ? 1 : 0),
+                "SCAN start counters witness selected route");
+        if (name == "txnorder_claims_no_hold") {
+            // Negative control: simulate a missing prepared whole-shard hold.
+            auto& claims = state->claims[state->slot(scan_shard)];
+            std::erase_if(claims, [](const auto& claim) { return claim.key.empty(); });
+        }
+        bool source = false, destination = false, whole_on_zero = false;
+        for (const auto& claim : state->claims[state->slot(0)]) {
             source |= txn_claim_slice(claim) == slice(src) && claim.mode == TxnClaimMode::Write;
             destination |=
                 txn_claim_slice(claim) == slice(dst) && claim.mode == TxnClaimMode::Write;
-            whole |= claim.key.empty() && claim.mode == TxnClaimMode::Read;
+            whole_on_zero |= claim.key.empty() && claim.mode == TxnClaimMode::Read;
         }
-        require(source && destination && whole,
-                "claim union upgrades writes and retains SCAN hold");
+        unsigned whole_holds = 0;
+        for (uint32_t sid = 0; sid < server.nshards(); ++sid) {
+            if (!state->shard_slots.empty() && state->shard_slots[sid] == 255) continue;
+            for (const auto& claim : state->claims[state->slot(sid)]) {
+                if (!claim.key.empty()) continue;
+                require(sid == scan_shard && claim.mode == TxnClaimMode::Read,
+                        "whole-shard Read hold belongs only to SCAN participant");
+                ++whole_holds;
+            }
+        }
+        std::printf("claims source=%d destination=%d whole_on_0=%d scan_shard=%u holds=%u\n",
+                    source, destination, whole_on_zero, scan_shard, whole_holds);
+        if (name == "txnorder_claims_legacy")
+            require(source && destination && whole_on_zero,
+                    "claim union upgrades writes and retains SCAN hold");
+        require(source && destination && whole_holds == 1,
+                "claim union upgrades writes and retains routed SCAN hold");
         std::vector<TxnClaim> capped;
         for (unsigned i = 0; i <= kTxnClaimsPerShard; ++i) {
             const auto key = std::to_string(i);

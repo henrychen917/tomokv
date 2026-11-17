@@ -561,7 +561,7 @@ def function_cron():
 
 CAP_BODY = 'while true do pcall(function() while true do end end) end'
 # Every Lua form that catches an error, around an unbounded loop. TomoKV only: Redis
-# has no instruction cap. The handler-loop and coroutine forms run after the cap trips.
+# has no elapsed-time termination. Handler-loop and coroutine forms run after timeout.
 CAP_VARIANTS = [
     ('xpcall', 'while true do xpcall(function() while true do end end, function(e) return e end) end'),
     ('xpcall-handler-loop', 'while true do xpcall(function() while true do end end, function(e) while true do end end) end'),
@@ -600,28 +600,33 @@ def cap_probe(port, engine, mode):
         sha = c.cmd('SCRIPT', 'LOAD', CAP_BODY)
         library = "#!lua name=cap4\nredis.register_function{function_name='cap4',callback=function() " + CAP_BODY + " end,flags={'no-writes'}}"
         assert c.cmd('FUNCTION', 'LOAD', library) == b'cap4'
-        if engine == 'redis': assert admin.cmd('CONFIG', 'SET', 'lua-time-limit', 10) == b'OK'
+        assert admin.cmd('CONFIG', 'SET', 'lua-time-limit', 10) == b'OK'
         for verb, code in [('EVAL', CAP_BODY), ('EVALSHA', sha), ('EVAL_RO', CAP_BODY),
                            ('EVALSHA_RO', sha), ('FCALL', 'cap4'), ('FCALL_RO', 'cap4')]:
             c.s.settimeout(3)
             c.s.sendall(enc([verb, code, 1, 'cap:key']))
-            if engine == 'redis':
-                time.sleep(.05)
-                assert admin.cmd('FUNCTION' if verb.startswith('FCALL') else 'SCRIPT', 'KILL') == b'OK'
+            time.sleep(.05)
+            assert admin.cmd('FUNCTION' if verb.startswith('FCALL') else 'SCRIPT', 'KILL') == b'OK'
             reply = c.read()
-            assert isinstance(reply, Error) and ('killed' in reply.lower() if engine == 'redis' else 'instruction limit' in reply), (verb, reply)
+            assert isinstance(reply, Error) and 'killed' in reply.lower(), (verb, reply)
             cap_recovered(c)
             emit('cap', verb=verb, reply=reply, recovered=True)
         if engine == 'redis': return
         for label, body in CAP_VARIANTS:
             c.s.settimeout(3)
-            reply = c.cmd('EVAL', body, 1, 'cap:key')
-            assert isinstance(reply, Error) and 'instruction limit' in reply, (label, reply)
+            c.s.sendall(enc(['EVAL', body, 1, 'cap:key']))
+            time.sleep(.05)
+            assert admin.cmd('SCRIPT', 'KILL') == b'OK'
+            reply = c.read()
+            assert isinstance(reply, Error) and 'killed' in reply.lower(), (label, reply)
             cap_recovered(c)
             emit('cap', verb='EVAL', variant=label, reply=reply, recovered=True)
         assert c.cmd('FUNCTION', 'LOAD', COSTALE) == b'costale'
-        tripped = c.cmd('FCALL', 'costale', 1, 'cap:key', 'trip')
-        assert isinstance(tripped, Error) and 'instruction limit' in tripped, tripped
+        c.s.sendall(enc(['FCALL', 'costale', 1, 'cap:key', 'trip']))
+        time.sleep(.05)
+        assert admin.cmd('FUNCTION', 'KILL') == b'OK'
+        tripped = c.read()
+        assert isinstance(tripped, Error) and 'killed' in tripped.lower(), tripped
         resumed = c.cmd('FCALL', 'costale', 1, 'cap:key')
         emit('cap', verb='FCALL', variant='stale-coroutine-hook', tripped=tripped, resumed=resumed)
         assert resumed == [1, 125250], resumed

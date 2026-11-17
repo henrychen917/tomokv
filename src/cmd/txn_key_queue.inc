@@ -139,7 +139,7 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
     const auto own = txn_unit_view(unit);
     try {
         for (const auto& key : keys) {
-            const auto inspect = [&](const std::string& name, TxnKeyQueue* queue = nullptr) {
+            const auto inspect = [&](const TxnKeyName& name, TxnKeyQueue* queue = nullptr) {
                 if (!queue) {
                     auto found = watch_reservations_.find(name);
                     if (found == watch_reservations_.end()) return;
@@ -286,7 +286,7 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
     }
 }
 
-void Shard::watch_promote_unit_waiter(const std::string& key, const MultiRetryPromoter* promoter) {
+void Shard::watch_promote_unit_waiter(const TxnKeyName& key, const MultiRetryPromoter* promoter) {
     auto found = watch_reservations_.find(key);
     if (found == watch_reservations_.end()) return;
     auto& q = found->second;

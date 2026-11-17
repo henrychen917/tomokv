@@ -1,8 +1,8 @@
 // Fused worker lifecycle and FIFO IO instantiations. Main owns the loop arrays
 // until join; each worker initializes and runs its loops. ShutdownOnIssuer cancels
 // the IO ring on its issuer; the executor ring is torn down after join. Recovery
-// and listener activation are separate stop-aware barriers. rl2s.cc owns the
-// split read-local runtime; reorder.cc contains generated priority counterparts.
+// and listener activation are separate stop-aware barriers.
+// reorder.cc contains generated priority counterparts.
 #include "boot_support.h"
 #include "genthread.h"
 
@@ -292,5 +292,48 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
     report_graceful_shutdown();
     return 0;
 }
+
+// Only INFO SERVER calls this, after checking read_local_enabled(); no boot or runtime
+// path installs a reporting callback or sidecar. Borrow the published shard
+// directory, role and lifetime counters; never read a migrating shard vector.
+// Appends to the caller-owned string and aborts on fixed-buffer truncation.
+// A mutually consistent cross-thread snapshot is not established here. Keep
+// scratch arrays out of cmd_info's frame, including with LTO.
+__attribute__((noinline, cold)) void append_read_local_thread_info(std::string& body,
+                                                                   const Server& srv) {
+    uint32_t active_readers = 0;
+    uint32_t shards_by_thread[kMaxThreads] = {};
+    // Read the published ownership directory, never a vector FLIP may be rewriting.
+    for (uint32_t sid = 0; sid < srv.nshards(); sid++)
+        shards_by_thread[srv.worker_of_shard(static_cast<int32_t>(sid))]++;
+    char row_buffer[192];  // fixed grammar, including full-width uint32/uint64 counters
+    for (uint32_t tid = 0; tid < srv.nthreads(); tid++) {
+        const ThreadCtx& thread = srv.thread(tid);
+        const bool active = thread.read_local_lane_active();
+        active_readers += active;
+        const Role role = thread.role();
+        const char* role_name = role == Role::Idle                       ? "idle"
+                                : srv.thread_mode() == ThreadMode::Fused ? "unified"
+                                : role == Role::Ifid                     ? "ifid"
+                                                                         : "ex";
+        const ReadLocalStats& stats = thread.read_local_stats();
+        // Lifetime counters survive FLIP and RESETSTAT; INFO stats uses
+        // RESETSTAT-relative aggregate counters separately.
+        const int row_length =
+            std::snprintf(row_buffer, sizeof(row_buffer),
+                          "read_local_thread_%u:role=%s,shards=%u,active=%u,"
+                          "hits_total=%llu,mget_hits_total=%llu\r\n",
+                          tid, role_name, shards_by_thread[tid], active ? 1u : 0u,
+                          static_cast<unsigned long long>(stats.hits),
+                          static_cast<unsigned long long>(stats.mget_local_hits));
+        if (row_length < 0 || static_cast<size_t>(row_length) >= sizeof(row_buffer)) std::abort();
+        body.append(row_buffer, static_cast<size_t>(row_length));
+    }
+    const int row_length = std::snprintf(row_buffer, sizeof(row_buffer),
+                                         "read_local_active_threads:%u\r\n", active_readers);
+    if (row_length < 0 || static_cast<size_t>(row_length) >= sizeof(row_buffer)) std::abort();
+    body.append(row_buffer, static_cast<size_t>(row_length));
+}
+
 
 }  // namespace tomo

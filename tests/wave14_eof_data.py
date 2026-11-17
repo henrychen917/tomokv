@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
+import subprocess
 import time
 from _lib import Conn, encode
 from persistfix2 import boot, wait
@@ -59,10 +61,69 @@ def stalled_reply(a, admin):
     return dict(kind='stalled-reply', retired=True)
 
 
+def tls_probe(a, admin, certs, count, version, abrupt=False):
+    """Queue application records and close_notify in one TCP write, without reading replies."""
+    key = f'wave14:tls-fin:{count}:{version.name}:{abrupt}'
+    admin.must('DEL', key)
+    ctx = ssl.create_default_context(cafile=str(certs / 'ca.crt'))
+    ctx.check_hostname = False
+    ctx.set_ciphers('DEFAULT:ECDHE-RSA-AES128-SHA256')
+    ctx.minimum_version = ctx.maximum_version = version
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    engine = ctx.wrap_bio(incoming, outgoing, server_side=False, server_hostname='localhost')
+    with socket.create_connection(('127.0.0.1', a.port + 1), timeout=5) as raw:
+        def flush():
+            data = outgoing.read()
+            if data:
+                raw.sendall(data)
+        while True:
+            try:
+                engine.do_handshake()
+                flush()
+                break
+            except ssl.SSLWantReadError:
+                flush()
+                data = raw.recv(65536)
+                assert data, 'EOF in TLS handshake'
+                incoming.write(data)
+        engine.write(encode('CLIENT', 'ID'))
+        flush()
+        reply = b''
+        while not reply.endswith(b'\r\n'):
+            try:
+                reply += engine.read(1024)
+            except ssl.SSLWantReadError:
+                flush()
+                data = raw.recv(65536)
+                assert data, 'EOF obtaining TLS client ID'
+                incoming.write(data)
+        assert reply.startswith(b':'), reply
+        identity = int(reply[1:-2])
+        payload = encode('INCR', key) * count
+        while payload:
+            payload = payload[engine.write(payload):]
+        if not abrupt:
+            try:
+                engine.unwrap()
+            except ssl.SSLWantReadError:
+                pass
+        # One send contains the final application records and terminal TLS alert.
+        flush()
+        raw.shutdown(socket.SHUT_WR)
+        wait(lambda: not any(line.startswith(f'id={identity} '.encode())
+                             for line in admin.must('CLIENT', 'LIST').splitlines()),
+             'TLS EOF client retired', 10)
+        applied = int(admin.must('GET', key) or b'0')
+    assert applied == count, (version.name, abrupt, count, applied)
+    return dict(kind='tls-eof', version=version.name, abrupt=abrupt,
+                count=count, applied=applied)
+
+
 def main():
     p = argparse.ArgumentParser()
     for name in ('binary', 'oracle', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
+    p.add_argument('--tls-oracle', type=Path)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--ratio', default='6:2')
@@ -106,6 +167,40 @@ def main():
         except Exception as error:
             failures.append(dict(leg=leg.output.name, error=repr(error)))
         (a.output/'results.json').write_text(json.dumps(dict(rows=rows, failures=failures), indent=2)+'\n')
+    # TLS legs use the same finite mutation/retirement assertion. The TLS oracle can
+    # be supplied separately when the plaintext oracle was built without TLS.
+    certs = (a.output / 'tls-certs').resolve()
+    subprocess.run(['python3', 'tests/tls.py', '--generate', str(certs)], check=True)
+    tls_options = ['--tls-port', str(a.port + 1), '--tls-cert-file', str(certs/'server.crt'),
+                   '--tls-key-file', str(certs/'server.key'), '--tls-ca-cert-file',
+                   str(certs/'ca.crt'), '--tls-auth-clients', 'no']
+    for oracle, mode, engine, db in legs:
+        for ktls in ([None] if oracle else [0, 1]):
+            leg = copy.copy(a)
+            leg.oracle, leg.mode, leg.engine = oracle, mode, engine
+            leg.output = a.output / f'tls-{mode}-{engine}-db{db}-ktls{ktls}'
+            if oracle:
+                leg.binary = a.tls_oracle or a.oracle
+            options = tls_options + ['--databases', str(db)]
+            if not oracle:
+                if ktls == 0:
+                    options += ['--tls-ciphers', 'ECDHE-RSA-AES128-SHA256',
+                                '--tls-ciphersuites', 'TLS_CHACHA20_POLY1305_SHA256']
+            try:
+                with boot(leg, 'server', options) as (_, admin, _):
+                    for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                        for abrupt in (False, True):
+                            for count in (16, 65, 256):
+                                row = dict(leg=leg.output.name,
+                                           **tls_probe(leg, admin, certs, count, version, abrupt))
+                                rows.append(row)
+                                print(row, flush=True)
+            except Exception as error:
+                row = dict(leg=leg.output.name, error=repr(error))
+                failures.append(row)
+                print(row, flush=True)
+            (a.output/'results.json').write_text(
+                json.dumps(dict(rows=rows, failures=failures), indent=2)+'\n')
     assert not failures, failures
 
 

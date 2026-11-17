@@ -132,9 +132,9 @@ def run(args):
         expected = replies(oracle)
         emit(oracle=expected)
         signal_stop(oracle, oracle=True)
-    variants = [[], ['--read-local', '1']]
+    variants = [[]]
     if args.mode == '1s':
-        variants.append(['--read-local', '1', '--reorder', '1'])
+        variants += [['--read-local', '1'], ['--read-local', '1', '--reorder', '1']]
     failures = []
     for index, extra in enumerate(variants):
         try:

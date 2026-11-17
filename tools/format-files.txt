@@ -145,7 +145,6 @@ src/core/read_local.h
 src/core/read_local_parse.inc
 src/core/reorder.cc
 src/core/reorder.h
-src/core/rl2s.cc
 src/core/server.h
 src/core/shard.h
 src/core/shutdown.cc

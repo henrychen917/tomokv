@@ -6,6 +6,7 @@
 #include "src/cmd/multi.h"
 #include "src/cmd/xshard.h"
 #include "src/cmd/cmdmeta.h"
+#include <cctype>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -232,7 +233,8 @@ void check(Fixture& f, bool resp3, const std::string& only) {
     if (only.empty() || only == "info") {
         for (const char* section :
              {"", "server", "all", "default", "keyspace", "clients", "memory", "persistence",
-              "stats", "commandstats", "flipctl", "writeback", "lb", "no-such-section"}) {
+              "stats", "commandstats", "errorstats", "cpu", "replication", "cluster",
+              "latencystats", "flipctl", "writeback", "lb", "no-such-section"}) {
             begin(f);
             std::vector<std::string> args{"INFO"};
             if (*section) args.emplace_back(section);
@@ -242,6 +244,22 @@ void check(Fixture& f, bool resp3, const std::string& only) {
                 require(body.find("# Server\r\n") != std::string::npos &&
                             body.find("# Keyspace\r\n") != std::string::npos,
                         "default/all INFO sections");
+            // These counters previously escaped Stats: before its header, or
+            // after Keyspace in INFO ALL. Check ownership as well as presence.
+            for (const char* field : {"split_drains_bounded:", "scan_walks_started:",
+                                      "long_yield_rule:", "long_yield_scan_commands:",
+                                      "long_yield_commands:", "wb_served_complete:"}) {
+                const auto at = body.find(field);
+                const bool stats = !*section || std::string(section) == "all" ||
+                    std::string(section) == "default" || std::string(section) == "stats";
+                require((at != std::string::npos) == stats, "INFO counter section selection");
+                if (stats) {
+                    const auto header = body.rfind("# ", at);
+                    require(header != std::string::npos &&
+                                body.compare(header, 9, "# Stats\r\n") == 0,
+                            "INFO counter belongs inside Stats");
+                }
+            }
             if (std::string(section) == "server")
                 require(body.starts_with("# Server\r\n") &&
                             body.find("# Keyspace") == std::string::npos,
@@ -250,8 +268,17 @@ void check(Fixture& f, bool resp3, const std::string& only) {
                 require(body == "# Keyspace\r\n", "empty keyspace");
             if (std::string(section) == "no-such-section")
                 require(body.empty(), "unknown INFO section");
-            if (*section && std::string(section) != "no-such-section")
+            if (*section && std::string(section) != "no-such-section") {
                 require(body.starts_with("# "), "requested INFO section is present");
+                if (std::string(section) != "all" && std::string(section) != "default") {
+                    const auto end = body.find("\r\n");
+                    std::string header = body.substr(2, end - 2);
+                    for (char& ch : header) ch = std::tolower(static_cast<unsigned char>(ch));
+                    require(header == section, "requested INFO starts with its own header");
+                    require(body.find("\r\n# ") == std::string::npos,
+                            "single INFO section contains no other section");
+                }
+            }
         }
         begin(f);
         queue(f, {"INFO", "server", "keyspace"});

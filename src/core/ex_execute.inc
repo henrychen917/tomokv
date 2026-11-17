@@ -11,6 +11,11 @@
 // must hold younger ordered work. Done is release-published only after the reply is complete;
 // the IO owner's acquire permits retirement. Queue allocation exceptions are not handled here.
 // Phase 1: validate ownership before dispatching tagged transaction or cleanup work.
+// Count dispatch attempts, including retries and tagged transaction tasks. The
+// fused specialization has no counter update.
+if constexpr (!Yielding && !ReadLocalNoEvict) {
+    if constexpr (!Fused) ++srv_->split_drain_stats(self_->id()).pass_tasks;
+}
 Server::ClientWorkScope client_work(*srv_, self_->id());
 // Forwarding, rather than a request epoch, resolves the route-read/enqueue race.  This check
 // must precede every shard dereference, including tagged MULTI and ownerless cleanup tasks.
@@ -30,7 +35,9 @@ if (multi_task_tagged(t)) {
     if (t.client) {
         Op& carrier = t.client->rob().at(t.op_id);
         if (has_parked_predecessor(t, carrier, t.shard)) {
-            atomic_deferred_.push_back(t);
+            if (__builtin_expect(srv_->debug_exec_poll(self_->id()), false))
+                multi_exec_poll_dispatch_wait(t, self_->id());
+            park_atomic_task(t);
             return true;
         }
         // An older same-connection unit may already have installed here without deciding,
@@ -49,7 +56,9 @@ if (multi_task_tagged(t)) {
                 t.client->id(),
                 [&t](const void* epoch) { return multi_task_owns_epoch(t, epoch); })) {
             shard.stats().atomic_exec_order_holds++;
-            atomic_deferred_.push_back(t);
+            if (__builtin_expect(srv_->debug_exec_poll(self_->id()), false))
+                multi_exec_poll_dispatch_wait(t, self_->id());
+            park_atomic_task(t);
             return true;
         }
     }
@@ -97,6 +106,19 @@ if (!t.client) {
 }
 // Phase 2: bind the ordinary task, enforce precise writes, and park dependency conflicts.
 Op& op = t.client->rob().at(t.op_id);
+// Eligibility is registry metadata on the flags word dispatch already consumes.
+// Arming never selects a different batch body for ordinary commands.
+if constexpr (!Yielding) {
+#ifdef TOMO_LONG_YIELD_ARM_ALL_CONTROL
+    const bool can_yield = true;
+#else
+    const bool can_yield = op.spec->flags & CmdFlags::YieldEligible;
+#endif
+    if (__builtin_expect(can_yield, false)) {
+        if (!t.scatter && (long_yield_limit_ || long_yield_scan_limit_))
+            return execute_long_yield<IofusedPrivateQueue>(t);
+    }
+}
 const int32_t shard_id = t.shard >= 0 ? t.shard : op.shard;
 Shard& sh = srv_->shard(shard_id);
 if constexpr (Fused && !ReadLocalNoEvict) {
@@ -144,7 +166,7 @@ if (has_parked_predecessor(t, op, shard_id) ||
     ((Timed && Fused ? __builtin_expect(t.scatter || op.atomic_hazard(), false)
                      : (t.scatter || op.atomic_hazard())) &&
      xshard_task_should_defer(*srv_, sh, t, op))) {
-    atomic_deferred_.push_back(t);
+    park_atomic_task(t);
     return true;
 }
 if (!t.scatter && (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
@@ -169,7 +191,7 @@ if (t.scatter) {
                                     : xshard_execute(t, sh, op, self_->id());
     }();
     if (result == ScatterTaskResult::Defer) {
-        atomic_deferred_.push_back(t);
+        park_atomic_task(t);
         return true;
     }
     if (result == ScatterTaskResult::Retry) return false;
@@ -206,7 +228,7 @@ if (t.scatter) {
     // drain off, and the lane the re-post waits for can be this executor's own (livelock).
     // Its connection holds the scatter barrier, so no younger task can overtake it.
     if (finished == ScatterFinish::Retry) {
-        atomic_deferred_.push_back(t);
+        park_atomic_task(t);
         return true;
     }
     if (finished == ScatterFinish::CommitQueued) {
@@ -257,6 +279,18 @@ if (t.scatter) {
             watch_execute_handler(sh, op);
         else
             op.spec->handler(sh, op);
+    }
+}
+// Only the study specialization inspects continuation ownership. Ordinary
+// executors compile this out, including exact slowlog and histogram executors.
+if constexpr (Yielding) {
+    if (long_yield_suspended()) {
+        // Read observers and demand sampling belong to the first-slice execution,
+        // even though reply completion will be owned by the continuation list.
+        note_lb_hash(sh, op.hash);
+        if (__builtin_expect(op.spec->flags & CmdFlags::NotifySelected, false))
+            notify_tracking_commit(op);
+        return true;
     }
 }
 // Phase 4: finish observers and persistence, then release Done and notify the IO owner.

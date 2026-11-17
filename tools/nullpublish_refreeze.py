@@ -2,7 +2,7 @@
 """Rebuild and commit the next null campaign's freeze; never run workloads.
 
 Run this on the landed mainline with tools/nullpublish_refreeze.py. All children
-inherit cores 112-127. A second invocation on a landed, unchanged freeze is a
+inherit the caller's CPU affinity. A second invocation on a landed, unchanged freeze is a
 no-op. An unlanded refreeze commit still fails the mandatory origin/cpp guard.
 """
 import argparse
@@ -144,8 +144,12 @@ def refreeze(root, generator):
     # worktree's previous object timestamps from choosing the wrong server.
     with tempfile.TemporaryDirectory(prefix='nullpublish-refreeze-', dir=build) as temporary:
         stage = Path(temporary)
+        cpus = ','.join(map(str, sorted(os.sched_getaffinity(0))))
+        build_command = ['taskset', '-c', cpus, 'make',
+                         f'-j{min(16, len(os.sched_getaffinity(0)))}',
+                         '-B', 'build/tomokv', 'build/tailgen']
         with (build / 'nullpublish-refreeze-build.log').open('w') as log:
-            subprocess.run(['taskset', '-c', '112-127', 'make', '-j16', '-B', 'build/tomokv', 'build/tailgen'],
+            subprocess.run(build_command,
                            cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
         for source, destination in ((root / 'build/tomokv', ARTIFACTS[0]),
                                     (root / 'build/tailgen', ARTIFACTS[1]), (generator, ARTIFACTS[2])):
@@ -163,8 +167,8 @@ def refreeze(root, generator):
             artifacts.append(dict(path=relative, bytes=path.stat().st_size, sha256=sha(path),
                                   mode=path.stat().st_mode & 0o777))
         freeze = dict(schema=3, kind='nullpublish-build-freeze', source_commit=head,
-                      inputs=inputs, artifacts=artifacts, build_cpus='112-127',
-                      build_command='taskset -c 112-127 make -j16 -B build/tomokv build/tailgen', measurements_run=False,
+                      inputs=inputs, artifacts=artifacts, build_cpus=cpus,
+                      build_command=' '.join(build_command), measurements_run=False,
                       campaign_arms={'A': ARTIFACTS[0], 'B': ARTIFACTS[0]})
         updated = report.replace(campaign(report), script)
         start, end = updated.index(BEGIN), updated.index(END) + len(END)
@@ -192,7 +196,6 @@ def main():
                         help='regenerate and syntax-check the report fence only; landed refreeze still required')
     parser.add_argument('--memtier', type=Path, default=Path(shutil.which('memtier_benchmark') or '/usr/bin/memtier_benchmark'))
     args = parser.parse_args()
-    os.sched_setaffinity(0, set(range(112, 128)))
     require(not (args.check and args.generate_script), 'choose --check or --generate-script')
     if args.generate_script:
         print(generate_script(ROOT))

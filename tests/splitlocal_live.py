@@ -89,14 +89,14 @@ def probe(host, port, mode, database, output):
         assert len(keys) == 32, 'fresh foreign-owner keys armed'
         before = conn.must('DEBUG', 'SPLITLOCAL-PREBUILDS')
         assert isinstance(before, int), 'instrumented counter available'
-        value = b'x' * 1024
+        value = b'x' * 8193
         operations = 256
         # Eight rounds, one command at a time: no inbox backpressure can
         # inflate the successful-candidate count through refused-post retries.
         for i in range(operations):
             key = keys[i % len(keys)]
             assert conn.must('SET', key, value) == b'OK', 'SET reply'
-            assert conn.must('GET', key) == value, '1 KiB SET read-your-own-write'
+            assert conn.must('GET', key) == value, '8193-byte SET read-your-own-write'
         after = conn.must('DEBUG', 'SPLITLOCAL-PREBUILDS')
         expected = operations if mode == '1s' else 0
         assert after - before == expected, ('prebuild count', after - before, expected)

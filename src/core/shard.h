@@ -257,13 +257,29 @@ public:
             return store_.try_overwrite_notify(hash, key, value, &flat_notify_sink_);
         return store_.try_overwrite(hash, key, value);
     }
+    bool word_publish_has_claims() const { return !watch_reservations_.empty(); }
+    struct WordPublishClaimGuard {
+        bool active;
+        bool previous = false;
+        explicit WordPublishClaimGuard(bool claimed) : active(claimed) {
+            if (active) {
+                previous = word_publish_suppressed;
+                word_publish_suppressed = true;
+            }
+        }
+        ~WordPublishClaimGuard() {
+            if (active) word_publish_suppressed = previous;
+        }
+    };
     template <bool kNotify>
     FlatStore::TtlResult store_set_expire(uint64_t hash, Slice key, int64_t at) {
+        WordPublishClaimGuard guard(word_publish_has_claims());
         if constexpr (kNotify) return store_.set_expire_notify(hash, key, at, &flat_notify_sink_);
         return store_.set_expire(hash, key, at);
     }
     template <bool kNotify>
     FlatStore::TtlResult store_persist(uint64_t hash, Slice key) {
+        WordPublishClaimGuard guard(word_publish_has_claims());
         if constexpr (kNotify) return store_.persist_notify(hash, key, &flat_notify_sink_);
         return store_.persist(hash, key);
     }
@@ -301,9 +317,9 @@ public:
                                     bool reserve = true);
     bool watch_write_ready(Slice key, const void* token = nullptr);
     bool watch_group_write_ready(Slice key, const void* token = nullptr);
-    bool watch_key_ready(const std::string& key, const void* token, bool all_units);
+    bool watch_key_ready(const TxnKeyName& key, const void* token, bool all_units);
     template <bool Fifo>
-    bool watch_key_ready_impl(const std::string& key, const void* token, bool all_units,
+    bool watch_key_ready_impl(const TxnKeyName& key, const void* token, bool all_units,
                               uint64_t stamp = UINT64_MAX);
     bool watch_fifo_write_ready(Slice key, const void* token);
     bool watch_fifo_all_write_ready(const void* token);
@@ -311,7 +327,7 @@ public:
                           const struct MultiRetryPromoter* promoter = nullptr);
     void watch_finish_unit(const std::vector<struct TxnClaim>& keys, const void* token,
                            const struct MultiRetryPromoter* promoter = nullptr);
-    void watch_promote_unit_waiter(const std::string& key,
+    void watch_promote_unit_waiter(const TxnKeyName& key,
                                    const struct MultiRetryPromoter* promoter);
     bool watch_writer_mark(Slice key, const void* token, bool whole, uint64_t stamp);
     uint64_t watch_writer_stamp(Slice key, const void* token, bool whole = false) const;
@@ -319,6 +335,7 @@ public:
     void watch_writer_check(Slice key, bool whole, uint64_t stamp);
     bool watch_writer_unmark(Slice key, const void* token, bool whole = false);
     bool watch_txn_write_ready(Slice key, MultiExecState& state);
+    bool watch_txn_write_ready(Slice key, MultiExecState& state, uint64_t hash);
     void watch_reserve_write(Slice key, Client* writer, uint64_t writer_generation,
                              const void* token, std::atomic<uint64_t>* epoch,
                              std::atomic<bool>* aborted, std::atomic<uint32_t>* refs);
@@ -328,10 +345,10 @@ public:
     bool watch_flush(int physical_db = -1);
     bool watch_reserve_flush(int physical_db, const void* token, std::atomic<uint64_t>* epoch,
                              std::atomic<bool>* aborted, std::atomic<uint32_t>* refs);
-    bool watch_finalize_reservation(const std::string& key);
-    bool watch_finalize_queue(const std::string& key, TxnKeyQueue& queue);
+    bool watch_finalize_reservation(const TxnKeyName& key);
+    bool watch_finalize_queue(const TxnKeyName& key, TxnKeyQueue& queue);
     bool /* TOMO_TOOL_BIND watch_append_reservation */ watch_append_reservation(
-        const std::string& key, const WatchReservation& reservation, TxnWaiter* handle = nullptr);
+        const TxnKeyName& key, const WatchReservation& reservation, TxnWaiter* handle = nullptr);
     void watch_prune_stale(const std::string& key);
 
     // ---- locality --------------------------------------------------------------------------------
@@ -560,7 +577,7 @@ private:
     StreamLimits stream_limits_;
     std::unordered_map<std::string, std::vector<WatchEntry>> watchers_;
     // One key can carry several undecided reservations at once -- see WatchReservation::blocking.
-    std::unordered_map<std::string, TxnKeyQueue> watch_reservations_;
+    std::unordered_map<TxnKeyName, TxnKeyQueue, TxnKeyHash> watch_reservations_;
     // Notification bindings belong to the cold tail. Moving server_ into the hot
     // header would shift store/statistics fields and their cache-line placement.
     Server* server_ = nullptr;

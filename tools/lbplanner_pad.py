@@ -100,7 +100,7 @@ def source_proof():
     fused_guard = 'if (cfg_.thread_mode == ThreadMode::Fused) return;'
     assert fused_guard in monitor, 'PAD PRE fused monitor bypass missing'
     monitor = monitor.replace(fused_guard, '')
-    for path in ('src/main.cc', 'src/core/genthread.cc', 'src/core/rl2s.cc', 'src/core/reorder.cc'):
+    for path in ('src/main.cc', 'src/core/genthread.cc', 'src/core/reorder.cc'):
         old = pre(path)
         if path.endswith(('genthread.cc', 'reorder.cc')):
             assert 'flipctl_tick(' not in old and 'srv.databases().join_workers(srv, pool);' in old

@@ -72,14 +72,14 @@ struct CoreConcurrencyTest {
         }
     }
     static Slice slice(const std::string& s) { return {s.data(), static_cast<uint32_t>(s.size())}; }
-    template <bool Fused, bool SplitLocal = false>
+    template <bool Fused>
     struct Fixture {
         Server server;
-        ExLoopT<Fused || SplitLocal> ex;
+        ExLoopT<Fused> ex;
         IoLoop io;
-        const uint32_t owner = Fused || SplitLocal ? 0 : 6;
+        const uint32_t owner = Fused ? 0 : 6;
         uint32_t now = 1000;
-        std::atomic<bool> limits{false};
+        std::atomic<uint8_t> limits{false};
         unsigned sq_head = 0;
         unsigned cq_head = 0, cq_tail = 0;
         std::array<io_uring_sqe, 8> sqes{};
@@ -107,7 +107,7 @@ struct CoreConcurrencyTest {
             config.wb_complete_visits = visits;
             config.databases = kSingleDatabase ? 1 : 4;
             config.shards = 16;
-            config.read_local = SplitLocal;
+            config.read_local = 0;
             config.atomic = 1;
             config.save.clear();
             require(server.init(config), "in-memory server state");
@@ -122,11 +122,6 @@ struct CoreConcurrencyTest {
             ex.self_ = &server.thread(owner);
             ex.cached_now_ms_ = 1000;
             server.bind_owner_notify_pending(owner, &ex.notify_keyless_pending_);
-            if constexpr (SplitLocal) {
-                ex.read_local_.impl = std::make_unique<ReadLocalExImpl>();
-                require(ex.read_local_impl().deferred.init(&server, ex.self_),
-                        "split reader QSBR queue");
-            }
             ex.refresh_live_config();
             ex.slowlog_armed_ = false;
             g_ring_epoll_mode = true;
@@ -135,7 +130,7 @@ struct CoreConcurrencyTest {
             io.srv_ = &server;
             io.cache_writeback_config();
             io.self_ = &server.thread(0);
-            if constexpr (Fused || SplitLocal) {
+            if constexpr (Fused) {
                 io.fused_executor_ = &ex;
                 ex.bind_fused_completion(nullptr, [](void*, Client*) {});
             }
@@ -194,13 +189,12 @@ struct CoreConcurrencyTest {
                             std::memory_order_release);
         }
     }
-    template <bool Fused, bool SplitLocal>
-    static unsigned phase(Fixture<Fused, SplitLocal>& f, bool r7 = false) {
+    template <bool Fused>
+    static unsigned phase(Fixture<Fused>& f, bool r7 = false) {
         if constexpr (Fused) {
             if (r7) return f.io.template r7_flush_ready<false, false, true>();
         }
-        return f.io.template flush_ready < false, false, Fused || SplitLocal, false, false,
-               SplitLocal > ();
+        return f.io.template flush_ready < false, false, Fused, false, false > ();
     }
     template <bool Fused>
     static void budget(bool r7) {
@@ -373,7 +367,7 @@ struct CoreConcurrencyTest {
                             "2s uses exact composite fraction");
                 }
             }
-        for (unsigned bytes : {511u, 512u, 513u}) {
+        for (unsigned bytes : {511u, 512u, 513u, 16383u, 16384u, 16385u}) {
             Fixture<false> f;
             Client c(-1);
             f.client(c, 1);
@@ -382,7 +376,7 @@ struct CoreConcurrencyTest {
             c.rob().at(0).reply.append(payload.data(), payload.size());
             f.io.enqueue_serve(&c);
             phase(f);
-            require(c.rob().in_flight() == (bytes < 512 ? 32u : 31u), "2s Done byte clause");
+            require(c.rob().in_flight() == (bytes < wb_rule::kWbLargeBytes ? 32u : 31u), "2s capped reply and large escape");
         }
         Fixture<false> f;
         Client c(-1);
@@ -393,29 +387,6 @@ struct CoreConcurrencyTest {
         f.io.enqueue_serve(&c);
         phase(f);
         require(c.rob().in_flight() == 32 && c.serve_pending(), "2s hole cannot be crossed");
-    }
-    static void split_local_policy(bool sweeping) {
-        Fixture<false, true> f;
-        Client c(-1);
-        f.client(c, 1);
-        fill(c, 32, 1);
-        require(f.ex.read_local_enabled() && f.server.thread_mode() == ThreadMode::Split,
-                "physical split reader is armed");
-        f.io.enqueue_serve(&c);
-        std::vector<std::unique_ptr<Client>> tails;
-        for (unsigned i = 0; i < 96; ++i) {
-            auto tail = std::make_unique<Client>(-1);
-            f.client(*tail, i + 2);
-            fill(*tail, 1, 1);
-            f.io.enqueue_serve(tail.get());
-            tails.push_back(std::move(tail));
-        }
-        if (sweeping)
-            f.io.sweep<false, false, false, true, true>();
-        else
-            phase(f);
-        require(f.io.wb_.stats().serves == 96 && c.rob().in_flight() == 32 && c.serve_pending(),
-                "2s reader capability shares composite writeback");
     }
     static void split_chunk() {
         Fixture<false> f;
@@ -540,7 +511,12 @@ struct CoreConcurrencyTest {
         observed_ex = &f.ex;
         observed_ops = 0;
         std::vector<std::unique_ptr<Client>> clients;
-        for (unsigned i = 0; i < 257; ++i) {
+        // Each producer supplies one 32-op execution chunk, at or below
+        // kSplitDrainCap. This pins execution batching independently of the
+        // producer drain cap: a 64-op mutant combines the two chunks and
+        // fails observed_get at operation 33.
+        constexpr unsigned tasks = 2 * 32;
+        for (unsigned i = 0; i < tasks; ++i) {
             auto c = std::make_unique<Client>(-1);
             f.client(*c, i + 1);
             Task task = f.get(*c, key);
@@ -554,18 +530,18 @@ struct CoreConcurrencyTest {
         f.ex.slowlog_armed_ = timed;
         if (timed) f.ex.slowlog_state_.escalate_batches = 1;
         // Omit the template argument: pins the default entry, not an explicit test-only width.
-        require(f.ex.drain_tasks<>(unmasked) == 257 && observed_ops == 257,
+        require(f.ex.drain_tasks<>(unmasked) == tasks && observed_ops == tasks,
                 "default split EX full drain");
         for (auto& c : clients)
             require(c->rob().at(0).state.load() == OpState::Done, "all GETs Done");
         require(f.ex.self_->ex_inbound_quiesced(), "EX sources retired");
     }
-    template <bool Fused, bool Local = false>
+    template <bool Fused>
     static void wbland_policies(bool r7) {
         for (const auto& [small, delay] : {std::pair{16u, 3u}, {0u, 3u}, {8u, 1u}, {64u, 0u}})
             for (unsigned depth : {2u, 4u, 5u, 8u, 16u, 17u, 32u, 64u})
                 for (int policy : {0, 1}) {
-                    Fixture<Fused, Local> f(policy, small, delay);
+                    Fixture<Fused> f(policy, small, delay);
                     require(f.io.wb_config_.policy == policy &&
                                 f.io.wb_config_.small_pipe == small &&
                                 f.io.wb_config_.complete_visits == delay,
@@ -649,7 +625,7 @@ struct CoreConcurrencyTest {
                 }
         // Dead entries bypass defer() but must clear a nonzero wait count, and closing
         // live entries must still drain. Exercise the physical envelope, including R7.
-        Fixture<Fused, Local> f;
+        Fixture<Fused> f;
         Client dead(-1), closing(-1);
         f.client(dead, 1);
         f.client(closing, 2);
@@ -677,8 +653,6 @@ struct CoreConcurrencyTest {
             wbland_policies<true>(r7);
         else if (name == "wbland-split")
             wbland_policies<false>(false);
-        else if (name == "wbland-local")
-            wbland_policies<false, true>(false);
         else if (name == "fused-budget")
             budget<true>(r7);
         else if (name == "split-budget")
@@ -711,10 +685,6 @@ struct CoreConcurrencyTest {
             split_aof();
         else if (name == "split-capture-multi")
             split_capture_multi();
-        else if (name == "split-local")
-            split_local_policy(false);
-        else if (name == "split-local-sweep")
-            split_local_policy(true);
         else if (name == "fused-parse")
             parse<true>();
         else if (name == "split-parse")

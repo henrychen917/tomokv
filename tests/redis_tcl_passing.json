@@ -1536,13 +1536,7 @@
     },
     "unit/type/list": {
       "extra_args": [],
-      "known_setup_errors": [
-        {
-          "command": "r config set list-compress-depth 2",
-          "count": 1,
-          "reply": "ERR Unknown option or number of arguments for CONFIG SET - 'list-compress-depth'"
-        }
-      ],
+      "known_setup_errors": [],
       "passed_tests": [
         "BLMOVE (left, left) with a client BLPOPing the target list in tests/unit/type/list.tcl",
         "BLMOVE (left, right) with a client BLPOPing the target list in tests/unit/type/list.tcl",
@@ -1784,7 +1778,13 @@
         "Unblock fairness is kept while pipelining in tests/unit/type/list.tcl",
         "Variadic RPUSH/LPUSH in tests/unit/type/list.tcl",
         "client unblock tests in tests/unit/type/list.tcl",
-        "client unblock tests in tests/unit/type/list.tcl"
+        "client unblock tests in tests/unit/type/list.tcl",
+        "packed node check compression combined with trim in tests/unit/type/list.tcl",
+        "packed node check compression with insert and pop in tests/unit/type/list.tcl",
+        "packed node check compression with lset in tests/unit/type/list.tcl",
+        "plain node check compression combined with trim in tests/unit/type/list.tcl",
+        "plain node check compression with insert and pop in tests/unit/type/list.tcl",
+        "plain node check compression with lset in tests/unit/type/list.tcl"
       ],
       "seconds": {
         "1s": 9.68,
@@ -1834,16 +1834,15 @@
     },
     "unit/type/list-3": {
       "extra_args": [],
-      "known_setup_errors": [
-        {
-          "command": "config_set list-compress-depth $comp",
-          "count": 1,
-          "reply": "ERR Unknown option or number of arguments for CONFIG SET - 'list-compress-depth'"
-        }
-      ],
+      "known_setup_errors": [],
       "passed_tests": [
         "Explicit regression for a list bug in tests/unit/type/list-3.tcl",
-        "Regression for quicklist #3343 bug in tests/unit/type/list-3.tcl"
+        "Regression for quicklist #3343 bug in tests/unit/type/list-3.tcl",
+        "Stress tester for #3343-alike bugs comp: 0 in tests/unit/type/list-3.tcl",
+        "Stress tester for #3343-alike bugs comp: 1 in tests/unit/type/list-3.tcl",
+        "Stress tester for #3343-alike bugs comp: 2 in tests/unit/type/list-3.tcl",
+        "ziplist implementation: encoding stress testing in tests/unit/type/list-3.tcl",
+        "ziplist implementation: value encoding and backlink in tests/unit/type/list-3.tcl"
       ],
       "seconds": {
         "1s": 0.27,
@@ -2847,7 +2846,7 @@
   "scriptfix2": {
     "promoted_assertions": 78,
     "source": "tests/fixtures/redis-tcl-promotions.json",
-    "remaining_dependencies": "MEASURE-REQUEST-scriptfix2.md"
+    "remaining_dependencies": "git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-scriptfix2.md"
   },
   "infofix_promotions": [
     {
@@ -3120,7 +3119,7 @@
         "List invalid list-max-listpack-size config"
       ]
     },
-    "note": "MULTI with config error already passed PRE; replication-specific multi-pattern/argument tests remain excluded. Native list compression setup remains a known error. Stream-cgroups appendonly setup now succeeds and exposes the existing native-format refusal of aof-use-rdb-preamble no; the replacement setup signature is recorded explicitly, with the same 50 assertions."
+    "note": "MULTI with config error already passed PRE; replication-specific multi-pattern/argument tests remain excluded. Native list compression setup was a known error until s2a; books11 now requires the newly reached list/list-3 assertions. Stream-cgroups appendonly setup now succeeds and exposes the existing native-format refusal of aof-use-rdb-preamble no; the replacement setup signature is recorded explicitly, with the same 50 assertions."
   },
   "cmdfix2_promotions": [
     {

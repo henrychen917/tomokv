@@ -1,6 +1,7 @@
 #pragma once
 // Owner-local claim index. Nodes live in immutable-after-publication claim slots.
 #include <array>
+#include "txn_key_name.h"
 #include <atomic>
 #include "../base/tomo_assert.h"
 #include <cstdint>

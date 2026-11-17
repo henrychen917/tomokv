@@ -20,6 +20,12 @@ namespace tomo {
 // Shared by Buf and Op::Sink: literal bytes excluding the terminating NUL.
 inline constexpr size_t kInlineLiteralMax = 16;
 
+// Owner-thread diagnostic witnesses; updated only when a large allocation is released.
+// No shared word and no change to any locked object layout.
+inline thread_local uint64_t reply_retention_releases = 0;
+inline thread_local uint64_t exec_retention_releases = 0;
+inline constexpr size_t kOutputRetain = 64 * 1024;
+
 // ---- key byte equality ------------------------------------------------------------------------
 // Key equality for FlatStore probes and other key-identity lookups. Inlining short comparisons
 // avoids a library call and caller-saved register spills while the probe keeps its state live.

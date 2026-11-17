@@ -9,6 +9,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import time
 
 from _lib import Conn, RespError, info, owner_buckets, topology
 
@@ -274,10 +275,11 @@ def main():
         ):
             check('cjson state:' + label, target.command(*argv), oracle.command(*argv))
         check('SCRIPT KILL idle', target.command('SCRIPT', 'KILL'), oracle.command('SCRIPT', 'KILL'))
-        # TomoKV deliberately retains its pre-existing instruction budget, while
-        # Redis admits a time-limited busy window and then accepts explicit KILL.
-        # Prove both behaviours with every helper and both invocation surfaces;
-        # do not claim byte equivalence for this documented execution-policy gap.
+        # Both engines accept explicit KILL after the busy threshold. Redis also
+        # reports BUSY to unrelated clients; TomoKV keeps other workers serving.
+        # Exercise every helper and both invocation surfaces.
+        old_target_limit = target.cmd('CONFIG', 'GET', 'lua-time-limit')[1]
+        assert target.cmd('CONFIG', 'SET', 'lua-time-limit', 50) == b'OK'
         old_limit = oracle.cmd('CONFIG', 'GET', 'lua-time-limit')[1]
         assert oracle.cmd('CONFIG', 'SET', 'lua-time-limit', 1) == b'OK'
         try:
@@ -286,10 +288,17 @@ def main():
                     ('EVAL', ('EVAL', 'while true do ' + body + ' end', 1, key), ('SCRIPT', 'KILL')),
                     ('FCALL', ('FCALL', 'lualibs_spin_' + str(i), 1, key), ('FUNCTION', 'KILL')),
                 ):
-                    got = target.command(*argv)
-                    bounded = got.startswith(b'-BUSY ') and b'instruction limit' in got
+                    target.send(*argv)
+                    time.sleep(.1)
+                    killer = Wire(args.host, args.port, timeout=15)
+                    try:
+                        assert killer.command(*kill) == b'+OK\r\n'
+                    finally:
+                        killer.close()
+                    got = target.frame()
+                    bounded = got.startswith(b'-ERR Script killed by user with SCRIPT KILL...')
                     if not bounded:
-                        failures.append(surface + ':instruction-budget:' + body)
+                        failures.append(surface + ':explicit-kill:' + body)
                     running = Wire(args.oracle[0], int(args.oracle[1]), timeout=15)
                     try:
                         running.send(*argv)
@@ -306,12 +315,13 @@ def main():
                         reply = running.frame()
                         assert b'killed' in reply.lower(), reply
                         print(json.dumps(dict(control=surface + ':' + body, target=describe(got),
-                            target_instruction_budget=bounded, oracle_busy=describe(busy),
+                            target_explicit_kill=bounded, oracle_busy=describe(busy),
                             oracle_kill=describe(killed), oracle_reply=describe(reply))), flush=True)
                     finally:
                         oracle.command(*kill)
                         running.close()
         finally:
+            assert target.cmd('CONFIG', 'SET', 'lua-time-limit', old_target_limit) == b'OK'
             assert oracle.cmd('CONFIG', 'SET', 'lua-time-limit', old_limit) == b'OK'
         # FUNCTION FLUSH rebuilds Redis's function engine, leaving EVAL's alone.
         # Exercise both spellings and LOAD immediately after FLUSH, so an owner

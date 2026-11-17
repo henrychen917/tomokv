@@ -21,20 +21,29 @@ make(){
   if [ "$*" = '-q all' ]; then return "$RELEASE_RC"; fi
   return "$FRESH_RC"
 }
-pausable(){ return "$BUILD_RC"; }
+pausable(){
+  printf '%s\n' "$@" > "$TMPDIR/build-argv"
+  return "$BUILD_RC"
+}
 row_begin(){ printf '%s\n' "$unit_root"; exit 0; }
 '''
         with tempfile.TemporaryDirectory(prefix='rlfix5-gate-') as directory:
-            env = dict(os.environ, TMPDIR=directory, PORT='21500',
+            env = dict(os.environ, TMPDIR=directory, RUN_DIR=directory, PORT='21500',
                        RELEASE_RC=str(release), BUILD_RC=str(build), FRESH_RC=str(fresh),
                        GATE_RLFIX5_UNITS=external, LC_ALL='C')
             result = subprocess.run(['bash', '-c', mocks + body + '\njob_rlfix5 monotonic'],
                                     cwd=ROOT, env=env, text=True, capture_output=True, check=True)
+            if not external and release == 0:
+                argv = (Path(directory) / 'build-argv').read_text().splitlines()
+                self.assertIn('RLFIX5_BUILD_DIR=' + directory + '/rlfix5/counts', argv)
+                self.assertIn('RLFIX5_REPORT_DIR=' + directory + '/rlfix5/reports', argv)
+                self.assertIn('RLFIX5_STAMP=' + directory + '/rlfix5/scopes.stamp', argv)
             selected = result.stdout.strip()
             return selected, directory + '/missing'
 
     def test_current_fixture(self):
-        self.assertEqual(self.selection()[0], str(ROOT / 'build/rlfix5/counts/scopes/post'))
+        selected, missing = self.selection()
+        self.assertEqual(selected, str(Path(missing).parent / 'rlfix5/counts/scopes/post'))
 
     def test_failed_build_rejects_old_fixture(self):
         actual, missing = self.selection(build=1)

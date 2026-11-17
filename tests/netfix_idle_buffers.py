@@ -35,24 +35,35 @@ int main() {
     c.set_last_interaction_s(100);
     policy.visit(c, 100000, false, false);
     b.clear();
-    policy.visit(c, 105001, false, false); // reset the old burst peak
+    policy.visit(c, 105001, false, false);
+    assert(b.cap() == tomo::kWbufInline); // >2 s idle releases even the old burst peak
+    b.reserve(65536); b.commit_raw(49152); // a fresh active burst after reclamation
     c.set_last_interaction_s(106);
-    b.commit_raw(4096);
     policy.visit(c, 106000, false, false);
-    assert(b.size() == 4096); // pending bytes cannot be reclaimed
     b.clear();
-    policy.visit(c, 106001, false, true);
+    c.set_last_interaction_s(111);
+    policy.visit(c, 111001, false, false); // active: reset the old burst peak
+    assert(b.cap() == 65536);
+    b.commit_raw(4096);
+    c.set_last_interaction_s(112);
+    policy.visit(c, 112000, false, false);
+    policy.visit(c, 115000, false, false); // idle, but pending output is still in use
+    assert(b.size() == 4096); // pending bytes cannot be reclaimed
+    assert(b.cap() == 65536);
+    b.clear();
+    c.set_last_interaction_s(115);
+    policy.visit(c, 115001, false, true);
     assert(b.cap() == 65536); // OpenSSL's pinned plaintext is a separate fence
-    policy.visit(c, 106002, false, false);
+    policy.visit(c, 115002, false, false);
     assert(b.cap() >= 4097 && b.cap() < 65536);
-    policy.visit(c, 111003, false, false);
-    policy.visit(c, 111004, false, false);
+    policy.visit(c, 120003, false, false);
+    policy.visit(c, 120004, false, false);
     assert(b.cap() == tomo::kWbufInline);
     size_t avail;
     c.read_space(65536, avail, true);
-    assert(policy.visit(c, 112000, true, false));
+    assert(policy.visit(c, 121000, true, false));
     assert(c.rcap() >= 65536); // cancellation acknowledgement is not a pointer fence
-    assert(!policy.visit(c, 112001, false, false));
+    assert(!policy.visit(c, 121001, false, false));
     assert(c.rcap() == tomo::kRbufInitial);
 }
 '''

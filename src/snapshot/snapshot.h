@@ -104,6 +104,8 @@ public:
         return writer_tid_.load(std::memory_order_relaxed) == tid && phase() != Phase::Idle;
     }
     bool in_progress() const { return phase() != Phase::Idle; }
+    std::atomic<int64_t> last_bgsave_duration_sec{-1};
+    uint64_t save_started_ns_ = 0;  // Writer-owned; sampled only at snapshot lifecycle boundaries.
     int64_t last_save_time() const { return last_save_time_.load(std::memory_order_relaxed); }
 
     // Cut/atomic-barrier instrumentation. cuts_waited() is the FIRED proof for the group drain:
@@ -144,6 +146,8 @@ private:
     void abort_file();
     void discard_chunks();
     void set_error(const char* text);
+    // stall11 S2 candidate: changes whenever a shutdown save or cancellation advances.
+    uint64_t shutdown_progress(const Server& server) const;
 
     std::unique_ptr<ChunkChan[]> chunk_in_;
     NotifyMask chunk_notify_;

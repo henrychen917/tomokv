@@ -185,6 +185,8 @@ def require_workload_witness(cell, before, after, mode_before, mode_after, legac
             # A Long-only queue correctly stays FIFO, even with outstanding blockers.
             # Do not infer a missed opportunity from command mix or claim engagement:
             # require a directed, same-binary armed OFF/ON execution-order control.
+            # Current control holds BITCOUNT while another connection SETBIT passes;
+            # its exact bit-count oracle and FIFO twin prove directed engagement.
             # Its FIFO arm is the negative control; failed/unreached controls are red.
             control = read_local_control or {}
             if (cell.mode != "1s" or cell.read_local != 1 or

@@ -55,6 +55,75 @@ static std::string flipfix6_command(Fixture<false>& f, Client& client,
     return reply;
 }
 
+// snapstall12 (80794837c9): an EXEC's snapshot apply window opens at PUBLICATION, no longer at
+// admission. The admission credit (atomic_inflight) is taken at admission and ends at reply
+// retirement; the apply window (atomic_apply_inflight) covers published owner work only. Name both
+// observed counts before failing.
+static void flipfix6_credits(Fixture<false>& f, uint64_t admission, uint64_t apply,
+                             const char* what) {
+    const uint64_t got_admission = f.server.atomic_inflight();
+    const uint64_t got_apply = f.server.atomic_apply_inflight();
+    if (got_admission == admission && got_apply == apply) return;
+    std::fprintf(stderr, "flipfix6 credits: admission=%llu (want %llu) apply=%llu (want %llu)\n",
+                 static_cast<unsigned long long>(got_admission),
+                 static_cast<unsigned long long>(admission),
+                 static_cast<unsigned long long>(got_apply),
+                 static_cast<unsigned long long>(apply));
+    require(false, what);
+}
+
+// Resume a prepared S2 state through the production IO multi hook (flipfix6_command imitates
+// publication and so cannot see the window). multi_dispatch_entry finds session->pending and
+// publishes it with multi_dispatch_attempt, which opens the state's apply window right before its
+// first owner task becomes visible. Owners then run in production order (ex_loop.h); the IO retires
+// the reply with multi_retire_entry and, as its serve pass does at quiescence, releases the EXEC
+// barrier that multi_dispatch_entry armed.
+static std::string flipfix6_publish(Fixture<false>& f, Client& client, MultiExecState* pending,
+                                    std::initializer_list<Slice> args, uint64_t admission) {
+    Op* op = client.rob().acquire<false>();
+    require(op, "S2 resume ROB acquisition");
+    for (auto arg : args) require(op->push_arg(arg), "S2 resume arg");
+    op->spec = command_lookup(op->arg(0));
+    require(op->spec, "S2 resume command registered");
+    op->db = client.session().db_index;
+    op->state.store(OpState::Issued, std::memory_order_release);
+    const auto id = client.rob().dispatch_id();
+    require(multi_dispatch_entry(f.io, client, *op, 0) && !client.atomic_backpressure() &&
+                client.rob().dispatch_id() == id + 1 && op->multi_state() == pending &&
+                !client.flip_session_pending(),
+            "S2 resume publishes the same prepared state");
+    flipfix6_credits(f, admission, 1, "S2 publication opens one apply window");
+    for (unsigned pass = 0;
+         pass < 1000 && op->state.load(std::memory_order_acquire) != OpState::Done; ++pass) {
+        for (auto tid : f.server.placement().ex_threads()) {
+            auto& loop = f.loops[tid];
+            loop.service_multi_retries();
+            loop.service_atomic_deferred();
+            loop.service_xshard_retries();
+            if (loop.xshard_retries_.empty()) loop.service_ordered_deferred();
+            if (loop.xshard_retries_.empty() && loop.ordered_deferred_.empty())
+                loop.drain_tasks(true);
+            loop.flush_xshard_commits();
+        }
+        multi_owner_pass_entry(f.io);
+    }
+    require(op->state.load(std::memory_order_acquire) == OpState::Done,
+            "S2 resumed owner work completes");
+    std::string reply;
+    require(client.rob().drain([&](Op& done) {
+        multi_retire_entry(f.io, client, done);
+        reply.assign(done.reply.data(), done.reply.size());
+    }) == 1,
+            "S2 resume retires exactly one reply");
+    flipfix6_owner_drain(f);
+    require(client.rob().quiesced(), "S2 resume ROB empty after reply");
+    client.barrier_release_quiesced();
+    client.set_in_active(false);
+    f.io.active_.erase(&client);
+    f.server.thread(client.ifid_thread()).ready().clear(client.wb_slot());
+    return reply;
+}
+
 static void flipfix6_pins(Client& client, unsigned aliases) {
     require(client.flip_migration_protocol_idle(), "FLIP accepts exactly the session pins");
     require(!client.migration_protocol_idle(), "LB still declines an allocated session");
@@ -184,8 +253,9 @@ static void flipfix6_s2(unsigned databases, unsigned atomic, bool converting, bo
     const unsigned credits = watch_pending ? 0 : 1;
     require(pending && client.flip_session_pending() && f.io.flip_io_drained(),
             "S2 armed before publication");
-    require(f.server.atomic_inflight() == credits && f.server.atomic_apply_inflight() == credits,
-            "S2 original admission/apply credits");
+    // Prepared but unpublished: the original admission credit (EXEC 1, WATCH 0) and no apply
+    // window (snapstall12: the window opens at publication).
+    flipfix6_credits(f, credits, 0, "S2 original admission/apply credits");
     f.io.flip_stage_snapshot_ = FlipStage::IoDrain;
     f.io.flip_control_pass<false>();
     require(!f.server.flip_acked(source, FlipStage::IoDrain) && f.server.flip_failed(error),
@@ -201,20 +271,22 @@ static void flipfix6_s2(unsigned databases, unsigned atomic, bool converting, bo
                 "executor fence unchanged; no S2 work published");
     auto* same = watch_pending ? prepare({Slice("WATCH"), slice(left)}, MultiIoAction::Dispatch)
                                : prepare({Slice("EXEC")}, MultiIoAction::Dispatch);
-    require(same == pending && client.ifid_thread() == source &&
-                f.server.atomic_inflight() == credits &&
-                f.server.atomic_apply_inflight() == credits,
+    require(same == pending && client.ifid_thread() == source,
             "refusal left pending and original admission untouched");
+    flipfix6_credits(f, credits, 0, "refusal left pending and original admission untouched");
     f.server.flip_refuse_active();
+    // The same state resumes through the production publication: its apply window opens there
+    // (checked inside flipfix6_publish) and both credits end by retirement (checked below).
     if (watch_pending) {
-        require(flipfix6_command(f, client, {Slice("WATCH"), slice(left)}) == "+OK\r\n",
+        require(flipfix6_publish(f, client, pending, {Slice("WATCH"), slice(left)}, credits) ==
+                    "+OK\r\n",
                 "same WATCH S2 resumes and replies exactly once after rollback");
         flipfix6_pins(client, databases);
         require(flipfix6_command(f, client, {Slice("UNWATCH")}) == "+OK\r\n",
                 "resumed S2 cleans all aliases");
     } else
         require(
-            flipfix6_command(f, client, {Slice("EXEC")}) ==
+            flipfix6_publish(f, client, pending, {Slice("EXEC")}, credits) ==
                 (flush_child ? "-EXECABORT Transaction discarded because of previous errors.\r\n"
                              : "*2\r\n:1\r\n:1\r\n"),
             "same EXEC S2 resumes and replies exactly once after rollback");

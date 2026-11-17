@@ -6,7 +6,7 @@
 // to the executing owner, whose release Done hands them back before IO's acquire and retirement.
 // Apart from state, no field may be written while another thread reads it. While an owner runs
 // the Op, others may read only state and parser-published immutable metadata
-// (see ShadowDispatch::length); special completion protocols are described below.
+// (see the immutable rank stamp in core/reorder.h); special completion protocols are described below.
 // The connection owner retires replies in order and sends them. Borrowed values and tagged state have separate cleanup
 // hooks; reset/destruction alone do not release those resources. sizeof(Op) is locked at 336 bytes.
 #pragma once
@@ -138,9 +138,16 @@ public:
         return true;
     }
 
+    size_t retained_heap_bytes() const {
+        return (reply.cap() > kInlineReply ? reply.cap() : 0) + argv_cap_ * sizeof(Slice);
+    }
     uint32_t argc() const { return argc_; }
+    void prefetch_arguments() const {
+        __builtin_prefetch(&argv_heap_, 0, 3);
+        __builtin_prefetch(&argv_inline_[1], 0, 3);
+    }
     Slice arg(uint32_t i) const { return argv_heap_ ? argv_heap_[i] : argv_inline_[i]; }
-    Slice cmd_name() const { return argc_ ? arg(0) : Slice{}; }
+    __attribute__((always_inline)) Slice cmd_name() const { return argc_ ? arg(0) : Slice{}; }
     Slice key() const {
         return argc_ > 1 ? arg(1) : Slice{};
     }  // point-key accessor; routed subcommands may differ
@@ -159,6 +166,23 @@ public:
         reply.shrink_to_inline();
     }
     bool oversized() const { return argv_heap_ != nullptr || reply.cap() > kShrinkKeep; }
+    // Child Ops do not pass through ROB retirement. Retain small argv arrays as
+    // well as small replies so repeated multi-key commands keep their allocation.
+    bool release_recycled_burst() {
+        bool released = false;
+        if (argv_cap_ * sizeof(Slice) > kShrinkKeep) {
+            std::free(argv_heap_);
+            argv_heap_ = nullptr;
+            argv_cap_ = 0;
+            released = true;
+        }
+        // 8 KiB GET children grow to 12 KiB: keep that working set across EXECs.
+        if (reply.cap() > 16 * 1024) {
+            reply.shrink_to_inline();
+            released = true;
+        }
+        return released;
+    }
 
     // ---- fields --------------------------------------------------------------------------------
     const CommandSpec* spec = nullptr;

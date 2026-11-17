@@ -43,10 +43,17 @@ class AssertionChecks(unittest.TestCase):
 
     def test_hash_and_function(self):
         sites = amap.scan(ROOT)
-        self.assertEqual(len(sites), 22)
+        self.assertEqual(len(sites), 24)
+        self.assertEqual({s.id for s in sites}, {
+            0x8eaaa9d1, 0x9248e48d, 0xe22cc6bf, 0xbb239bd2, 0x824e77ca,
+            0xc19c4e83, 0xfb1fd85f, 0xa7817021, 0xa76723f6, 0xb91ad684,
+            0x9f7faaf1, 0xedcd9184, 0xef3dd6f2, 0x919d052f, 0x8235cb69,
+            0xe918e724, 0x8b36eb41, 0x9c7472e5, 0xd58617aa, 0xb125b2cb,
+            0xe3abdf66, 0x93bbfc19, 0x838fb830, 0xd501e359})
         self.assertEqual({cpp.canonical_symbol(s.function) for s in sites}, {
             'tomo::FlatStore::storesize_replace', 'tomo::FlatStore::storesize_deadline',
             'tomo::FlatStore::make_word', 'tomo::Shard::init',
+            'tomo::FlatStore::set_embed_budget', 'tomo::Shard::watch_finalize_queue',
             'tomo::TxnWaiter::operator=', 'tomo::TxnWaiter::TxnWaiter',
             'tomo::TxnWaiter::~TxnWaiter', 'tomo::MultiOwnerRetryNode::~MultiOwnerRetryNode',
             'tomo::TxnRetryQueues::link', 'tomo::TxnRetryQueues::unlink',
@@ -113,6 +120,56 @@ int main(void) {
             '~Node() { TOMO_ASSERT(c); } }; }')
         self.assertEqual([s.function for s in sites],
                          ['n::Node::operator=', 'n::Node::Node', 'n::Node::~Node'])
+
+    def test_aligned_class_declarator(self):
+        sites = self.site('namespace n { struct alignas(64) Node {'
+                          'void check(){TOMO_ASSERT(ok);} }; }')
+        self.assertEqual([s.function for s in sites], ['n::Node::check'])
+
+    def test_conditional_class_alignment(self):
+        # multi.inc chooses two alignments for one opening class brace. The
+        # lexical union of both branches must not leave a phantom enclosing class.
+        sites = self.site('''namespace n {
+#ifdef PAD_CONTROL
+struct alignas(8) Node {
+#else
+struct alignas(64) Node {
+#endif
+int value;
+};
+void after(){TOMO_ASSERT(ok);}
+}''')
+        self.assertEqual([s.function for s in sites], ['n::after'])
+
+    def test_nested_alignment_and_attribute(self):
+        sites = self.site('namespace n { struct [[nodiscard]] alignas(alignof(long)) '
+                          'alignas(64) Node { void check(){TOMO_ASSERT(ok);} }; }')
+        self.assertEqual([s.function for s in sites], ['n::Node::check'])
+
+    def test_conditional_branches_keep_their_own_sites(self):
+        sites = self.site('''namespace n {
+#if FIRST
+void one(){TOMO_ASSERT(a);}
+#elif SECOND
+void two(){TOMO_ASSERT(b);}
+#else
+void three(){TOMO_ASSERT(c);}
+#endif
+void after(){TOMO_ASSERT(d);}
+}''')
+        self.assertEqual([s.function for s in sites],
+                         ['n::one', 'n::two', 'n::three', 'n::after'])
+
+    def test_ambiguous_conditional_scope_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'ambiguous conditional function scopes'):
+            self.site('''
+#if FIRST
+struct One {
+#else
+struct Two {
+#endif
+void check(){TOMO_ASSERT(ok);}
+};''')
 
     def test_lexer_and_physical_lines(self):
         code = '''// TOMO_ASSERT(nope)

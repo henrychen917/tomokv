@@ -62,7 +62,7 @@ static void prebuilt_ttl(bool armed) {
                       ReadLocalRetireSink::ReclaimFn reclaim) { reclaim(owner, p, n); },
                    &cache.blocks});
     }
-    const std::string value(1024, 'v'), updated(1024, 'u');
+    const std::string value(8193, 'v'), updated(8193, 'u');
     for (uint8_t db : {1, 15, 255, 0})
         for (unsigned length : {1, 0, 254, 255, 307}) {
             const std::string key(length, 'k');
@@ -78,9 +78,9 @@ static void prebuilt_ttl(bool armed) {
                 require(object->encoding() == Enc::Extern && object->has_ttl_slot() == slot &&
                             shard.store().deadline(hash, object) == deadline,
                         "prebuilt TTL replacement retains Extern encoding and deadline");
-                require(run(server, shard, db, {"GET", key}) == "$1024\r\n" + expected + "\r\n",
+                require(run(server, shard, db, {"GET", key}) == "$8193\r\n" + expected + "\r\n",
                         "prebuilt TTL GET exact bytes");
-                require(run(server, shard, db, {"STRLEN", key}) == ":1024\r\n",
+                require(run(server, shard, db, {"STRLEN", key}) == ":8193\r\n",
                         "prebuilt TTL STRLEN");
                 const int64_t ttl = deadline < 0 ? -1 : deadline - 1000;
                 require(run(server, shard, db, {"PTTL", key}) == ":" + std::to_string(ttl) + "\r\n",
@@ -93,7 +93,7 @@ static void prebuilt_ttl(bool armed) {
                             "prebuilt replacement remains readable in read-local lane");
                 }
             };
-            std::printf("L4 TTL case: read-local=%d db=%u key-bytes=%u value-bytes=1024\n", armed,
+            std::printf("L4 TTL case: read-local=%d db=%u key-bytes=%u value-bytes=8193\n", armed,
                         db, length);
             std::fflush(stdout);
             require(run(server, shard, db, {"SET", key, value, "EX", "60"}, true) == "+OK\r\n",
@@ -113,7 +113,7 @@ static void prebuilt_ttl(bool armed) {
                 check(value, -1, false);
                 if (std::strcmp(expire, "GETEX") == 0) {
                     require(run(server, shard, db, {expire, key, "PX", "60000"}) ==
-                                "$1024\r\n" + value + "\r\n",
+                                "$8193\r\n" + value + "\r\n",
                             "GETEX adds TTL to prebuilt value");
                 } else {
                     require(run(server, shard, db,
@@ -124,7 +124,7 @@ static void prebuilt_ttl(bool armed) {
                 check(value, 61000, true);
             }
             require(
-                run(server, shard, db, {"GETEX", key, "PERSIST"}) == "$1024\r\n" + value + "\r\n",
+                run(server, shard, db, {"GETEX", key, "PERSIST"}) == "$8193\r\n" + value + "\r\n",
                 "GETEX PERSIST preserves value");
             check(value, -1, true);
         }

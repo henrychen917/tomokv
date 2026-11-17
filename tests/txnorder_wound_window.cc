@@ -2,6 +2,8 @@
 #include <functional>
 #include <tuple>
 void woundfix_pause(int site, const void* unit);
+#define TOMO_EXECONEWAVE_TEST(n) ((n) == 6 && woundfix_drop_help)
+static bool woundfix_drop_help = false;
 #define main survivors_fixture_main
 #include "tests/atomic_survivors_unit.cc"
 #undef main
@@ -144,7 +146,9 @@ void exec_window(Server& server, bool oom = false) {
     auto* carrier = client.rob().acquire();
     require(carrier, "EXEC carrier");
     carrier->spec = request.op.spec;
-    require(!execute_watch_phase(*state, server.shard(0)), "first arrival waits");
+    // Fused one-wave leaves shard 0 uninvoked; the arrival protocol waits first.
+    if (!kExecFusedOnewave || server.thread_mode() != ThreadMode::Fused)
+        require(!execute_watch_phase(*state, server.shard(0)), "first arrival waits");
     require(execute_watch_phase(*state, server.shard(1)), "remote placement completes");
     require(state->watch_pending.load() == 1, "last placement held");
     TxnPhase placing = TxnPhase::Placing;
@@ -171,6 +175,8 @@ void exec_window(Server& server, bool oom = false) {
                 "EXEC allocation failure inside wound gap");
     }
     require(execute_watch_phase(*state, server.shard(0)), "last placement observes wound");
+    require(state->decision.epoch.load() == kAtomicCancelledEpoch &&
+                state->decision.aborted.load(), "last placer completes paused wound cancellation");
     bool done[16]{};
     bool final = false;
     for (unsigned turn = 0; turn < 64 && state->tasks_pending.load(); ++turn)
@@ -370,7 +376,8 @@ void d2_exec(Server& server, bool blind, int pause) {
     auto* carrier = client.rob().acquire();
     require(carrier, "EXEC carrier");
     carrier->spec = request.op.spec;
-    require(!execute_watch_phase(*state, server.shard(0)), "EXEC first arrival waits");
+    if (!kExecFusedOnewave || server.thread_mode() != ThreadMode::Fused)
+        require(!execute_watch_phase(*state, server.shard(0)), "EXEC first arrival waits");
     require(execute_watch_phase(*state, server.shard(1)), "one placement leaves last owner held");
     std::unique_ptr<ScatterRun> crossing;
     if (blind) {
@@ -486,8 +493,7 @@ void d2_rank(Server& server) {
             group.server = &server;
             group.group_attempt_storage = &attempt;
             group.watch_refs.store(ScatterState::kGroupAttemptRef);
-            attempt.arrived.resize(server.nshards());
-            attempt.place_blockers = std::make_unique<TxnPlaceBlocker[]>(server.nshards());
+            attempt.slots.init(server.nshards());
         }
         auto& phase() { return grouped ? attempt.phase : exec->decision.phase; }
         auto& epoch() { return grouped ? group.epoch : exec->decision.epoch; }
@@ -634,8 +640,10 @@ int main(int argc, char** argv) {
                     "serverless owner inbox allocated for real retry dispatch");
     if (name == "group" || name == "oom")
         group_window(server, cfg, name == "oom");
-    else if (name == "exec")
+    else if (name == "exec" || name == "exec-no-help") {
+        woundfix_drop_help = name == "exec-no-help";
         exec_window(server);
+    }
     else if (name == "d2")
         d2_windows(server);
     else if (name == "abort-gap") {

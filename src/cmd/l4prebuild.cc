@@ -1,12 +1,25 @@
 // Compile the alternate SET handlers in their own TU. Reuse the original private option
 // parser/helpers without emitting the registry or exported string-family entry points.
+#ifdef TOMO_EMBEDFIT_POLICY_ONLY
+#include "command.h"
+#include "../store/kvobj.h"
+#else
 #pragma GCC diagnostic ignored "-Wunused-function"
 #define TOMO_STRING_NOTIFY_TU 1
 #define TOMO_L4_PREBUILD_TU 1
 #include "t_string.cc"
+#endif
 
 namespace tomo {
-// The only size policy is this compile-time boundary (strictly greater, like kEmbedThreshold).
+// Values at or below the embedding cap must be decided by the owner.
+// Prebuild bypasses external in-place overwrite. Lab laptop fast cores, four fused
+// threads with private L2s: cycles/op WITHOUT prebuild versus WITH prebuild:
+// workload                         2 KiB   4 KiB   8 KiB  12 KiB  16 KiB
+// SET over existing keys           -34%    -36%     -9%     -1%     +9%
+// insert-heavy SET/DEL 1:3           -5%     -4%     +4%              +9%
+// Use a strict 8 KiB boundary. The server must re-measure this on its hardware.
+// The maintainer's table below, which chose 512 B, predates in-place overwrite
+// of external values; it does not determine today's prebuild boundary.
 // Maintainer's 8-instance pinned box results, PRE -> POST rate change (floor +/-1.6-2%):
 // boundary    SET 1s 1024    SET 1s 256    SET 2s 1024    MSET 1s 1024    MSET 1s 256
 //   192 B     +3.6..+5.1%    -9.0..-9.5%  -0.5..+0.9%   +3.0..+3.5%    -13.6..-17.7%
@@ -20,10 +33,11 @@ namespace tomo {
 // Keep the comparison out of caller TUs; bisect by rebuilding this constant only.
 #ifndef TOMO_L4_PREBUILD_THRESHOLD
 /* TOMO_TOOL_ANCHOR l4-prebuild-threshold */
-#define /* TOMO_TOOL_BIND TOMO_L4_PREBUILD_THRESHOLD */ TOMO_L4_PREBUILD_THRESHOLD 512
+#define /* TOMO_TOOL_BIND TOMO_L4_PREBUILD_THRESHOLD */ TOMO_L4_PREBUILD_THRESHOLD 8192
 #endif
-static_assert(TOMO_L4_PREBUILD_THRESHOLD >= kEmbedThreshold);
+static_assert(TOMO_L4_PREBUILD_THRESHOLD >= kEmbedCap);
 
+#ifndef TOMO_EMBEDFIT_POLICY_ONLY
 namespace {
 // Reuse the existing sidecar lane; never a borrowed reply. The handler detaches before any
 // notification can claim that lane. IO cleans refused posts; the owner cleans admission/prepare
@@ -133,12 +147,14 @@ const CommandSpec* l4prebuild_notify_spec() {
     }();
     return &spec;
 }
+#endif  // TOMO_EMBEDFIT_POLICY_ONLY
 // The kind-A control patches only this predicate to false in a COPY of POST. noipa prevents
 // cloning/constant propagation, so both arms have identical text sizes and symbol addresses.
 __attribute__((noipa)) bool l4prebuild_policy(uint32_t bytes) {
     return bytes > TOMO_L4_PREBUILD_THRESHOLD;
 }
 
+#ifndef TOMO_EMBEDFIT_POLICY_ONLY
 void l4prebuild_prepare_set(Op& op) {
     if (!l4prebuild_policy(op.arg(2).n)) return;
     // Best effort: an allocation failure leaves the exact original handler and OOM/option
@@ -165,4 +181,5 @@ void l4prebuild_discard_set(Op& op) {
     PrebuiltSetValue unused(op);
 }
 
+#endif  // TOMO_EMBEDFIT_POLICY_ONLY
 }  // namespace tomo

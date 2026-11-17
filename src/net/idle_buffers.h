@@ -121,8 +121,8 @@ public:
             // A worker can have a direct pointer into fill storage; a kernel send or OpenSSL
             // retry can pin send storage. All must be absent, independently of recv ownership.
             if (!output_pinned && !c.send_inflight_ && c.rob_.quiesced() && used == 0 &&
-                b.cap() > kWbufInline && b.cap() / 2 > p.output[i]) {
-                const size_t retain = std::max(kWbufInline, p.output[i] + 1);
+                b.cap() > kWbufInline && (idle || b.cap() / 2 > p.output[i])) {
+                const size_t retain = idle ? kWbufInline : std::max(kWbufInline, p.output[i] + 1);
                 if (retain == kWbufInline)
                     b.shrink_to_inline();
                 else {
@@ -132,6 +132,8 @@ public:
                     b.cap_ = retain;
                     b.len_ = 0;
                 }
+                ++reply_retention_releases;
+                c.output_small_sends_ = 0;
                 reclaimed_ = true;
                 if (send) c.wsent_ = 0;  // reset the fully sent buffer's offset after shrinking
                 p.output_cap[i] = b.cap();

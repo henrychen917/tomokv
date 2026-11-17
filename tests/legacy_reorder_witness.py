@@ -1,39 +1,22 @@
 #!/usr/bin/env python3
-"""Unscored execution-order witness on unchanged server bytes, with FIFO control.
+"""Unscored dispatch/execution witness, with an unchanged-binary FIFO twin.
 
-The unchanged legacy reference, which has no permutation counter, uses this live OFF/ON
-control plus command progress in the measured interval; it makes no claim to
-count permutations in that interval. Both modes passed the OFF/ON live controls
-on c8e61f646 and the current binary on 2026-09-10, at32servercores.
-The exact same copied binary runs both controls; no debugger, binary patch, or
-instrumented build is used. MONITOR observes dispatch, while a conflicting GET
-observes execution: SETRANGE is Long and GET is Point in c8e61f646. With one IO
-producer, one stable owner, and exactly-once admission, a GET of the old value
-after MONITOR reported the write first proves a nonidentity execution order.
-The fresh server performs no grouped/script writes: zero cumulative atomic
-groups and zero live records are asserted around each attempt. A dispatch-time
-MVCC cut therefore cannot explain the old value (legacy ex_loop.h:2938-2955
-calls the ordinary handler directly when atomic_has_records() is false).
+Current runtime: MONITOR must dispatch BITCOUNT of a fresh 1 MiB zero bitmap
+before SETBIT key 0 1 on another connection. BITCOUNT=1 proves the short write
+passed the held read; FIFO must return zero. SETBIT must return zero and the
+final bitmap must contain exactly the high bit. Both read-local modes use the
+same owner-executed commands. Exactly-once tagged dispatch, stable ownership,
+producer placement, admission counters, zero MVCC records, fresh keys and drained
+replies remain mandatory. This is directed engagement, never scored-window
+permutation evidence or a performance verdict.
 
-The path audit matters: c8e61f646 io_loop.h:529-537 routes 1s overlap=2 into the
-whole-batch iofused/filler schedule; the buffered-streams loop is unreachable.
-Its MONITOR-induced force_coarse branch at 4180-4185 is therefore not this path.
-2s overlap=1 selects run_split<1> (430), then ordinary parse_and_dispatch<IoPipe>
-(6414-6428), also not BufferedIfid. Both execution paths call ex_schedule_batch
-before prefetch (ex_loop.h:2124-2125 and 2764). MONITOR still adds unscored work;
-this fixture makes no latency/rate claim and cannot certify a measured window.
-
-MONITOR runs before a potentially refused enqueue (4560 versus 5251). Duplicate
-or missing tagged events, queue-full counters, migration, changed client counts,
-or a foreign producer all invalidate the attempt; none is interpreted as a
-scheduler permutation. Fresh keys and drained ROBs re-arm every bounded attempt.
-
-With --read-local 1, SETRANGE key 0 1 competes with INCR on a fresh "0".
-INCR is an owner-executed SmallMulti write in the armed registry: it cannot
-escape to the local GET lane. A result/final value of 1 proves INCR ran first;
-2 proves SETRANGE ran first. The same MONITOR/admission/topology controls apply.
-This supports an explicitly UNOBSERVED scored-window result for armed 1s GET /
-BITCOUNT cells; it does not claim an opportunity or permutation in that window.
+Historical binaries using x-ex-sched explicitly select the historical
+SETRANGE/GET (or SETRANGE/INCR with read-local) oracle. For other historical
+grammars use --historical-reference. That arm witnesses the former write
+scheduler and is never silently substituted for the current held-read arm.
+MONITOR precedes possibly refused admission: duplicate/missing events, full
+queues, client movement and foreign producers invalidate an attempt. The bounded
+blocker opens gather opportunities; no failed fixture is retried into green.
 """
 from __future__ import annotations
 
@@ -233,10 +216,36 @@ def judge_attempt(*, key, writer, reader, events, write_reply, read_reply, final
             "read_state": read_reply if read_local else read_reply.decode(), "final_state": final_reply.decode()}
 
 
+def judge_held_attempt(*, key, writer, reader, events, write_reply, read_reply, final_reply,
+                       before, after, producer, client_producers, **unused):
+    unchanged(before, after)
+    require(set(client_producers.values()) == {producer}, "clients do not share a producer")
+    # A zero bitmap has exactly zero bits; SETBIT 0 1 adds exactly one.
+    require(type(write_reply) is int and write_reply in (0, 1), "invalid BITCOUNT state")
+    require(read_reply == 0, "SETBIT did not observe the fresh zero bit")
+    require(final_reply == b"\x80" + b"\0" * (HELD_BYTES - 1), "incorrect final bitmap")
+    expected = ((writer, ["BITCOUNT", key]), (reader, ["SETBIT", key, "0", "1"]))
+    tagged = [(i, e) for i, e in enumerate(events) if key in e['args'][1:]]
+    indices = []
+    for address_, command in expected:
+        hits = [i for i, e in tagged if e['address'] == address_ and e['args'] == command]
+        require(len(hits) == 1, "tagged commands missing or replayed before admission")
+        indices.append(hits[0])
+    require(all(e['args'] == ['GET', key] or (e['address'], e['args']) in expected
+                for _, e in tagged), "unexpected operation touched the witness key")
+    armed = indices[0] < indices[1]
+    return dict(armed=armed, inversion=armed and write_reply == 1,
+                dispatch_indices=dict(long_read=indices[0], short_write=indices[1]),
+                read_state=write_reply, final_state="one high bit")
+
+
+HELD_BYTES = 1024 * 1024
+
+
 def finish_control(attempts, reorder):
     armed = sum(attempt["armed"] for attempt in attempts)
     inversions = sum(attempt["inversion"] for attempt in attempts)
-    require(armed > 0, "UNREACHED: no admitted write-before-read dispatch window opened")
+    require(armed > 0, "UNREACHED: no admitted first-before-second dispatch window opened")
     if reorder:
         require(inversions > 0, "UNREACHED: bounded fresh-state attempts never witnessed a permutation")
     else:
@@ -270,7 +279,8 @@ def run_control(args, binary, out, mode, reorder):
     read_local = getattr(args, "read_local", 0)
     knobs = translated_knobs(binary, mode, reorder, read_local)
     database_support = abba.accepted(binary, "databases", 1)
-    initial_value = b"0" if read_local else OLD
+    held_read = not (getattr(args, "historical_reference", False) or "x-ex-sched" in knobs)
+    initial_value = b"\0" * HELD_BYTES if held_read else (b"0" if read_local else OLD)
     nthreads = len(abba.cpus(args.server_cores) + abba.cpus(args.server_smt))
     ex = nthreads // 2
     server_args = ["--atomic", "1", "--flip-auto", "0",
@@ -279,7 +289,8 @@ def run_control(args, binary, out, mode, reorder):
         server_args += ["--ratio", f"{nthreads-ex}:{ex}"]
     for name, value in knobs.items():
         server_args += ["--" + name, str(value)]
-    row = {"mode": mode, "reorder": reorder, "knobs": knobs, "attempts": [], "verdict": "FAIL"}
+    row = {"mode": mode, "reorder": reorder, "knobs": knobs, "attempts": [], "verdict": "FAIL",
+           "oracle": "held-bitcount-setbit" if held_read else "historical-setrange"}
     out.mkdir(parents=True)
     try:
         with server(binary, abba.cpu_string(abba.cpus(args.server_cores) + abba.cpus(args.server_smt)),
@@ -334,8 +345,12 @@ def run_control(args, binary, out, mode, reorder):
                 count = args.blocker_count if args.blocker_bytes else 0
                 if count:
                     blocker.raw(encode("BITCOUNT", block_key) * count)
-                writer.send("SETRANGE", key, 0, "1" if read_local else "X")
-                reader.send("INCR" if read_local else "GET", key)
+                if held_read:
+                    writer.send("BITCOUNT", key)
+                    reader.send("SETBIT", key, 0, 1)
+                else:
+                    writer.send("SETRANGE", key, 0, "1" if read_local else "X")
+                    reader.send("INCR" if read_local else "GET", key)
                 write_reply, read_reply = writer.read(), reader.read()
                 for _ in range(count):
                     require(blocker.read() == args.blocker_bytes * 8, "long gather-window command failed")
@@ -348,7 +363,7 @@ def run_control(args, binary, out, mode, reorder):
                           "before": before, "after": after, "versions_before": versions_before,
                           "versions_after": no_snapshot_versions(control)}
                 row["attempts"].append(record)
-                record.update(judge_attempt(key=key, writer=address(writer), reader=address(reader),
+                record.update((judge_held_attempt if held_read else judge_attempt)(key=key, writer=address(writer), reader=address(reader),
                     events=events, write_reply=write_reply, read_reply=read_reply, final_reply=final_reply,
                     before=before, after=after, producer=producer, client_producers=peers,
                     read_local=read_local))
@@ -386,6 +401,8 @@ def parse_args(argv=None):
     parser.add_argument("--blocker-count", type=int, default=4)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--historical-reference", action="store_true",
+                        help="use the explicit pre-held-scheduler SETRANGE oracle")
     return parser.parse_args(argv)
 
 
@@ -417,7 +434,7 @@ def main(args):
         require(abba.sha256(binary) == report["binary_sha256"], "binary changed while copying")
         modes = ("1s", "2s") if args.mode == "both" else (args.mode,)
         for mode in modes:
-            for reorder in (0, 1):
+            for reorder in ((0, 1) if mode == "1s" else (0,)):
                 row = run_control(args, binary, out / f"{mode}-reorder-{reorder}", mode, reorder)
                 report["controls"].append(row)
                 print(f"{mode} reorder={reorder}: {row['verdict']} armed={row.get('armed_attempts', 0)} "
@@ -444,6 +461,23 @@ def self_test():
     import unittest
     from unittest import mock
     class ProtocolControls(unittest.TestCase):
+        def test_held_read_oracle(self):
+            before = {"stamp_ns": 1, "threads": {0: dict(role="fused", clients=4, full=0, masked_full=0)},
+                      "shards": {0: dict(owner=1, migrations=0)}}
+            after = copy.deepcopy(before); after['stamp_ns'] = 2
+            events = [dict(address="L", args=["BITCOUNT", "K"]),
+                      dict(address="S", args=["SETBIT", "K", "0", "1"])]
+            kwargs = dict(key="K", writer="L", reader="S", events=events,
+                          read_reply=0, final_reply=b"\x80" + b"\0" * (HELD_BYTES - 1),
+                          before=before, after=after, producer=0, client_producers=dict(L=0,S=0))
+            for count in (0, 1):
+                row = judge_held_attempt(write_reply=count, **kwargs)
+                self.assertEqual(finish_control([row], count)['verdict'], 'PASS')
+                with self.assertRaises(WitnessError): finish_control([row], 1-count)
+            for bad in (events[:1], events * 2):
+                with self.assertRaises(WitnessError):
+                    judge_held_attempt(write_reply=1, **{**kwargs, 'events': bad})
+
         def setUp(self):
             self.before = {"stamp_ns": 1, "threads": {0: {"role": "io", "clients": 4, "full": 0, "masked_full": 0}},
                            "shards": {0: {"owner": 1, "migrations": 0}}}
@@ -552,10 +586,10 @@ def self_test():
             # Drive run_control's real client placement, requests, MONITOR parser,
             # fences, fresh keys and verdict. Replace only the server/transport.
             # A fake server which never permutes must make the ON loop red.
-            cases = [(local, reorder, permutes, expected) for local in (0, 1)
+            cases = [(historical, local, reorder, permutes, expected) for historical in (False, True) for local in (0, 1)
                      for reorder, permutes, expected in ((0, False, "PASS"), (1, True, "PASS"),
                                                         (1, False, "FAIL"), (0, True, "FAIL"))]
-            for local, reorder, permutes, expected in cases:
+            for historical, local, reorder, permutes, expected in cases:
                 with self.subTest(read_local=local, reorder=reorder, permutes=permutes), tempfile.TemporaryDirectory() as tmp:
                     engine = SimpleNamespace(db={}, clients=0, next_client=0, monitor=None,
                                              pending=None, stamp=0, permutations=0, requests=[], config={})
@@ -601,7 +635,20 @@ def self_test():
                                 engine.monitor = self
                                 answer = b"OK"
                             elif name == "ECHO": answer = encoded[1]
-                            elif name == "BITCOUNT": answer = len(engine.db[encoded[1]]) * 8
+                            elif name == "BITCOUNT":
+                                if not historical and encoded[1].startswith(b"witness-"):
+                                    engine.pending = (self, encoded[1], None)
+                                    return
+                                answer = len(engine.db[encoded[1]]) * 8
+                            elif name == "SETBIT":
+                                long_conn, key, _ = engine.pending
+                                if not permutes: long_conn.replies.append(0)
+                                engine.db[key] = b"\x80" + engine.db[key][1:]
+                                if permutes:
+                                    long_conn.replies.append(1)
+                                    engine.permutations += 1
+                                engine.pending = None
+                                answer = 0
                             elif name == "SETRANGE":
                                 engine.pending = (self, encoded[1], encoded[3])
                                 return
@@ -641,7 +688,7 @@ def self_test():
                             return self.read()
 
                     @contextmanager
-                    def fake_server(binary, cpus, port, folder, arguments):
+                    def fake_server(binary, cpus, port, folder, arguments, databases=None):
                         engine.config = {arguments[i][2:]: arguments[i + 1] for i in range(0, len(arguments), 2)}
                         control = FakeConn()
                         try:
@@ -649,8 +696,8 @@ def self_test():
                         finally:
                             control.close()
                     args = SimpleNamespace(server_cores="0-1", server_smt="", port=1,
-                                           attempts=3, blocker_bytes=64, blocker_count=1, read_local=local)
-                    knobs = {"thread-mode": "1s", "read-local": local, "reorder": reorder}
+                                           attempts=3, blocker_bytes=64, blocker_count=1, read_local=local, historical_reference=historical)
+                    knobs = {"thread-mode": "1s", "read-local": local, "reorder": reorder, "databases": 1}
                     real_conn = Conn
                     # The real RESP reader above must remain reachable after the
                     # module's connection constructor is replaced by FakeConn.
@@ -658,11 +705,14 @@ def self_test():
                     FakeConn._resp_line = staticmethod(real_conn._line)
                     with mock.patch(__name__ + ".Conn", FakeConn), \
                          mock.patch(__name__ + ".server", side_effect=fake_server), \
-                         mock.patch(__name__ + ".translated_knobs", return_value=knobs):
+                         mock.patch(__name__ + ".translated_knobs", return_value=knobs), \
+                         mock.patch.object(abba, "accepted", return_value=True):
                         row = run_control(args, Path("/unexecuted"), Path(tmp) / "control", "1s", reorder)
                     self.assertEqual(row["verdict"], expected, row.get("reason"))
                     self.assertEqual(engine.clients, 0)
-                    keys = [request[1] for request in engine.requests if request[0] == b"SETRANGE"]
+                    keys = [request[1] for request in engine.requests
+                            if request[0] == (b"SETRANGE" if historical else b"BITCOUNT")
+                            and request[1].startswith(b"witness-")]
                     self.assertEqual(len(keys), len(set(keys)))
                     if reorder or not permutes:
                         self.assertEqual(len(keys), args.attempts)

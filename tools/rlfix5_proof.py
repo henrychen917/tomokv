@@ -51,11 +51,16 @@ def trace(prepared, arm, ns, case):
 
 
 def main():
+    global BUILD, DOC
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('build', 'count', 'scatter-build', 'scatter-count', 'compare'))
     p.add_argument('--arm', choices=('pre', 'post', 'pad-a'), required=True)
     p.add_argument('--only', default='')
+    p.add_argument('--build-dir', type=Path, default=BUILD)
+    p.add_argument('--report-dir', type=Path, default=DOC)
     a = p.parse_args()
+    BUILD, DOC = a.build_dir.resolve(), a.report_dir.resolve()
+    census.BUILD, census.DOC = BUILD, DOC
     assert len(os.sched_getaffinity(0)) >= 8, 'fixture requires eight inherited CPUs'
     os.environ['LC_ALL'] = 'C'
     if a.action == 'compare':

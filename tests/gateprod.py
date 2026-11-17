@@ -31,9 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADLINE = ROOT / "tests/headline_cells.txt"
 EPOLL = ROOT / "tests/netio_cells.txt"
 IDS = tuple(f"h{i:02}" for i in range(1, 33))
-# Re-frozen after overlap retirement: exact h01-h32 lines with ov=0, including LF.
-# Historical IDs remain; formerly different overlap arms now repeat the surviving schedule.
-FROZEN_SHA256 = "575e12a3a3b737d3f149e8cf6d2dc8d2b5785e548df60088374449be65a4682d"
+# Re-frozen for 1.1: exact h01-h32 lines, including LF; ov=0 and split rl=ro=0.
+# Historical IDs remain; retired split feature arms repeat the supported zero posture.
+FROZEN_SHA256 = "3d8e21826f9160b678c6b74a64439e17181291af7012296c4053d51ba7133985"
 
 
 def data_lines(path):
@@ -323,9 +323,18 @@ def self_test():
             self.assertEqual(check_matrix()["product"], 64)
             original = [c for c in abba.read_cells(HEADLINE, measurements={"load_floors": {}}) if c.id in IDS]
             epoll = abba.read_cells(EPOLL, measurements={"load_floors": {}})
-            self.assertEqual({(c.mode, c.read_local, c.overlap, c.reorder, c.op,
-                               "epoll" if c.server_flags else "uring") for c in original + epoll},
-                set(product(("1s", "2s"), (0, 1), (0,), (0, 1), ("GET", "SET"), ("uring", "epoll"))))
+            from collections import Counter
+            # src/core/config.h:1918-1925 rejects split read-local=1 or reorder=1
+            # before boot. Fused retains both axes; no historical ID is removed.
+            fused = product(("1s",), (0, 1), (0,), (0, 1), ("GET", "SET"), ("uring", "epoll"))
+            split = product(("2s",), (0,), (0,), (0,), ("GET", "SET"), ("uring", "epoll"))
+            # Preserve repeated observations too: two per fused shape, eight per
+            # split shape, in each transport (64 cells, 20 distinct shapes).
+            expected = Counter({shape: 2 for shape in fused})
+            expected.update({shape: 8 for shape in split})
+            self.assertEqual(Counter((c.mode, c.read_local, c.overlap, c.reorder, c.op,
+                                      "epoll" if c.server_flags else "uring") for c in original + epoll),
+                             expected)
             for before, after in zip(original, epoll):
                 self.assertEqual(replace(after, id=before.id, server_flags=""), before)
                 self.assertNotEqual(shape(before), shape(after))
@@ -366,7 +375,10 @@ def self_test():
             with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
                 args = parse_abba(["--server-cores", "0-31", "--server-smt", "", "--load-cores", "32-127",
                     "--load-smt", "160-255", "--output", str(Path(directory) / "run")])
-                plan = dry_run(args)
+                # These 32-core argv are synthetic. Keep real topology checks,
+                # but never move this serverless test onto their example CPUs.
+                with mock.patch("gateplan.permitted_cpus", side_effect=set):
+                    plan = dry_run(args)
                 self.assertEqual(len(plan["cells"]), 64)
                 children = mock.Mock()
                 children.start.side_effect = RuntimeError("intercepted before boot")

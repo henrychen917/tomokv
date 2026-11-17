@@ -275,7 +275,7 @@ bool Server::request_signal_shutdown(bool interrupt) {
     if ((flags & ShutdownNoSaveFlag) || (!(flags & ShutdownSaveFlag) && !save_schedule_armed()))
         return false;
     uint64_t unset = 0;
-    signal_shutdown_deadline_ns_.compare_exchange_strong(unset, now_ns() + kShutdownSaveWaitNs,
+    signal_shutdown_deadline_ns_.compare_exchange_strong(unset, shutdown_save_deadline(now_ns()),
                                                          std::memory_order_relaxed);
     uint8_t current = live_save_armed_.load(std::memory_order_relaxed);
     do {
@@ -312,7 +312,8 @@ uint32_t Server::shutdown_from_cron(ThreadCtx& writer, Ring& ring) {
     auto result = shutdown(flags & ShutdownSaveFlag ? ShutdownSave::Save : ShutdownSave::Configured,
                            &writer, &ring, error, flags & ShutdownForceFlag, true);
     if (result == SnapshotManager::StartResult::Busy) {
-        if (now_ns() < signal_shutdown_deadline_ns_.load(std::memory_order_relaxed))
+        const uint64_t deadline = signal_shutdown_deadline_ns_.load(std::memory_order_relaxed);
+        if (!deadline || now_ns() < deadline)
             return 0;  // yield to the old snapshot/FLIP, retry at the next ordinary IO pass
         error = "shutdown timed out waiting for snapshot/placement; retry SHUTDOWN";
         result = SnapshotManager::StartResult::Failed;
@@ -398,8 +399,8 @@ void cmd_shutdown(Shard&, Op& op) {
 // is a deliberate, stable mapping rather than a passthrough of internal names:
 //
 //   string   Enc::Int                              -> int
-//   string   Enc::Raw    (value inline, <= 192B)   -> embstr
-//   string   Enc::Extern (separate block,  > 192B) -> raw
+//   string   Enc::Raw    (value inside object)    -> embstr
+//   string   Enc::Extern (separate value block)    -> raw
 //   hash     Compact / Hashtable                   -> listpack / hashtable
 //   list     Compact / Deque                       -> listpack / quicklist
 //   set      Compact+Integer / Compact+Generic     -> intset / listpack
@@ -407,13 +408,11 @@ void cmd_shutdown(Shard&, Op& op) {
 //   zset     Compact / Btree                       -> listpack / skiplist
 //   stream   any                                   -> stream
 //
-// The embstr/raw boundary is kEmbedThreshold (192), not redis's 44: the names describe the same
-// distinction (value bytes inside the object block vs. a separate allocation) at our threshold.
+// Encoding names describe the physical object, independently of the construction policy.
 const char* encoding_name(const KvObj* object) {
     const Type type = static_cast<Type>(object->type);
     if (type == Type::String) {
-        if (object->is_int()) return "int";
-        return static_cast<Enc>(object->enc) == Enc::Extern ? "raw" : "embstr";
+        return string_encoding_name(object);
     }
     if (type == Type::Stream) return "stream";
     const CollectionRef ref(const_cast<KvObj*>(object));
@@ -771,7 +770,7 @@ const char* const kConfigHelpText[] = {
 // aof-use-rdb-preamble declaration is not a configurable boot directive.
 bool config_name_is_rewritable(const std::string& name) {
     static const char* const kNotBootParsed[] = {
-        "aof-use-rdb-preamble",
+        "aof-use-rdb-preamble", "replicaof", "slaveof",
     };
     for (const char* skip : kNotBootParsed)
         if (name == skip) return false;
@@ -781,7 +780,7 @@ bool config_name_is_rewritable(const std::string& name) {
 std::string config_quote(std::string_view value) {
     // Keep the existing spelling of simple scalars; quote only tokens whose bytes need escaping.
     if (!value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
-            return ch > 32 && ch < 127 && ch != '\\' && ch != '"' && ch != '\'';
+            return ch > 32 && ch < 127 && ch != '\\' && ch != '"' && ch != '\'' && ch != '#';
         }))
         return std::string(value);
     std::string out = "\"";
@@ -864,11 +863,29 @@ bool config_rewrite(std::string& error) {
         }
         body += item.first;
         body.push_back(' ');
-        // Output limits are a multi-token directive; every other value is one parser token.
-        if (item.first == "client-output-buffer-limit" ||
+        // Preserve multi-token directive arity when writing the runtime value.
+        const int process = cfg_process_find(Slice(item.first.data(), item.first.size()));
+        if ((process >= 0 && process_configs[process].arity > 1) ||
+            item.first == "client-output-buffer-limit" ||
             (item.first == "latency-tracking-info-percentiles" && !item.second.empty()))
+        {
+#ifdef TOMO_FIXPACK_REWRITE_CONTROL
             body += item.second;
-        else
+#else
+            std::vector<std::string> tokens;
+            if (!cfg_split_args(item.second.c_str(), tokens)) {
+                error = "invalid multi-token config value";
+                return false;
+            }
+            const size_t value_start = body.size();
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                if (i) body.push_back(' ');
+                body += config_quote(tokens[i]);
+            }
+            if (body.compare(value_start, body.size() - value_start, item.second) != 0)
+                rewrite_normalized_values.fetch_add(1, std::memory_order_relaxed);
+#endif
+        } else
             body += config_quote(item.second);
         body.push_back('\n');
     }

@@ -15,7 +15,31 @@ from latencyfix import histogram
 def counters(c):
     return {k: int(v) for line in c.cmd('INFO', 'stats').decode().splitlines()
             if ':' in line for k, v in [line.split(':', 1)]
-            if k.startswith(('atomic_txn_', 'script_'))}
+            if k.startswith(('atomic_txn_', 'script_', 'exec_onewave_'))}
+
+
+def await_parked_exec(admin, before, settle=.05):
+    """The EXEC just queued under one-shot TXN-PLACE-DEFER has placed its lead participant and
+    its other placement is deferred. The v1.0 witness, atomic_txn_fast_polls, needs EXEC's
+    arrival barrier: fused 1.1 has none (execonewave) and polls no fast lane until the deferred
+    placement completes, and split moves it only for one arrival order. No counter marks the
+    lead's placement, so: dispatched (atomic_txn_attempts), `settle` seconds of the 400 ms
+    deferral, not yet executed. The callers prove the window opened (a retry, two pending
+    CONFIG transitions)."""
+    await_counter(admin, before, 'atomic_txn_attempts')
+    time.sleep(settle)
+    current = counters(admin)
+    executed = current['atomic_txn_executed'] - before['atomic_txn_executed']
+    assert executed == 0, ('the deferred EXEC executed before its window was used', executed)
+    return current
+
+
+# Stale read-only hint form (1.1): a cross-owner writing EVAL claims first and cannot meet a
+# rival write inside an optimistic READ. Its IO keeps a read-only hint after a call that wrote
+# nothing; the next writing call of the same script then runs the optimistic protocol, and
+# its OCC retry replays the Lua body as in v1.0.
+HINT = ("if ARGV[1] == 'read' then return cjson.encode({redis.call('GET',KEYS[1]),"
+        "redis.call('GET',KEYS[2])}) end\n")
 
 
 
@@ -39,19 +63,23 @@ def queue_exec(c, keys):
 def retry_windows(admin, port, pair, script):
     # Existing debug boundaries open precise windows; no success depends on a
     # naturally rare retry. Every failed arming is rerolled on fresh keys.
+    hinted = HINT + script
     for case in ('exec', 'script'):
         for attempt in range(3):
             names = ['wave8-retry:' + uuid.uuid4().hex + ':' + str(i) for i in range(256)]
             routes = admin.cmd('DEBUG', 'SHARDS', *names)
             keys = [names[0], next(k for k,r in zip(names,routes) if r[1] != routes[0][1])]
             assert admin.cmd('MSET', keys[0], 0, keys[1], 0) == b'OK'
-            assert admin.cmd('CONFIG', 'RESETSTAT') == b'OK'
-            before = counters(admin)
             with Resp(port) as older, Resp(port) as younger:
+                if case == 'script':
+                    seeded = json.loads(older.cmd('EVAL', hinted, 2, *keys, 'read'))
+                    assert seeded == ['0', '0'], seeded
+                assert admin.cmd('CONFIG', 'RESETSTAT') == b'OK'
+                before = counters(admin)
                 if case == 'exec':
                     assert admin.cmd('DEBUG', 'TXN-PLACE-DEFER', 400000) == b'OK'
                     queue_exec(older, keys)
-                    await_counter(admin, before, 'atomic_txn_fast_polls')
+                    await_parked_exec(admin, before)
                     queue_exec(younger, keys[::-1])
                     replies = [older.read(), younger.read()]
                     assert sorted(r[0] for r in replies) == [1, 2], replies
@@ -62,8 +90,11 @@ def retry_windows(admin, port, pair, script):
                 else:
                     assert admin.cmd('DEBUG', 'SCRIPT-STAGE-DEFER', 400000) == b'OK'
                     try:
-                        older.sock.sendall(encode('EVAL', script, 2, *keys))
-                        await_counter(admin, before, 'script_stage_owner_tasks')
+                        older.sock.sendall(encode('EVAL', hinted, 2, *keys, 'write'))
+                        armed = await_counter(admin, before, 'script_stage_owner_tasks')
+                        path = (armed['script_readonly_hint_uses'] - before['script_readonly_hint_uses'],
+                                armed['script_claim_first_starts'] - before['script_claim_first_starts'])
+                        assert path == (1, 0), ('stale read-only hint not used (hint uses, claim-first starts)', path)
                         assert younger.cmd('SET', keys[0], 10) == b'OK'
                         assert younger.cmd('SET', keys[1], 10) == b'OK'
                         result = json.loads(older.read())

@@ -1,6 +1,6 @@
 # Data plane
 
-The [architecture overview](../architecture.md) describes storage, execution,
+The [architecture overview](../ARCHITECTURE.md) describes storage, execution,
 and concurrency in detail. This guide follows a request through the server
 and identifies the lifetimes that must remain distinct.
 
@@ -30,19 +30,20 @@ key length and bytes establish identity. Strings and collections have distinct
 representations and command handlers.
 
 With read-local armed, string replacement publishes immutable objects and
-retains their predecessors through QSBR. Armed in-place overwrite is refused.
-Eligible GET/MGET commands run on the connection thread; unsafe or conflicting
+retains their predecessors through QSBR. Ordinary armed byte overwrite is refused, but aligned integer/deadline word
+updates remain a reader-contract concern.
+Eligible GET/MGET commands run on the fused connection thread; unsafe or conflicting
 reads use owner execution. Capacity admission defers work when the local lane
 is full. Production takes one local attempt and demotes on failed safety
 validation. Topology and multi-key sequence validation remain on the operation
-path; see [local reads](../architecture.md#local-reads) for the remaining
+path; see [local reads](../ARCHITECTURE.md#local-reads) for the remaining
 contract concern.
 
 Cross-shard execution uses scatter/gather. Grouped MVCC controls logical
 visibility separately from physical installation of candidate records. A
 registered read cut selects visible versions; commit and abort cleanup retain
 objects until no relevant reader can use them. See
-[ordering and atomicity](../architecture.md#ordering-and-atomicity).
+[ordering and atomicity](../ARCHITECTURE.md#ordering-and-atomicity).
 
 ## Three completion boundaries
 
@@ -69,5 +70,5 @@ belongs to that connection, with kernel TLS attempted where supported.
 Snapshots and append-only persistence coordinate with owner execution. AOF
 ordering and durability receipts can affect reply eligibility; native file
 formats remain separate from the Redis value codec used by DUMP/RESTORE. See
-[persistence](../architecture.md#persistence-and-side-effects) and the
+[persistence](../ARCHITECTURE.md#persistence-and-side-effects) and the
 [configuration reference](../configuration.md#persistence-databases-and-memory).

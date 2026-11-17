@@ -241,6 +241,10 @@ def inventory(root, path):
             required.add((mode, 1, 0, 1, op, 8, 512, 0, "-"))
         for ro in (0, 1):
             required.add((mode, 0, 0, ro, "REORDER", 8, 512, 1, "8:2"))
+    # Split cells retain their workload coverage with both fused-only knobs off.
+    required = {(mode, 0 if mode == "2s" else rl, ov, 0 if mode == "2s" else ro,
+                 op, depth, conns, atomic, mix)
+                for mode, rl, ov, ro, op, depth, conns, atomic, mix in required}
     if path.name == "netio_cells.txt":
         # The companion is the exact 32-cell transport product, not the full
         # headline cross product. Compare DATA bytes, retaining independent pins.

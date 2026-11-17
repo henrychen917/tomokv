@@ -1,4 +1,4 @@
-// Immutable end-of-run reports shared by main.cc, genthread.cc, rl2s.cc and the
+// Immutable end-of-run reports shared by main.cc, genthread.cc and the
 // generated fused boot in reorder.cc. Collection borrows joined worker/loop
 // state; the resulting value owns every counter and tenure row it renders.
 //

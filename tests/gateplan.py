@@ -196,8 +196,17 @@ def make_plan(args, *, topology=None, available=None, check_available=True):
     if topology is None:
         topology = read_topology()
     if available is None:
-        available = permitted_cpus(parse_cpu_range(args.server_cores, "--server-cores")
-                                   if shared else topology)
+        requested = topology
+        if shared:
+            requested = parse_cpu_range(args.server_cores, "--server-cores")
+        elif all(getattr(args, name) is not None for name in
+                 ("server_cores", "server_smt", "load_cores", "load_smt")):
+            # Explicit axes need no default discovery. Probe only their CPUs so
+            # a taskset-confined plan never temporarily runs on unrelated cores.
+            requested = {cpu for name in ("server_cores", "server_smt", "load_cores", "load_smt")
+                         for cpu in parse_cpu_range(getattr(args, name),
+                                                    "--" + name.replace("_", "-"), "smt" in name)}
+        available = permitted_cpus(requested)
     defaults = default_physical(available, topology)
     # A selected correctness job needs one 8+2 slot. Full gates retain their
     # 16-core minimum; a partial ledger cannot run ABBA or earn a receipt.
@@ -725,6 +734,21 @@ def self_test():
                 with self.assertRaisesRegex(ValueError, "CPUs are unavailable: 15"):
                     validate_axes("0-7", "", "8-15", "", topology=topology)
 
+        def test_explicit_axes_probe_only_the_requested_cpus(self):
+            args = parser().parse_args(["quick", "--server-cores", "60-67", "--server-smt", "",
+                                        "--load-cores", "68-75", "--load-smt", ""])
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch(__name__ + ".permitted_cpus", side_effect=set) as probe:
+                plan = make_plan(args, topology=topology)
+            self.assertEqual(plan["perf"]["server_cpus"], "60-67")
+            self.assertGreaterEqual(probe.call_count, 1)
+            for call in probe.call_args_list:
+                self.assertEqual(set(call.args[0]), set(range(60, 76)))
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch(__name__ + ".permitted_cpus", side_effect=lambda cpus: set(cpus) - {75}), \
+                    self.assertRaisesRegex(ValueError, "CPUs are unavailable: 75"):
+                make_plan(args, topology=topology)
+
         def test_unknown_cpu_fails_without_reading_unrelated_state(self):
             with self.assertRaisesRegex(ValueError, "no topology: 999999"):
                 self.plan("--server-cores", "0-7", "--load-cores", "8-15,999999")
@@ -760,6 +784,11 @@ def main():
         return self_test()
     try:
         plan = make_plan(arguments)
+        if arguments.json:
+            from gate_ledger_fixture import source_labels
+            gate = (ROOT / "tests/gate.sh").read_text()
+            plan["row_inventory"] = {tier: len(source_labels(gate, tier)) for tier in ("quick", "full")}
+            plan["row_inventory"]["scope"] = "complete source inventory; excludes NIC and failure-only rows"
     except (ValueError, OSError) as exc:
         print(f"gate resources: {exc}", file=sys.stderr)
         return 2

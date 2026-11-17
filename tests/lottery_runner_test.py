@@ -13,6 +13,27 @@ def receipt(hit=1, passed=True, **kwargs):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_requested_port_range_is_enforced_before_a_row_can_boot(self):
+        import contextlib
+        import io
+        import sys
+        from unittest.mock import patch
+        import lottery_runner
+        for ports, port, valid in [('22750-22899', '22750', True),
+                                   ('22750-22899', '22898', False),
+                                   ('22750-22751', '22750', False),
+                                   ('22750-22899', '22600', False)]:
+            with self.subTest(ports=ports, port=port), \
+                    patch.object(sys, 'argv', ['lottery', '--list', '--ports', ports, '--port', port]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                if valid:
+                    self.assertEqual(lottery_runner.main(), 0)
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        lottery_runner.main()
+                    self.assertEqual(error.exception.code, 2)
+
     def test_known_quarter_rate_counts_attempts_not_events(self):
         now = [0]
         def fake(index, remaining):
@@ -193,18 +214,39 @@ class DriverTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed expiry section anchor'):
             self.run_driver('expwide', 'pass\n')
 
+    def test_window_wrapper_preserves_a_failing_battery_assertion(self):
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import lottery_test_driver as driver
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'battery.py'
+            path.write_text('def straddle_arm():\n    assert False, "broken oracle"\nstraddle_arm()\n')
+            with patch.dict(os.environ, LOTTERY_PORT='22750', LOTTERY_FAMILY='execatomic',
+                            LOTTERY_WINDOW_DIR=temp, LOTTERY_MASK='4'), \
+                    patch.object(driver, 'Conn') as conn, \
+                    patch.object(driver, 'info', return_value={'process_id': 123}), \
+                    patch.object(sys, 'argv', ['driver', str(path)]):
+                conn.return_value.must.return_value = b'OK'
+                with self.assertRaisesRegex(AssertionError, 'broken oracle'):
+                    driver.main()
+                commands = [call.args[:3] for call in conn.return_value.must.call_args_list]
+                self.assertEqual(commands, [('DEBUG', 'LOTTERY', 'ARM'), ('DEBUG', 'LOTTERY', 'STOP')])
+
     def test_unavailable_or_unauthorized_rows_fail_before_boot(self):
         import os
         from unittest.mock import patch
         import lottery_attempt
-        for family, reason in (('xmove', 'candidate-binary W6 hit'),
+        for family, reason in (('xmove', 'RETIRED W6 atomic-on'),
                                ('flip saturated', 'excludes load generators')):
             with self.subTest(family=family), \
                     patch.dict(os.environ, GATE_PROOF_NO_RATES='1'), \
                     patch.object(lottery_attempt, 'server') as boot, \
                     patch.object(lottery_attempt, 'run') as run:
                 with self.assertRaisesRegex(ValueError, reason):
-                    lottery_attempt.attempt(dict(family=family, job='debug-0'), None)
+                    lottery_attempt.attempt(dict(family=family, job='debug-1'), None)
                 boot.assert_not_called()
                 run.assert_not_called()
 

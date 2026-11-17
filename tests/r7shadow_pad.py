@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline kind-A control: keep POST layout and select FIFO or inherited R7 behaviour."""
+"""Offline kind-A control: keep POST layout and select FIFO or disable held-rank admission."""
 import argparse
 import hashlib
 import json
@@ -44,7 +44,7 @@ def twin(source, output, scope='shadow'):
     return {
         'kind': ('A: PRE FIFO behaviour with POST text size and layout; all reorder disabled'
                  if scope == 'fifo' else
-                 'A: PRE R7 behaviour with POST text size and layout; shadow disabled'),
+                 'A: ordinary admission with POST text size and layout; held rank stamps disabled'),
         'post': str(source), 'pad': str(output), 'file_bytes': len(patched),
         'text_bytes': elf.sections[elf.names.index('.text')][5],
         'patches': patches,

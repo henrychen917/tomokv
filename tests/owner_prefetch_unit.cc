@@ -1,6 +1,4 @@
 // Real owner batches and WATCH reservations, without a listener, ring, or worker loop.
-// Read-local-armed 2s deliberately uses ExLoopT<true>, just like rl2s.cc: that template
-// parameter is a reader capability, not evidence that placement is fused.
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -15,6 +13,9 @@ static uint64_t owner_prefetch_passes;
 
 namespace tomo {
 struct CoreConcurrencyTest {
+#ifdef TOMO_EX_CHAIN_TEST
+    static void chain_checks();
+#endif
     static void require(bool ok, const char* message) {
         if (!ok) {
             std::fprintf(stderr, "FAIL owner prefetch: %s\n", message);
@@ -215,11 +216,13 @@ struct CoreConcurrencyTest {
 };
 }  // namespace tomo
 
+#ifndef TOMO_EX_CHAIN_TEST
 int main() {
     using T = tomo::CoreConcurrencyTest;
     T::require(tomo::command_registry_init(false), "command registry");
     for (auto mode : {tomo::ThreadMode::Fused, tomo::ThreadMode::Split}) {
         for (bool local : {false, true}) {
+            if (mode == tomo::ThreadMode::Split && local) continue;
             T::Fixture fixture(mode, local);
             T::eligibility(fixture);
             for (uint32_t n : {0u, 1u, 2u, 3u, 31u, 32u, 127u, 128u}) T::ordered(fixture, n);
@@ -231,3 +234,5 @@ int main() {
         }
     }
 }
+
+#endif

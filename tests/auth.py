@@ -128,7 +128,7 @@ expect(unauth.command("GET"),
 # XGROUP advertises -2, so this two-argument unknown arm is arity-valid at the outer container.
 # Redis processCommand resolves the subcommand before authentication (commandCheckExistence,
 # server.c:3919, ahead of authRequired at :3963), so the unknown-subcommand error precedes NOAUTH.
-# Redis 7.4.10 oracle replies: `git show v1.0:`git show v1.0:docs/wave4/oracle/auth-redis74.json``.
+# Redis 7.4.10 oracle replies: `git show v1.0:docs/wave4/oracle/auth-redis74.json`.
 expect(unauth.command("XGROUP", "x"),
        "ERR unknown subcommand 'x'. Try XGROUP HELP.", "XGROUP unknown subcommand precedes NOAUTH")
 expect(unauth.command("XGROUP", "CREATE", "key", "group"),

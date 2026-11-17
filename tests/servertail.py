@@ -147,8 +147,8 @@ def scope_a(c):
     check("TIME arity", c.cmd("TIME", "EXTRA"), err_prefix("ERR wrong number of arguments"))
 
     check("ROLE", c.cmd("ROLE"), ["master", 0, []])
-    check("LOLWUT names the server", c.cmd("LOLWUT"), lambda v: v.endswith("TomoKV ver. 1.0-cpp\n"))
-    check("LOLWUT ignores junk", c.cmd("LOLWUT", "VERSION", "6"), lambda v: v.endswith("TomoKV ver. 1.0-cpp\n"))
+    check("LOLWUT names the server", c.cmd("LOLWUT"), lambda v: v.endswith("TomoKV ver. 1.1-cpp\n"))
+    check("LOLWUT ignores junk", c.cmd("LOLWUT", "VERSION", "6"), lambda v: v.endswith("TomoKV ver. 1.1-cpp\n"))
 
     check("WAIT standalone", c.cmd("WAIT", "0", "0"), 0)
     check("WAIT nonzero replicas", c.cmd("WAIT", "3", "10"), 0)
@@ -261,7 +261,8 @@ def scope_c(c):
     c.cmd("FLUSHALL")
     c.cmd("SET", "ob:int", "12345")
     c.cmd("SET", "ob:embstr", "short value")
-    c.cmd("SET", "ob:raw", "x" * 400)
+    c.cmd("SET", "ob:fit", "x" * 400)
+    c.cmd("SET", "ob:raw", "x" * 1025)
     c.cmd("RPUSH", "ob:list", "a", "b", "c")
     c.cmd("HSET", "ob:hash", "f", "v")
     c.cmd("SADD", "ob:intset", "1", "2", "3")
@@ -273,6 +274,7 @@ def scope_c(c):
         "ob:int": "int",
         "ob:embstr": "embstr",
         "ob:raw": "raw",
+        "ob:fit": "embstr",
         "ob:list": "listpack",
         "ob:hash": "listpack",
         "ob:intset": "intset",
@@ -315,7 +317,7 @@ def scope_c(c):
     time.sleep(0.05)
 
     usage = c.cmd("MEMORY", "USAGE", "ob:raw")
-    check("MEMORY USAGE is plausible", usage, lambda v: isinstance(v, int) and 400 < v < 4096)
+    check("MEMORY USAGE is plausible", usage, lambda v: isinstance(v, int) and 1025 < v < 4096)
     small = c.cmd("MEMORY", "USAGE", "ob:embstr")
     check("MEMORY USAGE tracks value size", small, lambda v: v < usage)
     check("MEMORY USAGE SAMPLES accepted", c.cmd("MEMORY", "USAGE", "ob:raw", "SAMPLES", "5"),

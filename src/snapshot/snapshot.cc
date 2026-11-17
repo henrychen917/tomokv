@@ -223,6 +223,39 @@ void SnapshotManager::cancel_after_join(Server& server) {
     server.set_shutdown_snapshot_active(false);
 }
 
+namespace {
+// stall11 S2 candidate (AUD-E E-02). With no configured shutdown-timeout (0, the default) the
+// final save keeps no total cap: a large dataset on a slow disk may take as long as it makes
+// progress. A shutdown wait that makes NO progress for Server::kShutdownSaveWaitNs (10 s, v1.0's
+// fixed bound) gives up instead, so an owner that never acknowledges (a script that has written
+// and never ends) cannot hold SHUTDOWN, SIGTERM and the shutdown lock forever.
+struct ShutdownStall {
+    uint64_t mark = 0, since = 0;
+    bool armed = false;
+    bool stuck(uint64_t progress, uint64_t now) {
+        if (!armed || progress != mark) {
+            mark = progress;
+            since = now;
+            armed = true;
+            return false;
+        }
+        return now - since >= Server::kShutdownSaveWaitNs;
+    }
+};
+}  // namespace
+
+uint64_t SnapshotManager::shutdown_progress(const Server& server) const {
+    // Every term only grows within an epoch while the save advances; any change is progress.
+    return static_cast<uint64_t>(phase()) * 0x9e3779b97f4a7c15ull +
+           ready_owners_.load(std::memory_order_acquire) +
+           frozen_owners_.load(std::memory_order_acquire) +
+           marked_owners_.load(std::memory_order_acquire) +
+           cancelled_owners_.load(std::memory_order_acquire) +
+           finished_owners_.load(std::memory_order_acquire) + frame_count_ + file_offset_ +
+           (uint64_t{io_inflight_} << 40) + (uint64_t{server.shutdown_snapshot_holds()} << 48) +
+           (server.atomic_apply_inflight() << 32);
+}
+
 SnapshotManager::StartResult SnapshotManager::cancel_for_shutdown(Server& server, ThreadCtx& writer,
                                                                   Ring& ring, std::string& error) {
     if (!in_progress()) return StartResult::Started;
@@ -232,10 +265,15 @@ SnapshotManager::StartResult SnapshotManager::cancel_for_shutdown(Server& server
         return StartResult::Busy;
     }
     fail(epoch(), "snapshot cancelled for final shutdown save");
-    const uint64_t deadline = now_ns() + Server::kShutdownSaveWaitNs;
+    const uint64_t deadline = server.shutdown_save_deadline(now_ns());
+    ShutdownStall stall;
     while (in_progress() || server.shutdown_snapshot_holds()) {
-        if (now_ns() >= deadline) {
+        if (deadline && now_ns() >= deadline) {
             error = "snapshot cancellation timed out";
+            return StartResult::Failed;
+        }
+        if (!deadline && stall.stuck(shutdown_progress(server), now_ns())) {
+            error = "snapshot cancellation made no progress for 10 s";
             return StartResult::Failed;
         }
         writer.progress_fused_executor();
@@ -353,7 +391,11 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
     server.set_snapshot_atomic_barrier(true);
 
     const uint64_t next_epoch = epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
-    const uint64_t shutdown_deadline = shutdown ? now_ns() + Server::kShutdownSaveWaitNs : 0;
+    save_started_ns_ = now_ns();
+    const uint64_t shutdown_deadline = shutdown ? server.shutdown_save_deadline(now_ns()) : 0;
+    if (shutdown && !shutdown_deadline)
+        server.shutdown_unlimited_saves.fetch_add(1, std::memory_order_relaxed);
+    ShutdownStall stall;
     auto shutdown_expired = [&] {
         // NOSAVE (including a signal with save disabled) stops the producers.
         // Waiting for their ready/frozen/finished acknowledgements after that
@@ -374,8 +416,13 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
             abort_file();
             return true;
         }
-        if (!shutdown_deadline || now_ns() < shutdown_deadline) return false;
-        error = "shutdown snapshot coordination timed out; server remains running";
+        if (shutdown_deadline) {
+            if (now_ns() < shutdown_deadline) return false;
+            error = "shutdown snapshot coordination timed out; server remains running";
+        } else {
+            if (!shutdown || !stall.stuck(shutdown_progress(server), now_ns())) return false;
+            error = "shutdown snapshot made no progress for 10 s; server remains running";
+        }
         fail(next_epoch, error.c_str());
         // Do not wait for cancellation on the saving IO owner's stack. Returning lets its
         // normal loop advance the very CQEs/atomic continuations that may be blocking us.
@@ -474,15 +521,36 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
     }
     if (phase() == Phase::Preparing) {
         if (!drain_atomic_groups(server, writer, shutdown_deadline)) {
-            (void)shutdown_expired();
-            return StartResult::Failed;
+            if (shutdown_expired()) return StartResult::Failed;
+            // snapstall11: the cut cannot be taken. An admitted cross-shard group made no progress
+            // for a whole window (chaos11 N3 left one undecided forever), and every atomic
+            // admission on every IO, plus every client of this IO, waits behind this cut. Fail the
+            // epoch instead of wedging; the command answers with an error, as a failed fork does.
+            const unsigned long long open = server.atomic_apply_inflight();
+            const unsigned long long window = Server::kShutdownSaveWaitNs / 1000000000ull;
+            char text[160];
+            std::snprintf(text, sizeof(text),
+                          "snapshot cut could not drain %llu in-flight atomic group(s): no "
+                          "progress for %llu s",
+                          open, window);
+            error = text;
+            fail(next_epoch, text);
+            // A shutdown save keeps its contract: writer_pass retires the epoch on the IO loop.
+            if (shutdown) return StartResult::Failed;
+            // Any other save retires it below, as every failure before Capture does: the owners
+            // cancel their prepared stores, then the barrier opens and credit waiters are woken.
+            for (uint32_t tid : server.placement().ex_threads())
+                if (Ring* target = server.thread(tid).ring())
+                    writer_ring.msg_to(*target, ur_tag(UrKind::Wake, nullptr));
+            writer_ring.submit_and_reap();
+        } else {
+            if (shutdown_expired()) return StartResult::Failed;
+            phase_.store(Phase::Freeze, std::memory_order_release);
+            for (uint32_t tid : server.placement().ex_threads())
+                if (Ring* target = server.thread(tid).ring())
+                    writer_ring.msg_to(*target, ur_tag(UrKind::Wake, nullptr));
+            writer_ring.submit_and_reap();
         }
-        if (shutdown_expired()) return StartResult::Failed;
-        phase_.store(Phase::Freeze, std::memory_order_release);
-        for (uint32_t tid : server.placement().ex_threads())
-            if (Ring* target = server.thread(tid).ring())
-                writer_ring.msg_to(*target, ur_tag(UrKind::Wake, nullptr));
-        writer_ring.submit_and_reap();
     }
     while (phase() == Phase::Freeze &&
            frozen_owners_.load(std::memory_order_acquire) != executor_count_) {
@@ -634,7 +702,7 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
 
 // Waits out every cross-shard atomic group whose records are only partly installed, so the cut that
 // follows cannot land inside one. The barrier is already armed, so the count is monotonically
-// non-increasing here and this terminates.
+// non-increasing here; it reaches zero unless an admitted group can never close (see below).
 //
 // It waits on atomic_apply_inflight(), NOT on atomic_inflight(). The latter also counts groups
 // whose records are all installed but whose reply has not yet retired, and that retirement runs on
@@ -644,15 +712,24 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
 //
 // cuts_waited_ is the non-vacuous part: a drain that never blocks is indistinguishable from a
 // missing one, so the battery asserts this counter advanced.
+//
+// It is bounded for every save, not only at shutdown (snapstall11). It runs on the IO thread that
+// took SAVE/BGSAVE/BGREWRITEAOF (or the save cron) with the barrier armed, so a group that never
+// closes wedged that IO's clients and every new atomic admission on every IO (chaos11 N3). A
+// configured shutdown deadline keeps its total cap; every other save gives up once the open-group
+// count has not changed for Server::kShutdownSaveWaitNs, and start() fails that epoch.
 bool SnapshotManager::drain_atomic_groups(Server& server, ThreadCtx& writer, uint64_t deadline_ns) {
     cuts_armed_.fetch_add(1, std::memory_order_relaxed);
     const uint64_t queued = server.atomic_apply_inflight();
     if (!queued) return true;
     cuts_waited_.fetch_add(1, std::memory_order_relaxed);
     drained_groups_.fetch_add(queued, std::memory_order_relaxed);
+    ShutdownStall stall;
+    const bool stall_bound = !deadline_ns;
     while (server.atomic_apply_inflight() != 0 &&
            !server.shutting_down().load(std::memory_order_relaxed)) {
         if (deadline_ns && now_ns() >= deadline_ns) return false;
+        if (stall_bound && stall.stuck(server.atomic_apply_inflight(), now_ns())) return false;
         xshard_flush_snapshot_progress(server, writer);
         writer.progress_fused_executor();
         if (Ring* ring = writer_ring_.load(std::memory_order_acquire))
@@ -945,6 +1022,7 @@ bool SnapshotManager::finish_file_metadata(Ring* ring) {
 bool SnapshotManager::complete_file_success() {
     if (rewrite_ && !rewrite_->rewrite_complete(final_path_, epoch())) return false;
     if (!rewrite_) {
+        last_bgsave_duration_sec.store(static_cast<int64_t>((now_ns() - save_started_ns_) / 1000000000ull), std::memory_order_relaxed);
         completed_saves.fetch_add(1, std::memory_order_relaxed);
         last_bgsave_ok.store(true, std::memory_order_relaxed);
         // A native AOF base is a snapshot, but is not an RDB save for LASTSAVE
@@ -1362,9 +1440,14 @@ static bool load_shard(const SnapshotLoadPlan& plan, Server& server, Shard& shar
                 }
             }
             KvObj* object = nullptr;
-            const SnapshotHookStatus status =
-                snapshot_type_hooks(static_cast<Type>(type_raw))
-                    .load(key, encoding, expire, payload, shard.type_limits(), object);
+            SnapshotHookStatus status;
+            if (shard.store().can_load_fit_string(static_cast<Type>(type_raw), encoding)) {
+                object = shard.store().make_set_string(key, payload, expire);
+                status = object ? SnapshotHookStatus::Ok : SnapshotHookStatus::Oom;
+            } else {
+                status = snapshot_type_hooks(static_cast<Type>(type_raw))
+                             .load(key, encoding, expire, payload, shard.type_limits(), object);
+            }
             if (status != SnapshotHookStatus::Ok || !object) {
                 error = hook_error(status);
                 return false;

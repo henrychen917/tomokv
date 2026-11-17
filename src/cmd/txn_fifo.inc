@@ -2,7 +2,7 @@
 // retain watch_write_ready's original predicate (R-F2, D-F1/2/3 = no/no/no).
 bool Shard::watch_fifo_write_ready(Slice key, const void* token) {
     return !has_watches() || (watch_key_ready("", token, false) &&
-                              watch_key_ready_impl<true>(watch_key_string(key), token, false));
+                              watch_key_ready_impl<true>(watch_key_name(key), token, false));
 }
 
 bool Shard::watch_fifo_all_write_ready(const void* token) {

@@ -1,4 +1,4 @@
-// AF_UNIX listener lifetime for main.cc and the fused, R7 and split-read-local boot paths.
+// AF_UNIX listener lifetime for main.cc and the fused and R7 boot paths.
 //
 // Persistence is loaded before open() is called.  The object owns both an untransferred fd and,
 // after a successful bind, the filesystem pathname; transferring the fd to IoLoop deliberately

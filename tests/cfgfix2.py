@@ -164,7 +164,9 @@ def acl_trial(a, mode, engine, databases, external):
         config.write_text('requirepass bootstrap\n' + users)
     extra = ['--databases', str(databases)]
     if mode != 'redis' and databases == 16:
-        extra += ['--read-local', '1', '--atomic', '1', '--reorder', '1']
+        extra += ['--atomic', '1']
+        if mode == '1s':
+            extra += ['--read-local', '1', '--reorder', '1']
     result = dict(databases=databases, external=external)
     with Server(a, label, mode, engine, config=config, extra=extra, directory=directory):
         with closing(n.connect(a.port)) as c:
@@ -233,7 +235,9 @@ def latency_case(a, mode, engine):
         label = f'latency-{mode}-{engine}-db{databases}'
         extra = ['--latency-tracking', 'yes', '--databases', str(databases)]
         if mode != 'redis' and databases == 16:
-            extra += ['--read-local', '1', '--atomic', '1', '--reorder', '1']
+            extra += ['--atomic', '1']
+            if mode == '1s':
+                extra += ['--read-local', '1', '--reorder', '1']
         shards = 2 if mode == '2s' else 16
         result = dict(databases=databases, shards=None if mode == 'redis' else shards,
                       writes=0, reads=0, torn=0, corrupt=0, first=None, errors=[])
@@ -247,7 +251,7 @@ def latency_case(a, mode, engine):
                                                    'databases', 'read-local'))] * 2))
                     assert shown == {b'thread-mode': mode.encode(), b'net-io': engine.encode(),
                                      b'databases': str(databases).encode(),
-                                     b'read-local': b'1' if databases == 16 else b'0'}, shown
+                                     b'read-local': b'1' if mode == '1s' and databases == 16 else b'0'}, shown
             stop, ready = threading.Event(), threading.Barrier(5)
             lock = threading.Lock()
 
@@ -328,7 +332,9 @@ def auth_case(a, mode, engine):
         label = f'auth-{mode}-{engine}-db{databases}'
         extra = ['--requirepass', 'cc57-boot', '--databases', str(databases)]
         if mode != 'redis' and databases == 16:
-            extra += ['--read-local', '1', '--atomic', '1', '--reorder', '1']
+            extra += ['--atomic', '1']
+            if mode == '1s':
+                extra += ['--read-local', '1', '--reorder', '1']
         result = dict(databases=databases, toggles=0, connections=0, noauth=0, admitted=0,
                       other=0, first=None, errors=[])
         with Server(a, label, mode, engine, extra=extra):
@@ -409,17 +415,20 @@ def auth_case(a, mode, engine):
 
 
 # PRE aborts ~3.8 s after SIGTERM and SIGTERM lands 0.3 s into the command, so a
-# 5.0 s command keeps >= 0.9 s of margin. The start sizes are the ones the PRE
-# (fails) and POST (passes) receipts ran; both stop at >= 6.2 s there.
+# 5.0 s command keeps >= 0.9 s of margin. Keep that floor as implementations
+# get faster: hang11's geometric set growth invalidated the old member bound.
 MIN_LONG_SECONDS = 5.0
+MAX_LONG_ATTEMPTS = 8  # up to 128 union inputs; Redis retains its four size trials
 
 
-def long_command(mode):
-    # Each server's own multi-second single-key command: TomoKV executes a large
-    # SUNIONSTORE slowly, Redis a large SORT ... STORE. Duration is calibrated.
+def long_command(mode, repetitions=1):
+    # Each server's own multi-second command over one source key. Both commands
+    # scale with the set size; calibrate rather than assuming quadratic growth.
     if mode == 'redis':
         return 4000000, lambda dst: ('SORT', '{cc6}src', 'STORE', dst)
-    return 400000, lambda dst: ('SUNIONSTORE', dst, '{cc6}src')
+    # Repeat one source to scale CPU work without multiplying the population
+    # and AOF replay cost. Set union still has exactly `members` result members.
+    return 400000, lambda dst: ('SUNIONSTORE', dst, *(['{cc6}src'] * repetitions))
 
 
 def populate(c, members):
@@ -461,6 +470,7 @@ def shutdown_case(a, mode, engine):
     burst; every acknowledged key must survive.
     """
     members, make = long_command(mode)
+    repetitions = 1
     result = dict(members=None, calibrated_seconds=None)
     # Leg 1: no persistence. Calibrate first, so the trial provably overlaps.
     directory = a.output / f'shutdown-{mode}-{engine}-none'
@@ -469,17 +479,30 @@ def shutdown_case(a, mode, engine):
         child.ready()
         with closing(n.connect(a.port)) as c:
             c.sock.settimeout(180)
-            for _ in range(4):
-                populate(c, members)
+            trials = []
+            attempts = 4 if mode == 'redis' else MAX_LONG_ATTEMPTS
+            for attempt in range(attempts):
+                if attempt == 0 or mode == 'redis':
+                    populate(c, members)
                 began = time.monotonic()
                 c.must(*make('{cc6}calibrate'))
                 duration = time.monotonic() - began
+                trials.append(dict(members=members, repetitions=repetitions, seconds=duration))
                 if duration >= MIN_LONG_SECONDS:
                     break
-                c.must('DEL', '{cc6}calibrate', '{cc6}src')
-                members *= 2
-            assert duration >= MIN_LONG_SECONDS, ('long command too short', members, duration)
-            result.update(members=members, calibrated_seconds=round(duration, 2))
+                if attempt + 1 < attempts:
+                    c.must('DEL', '{cc6}calibrate')
+                    if mode == 'redis':
+                        c.must('DEL', '{cc6}src')
+                        members *= 2
+                    else:
+                        repetitions *= 2
+                        _, make = long_command(mode, repetitions)
+            (a.output / f'shutdown-{mode}-{engine}-calibration.json').write_text(
+                json.dumps(trials, indent=2) + '\n')
+            assert duration >= MIN_LONG_SECONDS, ('long command too short', trials)
+            result.update(members=members, repetitions=repetitions,
+                          calibrated_seconds=round(duration, 2))
             rc, waited, reply = sigterm_during(child, c, make('{cc6}trial'))
     finally:
         child.close()
@@ -568,6 +591,7 @@ def shutdown_case(a, mode, engine):
     if aof['long_reply'] == 'reply':
         assert aof['trial_exists'] == 1, result
     return dict(members=members, calibrated_seconds=result['calibrated_seconds'],
+                repetitions=repetitions,
                 waited=[result['none']['waited_seconds'], aof['waited_seconds']],
                 acknowledged=aof['acknowledged'])
 
@@ -622,7 +646,9 @@ def maxmemory_case(a, mode, engine):
         label = f'maxmemory-{mode}-{engine}-db{databases}'
         extra = ['--databases', str(databases)]
         if mode != 'redis' and databases == 16:
-            extra += ['--read-local', '1', '--atomic', '1', '--reorder', '1']
+            extra += ['--atomic', '1']
+            if mode == '1s':
+                extra += ['--read-local', '1', '--reorder', '1']
         directory = a.output / label
         directory.mkdir(parents=True, exist_ok=True)
         marker, receipt = directory / 'armed', directory / 'allocations.txt'

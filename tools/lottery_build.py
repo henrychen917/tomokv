@@ -109,6 +109,14 @@ def prepare(output):
         const bool won = epoch.compare_exchange_strong(''')
     after('src/core/server.h', '        if (won) publish_members(ticket);', '''
         if (won) lottery::event(lottery::bit(2), "commit", 0, ticket, 1);''')
+    # v1.1 batches ordinary MSET decisions without calling either single-group
+    # publisher above. The shared atomic_commit_batch still stamps commit after
+    # every member store; each member needs its own before-store decision stamp.
+    patch('src/cmd/scatter_engine.inc',
+          '                    state->epoch.store(ticket + stored, std::memory_order_release);', '''
+                    lottery::event(lottery::bit(2)|lottery::bit(9), "exec_decision",
+                                   lottery::ptr(&state->epoch), ticket + stored);
+                    state->epoch.store(ticket + stored, std::memory_order_release);''')
     # The reader stamps BEFORE it loads the decision word; seeing epoch 0 then
     # proves the load preceded the decision store. Stamp > installed stamp
     # puts the whole load inside the W16 window (all owners joined, undecided).
@@ -154,7 +162,7 @@ def prepare(output):
     # Existing counters prove RYOW dispatch holds; the trace adds exact pinned
     # read lifetime around FLUSH. No delay is added to either path.
     after('src/cmd/scatter_engine.inc', 'void xshard_destroy(ScatterState* state, ScatterArenaPool& pool, uint32_t owner_io) {',
-          '    lottery::event(lottery::bit(2), "read_drop", lottery::ptr(state));')
+          '    lottery::event(lottery::bit(2)|lottery::bit(6), "read_drop", lottery::ptr(state));')
     after('src/cmd/t_server.cc', 'void cmd_flush(Shard& sh, Op& op) {',
           '    lottery::event(lottery::bit(2), "flush", sh.id());')
 
@@ -169,13 +177,15 @@ def prepare(output):
     after('src/cmd/scatter_engine.inc', '                    xshard_peek_list(object, state.from_left, result->bulk);', '''
                 lottery::event(lottery::bit(6), "move_selected", lottery::ptr(&state),
                     key.hash, state.from_left, state.origin_conn_id);''')
-    after('src/cmd/scatter_engine.inc', '/* TOMO_TOOL_ANCHOR lottery-move-remove */', '''
-            if (is_element_mover(state.kind))
-                lottery::event(lottery::bit(6), "move_remove", lottery::ptr(&state));''')
+    # v1.1 reselects and removes on the source owner before publishing direct_ready.
+    # The destination may arrive first and defer: it must never close this window.
+    after('src/cmd/xshard_movers.inc',
+          '                auto& element = state.result->bulk;\n                if (pos == 0) {', '''
+                    lottery::event(lottery::bit(6), "move_remove", lottery::ptr(&state));''')
+    # A successful source mutation, not merely entry to an OOM/wrong-type path.
     after('src/cmd/t_list.cc',
-          'void push_generic(Shard& shard, Op& op, bool left, bool only_existing) {', '''
-    lottery::Scope lottery_push(lottery::bit(6), "push_begin", "push_end",
-                                FlatStore::hash_key(op.arg(1)), left);''')
+          '    reply_int(op.sink(), list.entries());\n    if (shard.has_blocking_waiters()) blocking_publish_list_op(shard, op);', '''
+    lottery::event(lottery::bit(6), "push_end", FlatStore::hash_key(op.arg(1)), left);''')
 
     # W5/W7 lifecycle witnesses include exact client and deadline identities.
     after('src/cmd/blocking.inc', '                        blocking_reply_timeout(op, state.kind);', '''
@@ -207,11 +217,13 @@ def prepare(output):
 
     # W10 and TLS parser stage: received, parsed Incomplete on THIS client.
     for file in ('src/core/io_loop.h', 'src/core/reorder.cc'):
-        after(file, 'if (pr == ParseResult::Incomplete) {', '''
+        unlikely = ' [[unlikely]]'
+        after(file, f'if (pr == ParseResult::Incomplete){unlikely} {{', '''
                 lottery::event(lottery::bit(10)|lottery::bit(12), "parser_partial",
                     c->id(), self_->id(), c->is_tls(), conn.rlen()-conn.rpos());''')
-        patch(file, 'if (pr == ParseResult::Error) {', '''lottery::event(lottery::bit(10)|lottery::bit(12), "parser_complete", c->id());
-        if (pr == ParseResult::Error) {''')
+        error = f'if (pr == ParseResult::Error){unlikely} {{'
+        patch(file, error, '''lottery::event(lottery::bit(10)|lottery::bit(12), "parser_complete", c->id());
+        ''' + error)
     after('src/core/io_loop.h', '    __attribute__((noinline)) void release_tls(Client* c) {\n        if (!c->is_tls()) return;',
           '        lottery::event(lottery::bit(12), "tls_retire", c->id());')
     after('src/core/io_loop.h', '    void on_tls_recv(Client* c, int res) {', '''
@@ -242,7 +254,7 @@ def prepare(output):
     after('src/cmd/scatter_engine.inc', '    dispatch.state = state;', '''
     if (state->atomic_group)
         lottery::event(lottery::bit(9), "apply_group", lottery::ptr(&state->epoch),
-                       state->key_count);
+                       state->key_count, lottery::ptr(&state->apply_open));
     if (state->atomic_group && lottery::enabled(lottery::bit(2)))
     {
         lottery::event(lottery::bit(2), "write_new", lottery::ptr(&state->epoch));
@@ -252,7 +264,15 @@ def prepare(output):
     }''')
     after('src/cmd/multi.inc', '    op.attach_multi_state(dispatch);', '''
     lottery::event(lottery::bit(9), "apply_group", lottery::ptr(&dispatch->decision.epoch),
-                   dispatch->write_keys.size());''')
+                   dispatch->write_keys.size(), lottery::ptr(&dispatch->apply_open));''')
+    # Closing an apply lifetime also covers cancellation/abandonment, which may
+    # never publish a decision. A retired partial group cannot witness a later cut.
+    patch('src/core/server.h', '''        if (flag.exchange(false, std::memory_order_acq_rel))
+            atomic_apply_slots_[tid].closed.fetch_add(1, std::memory_order_release);''', '''
+        if (flag.exchange(false, std::memory_order_acq_rel)) {
+            lottery::event(lottery::bit(9), "apply_close", lottery::ptr(&flag));
+            atomic_apply_slots_[tid].closed.fetch_add(1, std::memory_order_release);
+        }''')
     # W16 incarnations: a transaction publishes through state.decision.epoch (plain
     # installs) and each lowered child's scatter epoch; all open here, before
     # the first task is visible. Any other scatter group re-opens its address.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Network and command audit regressions, using an existing server (no launch/skip/rate tests)."""
 import sys
+import time
 from _lib import Conn, RespError, encode
 from known_difference import expect
 
@@ -56,9 +57,22 @@ def run(host, port):
         for body in ("error('conversion failed')", "while true do end"):
             source = "return setmetatable({}, {__index=function() " + body + " end})"
             require(c.cmd("EVAL", source, 0) == [], "conversion uses raw table fields without executing __index")
-        require(isinstance(c.cmd("EVAL", "local ok=pcall(function() while true do end end); return 42", 0), RespError),
-                "catching instruction-limit error cannot turn activation into success")
-        print("ok: protocol, suppression, stream bounds, Lua conversion/budget")
+        old_limit = c.cmd("CONFIG", "GET", "lua-time-limit")[1]
+        require(c.cmd("CONFIG", "SET", "lua-time-limit", 50) == b"OK", "set kill threshold")
+        try:
+            c.raw(encode("EVAL", "local ok=pcall(function() while true do end end); return 42", 0))
+            time.sleep(.1)
+            killer = Conn(host, port, timeout=5)
+            try:
+                require(killer.cmd("SCRIPT", "KILL") == b"OK", "explicit kill accepted")
+            finally:
+                killer.close()
+            reply = c.read()
+            require(isinstance(reply, RespError) and b"killed" in reply.args[0].lower(),
+                    "catching a kill cannot turn activation into success")
+        finally:
+            require(c.cmd("CONFIG", "SET", "lua-time-limit", old_limit) == b"OK", "restore kill threshold")
+        print("ok: protocol, suppression, stream bounds, Lua conversion/kill")
 
         before = c.cmd("CONFIG", "GET", "proto-max-bulk-len")[1]
         try:

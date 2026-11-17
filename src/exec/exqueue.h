@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <new>
+#include "../base/lazy_mapping.h"
 
 namespace tomo {
 
@@ -29,6 +30,15 @@ class ExQueue {
     static constexpr uint32_t kMask = Capacity - 1;
 
 public:
+    ExQueue() noexcept {
+        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+        // C++20 byte-array creation implicitly starts the implicit-lifetime slot array and
+        // payload objects without invoking default member initializers. Slots publish only
+        // after assignment. Keep the typed array declaration: it preserves alignment and
+        // compiler address formation on the existing push/pop paths.
+        ::new (static_cast<void*>(slots_)) std::byte[sizeof(slots_)];
+    }
+
     // Producer-only. Full leaves the value unpublished; retain it and retry or apply
     // backpressure. Dropping a refused operation loses its reply and strands the connection.
     bool push(T v) {
@@ -159,7 +169,9 @@ private:
     alignas(kCacheLine) std::atomic<uint32_t> tail_{0};
     uint32_t head_cached_ = 0;  // producer-private, shares the producer's line
 
-    alignas(kCacheLine) T slots_[Capacity];
+    union {
+        alignas(kCacheLine) T slots_[Capacity];
+    };
 };
 
 }  // namespace tomo

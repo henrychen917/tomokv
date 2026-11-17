@@ -4,6 +4,7 @@
 make copies identity strings; these artifacts are never executed. No production
 build, server, generator, calibration, or campaign is started by these controls.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -40,8 +41,11 @@ class RefreezeControls(unittest.TestCase):
             def land():
                 run('git', 'update-ref', 'refs/remotes/origin/cpp', 'HEAD')
 
+            caller_cpus = sorted(os.sched_getaffinity(0))[:2]
+            caller_mask = ','.join(map(str, caller_cpus))
+
             def refreeze(*, good=True):
-                return run(sys.executable, 'tools/nullpublish_refreeze.py', '--memtier',
+                return run('taskset', '-c', caller_mask, sys.executable, 'tools/nullpublish_refreeze.py', '--memtier',
                            str(root / 'build/generator'), good=good)
 
             for directory in ('src', 'tools', 'tests', 'build'):
@@ -56,12 +60,19 @@ class RefreezeControls(unittest.TestCase):
                          'tools/nullpublish_refreeze.py', REPORT):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / name, root / name)
+            # The historical campaign template also pins its serverless
+            # preflight. Localize that copied fixture before freezing it; the
+            # exact report/script byte-equality checks below remain in force.
+            report = root / REPORT
+            report.write_text(report.read_text().replace('taskset -c 112-127',
+                                                        'taskset -c ' + caller_mask))
             (root / '.gitignore').write_text('/build/\n__pycache__/\n')
             (root / 'src/identity').write_text('synthetic server one, never executed\n')
             (root / 'build/generator').write_text('synthetic generator identity, never executed\n')
             (root / 'build/generator').chmod(0o755)
             (root / 'Makefile').write_text('build/tomokv build/tailgen:\n\t@mkdir -p build\n'
-                                         '\t@cp src/identity $@\n\t@chmod +x $@\n')
+                                         '\t@cp src/identity $@\n\t@chmod +x $@\n'
+                                         '\t@python3 -c \"import json, os; print(json.dumps(sorted(os.sched_getaffinity(0))))\" > build/build-cpus.json\n')
             run('git', 'init', '-q')
             run('git', 'config', 'user.name', 'Refreeze controls')
             run('git', 'config', 'user.email', 'fixture@invalid')
@@ -100,6 +111,10 @@ class RefreezeControls(unittest.TestCase):
             saved_head = head()
             saved_manifest = (root / 'build/nullpublish-campaign.sha256').read_bytes()
             saved_freeze = (root / 'build/nullpublish-freeze.json').read_bytes()
+            freeze = json.loads((root / 'build/nullpublish-freeze.json').read_text())
+            self.assertEqual(freeze['build_cpus'], caller_mask)
+            self.assertEqual(json.loads((root / 'build/build-cpus.json').read_text()), caller_cpus)
+            self.assertIn('taskset -c ' + caller_mask, freeze['build_command'])
             saved_report = (root / REPORT).read_bytes()
             with self.subTest(guard='generated commit is also subject to ancestry'):
                 self.assertIn('REFREEZE REFUSED', refreeze(good=False))
@@ -160,5 +175,4 @@ class RefreezeControls(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    os.sched_setaffinity(0, set(range(112, 128)))
     unittest.main(verbosity=2)

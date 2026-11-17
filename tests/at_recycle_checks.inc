@@ -6,6 +6,14 @@ struct FlatStoreRegressionTest {
         return store.read_local_store_state_required().retire_sink;
     }
     static void reclaim(void* owner, void* object, size_t capacity) {
+#ifdef TOMO_ARENAUNIT_NO_EXTERN_RECYCLE
+        // Test-only legacy destructor control; leave production sources untouched.
+        auto* value = static_cast<KvObj*>(object);
+        if (value->encoding() == Enc::Extern) {
+            static_cast<FlatStore*>(owner)->destroy_retired_obj(value, capacity);
+            return;
+        }
+#endif
         FlatStore::read_local_reclaim_object(owner, object, capacity);
     }
 };
@@ -334,11 +342,86 @@ void recycle_shapes(bool fused) {
     f.on(f.sid_a, [&] { f.queues[f.source].sink()->block_cache->release_all(); });
     auto before = recycle_snapshot(f, f.source);
     require(before.bytes == 0, "Extern predecessor fixture starts empty");
-    f.on(f.sid_a, [&] { recycle_write(f.server.shard(f.sid_a).store(), a, "inline"); });
+    KvObj* external_header = nullptr;
+    void* external_payload = nullptr;
+    size_t header_bytes = 0, payload_bytes = 0;
+    f.on(f.sid_a, [&] {
+        auto& store = f.server.shard(f.sid_a).store();
+        external_header = store.find(FlatStore::hash_key(slice(a)), slice(a));
+        require(external_header && external_header->encoding() == Enc::Extern &&
+                    (external_header->flags & KvObjFlags::OwnsExtern),
+                "Extern predecessor owns its separate payload");
+        external_payload = external_header->external_ptr();
+        header_bytes = kvobj_capacity(external_header);
+        payload_bytes = good_size(external_header->vlen);
+        require(payload_bytes == 4096 && kv_block_class(header_bytes) < KvBlockCache::kClasses &&
+                    kv_block_class(payload_bytes) < KvBlockCache::kClasses &&
+                    header_bytes + payload_bytes <= KvBlockCache::kMaxBytes,
+                "both Extern blocks fit the empty owner's class and byte bounds");
+        recycle_write(store, a, "inline");
+    });
     f.drain();
     auto after = recycle_snapshot(f, f.source);
-    require(after.bytes == 0 && after.frees - before.frees == 2,
-            "Extern header and payload are freed");
+    std::array<uint32_t, KvBlockCache::kClasses> expected_nodes{};
+    ++expected_nodes[kv_block_class(header_bytes)];
+    ++expected_nodes[kv_block_class(payload_bytes)];
+    require(after.bytes == header_bytes + payload_bytes && after.frees == before.frees &&
+                after.nodes == expected_nodes && after.pointers.size() == 2 &&
+                std::find(after.pointers.begin(), after.pointers.end(), external_header) !=
+                    after.pointers.end() &&
+                std::find(after.pointers.begin(), after.pointers.end(), external_payload) !=
+                    after.pointers.end(),
+            "Extern owned header and payload are both cached exactly once after grace");
+    // Keep the following exclusion/sibling cases isolated from the two retained blocks.
+    f.on(f.sid_a, [&] { f.queues[f.source].sink()->block_cache->release_all(); });
+    auto released = recycle_snapshot(f, f.source);
+    require(released.bytes == 0 && released.frees - after.frees == 2,
+            "explicit release frees both cached Extern blocks");
+    // Exercise the same callback with a detached owned value, and with a header whose
+    // payload belongs elsewhere. Only OwnsExtern permits consuming that payload.
+    for (bool owns_payload : {true, false}) {
+        KvObj* header = nullptr;
+        void* payload = nullptr;
+        f.on(f.sid_a, [&] {
+            auto& store = f.server.shard(f.sid_a).store();
+            header = kvobj_new_string(slice(a), slice(std::string(4096, 'p')));
+            require(header && header->encoding() == Enc::Extern, "detached Extern fixture");
+            payload = header->external_ptr();
+            header_bytes = kvobj_capacity(header);
+            payload_bytes = good_size(header->vlen);
+            if (!owns_payload)
+                header->flags &= static_cast<uint8_t>(~KvObjFlags::OwnsExtern);
+            f.queues[f.source].defer(&store, header, header_bytes,
+                                     &FlatStoreRegressionTest::reclaim);
+            require(f.queues[f.source].drain_ready() == 1, "detached Extern grace engaged");
+            recycle_census(store);
+        });
+        const auto cached = recycle_snapshot(f, f.source);
+        expected_nodes = {};
+        ++expected_nodes[kv_block_class(header_bytes)];
+        if (owns_payload) ++expected_nodes[kv_block_class(payload_bytes)];
+        require(cached.nodes == expected_nodes &&
+                    cached.bytes == header_bytes + (owns_payload ? payload_bytes : 0) &&
+                    cached.frees == released.frees &&
+                    std::find(cached.pointers.begin(), cached.pointers.end(), header) !=
+                        cached.pointers.end() &&
+                    (std::find(cached.pointers.begin(), cached.pointers.end(), payload) !=
+                         cached.pointers.end()) == owns_payload,
+                "Extern callback retains exactly the header and only an owned payload");
+        f.on(f.sid_a, [&] {
+            if (!owns_payload) {
+                require(std::memcmp(payload, std::string(4096, 'p').data(), 4096) == 0,
+                        "unowned payload remains untouched");
+                tomo::free_sized(payload, payload_bytes);
+            }
+            f.queues[f.source].sink()->block_cache->release_all();
+        });
+        const auto emptied = recycle_snapshot(f, f.source);
+        require(emptied.bytes == 0 && emptied.frees - cached.frees == 2,
+                "detached fixture releases exactly two allocations");
+        // Next case has its own allocator baseline.
+        released = emptied;
+    }
     // Collection rejection uses the same callback, including the collection destructor.
     f.on(f.sid_a, [&] {
         auto& store = f.server.shard(f.sid_a).store();
@@ -379,6 +462,7 @@ void recycle_shapes(bool fused) {
 }
 void recycle_release(bool fused) {
     for (const std::string action : {"empty", "flush", "pressure", "oom", "shutdown"}) {
+        std::printf("RECYCLE release action=%s\n", action.c_str());
         Fixture f(fused, true);
         auto key = f.key(f.sid_a, "release-");
         f.set(f.sid_a, key, "first");
@@ -426,6 +510,11 @@ void recycle_release(bool fused) {
                             "failed insertion frees its unpublished replacement");
                     recycle_alloc.watched = nullptr;
                     store.configure_maxmemory(false, 0, MaxmemoryPolicy::NoEviction, 1);
+                    // Disabling maxmemory retires its ObjectIdleClock. Its charge survives
+                    // until grace; the live-object-only census belongs after that callback.
+                    require(f.queues[f.source].size() == 1 &&
+                                f.queues[f.source].drain_ready() == 1,
+                            "disabled idle clock remains charged until its grace callback");
                 }
             }
             recycle_census(store);

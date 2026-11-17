@@ -2228,7 +2228,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--subset", choices=("smoke", "full"), default="full",
-                   help="smoke is the 15-cell iteration design; full is required for push/release")
+                   help="smoke is the 18-cell iteration design; full is required for push/release")
     p.add_argument("--list-cells", action="store_true", help="print selected coverage as JSON without CPU work")
     p.add_argument("--candidate-binary", "--candidate", dest="candidate", type=Path,
                    default=Path(os.getenv("GATE_ABBA_CANDIDATE", ROOT / "build/tomokv")))
@@ -3182,31 +3182,34 @@ def self_test():
             from itertools import product
             cells = read_cells(ROOT / "tests/headline_cells.txt")
             self.assertEqual(len(cells), 181)   # t00 is the reported-only tail warmup
+            self.assertTrue(all(cell.read_local == cell.reorder == 0
+                                for cell in cells if cell.mode == "2s"))
             original = [cell for cell in cells if cell.id.startswith("h")]
             self.assertEqual(len(original), 64)
             axes = lambda cell: (cell.mode, cell.read_local, cell.overlap, cell.reorder, cell.op, cell.depth)
             self.assertEqual({axes(cell) for cell in original},
-                             set(product(("1s", "2s"), (0, 1), (0,), (0, 1), ("GET", "SET"), (1, 32))))
+                             {(mode, rl if mode == "1s" else 0, ov, ro if mode == "1s" else 0, op, depth)
+                              for mode, rl, ov, ro, op, depth in product(("1s", "2s"), (0, 1), (0,), (0, 1), ("GET", "SET"), (1, 32))})
             multi = [cell for cell in cells if cell.id.startswith("m")]
             self.assertEqual({axes(cell) for cell in multi},
-                             set(product(("1s", "2s"), (0, 1), (0,), (0, 1), ("MGET", "MSET"), (1, 8, 32))))
+                             {(mode, rl if mode == "1s" else 0, ov, ro if mode == "1s" else 0, op, depth)
+                              for mode, rl, ov, ro, op, depth in product(("1s", "2s"), (0, 1), (0,), (0, 1), ("MGET", "MSET"), (1, 8, 32))})
             self.assertEqual(len(multi), 96)
             self.assertEqual({cell.atomic for cell in cells}, {0, 1})
             self.assertEqual({cell.conns for cell in cells}, {512, 2048})
 
-        def test_smoke_is_seventeen_justified_cells_not_a_cross_product(self):
+        def test_smoke_is_eighteen_justified_cells_not_a_cross_product(self):
             cells = selected_cells(read_cells(ROOT / "tests/headline_cells.txt"), "smoke")
             self.assertEqual(len(cells), 18)
             for mode in ("1s", "2s"):
                 sweep = [cell for cell in cells if cell.mode == mode and cell.op == "GET"]
                 self.assertEqual({(cell.read_local, cell.overlap, cell.reorder) for cell in sweep},
-                                 {(1, 0, 1), (0, 0, 1), (0, 0, 0)})
+                                 ({(1, 0, 1), (0, 0, 1), (0, 0, 0)} if mode == "1s" else {(0, 0, 0)}))
                 self.assertTrue(all(cell.depth == 32 for cell in sweep))
                 tail = [cell for cell in cells if cell.mode == mode and cell.op == "REORDER"]
-                # Both modes carry reorder off AND on -- reorder can only show against its own
-                # absence -- on an 8:2 quick:heavy mix, since a uniform-cost workload has no long
-                # blockers to reorder around.
-                self.assertEqual({cell.reorder for cell in tail}, {0, 1})
+                # Fused carries reorder off AND on against long blockers. Split retains
+                # the historical observations at reorder off on the same 8:2 mix.
+                self.assertEqual({cell.reorder for cell in tail}, {0, 1} if mode == "1s" else {0})
                 self.assertTrue(all(cell.depth > 1 and cell.metric == "p999_ms" for cell in tail))
                 self.assertTrue(all(cell.mix == "8:2" for cell in tail))
             # The synergy pair: everything on, and the same with reorder off, so reorder's

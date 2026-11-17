@@ -2,15 +2,21 @@
 """snapfix directed rows: XS-SHUT-1 and SNAP-STORM-1. Errors and unopened windows fail; no rates.
 
 shutdown       SHUTDOWN NOSAVE inside a cross-owner script storm while further activations are
-               parked in flight (DEBUG SCRIPT-STAGE-DEFER), with appendonly yes and appendfsync
-               always. The server must exit 0 without a forced kill. A restart from the AOF must
-               show both keys equal (no partial activation) and at least every acknowledged
-               reply: Redis NOSAVE still keeps the AOF, so no acknowledged write may be lost.
+               parked in flight, with appendonly yes and appendfsync always. 1.1: the activations
+               claim first; one is held claimed and run but not applied (DEBUG SCRIPT-APPLY-DEFER)
+               and the others wait on its claims when SHUTDOWN arrives. The server must exit 0
+               without a forced kill. A restart from the AOF must show both keys equal (no
+               partial activation) and at least every acknowledged reply: Redis NOSAVE still
+               keeps the AOF, so no acknowledged write may be lost.
 bgsave-script  (a) A BGSAVE sent on the IO thread that admitted a parked cross-owner activation
                must return; PRE waits in drain_atomic_groups for a retirement that only its own
-               thread can perform. (b) A bounded script + writer storm under a BGSAVE loop:
-               no operation may wait past the stall bound, every activation completes, data
-               accounting is exact and a storm-time snapshot reloads consistently.
+               thread can perform. 1.1: the activation is claim-first, held claimed and run but
+               not applied (DEBUG SCRIPT-APPLY-DEFER). (a2, 1.1) A second claim-first activation,
+               admitted on the BGSAVE's own IO thread, waits on the first one's claims and has not
+               run yet (split mode runs it on that IO thread): BGSAVE must still return.
+               (b) A bounded script + writer storm under a BGSAVE loop: no operation may wait
+               past the stall bound, every activation completes, data accounting is exact and a
+               storm-time snapshot reloads consistently.
 bgsave-loop    Twelve back-to-back BGSAVEs return within the stall bound without growing the
                process (PRE doubled every shard's table per snapshot). Independent of the
                storm rows so their earlier PRE stalls cannot mask this defect.
@@ -197,6 +203,36 @@ def integers(reply):
     return [int(v) for v in reply]
 
 
+def claim_first_held(now, before):
+    """1.1 vacuity witness for ONE activation sent after `before` on an otherwise quiet server: it
+    claimed its keys and ran its Lua body but has not retired, with its atomic group and claims
+    live -- i.e. it is inside the APPLY window that DEBUG SCRIPT-APPLY-DEFER holds open."""
+    return (now['script_claim_first_starts'] > before['script_claim_first_starts'] and
+            now['script_run_attempts'] > before['script_run_attempts'] and
+            now['script_claim_first_commits'] == before['script_claim_first_commits'] and
+            now['atomic_inflight'] >= 1 and now['atomic_txn_intents_live'] > 0)
+
+
+def claim_first_storm_held(c, before, settle=0.1):
+    """The storm form of claim_first_held, where retirements of earlier activations keep moving the
+    counters: since `before` a claim-first activation ran, later ones wait on its claims
+    (atomic_txn_place_waits) and at least two are in flight (starts - commits), and NO claim-first
+    activation retires across `settle` seconds although the storm keeps sending: the held APPLY
+    window is what every other activation waits behind."""
+    first = stats(c)
+    if not (first['script_run_attempts'] > before['script_run_attempts'] and
+            first['atomic_txn_place_waits'] > before['atomic_txn_place_waits'] and
+            first['script_claim_first_starts'] - first['script_claim_first_commits'] >= 2 and
+            first['atomic_inflight'] >= 1 and first['atomic_txn_intents_live'] > 0):
+        return None
+    time.sleep(settle)
+    second = stats(c)
+    if (second['script_claim_first_commits'] != first['script_claim_first_commits'] or
+            second['atomic_inflight'] < 1 or second['atomic_txn_intents_live'] <= 0):
+        return None
+    return second
+
+
 class Latency:
     """Largest observed single-operation wait per worker class (evidence of the stall margin)."""
 
@@ -283,18 +319,28 @@ def case_shutdown(args, directory, mode, engine, atomic, oracle):
             t.start()
         wait(lambda: len(acked) > 20, 'script storm never acknowledged a write')
         parked = []
+        held = None
         if not oracle:
             before = stats(c)
-            c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 3000000)
+            c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 3000000)
             parked = [Conn('127.0.0.1', first.port, timeout=args.stall) for _ in range(8)]
             for x in parked:
                 with lock:
                     sent[0] += 1
                 x.send('EVAL', WRITE, 2, *keys)
-            # Vacuity guard: SHUTDOWN must meet activations that have already pinned their keys.
-            wait(lambda: stats(c)['script_stage_owner_tasks'] > before['script_stage_owner_tasks'] and
-                 stats(c)['script_keys_armed'] > stats(c)['script_keys_released'],
+            # Vacuity guard: SHUTDOWN must meet a claim-first activation that has claimed its keys
+            # and run but not applied, with further activations parked on its claims (they place
+            # behind it: atomic_txn_place_waits) and in flight (claim-first starts - commits >= 2).
+            witnessed = []
+            wait(lambda: witnessed.append(claim_first_storm_held(c, before)) or witnessed[-1],
                  'no cross-owner activation was parked in flight before SHUTDOWN')
+            snapshot = witnessed[-1]
+            held = {name: snapshot[name] - before[name] for name in (
+                'script_claim_first_starts', 'script_claim_first_commits', 'script_run_attempts',
+                'atomic_txn_place_waits')}
+            held.update(in_flight=snapshot['script_claim_first_starts'] -
+                        snapshot['script_claim_first_commits'],
+                        intents_live=snapshot['atomic_txn_intents_live'])
         shutdown_requested.set()
         c.send('SHUTDOWN', 'NOSAVE')
         try:
@@ -321,7 +367,7 @@ def case_shutdown(args, directory, mode, engine, atomic, oracle):
         assert values[0] >= top[0] and values[1] >= top[1], ('acknowledged write lost', values, top)
         assert values[0] <= sent[0], ('more activations than were sent', values, sent[0])
     return dict(restored=values, acknowledged_max=top, sent=sent[0],
-                acknowledged=len(acked) - 1)
+                acknowledged=len(acked) - 1, held=held)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -360,7 +406,9 @@ def storm_snapshot_check(args, directory, mode, engine, atomic, oracle, booted, 
     return loaded
 
 
-def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
+def bgsave_parked(args, directory, mode, engine, atomic, oracle):
+    """(a) the activation is held claimed and run but not applied when BGSAVE arrives on the IO
+    thread that admitted it."""
     result = {}
     with Boot(args, directory / 'parked', mode, engine, atomic, oracle, (), 'parked') as b:
         c = b.c
@@ -371,12 +419,20 @@ def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
         try:
             if not oracle:
                 before = stats(c)
-                c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 400000)
+                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 400000)
             script.send('EVAL', WRITE, 2, *keys)
             if not oracle:
-                wait(lambda: stats(c)['script_stage_owner_tasks'] > before['script_stage_owner_tasks'],
-                     'parked activation never opened its stage window')
-                assert stats(c)['atomic_inflight'] >= 1, 'activation is not in flight at BGSAVE'
+                # 1.1: the activation claims first; the hold keeps it claimed and run but not
+                # applied, so BGSAVE meets an atomic group that only this IO thread can retire.
+                wait(lambda: claim_first_held(stats(c), before),
+                     'parked activation never opened its APPLY window')
+                now = stats(c)
+                assert now['atomic_inflight'] >= 1 and \
+                    now['script_claim_first_commits'] == before['script_claim_first_commits'], \
+                    ('activation is not in flight at BGSAVE', now['atomic_inflight'],
+                     now['script_claim_first_commits'] - before['script_claim_first_commits'])
+                result['held'] = {name: now[name] - before[name] for name in (
+                    'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits')}
             began = time.monotonic()
             try:
                 reply = c.cmd('BGSAVE')
@@ -384,13 +440,76 @@ def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
                 raise Stall(f'BGSAVE on the activation IO thread did not return in {args.stall}s') from e
             result['bgsave_seconds'] = round(time.monotonic() - began, 3)
             assert reply == b'Background saving started', reply
-            assert integers(script.read()) == [1, 1]
+            got = script.read()
+            assert integers(got) == [1, 1], ('held activation reply', got)
             if not oracle:
-                c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
+                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)
             bgsave_done(c)
         finally:
             script.close()
-        assert integers(c.must('MGET', *keys)) == [1, 1]
+        got = c.must('MGET', *keys)
+        assert integers(got) == [1, 1], ('values after the held activation', got)
+    return result
+
+
+def bgsave_queued(args, directory, mode, engine, atomic, oracle):
+    """(a2) 1.1 split mode hands a claim-first activation's RUN to the IO thread that admitted it.
+    Activation B, admitted on the BGSAVE's own IO thread, waits on the claims of activation A
+    (another IO thread, held claimed and run but not applied): B has been admitted but has not run
+    when BGSAVE arrives. BGSAVE must still return, and A then B must complete in that order."""
+    result = {}
+    with Boot(args, directory / 'queued', mode, engine, atomic, oracle, (), 'queued') as b:
+        c = b.c
+        keys, owners = keys_for(c, 'snapfix:queue', oracle, 2)
+        c.must('MSET', keys[0], 0, keys[1], 0)
+        second = Conn('127.0.0.1', b.port, timeout=args.stall)
+        own_io = None if oracle else io_thread(second)
+        saver = connect(b.port, args.stall, io=own_io, oracle=oracle)
+        first = connect(b.port, args.stall, avoid=set() if oracle else {own_io}, oracle=oracle)
+        try:
+            if not oracle:
+                result['io'] = dict(first=io_thread(first), second=own_io, saver=io_thread(saver))
+                before = stats(c)
+                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 400000)
+            first.send('EVAL', WRITE, 2, *keys)
+            if not oracle:
+                wait(lambda: claim_first_held(stats(c), before),
+                     'first activation never opened its APPLY window')
+                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)  # later activations only
+            second.send('EVAL', WRITE, 2, *keys)
+            if not oracle:
+                wait(lambda: stats(c)['atomic_txn_place_waits'] > before['atomic_txn_place_waits'],
+                     "second activation never waited on the first one's claims")
+                now = stats(c)
+                result['queued'] = {name: now[name] - before[name] for name in (
+                    'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits',
+                    'atomic_txn_place_waits')}
+                assert result['queued']['script_claim_first_starts'] == 2 and \
+                    result['queued']['script_run_attempts'] == 1 and \
+                    result['queued']['script_claim_first_commits'] == 0, \
+                    ('expected A held after its RUN and B admitted but not run', result['queued'])
+            began = time.monotonic()
+            try:
+                reply = saver.cmd('BGSAVE')
+            except (TimeoutError, socket.timeout) as e:
+                raise Stall(f'BGSAVE on the IO thread of a queued claim-first activation did not '
+                            f'return in {args.stall}s ({result})') from e
+            result['bgsave_seconds'] = round(time.monotonic() - began, 3)
+            assert reply == b'Background saving started', reply
+            got = [first.read(), second.read()]
+            assert [integers(r) for r in got] == [[1, 1], [2, 2]], \
+                ('held activation first, queued activation second', got)
+            bgsave_done(c)
+        finally:
+            for conn in (first, second, saver):
+                conn.close()
+        got = c.must('MGET', *keys)
+        assert integers(got) == [2, 2], ('values after both activations', got)
+    return result
+
+
+def bgsave_storm(args, directory, mode, engine, atomic, oracle):
+    result = {}
     # (b) bounded storm: eight script clients on the witness pair, four writers on keys of the
     # same owners, the BGSAVE loop on its own connection.
     b = Boot(args, directory / 'storm', mode, engine, atomic, oracle, (), 'storm')
@@ -429,6 +548,7 @@ def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
             return run
 
         saver = Conn('127.0.0.1', b.port, timeout=args.stall)
+        storm_before = None if oracle else stats(c)
         errors = run_storm(args.seconds, [scripter(i) for i in range(8)] +
                            [writer(i) for i in range(4)] + [bgsave_loop(saver, saves, args.stall)],
                            args.stall)
@@ -437,16 +557,39 @@ def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
         assert saves[0] > 0 and sum(done) > 0, (saves, done)
         final = integers(c.must('MGET', *keys, *writer_keys))
         assert final[:2] == [sum(done), sum(done)] and final[2:] == writes, (final, done, writes)
+        claims = None
         if not oracle:
+            # 1.1: every storm activation claims first. Each must commit exactly once and every
+            # claim must be reclaimed; optimistic PINs (none expected) must still balance.
+            wait(lambda: stats(c)['atomic_txn_intents_live'] == 0, 'script claims leaked',
+                 args.stall)
             s = stats(c)
             assert s['script_keys_armed'] == s['script_keys_released'], 'script PINs leaked'
+            claims = {name: s[name] - storm_before[name] for name in (
+                'script_claim_first_starts', 'script_claim_first_commits', 'atomic_txn_place_waits')}
+            assert claims['script_claim_first_commits'] == sum(done), \
+                ('claim-first commits differ from acknowledged activations', claims, sum(done))
         result['storm'] = dict(activations=sum(done), writes=writes, saves=saves[0],
-                               max_latency=latency.report())
+                               max_latency=latency.report(), claims=claims)
         result['snapshot'] = storm_snapshot_check(args, directory / 'storm', mode, engine, atomic,
                                                   oracle, b, keys, final[0], 'storm')
     finally:
         with contextlib.suppress(Exception):
             b.stop()
+    return result
+
+
+def case_bgsave_script(args, directory, mode, engine, atomic, oracle):
+    """Every part owns fresh boots and runs even when an earlier one failed; any failure fails."""
+    result, failures = {}, []
+    for name, part in (('parked', bgsave_parked), ('queued', bgsave_queued),
+                       ('storm', bgsave_storm)):
+        try:
+            result[name] = part(args, directory, mode, engine, atomic, oracle)
+        except Exception:
+            failures.append(name)
+            result[name] = dict(error=traceback.format_exc())
+    assert not failures, ('SNAP-STORM-1 failed parts', failures, result)
     return result
 
 

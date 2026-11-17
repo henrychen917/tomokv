@@ -206,14 +206,23 @@ def writer_proc(slot, wid, cfg, group, stop, counters, events):
             for _ in range(depth):
                 seq += 1
                 v = b"%s:%d" % (wtag, seq)
-                if exec_kind:
+                if cfg["xread_pair"]:
+                    a, b = group
+                    parts.append(enc(b"MULTI") + enc(b"SET", a, v) + enc(b"DEL", b) +
+                                 enc(b"XADD", b, b"*", b"value", v) + enc(b"EXEC"))
+                elif exec_kind:
                     parts.append(enc(b"MULTI") + b"".join(enc(b"SET", key, v) for key in group) +
                                  enc(b"EXEC"))
                 else:
                     parts.append(enc(b"MSET", *[item for key in group for item in (key, v)]))
             conn.send(b"".join(parts))
             for _ in range(depth):
-                if exec_kind:
+                if cfg["xread_pair"]:
+                    r = [conn.reply() for _ in range(5)]
+                    ok = (r[:4] == [b"OK", b"QUEUED", b"QUEUED", b"QUEUED"] and
+                          isinstance(r[4], list) and len(r[4]) == 3 and r[4][0] == b"OK" and
+                          isinstance(r[4][1], int) and isinstance(r[4][2], bytes))
+                elif exec_kind:
                     r = [conn.reply() for _ in range(len(group) + 2)]
                     ok = (r[0] == b"OK" and all(item == b"QUEUED" for item in r[1:-1]) and
                           r[-1] == [b"OK"] * len(group))
@@ -256,7 +265,11 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
                 first, second = a, b
             else:
                 first, second = b, a
-            pair = enc(b"GET", first) + enc(b"GET", second)
+            def read_command(key):
+                if cfg["xread_pair"] and key == b:
+                    return enc(b"XREAD", b"STREAMS", key, b"0")
+                return enc(b"GET", key)
+            pair = read_command(first) + read_command(second)
             stride = 2
             if mode == "getmget":
                 first, second = a, b
@@ -289,7 +302,7 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
                 conn.send(pair * depth)
                 values = [conn.reply() for _ in range(2 * depth)]
             elif mode == "split":
-                g1, g2 = enc(b"GET", first), enc(b"GET", second)
+                g1, g2 = read_command(first), read_command(second)
                 values = []
                 for _ in range(depth):
                     conn.send(g1)
@@ -297,13 +310,21 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
                     values.append(conn.reply())
                     values.append(conn.reply())
             else:  # seq
-                g1, g2 = enc(b"GET", first), enc(b"GET", second)
+                g1, g2 = read_command(first), read_command(second)
                 values = []
                 for _ in range(depth):
                     conn.send(g1)
                     values.append(conn.reply())
                     conn.send(g2)
                     values.append(conn.reply())
+            if cfg["xread_pair"]:
+                for idx, raw in enumerate(values):
+                    if (first if idx % 2 == 0 else second) != b:
+                        continue
+                    if (not isinstance(raw, list) or len(raw) != 1 or raw[0][0] != b or
+                            len(raw[0][1]) != 1 or raw[0][1][0][1][0] != b"value"):
+                        raise AssertionError(("XREAD pair reply shape", raw))
+                    values[idx] = raw[0][1][0][1][1]
             tracker = trackers[gi]
             before = tracker.snapshot() if reported < 20 else None
             changes_before = tracker.changes
@@ -568,6 +589,8 @@ def main():
     p.add_argument("--groups", type=int, default=2)
     p.add_argument("--readers", type=int, default=6)
     p.add_argument("--read-mode", choices=("pipe", "split", "seq", "getmget"), default="pipe")
+    p.add_argument("--xread-pair", action="store_true",
+                   help="GET/XREAD pairs; EXEC replaces one-entry stream atomically with string")
     p.add_argument("--getmget-sequential", action="store_true",
                    help="strict round-trip control for GET followed by MGET")
     p.add_argument("--depth", type=int, default=8, help="GET pairs per burst")
@@ -618,9 +641,20 @@ def main():
     prefix = "%s:%d" % (args.label, time.time_ns())
     groups, noise, geo = choose_geometry(admin, args, prefix)
 
+    if args.xread_pair and (args.read_mode == "getmget" or args.writer_kind != "exec" or
+                            args.mget_noise):
+        print("SETUP FAIL: --xread-pair requires --writer-kind exec, pipe/split/seq, no MGET noise")
+        return 2
     # Seed every group atomically so readers never see a missing key.
     for group in groups:
-        r = admin.call(b"MSET", *[item for key in group for item in (key, b"init:0")])
+        if args.xread_pair:
+            admin.call(b"DEL", group[1])
+            stream_id = admin.call(b"XADD", group[1], b"*", b"value", b"init:0")
+            if not isinstance(stream_id, bytes):
+                raise AssertionError(("seed stream", stream_id))
+            r = admin.call(b"SET", group[0], b"init:0")
+        else:
+            r = admin.call(b"MSET", *[item for key in group for item in (key, b"init:0")])
         if r != b"OK":
             print("SETUP FAIL: seed MSET replied %r" % (r,))
             return 2
@@ -688,7 +722,7 @@ def main():
     cfg = {
         "host": args.host, "port": args.port, "read_mode": args.read_mode, "depth": args.depth,
         "order": args.order, "writer_kind": args.writer_kind,
-        "getmget_sequential": args.getmget_sequential,
+        "getmget_sequential": args.getmget_sequential, "xread_pair": args.xread_pair,
         "writer_pipeline": args.writer_pipeline, "mget_pipeline": args.mget_pipeline,
         "lag_pipeline": args.lag_pipeline, "t0": t0,
     }
@@ -820,7 +854,7 @@ def main():
         "effective_configuration": effective,
         "port": args.port, "elapsed_s": round(elapsed, 1), "stop_reason": stop_reason,
         "read_mode": args.read_mode, "depth": args.depth, "order": args.order,
-        "getmget_sequential": args.getmget_sequential,
+        "getmget_sequential": args.getmget_sequential, "xread_pair": args.xread_pair,
         "readers": args.readers, "writers": args.writers, "writer_kind": args.writer_kind,
         "groups": len(groups), "lag_noise": args.lag_noise, "lag_kind": noise["kind"],
         "mget_noise": args.mget_noise, "read_delay_us": args.read_delay_us,

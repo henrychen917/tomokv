@@ -49,6 +49,9 @@ bool command_metadata_arity_ok(const CommandMetadata& metadata, uint32_t argc);
 // Transaction admission uses Redis's generated flags, including subcommand flags.
 bool command_metadata_no_multi(Op& op);
 bool command_metadata_write(Op& op);
+// Redis's deny-oom classification (getCommandFlags): the generated "denyoom" flag, subcommands
+// included, or for EVAL/EVALSHA/FCALL forms the declared script or function flags.
+bool command_metadata_deny_oom(Op& op);
 bool command_metadata_skip_monitor(Op& op);
 
 // Append one complete 10-field COMMAND INFO row, including rich flags, ACL categories, tips,

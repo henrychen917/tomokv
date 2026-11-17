@@ -167,7 +167,7 @@ CREATE_THEN_RAISE = "redis.call('SET', KEYS[1], 'made') error('boom')"
 APPEND_THEN_GLOBAL = "redis.call('APPEND', KEYS[1], 'XY') return nosuchglobal"
 DEL_THEN_RAISE = "redis.call('DEL', KEYS[1]) error('boom')"
 WRITE_THEN_WRONGTYPE = "redis.call('INCR', KEYS[1]) return redis.call('LPUSH', KEYS[1], 'x')"
-WRITE_THEN_RUNAWAY = "redis.call('INCR', KEYS[1]) while true do end"
+WRITE_THEN_LONG_ERROR = "redis.call('INCR', KEYS[1]); local n=0; for i=1,1000000 do n=n+i end; error('long-body')"
 WRITE_THEN_BAD_REPLY = "redis.call('INCR', KEYS[1]) return 1/0"
 PCALL_INDEX_NUMBER = ("local r = redis.pcall('INCR', KEYS[1]) "
                       "if r.err then return r.err end return r")
@@ -214,10 +214,10 @@ def core_pass(conn, mode, keys):
     observed["f_error"] = error_text(conn.cmd("EVAL", WRITE_THEN_BAD_REPLY, 1, k)) is not None
     observed["f_value"] = conn.cmd("GET", k)
 
-    # The instruction-limit abort: BUSY, and the write before the runaway loop stands.
+    # A long body ends only at its explicit error; the earlier write stands.
     conn.cmd("SET", k, "20")
-    busy = error_text(conn.cmd("EVAL", WRITE_THEN_RUNAWAY, 1, k)) or ""
-    observed["g_busy"] = busy.startswith("BUSY ")
+    busy = error_text(conn.cmd("EVAL", WRITE_THEN_LONG_ERROR, 1, k)) or ""
+    observed["g_error"] = "long-body" in busy
     observed["g_value"] = conn.cmd("GET", k)
     observed["g_alive"] = conn.cmd("PING")
 
@@ -285,8 +285,8 @@ def check_core(observed, mode):
          observed["e_error"] and observed["e_value"] == b"8", repr(observed["e_value"]))
     note(f"reply-conversion failure keeps the increment {m}",
          observed["f_error"] and observed["f_value"] == b"11", repr(observed["f_value"]))
-    note(f"instruction-limit abort keeps the increment {m}",
-         observed["g_busy"] and observed["g_value"] == b"21" and observed["g_alive"] == b"PONG",
+    note(f"long-body error keeps the increment {m}",
+         observed["g_error"] and observed["g_value"] == b"21" and observed["g_alive"] == b"PONG",
          repr(observed["g_value"]))
     note(f"pcall-then-raise keeps the increment {m}",
          observed["h_error"] and observed["h_value"] == b"-2", repr(observed["h_value"]))

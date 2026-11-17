@@ -24,8 +24,7 @@ struct ScriptUnit {
         state.kind = Kind::Script;
         state.watch_refs.store(ScatterState::kGroupAttemptRef);
         state.group_attempt_storage = &attempt;
-        attempt.arrived.resize(s.nshards());
-        attempt.place_blockers = std::make_unique<TxnPlaceBlocker[]>(s.nshards());
+        attempt.slots.init(s.nshards());
         attempt.age_ns = exec->decision.age_ns = age;
     }
     auto& phase() { return script ? attempt.phase : exec->decision.phase; }
@@ -163,11 +162,11 @@ void wound_window(Server& server) {
     ScatterState state;
     state.server = &server;
     state.kind = Kind::Script;
-    require(script_group_prepare(state, server, 0), "script sidecar exists before owner wave");
+    Request op({"EVAL", "return 1", "0"});
+    require(script_group_prepare(state, server, 0, op.op), "script sidecar exists before owner wave");
     state.group_attempt()->phase.store(TxnPhase::Wounded);
     require(!state.epoch.load() && !state.aborted.load(),
             "pause wound before cancellation publication");
-    Request op({"EVAL", "return 1", "0"});
     require(script_group_read(state, server.shard(0), op.op) == ScatterTaskResult::Complete,
             "wounded script stops materialization");
     require(state.aborted.load() && state.epoch.load() == kAtomicCancelledEpoch,
@@ -266,7 +265,7 @@ void lane_close(Server& server) {
     closing.mark_closing();
     ScatterState previous;
     previous.server = &server;
-    require(script_group_prepare(previous, server, 0), "retired optimistic sidecar");
+    require(script_group_prepare(previous, server, 0, *op), "retired optimistic sidecar");
     previous.commit_client = &closing;
     previous.commit_op_id = 0;
     previous.epoch.store(kAtomicCancelledEpoch);
@@ -282,7 +281,7 @@ void lane_close(Server& server) {
     oom.server = &server;
     allocation_failed = false;
     fail_new_after = 0;
-    require(!script_group_prepare(oom, server, 0) && allocation_failed && !oom.group_attempt(),
+    require(!script_group_prepare(oom, server, 0, *op) && allocation_failed && !oom.group_attempt(),
             "sidecar OOM is final and leaves no partial ownership");
     std::puts("FIFO close/migration, lane disconnect, sidecar OOM and slot settle PASS");
 }
@@ -342,7 +341,7 @@ void aborted_candidate(Server& server) {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(ScatterState) == 896, "AT4.12 uses existing padding only");
+    static_assert(sizeof(ScatterState) == 1024, "scriptwave isolates the pending line");
     require(command_registry_init(false), "command registry");
     Config cfg;
     cfg.databases = 1;

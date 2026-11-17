@@ -1,7 +1,8 @@
 """Check the explicit receipt fixture against gate.sh's declared full row inventory.
 
 This is a source inventory, never execution evidence. Only literal assignments,
-finite for-lists, row_begin and collect_job declarations are interpreted in Python;
+finite for-lists, literal continue guards, finite label helpers, row_begin and
+collect_job declarations are interpreted in Python;
 no shell, server, build, workload, or run ledger is executed/read. Unsupported label
 expressions fail closed. The fixture remains independently reviewed, including
 duplicate occurrences. Never regenerate it from a partial gate run.
@@ -27,8 +28,21 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def expand(word, values):
+def expand(word, values, label_functions=None):
+    call = re.fullmatch(r"\$\((\w+) (\"[^\"\n]*\"|'[^'\n]*'|[^\s();]+)\)", word)
+    if call:
+        require(label_functions is not None and call[1] in label_functions,
+                f"unsupported gate label function: {call[1]}")
+        argument = expand(shlex.split(call[2])[0], values)
+        return literal_case_label(label_functions[call[1]], argument)
+
     def variable(match):
+        substitution = re.fullmatch(r"(\w+)/([\w+-]+)/([\w+-]*)", match[1] or match[2])
+        if substitution:
+            name, old, new = substitution.groups()
+            require(name in values and values[name] is not None,
+                    f"unsupported/unbound gate label variable: {name} in {word!r}")
+            return values[name].replace(old, new, 1)
         binding = re.fullmatch(r"(\w+)(?:(##|#)(.*))?", match[1] or match[2])
         require(binding is not None, f"unsupported gate label expression: {word!r}")
         name, operation, pattern = binding.groups()
@@ -49,16 +63,100 @@ def expand(word, values):
     return result
 
 
+def literal_case_label(source, argument):
+    """Interpret a complete, echo-only case helper; never execute substitutions."""
+    match = re.fullmatch(r'\s*case "\$1" in\s*\n(.*?)\s*esac\s*', source, re.S)
+    require(match is not None, "unsupported gate label helper")
+    labels = []
+    for arm in match[1].splitlines():
+        if not arm.strip():
+            continue
+        case = re.fullmatch(r"\s*([\w*?|+-]+)\) echo (\"[^\"\n]*\"|'[^'\n]*');;\s*", arm)
+        require(case is not None, f"unsupported gate label helper arm: {arm}")
+        labels.append((case[1].split("|"), case[2]))
+    for patterns, label in labels:
+        if any(fnmatch.fnmatchcase(argument, pattern) for pattern in patterns):
+            return label[1:-1] if label.startswith("'") else expand(label[1:-1], {"1": argument})
+    raise ValueError(f"missing gate label helper case: {argument}")
+
+
+def continue_guard(expression):
+    """Parse Bash's left-associative &&/|| lists of literal string tests."""
+    lexer = shlex.shlex(expression, posix=False, punctuation_chars=";&|{}")
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    position = 0
+
+    def term():
+        nonlocal position
+        require(position < len(tokens), f"unsupported gate continue guard: {expression}")
+        if tokens[position] == "{":
+            position += 1
+            result = chain()
+            require(tokens[position:position + 2] == [";", "}"],
+                    f"unsupported gate continue guard: {expression}")
+            position += 2
+            return result
+        test = tokens[position:position + 5]
+        require(len(test) == 5 and test[0] == "[" and test[4] == "]" and test[2] in ("=", "!=")
+                and not any(token in test[1] + test[3] for token in ("$(", "`", "\\")),
+                f"unsupported gate continue guard: {expression}")
+        position += 5
+        # Preserve single-quoted literals instead of treating '$name' as a binding.
+        def operand(word):
+            return (word.startswith("'"), shlex.split(word)[0])
+        return (test[2], operand(test[1]), operand(test[3]))
+
+    def chain():
+        nonlocal position
+        result = term()
+        while position < len(tokens) and tokens[position] in ("&&", "||"):
+            operation = tokens[position]
+            position += 1
+            result = (operation, result, term())
+        return result
+
+    result = chain()
+    require(position == len(tokens), f"unsupported gate continue guard: {expression}")
+    return result
+
+
+def guard_allows(guard, values):
+    operation, left, right = guard
+    if operation == "&&":
+        return guard_allows(left, values) and guard_allows(right, values)
+    if operation == "||":
+        return guard_allows(left, values) or guard_allows(right, values)
+    left = left[1] if left[0] else expand(left[1], values)
+    right = right[1] if right[0] else expand(right[1], values)
+    equal = left == right
+    return equal if operation == "=" else not equal
+
+
+def statements(line):
+    # Keep brace-group semicolons in a guard, as well as quoted label semicolons.
+    pieces = re.split(r";(?=(?:[^\"']|\"[^\"]*\"|'[^']*')*$)", line)
+    pending, depth = [], 0
+    for piece in pieces:
+        unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", piece)
+        depth += unquoted.count("{") - unquoted.count("}")
+        pending.append(piece)
+        if depth <= 0:
+            yield ";".join(pending)
+            pending, depth = [], 0
+    if pending:
+        yield ";".join(pending)
+
+
 def declarations(source):
-    """Project data declarations only; all executable shell statements are discarded."""
+    """Project finite declarations and continue guards, discarding runtime work."""
     root, stack = [], []
     nodes = root
     for line in source.replace("\\\n", " ").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         # Quotes protect semicolons inside labels; do/for/done may share a line.
-        pieces = re.split(r";(?=(?:[^\"']|\"[^\"]*\"|'[^']*')*$)", line)
-        for piece in pieces:
+        for piece in statements(line):
             piece = piece.strip()
             if piece.startswith("do "):
                 piece = piece[3:]
@@ -71,6 +169,10 @@ def declarations(source):
             elif piece == "done":
                 require(stack, "unmatched done in gate label declarations")
                 nodes = stack.pop()
+            elif re.search(r"\|\|\s*continue\b", piece):
+                guard = re.fullmatch(r"(.*?)\s*\|\|\s*continue", piece)
+                require(guard is not None and stack, f"unsupported gate continue guard: {piece}")
+                nodes.append(("guard", continue_guard(guard[1])))
             elif re.match(r"(?:row_begin|collect_job)\s", piece):
                 words = shlex.split(piece)
                 require(len(words) >= 2, f"missing gate label: {piece}")
@@ -79,6 +181,13 @@ def declarations(source):
                 match = re.fullmatch(r'IFS=([-:]) read -r (.*?) <<< "(.*?)"', piece)
                 require(match is not None, f"unsupported gate label split: {piece}")
                 nodes.append(("split", match[2].split(), match[3], match[1]))
+            elif re.match(r"(?:local )?\w+=\$\(", piece):
+                assignment = re.fullmatch(r"(?:local )?(\w+)=(\$\(.*\))", piece)
+                if assignment:
+                    nodes.append(("assign", assignment[1], assignment[2]))
+                else:
+                    name = re.match(r"(?:local )?(\w+)=", piece)[1]
+                    nodes.append(("assign", name, "$(unsupported)"))
             elif re.match(r"(?:local )?\w+=", piece):
                 # Ignore irrelevant executable values. If a label uses one, expand
                 # refuses its unavailable binding instead of inventing a value.
@@ -101,17 +210,20 @@ def emits(nodes):
                node[0] == "for" and emits(node[3]) for node in nodes)
 
 
-def evaluate(nodes, values, collect):
+def evaluate(nodes, values, collect, label_functions=None):
     labels = []
     for kind, *args in nodes:
         if kind == "for":
             name, words, children = args
             if emits(children):
                 for word in shlex.split(expand(words, values)):
-                    labels += evaluate(children, dict(values, **{name: word}), collect)
+                    labels += evaluate(children, dict(values, **{name: word}), collect, label_functions)
+        elif kind == "guard":
+            if not guard_allows(args[0], values):
+                return labels
         elif kind == "assign":
             try:
-                values[args[0]] = expand(args[1], values)
+                values[args[0]] = expand(args[1], values, label_functions)
             except ValueError:
                 values[args[0]] = None
         elif kind == "split":
@@ -125,18 +237,25 @@ def evaluate(nodes, values, collect):
             # This one counter is deliberately canonicalized at the declaration,
             # exactly as gate.sh canonical_label does after a real measurement.
             label = re.sub(r"suppressed=\$TLS_ZC\b", "suppressed=N", args[0])
-            labels.append(canonical_label(expand(label, values)))
+            labels.append(canonical_label(expand(label, values, label_functions)))
     return labels
 
 
-def source_labels(gate):
-    """Successful full, non-NIC inventory, preserving repeated row occurrences.
+def source_labels(gate, tier="full"):
+    """Successful quick/full, non-NIC inventory, preserving repeated row occurrences.
 
     collect_job's full source section determines reachability/multiplicity. The
     two differential folds contribute their public job_label, not private child
     rows. The headline ABBA reporting section and optional NIC are outside it.
     """
-    starts = list(re.finditer(r"^(job_\w+|feature_\w+_job|flipfix7_live)\(\)\{", gate, re.M))
+    require(tier in ("quick", "full"), f"unsupported gate inventory tier: {tier}")
+    helpers = re.findall(r"^evictcap_label\(\)\{\n(.*?)^\}", gate, re.M | re.S)
+    require(len(helpers) == 1, "evictcap finite label helper missing or ambiguous")
+    label_functions = {"evictcap_label": helpers[0]}
+    # Standalone case helpers delimit the preceding job too. In particular,
+    # hang11_case is defined after job_scriptfix4 but only called by partial jobs.
+    starts = list(re.finditer(r"^(job_\w+|feature_\w+_job|flipfix7_live|frontrun11_case|hang11_case)\(\)\{",
+                             gate, re.M))
     bodies = {match[1]: gate[match.end():starts[i + 1].start() if i + 1 < len(starts)
                             else gate.index("\n# ---- 0. preflight:", match.end())]
               for i, match in enumerate(starts)}
@@ -196,14 +315,19 @@ def source_labels(gate):
             arguments = shlex.split(call[1])
             require(len(arguments) == 2, "FLIP live wrapper argument count changed")
             return evaluate(declarations(bodies["flipfix7_live"]),
-                            dict(global_values, **{"1": arguments[0], "2": arguments[1]}), collect)
+                            dict(global_values, **{"1": arguments[0], "2": arguments[1]}), collect, label_functions)
+        if function.startswith("job_hang11_"):
+            call = re.fullmatch(r"\s*hang11_case (\w+); \}\s*", body)
+            require(call is not None, "hang11 finite worker declaration changed")
+            return evaluate(declarations(bodies["hang11_case"]),
+                            dict(global_values, **{"1": call[1]}), collect, label_functions)
         if function == "job_txnfix4":
             labels = dict(re.findall(r"^    (\w+)\) label='([^'\n]+)';;", body, re.M))
             require(set(labels) == {"oom", "watch", "crash", "hash", "placement"},
                     "txnfix4 finite label declaration changed")
             require(argument in labels, "unknown txnfix4 case")
             return evaluate(declarations(body),
-                            dict(global_values, **{"1": argument, "label": labels[argument]}), collect)
+                            dict(global_values, **{"1": argument, "label": labels[argument]}), collect, label_functions)
         if function == "job_iowake":
             # Same literal case map as job_txnfix4: one public row per case, its label verbatim.
             labels = dict(re.findall(r"^    (\w+)\) label='([^'\n]+)';;", body, re.M))
@@ -211,7 +335,7 @@ def source_labels(gate):
                     "iowake finite label declaration changed")
             require(argument in labels, "unknown iowake case")
             return evaluate(declarations(body),
-                            dict(global_values, **{"1": argument, "label": labels[argument]}), collect)
+                            dict(global_values, **{"1": argument, "label": labels[argument]}), collect, label_functions)
         if function == "job_parkwake_live":
             # The literal case map binds the title; the body's own split and its
             # label="parkwake $label ($mode, $engine)" assignment complete the row label.
@@ -222,32 +346,40 @@ def source_labels(gate):
             require(len(parts) == 4 and parts[0] == "parkwake" and parts[1] in labels,
                     "unknown parkwake case")
             return evaluate(declarations(body),
-                            dict(global_values, **{"1": argument, "label": labels[parts[1]]}), collect)
+                            dict(global_values, **{"1": argument, "label": labels[parts[1]]}), collect, label_functions)
         if function == "job_release":
             # Source-build and external-candidate arms emit the SAME single row.
             pair = re.search(r'row_begin ("[^"\n]+")\n.*?\nelse\n  row_begin \1 external-candidate',
                              body, re.S)
             require(pair is not None, "release alternative row declaration changed")
             body = body.replace("row_begin " + pair[1] + " external-candidate", ":", 1)
-        return evaluate(declarations(body), dict(global_values, **{"1": argument}), collect)
+        return evaluate(declarations(body), dict(global_values, **{"1": argument}), collect, label_functions)
 
     first = gate.index("\nstart_workers\n")
-    last = gate.index("\n# Every worker has reaped", first)
-    return evaluate(declarations(gate[first:last]), dict(global_values), collect)
+    quick = gate.index('\nif [ "$TIER" = quick ]; then', first)
+    require('program_state "$EXPECT_QUICK"' in gate[quick:gate.index("\nfi", quick)],
+            "quick gate inventory boundary changed")
+    last = quick if tier == "quick" else gate.index("\n# Every worker has reaped", quick)
+    return evaluate(declarations(gate[first:last]), dict(global_values), collect, label_functions)
 
 
 def check(gate, labels):
+    quick = re.findall(r"^EXPECT_QUICK=([0-9]+)\b", gate, re.M)
+    require(len(quick) == 1 and int(quick[0]) > 0, "quick gate count missing or invalid")
     matches = re.findall(r"^EXPECT_FULL=([0-9]+)\b", gate, re.M)
     require(len(matches) == 1 and int(matches[0]) > 0, "full gate count missing or invalid")
     require(isinstance(labels, list) and all(isinstance(label, str) and label for label in labels),
             f"{FIXTURE}: labels must be a nonempty-string list")
     expected = source_labels(gate)
+    quick_count = len(source_labels(gate, "quick"))
     missing = Counter(expected) - Counter(labels)
     extra = Counter(labels) - Counter(expected)
     def names(counter):
         return "; ".join(f"{label!r} (x{count})" for label, count in sorted(counter.items())) or "none"
-    require(not missing and not extra and len(labels) == len(expected) == int(matches[0]),
+    require(not missing and not extra and len(labels) == len(expected) == int(matches[0])
+            and quick_count == int(quick[0]),
             f"{FIXTURE}: EXPECT_FULL={matches[0]}, fixture={len(labels)}, source declarations={len(expected)}\n"
+            f"EXPECT_QUICK={quick[0]}, quick source declarations={quick_count}\n"
             f"Missing fixture labels: {names(missing)}\nExtra fixture labels: {names(extra)}\n"
             "Review the gate row additions/removals and update the explicit fixture, preserving duplicate "
             "occurrences. EXPECT_QUICK/EXPECT_FULL are maintainer-owned; do not change them to hide this "
@@ -259,6 +391,94 @@ def validate_fixture(root):
     return check((root / "tests/gate.sh").read_text(), json.loads((root / FIXTURE).read_text())["labels"])
 
 
+class DeclarationControls(unittest.TestCase):
+    def test_continue_guards_match_bash_and_only_skip_the_innermost_iteration(self):
+        import subprocess
+        source = r"""
+for mode in 1s 2s; do
+  for lane in 0 1; do
+    [ "$mode" != 2s ] || [ "$lane" = 0 ] || continue
+    row_begin "simple $mode $lane"
+  done
+  for lane in 0 1; do for reorder in 0 1; do
+    row_begin "before; $mode $lane $reorder"
+    [ "$mode" != 2s ] || { [ "$lane" = 0 ] && [ "$reorder" = 0 ]; } || continue
+    row_begin "grouped $mode $lane $reorder"
+  done; done
+  for value in 0 1; do
+    [ '$value' = 1 ] || continue
+    row_begin "unreachable single-quoted guard"
+  done
+  row_begin "after $mode"
+done
+# && and || have the same precedence in Bash.
+for value in 0 1; do
+  [ "$value" = 0 ] || [ "$value" = 1 ] && [ "$value" != 0 ] || continue
+  collect_job "job-$value"
+done
+"""
+        expected = subprocess.run(['bash', '-uc',
+            'row_begin(){ printf "%s\\n" "$1"; }; collect_job(){ row_begin "$1"; };\n' + source],
+            text=True, capture_output=True, check=True).stdout.splitlines()
+        actual = evaluate(declarations(source), {}, lambda name: [name])
+        self.assertEqual(actual, expected)
+        self.assertEqual(sum(label.startswith('simple ') for label in actual), 3)
+        self.assertEqual(sum(label.startswith('grouped ') for label in actual), 5)
+        self.assertIn('before; 2s 1 1', actual)
+        self.assertEqual(actual[-2:], ['after 2s', 'job-1'])
+        unguarded = '\n'.join(line for line in source.splitlines() if '|| continue' not in line)
+        self.assertNotEqual(evaluate(declarations(unguarded), {}, lambda name: [name]), actual)
+
+    def test_unsupported_continue_guards_fail_closed(self):
+        for guard in ('[ "$mode" -eq 1 ] || continue',
+                      'test "$mode" = 1 || continue',
+                      '[ "$mode" = 1 ] || continue 2',
+                      '[ "$(exit 77)" = 1 ] || continue',
+                      '[ "$mode" = 1 ] || { [ "$mode" != 0 ]; echo yes; } || continue'):
+            source = f'for mode in 0 1; do\n{guard}\nrow_begin "$mode"\ndone'
+            with self.subTest(guard=guard), self.assertRaisesRegex(ValueError, 'unsupported gate continue guard'):
+                evaluate(declarations(source), {}, lambda name: [name])
+        with self.assertRaisesRegex(ValueError, 'unbound'):
+            evaluate(declarations('for mode in 1; do\n[ "$missing" = 1 ] || continue\n'
+                                  'row_begin "$mode"\ndone'), {}, lambda name: [name])
+
+    def test_computed_labels_use_only_the_finite_echo_helper(self):
+        from unittest import mock
+        helper = r"""
+case "$1" in
+  split|fused|armed) echo "capacity (${1/armed/fused+armed})";;
+  paths) echo 'layout; every path';;
+esac
+"""
+        source = r"""
+for part in split fused armed paths; do
+  label=$(caption "$part")
+  row_begin "$label"
+done
+"""
+        with mock.patch('subprocess.run', side_effect=AssertionError('inventory cannot run a helper')):
+            actual = evaluate(declarations(source), {}, lambda name: [name], {'caption': helper})
+        self.assertEqual(actual, ['capacity (split)', 'capacity (fused)',
+                                  'capacity (fused+armed)', 'layout; every path'])
+        self.assertEqual(expand('$(caption "paths")', {},
+            {'caption': helper.replace("'layout; every path'", "'literal $1'")}), 'literal $1')
+        with self.assertRaisesRegex(ValueError, 'unbound'):
+            evaluate(declarations(source), {}, lambda name: [name])
+
+    def test_unknown_or_executable_label_helpers_fail_closed(self):
+        valid = 'case "$1" in\n  known) echo "label $1";;\nesac'
+        for helper in (valid.replace('echo "label $1"', 'echo "$(exit 77)"'),
+                       valid.replace('echo "label $1"', 'echo "label"; exit 77'),
+                       valid.replace('echo "label $1"', 'echo "label" | cat'),
+                       valid + '\necho extra'):
+            with self.subTest(helper=helper), self.assertRaisesRegex(ValueError, 'unsupported'):
+                expand('$(caption "known")', {}, {'caption': helper})
+        with self.assertRaisesRegex(ValueError, 'missing gate label helper case'):
+            expand('$(caption "unknown")', {}, {'caption': valid})
+        with self.assertRaisesRegex(ValueError, 'unsupported gate label function'):
+            expand('$(unreviewed "known")', {}, {'caption': valid})
+
+
 class FixtureControls(unittest.TestCase):
     def setUp(self):
         self.gate = (ROOT / "tests/gate.sh").read_text()
@@ -267,6 +487,88 @@ class FixtureControls(unittest.TestCase):
     def test_current_inventory_and_duplicate_occurrences(self):
         self.assertEqual(check(self.gate, self.labels), self.labels)
         self.assertGreater(Counter(self.labels)["AOF writer fired (records=N)"], 1)
+
+    def test_quick_boundary_and_count_cannot_drift(self):
+        quick = source_labels(self.gate, "quick")
+        full = source_labels(self.gate)
+        self.assertEqual(full[:len(quick)], quick)
+        self.assertEqual(quick[-1], "tailgen client-lb outstanding bound")
+        self.assertEqual(len(full) - len(quick), 17)
+        mutated = re.sub(r"^EXPECT_QUICK=\d+", f"EXPECT_QUICK={len(quick) + 1}", self.gate, flags=re.M)
+        with self.assertRaisesRegex(ValueError, "quick source declarations="):
+            check(mutated, self.labels)
+
+    def test_partial_helper_is_not_executed_by_the_preceding_job(self):
+        import os
+        import subprocess
+        import tempfile
+        source = self.gate[self.gate.index("job_scriptfix4(){"):
+                           self.gate.index("job_wave14_functions(){")]
+        with tempfile.TemporaryDirectory() as directory:
+            script = ('row_begin(){ printf "%s\\n" "$1"; }; py(){ :; }; '
+                      'ok(){ :; }; bad(){ return 1; }; stop(){ :; };\n' + source +
+                      '\nfor case in cap tracking blocked shutdown dirty; do job_scriptfix4 "$case"; done')
+            actual = subprocess.run(['bash', '-ec', script], text=True, capture_output=True,
+                                    check=True, env=dict(os.environ, TMPDIR=directory)).stdout.splitlines()
+        labels = source_labels(self.gate)
+        self.assertEqual(len(actual), 20)
+        self.assertEqual([label for label in labels if label.startswith('scriptfix4 ')], actual)
+        self.assertFalse(any(label.startswith('hang11 ') for label in labels))
+        old = 'label="hang11 $case ($mode)"'
+        self.assertEqual(self.gate.count(old), 1)
+        self.assertEqual(source_labels(self.gate.replace(old, 'label="$(exit 77)"')), labels)
+
+    def test_collecting_a_partial_helper_adds_its_rows_and_fails_the_fixture(self):
+        boundary = '\nif [ "$TIER" = quick ]; then'
+        changed = self.gate.replace(boundary, '\ncollect_job hang11_loadtimeout' + boundary)
+        for tier in ('quick', 'full'):
+            expected = source_labels(self.gate, tier)
+            actual = source_labels(changed, tier)
+            self.assertEqual(Counter(actual) - Counter(expected),
+                             Counter(['hang11 loadtimeout (1s)', 'hang11 loadtimeout (2s)']))
+            self.assertEqual(len(actual), len(expected) + 2)
+        with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'hang11 loadtimeout"):
+            check(changed, self.labels)
+
+    def test_removed_guards_expose_25_missing_rows(self):
+        unguarded = '\n'.join(line for line in self.gate.splitlines()
+                              if '|| continue' not in line)
+        for tier in ('quick', 'full'):
+            with self.subTest(tier=tier):
+                self.assertEqual(len(source_labels(unguarded, tier)) - len(source_labels(self.gate, tier)), 25)
+        with self.assertRaisesRegex(ValueError, 'Missing fixture labels: .+atomfix6 MSET'):
+            check(unguarded, self.labels)
+
+    def test_computed_helper_changes_cannot_hide_behind_the_fixture(self):
+        old = "echo 'eviction capacity battery (fused, 64 shards)'"
+        self.assertEqual(self.gate.count(old), 1)
+        changed = self.gate.replace(old, "echo 'changed capacity label'")
+        with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'changed capacity label'"):
+            check(changed, self.labels)
+
+    def test_json_plan_counts_source_rows_independently_of_expect(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import gateplan
+
+        (ROOT / "build/ledger11").mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build/ledger11") as directory:
+            root = Path(directory)
+            (root / 'tests').mkdir()
+            (root / 'tests/gate.sh').write_text(re.sub(r'^EXPECT_(QUICK|FULL)=\d+',
+                r'EXPECT_\1=1', self.gate, flags=re.M))
+            output = io.StringIO()
+            with mock.patch.object(gateplan, 'ROOT', root), \
+                 mock.patch.object(gateplan, 'make_plan', return_value={}), \
+                 mock.patch.object(sys, 'argv', ['gateplan.py', '--json']), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(gateplan.main(), 0)
+            inventory = json.loads(output.getvalue())['row_inventory']
+            self.assertEqual(inventory['quick'], len(source_labels(self.gate, 'quick')))
+            self.assertEqual(inventory['full'], len(source_labels(self.gate)))
+            self.assertIn('excludes NIC', inventory['scope'])
 
     def test_flush_declared_product_preserves_every_actual_leg(self):
         expected = []
@@ -365,8 +667,9 @@ class FixtureControls(unittest.TestCase):
 
 
 def self_test():
-    return 0 if unittest.TextTestRunner(verbosity=2).run(
-        unittest.defaultTestLoader.loadTestsFromTestCase(FixtureControls)).wasSuccessful() else 1
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                               for case in (DeclarationControls, FixtureControls))
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 
 if __name__ == "__main__":

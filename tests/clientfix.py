@@ -116,13 +116,15 @@ def server(args, atomic=0, read_local=0):
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         emit(lifecycle='start', pid=process.pid, command=command,
              load=Path('/proc/loadavg').read_text().strip())
+        booted = False
         try:
             deadline = time.monotonic() + 15
             while True:
-                assert process.poll() is None, log_path.read_text()
+                assert process.poll() is None, f'server refused boot: {log_path.read_text()}'
                 try:
                     with Conn(args.port) as conn:
                         assert conn.cmd('PING') == b'PONG'
+                    booted = True
                     break
                 except (ConnectionRefusedError, TimeoutError):
                     assert time.monotonic() < deadline, log_path.read_text()
@@ -140,7 +142,8 @@ def server(args, atomic=0, read_local=0):
                  load=Path('/proc/loadavg').read_text().strip())
             if process.returncode != 0:
                 print(log_path.read_text(), flush=True)
-            assert process.returncode == 0, 'server did not exit cleanly'
+            if booted:
+                assert process.returncode == 0, 'server did not exit cleanly'
 
 
 def tracking_cap(port):
@@ -327,7 +330,9 @@ def main():
         args.extra_flags = ['--net-io', args.net_io]
     axes = [(0, 0)]
     if not args.oracle and args.case.startswith('tracking-'):
-        axes += [(1, 0), (1, 1)]
+        axes += [(1, 0)]
+        if args.mode == '1s':
+            axes += [(1, 1)]
     failures = []
     for atomic, read_local in axes:
         try:

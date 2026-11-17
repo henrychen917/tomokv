@@ -120,6 +120,7 @@ struct LoopSignals {
     uint64_t tls_want_write = 0;
     uint64_t tls_ciphertext_input_bytes = 0;
     uint64_t tls_plaintext_input_bytes = 0;
+    uint64_t tls_input_drains = 0;
     uint64_t tls_ciphertext_output_bytes = 0;
     uint64_t tls_plaintext_output_bytes = 0;
     uint64_t tls_zc_suppressed = 0;
@@ -588,6 +589,8 @@ public:
     void arm_blocked() { blocked_.store(true, std::memory_order_release); }
     void clear_blocked() { blocked_.store(false, std::memory_order_release); }
     uint32_t total_slots() const { return q_.total_slots(); }
+    size_t reserved_bytes() const { return q_.reserved_bytes(); }
+    size_t touched_bytes() const { return q_.touched_bytes(); }
     MaskedQueueDiagnostics diagnostics() const { return q_.diagnostics(); }
 
 private:

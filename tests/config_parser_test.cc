@@ -48,7 +48,7 @@ struct StderrSilencer {
     }
 };
 
-std::string rejection_text(std::initializer_list<const char*> values, bool validate = false) {
+std::string rejection_text(std::initializer_list<const char*> values, bool validate = false, bool file = false) {
     std::FILE* capture = std::tmpfile();
     if (!capture) fail("tmpfile for stderr capture failed");
     const int saved_stderr = ::dup(STDERR_FILENO);
@@ -59,7 +59,18 @@ std::string rejection_text(std::initializer_list<const char*> values, bool valid
     tomo::Config cfg;
     tomo::ConfigParseState state;
     const std::vector<const char*> args(values);
-    int result = tomo::parse_config_args(args, cfg, state, 2, "test");
+    int result;
+    if (file) {
+        std::vector<std::string> storage;
+        std::vector<size_t> ends;
+        for (size_t i = 0; i < args.size(); ++i) {
+            storage.emplace_back(args[i]);
+            if (i % 2) ends.push_back(i + 1);
+        }
+        result = tomo::parse_config_file(storage, ends, cfg, state, "test");
+    } else {
+        result = tomo::parse_config_args(args, cfg, state, 2, "test");
+    }
     if (validate && result == tomo::kConfigParsed) result = tomo::validate_config(cfg);
 
     std::fflush(stderr);
@@ -553,14 +564,6 @@ int main() {
         fail("read-local boot grammar differs");
     tomo::Config read_local_default;
     if (read_local_default.read_local != 0) fail("read-local default differs");
-    tomo::Config read_local_split;
-    tomo::ConfigParseState read_local_split_state;
-    const std::vector<const char*> read_local_split_args = {"--read-local", "1"};
-    if (tomo::parse_config_args(read_local_split_args, read_local_split, read_local_split_state, 2,
-                                "test") != tomo::kConfigParsed ||
-        tomo::validate_config(read_local_split) != tomo::kConfigParsed ||
-        read_local_split.thread_mode != tomo::ThreadMode::Split || read_local_split.read_local != 1)
-        fail("read-local split-mode lane was rejected");
     auto parses_read_local_cell = [](const char* mode, const char* lane, const char* reorder,
                                      const char* engine) {
         tomo::Config cfg;
@@ -579,6 +582,8 @@ int main() {
     for (const char* mode : {"1s", "2s", "fused", "split"})
         for (const char* lane : {"0", "1"})
             for (const char* reorder : {"0", "1"}) {
+                if ((!std::strcmp(mode, "2s") || !std::strcmp(mode, "split")) && (*lane == '1' || *reorder == '1'))
+                    continue;
                 if (!parses_read_local_cell(mode, lane, reorder, "uring"))
                     fail("read-local/reorder boot cell was rejected");
                 StderrSilencer quiet;
@@ -804,5 +809,69 @@ int main() {
             fail("client-auth TLS boot without a CA was accepted");
     }
 
+    const std::string refusal = "--read-local 1 requires --thread-mode 1s\n";
+    if (rejection_text({"--read-local", "1"}, true) != refusal ||
+        rejection_text({"--read-local", "1", "--thread-mode", "2s"}, true) != refusal)
+        fail("split local-read refusal differs");
+    for (const char* mode : {"1s", "fused"}) {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        if (tomo::parse_config_args({"--read-local", "1", "--thread-mode", mode},
+                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+            tomo::validate_config(cfg) != tomo::kConfigParsed)
+            fail("fused local reads refused");
+    }
+    {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        std::vector<std::string> storage = {"--read-local", "1", "--thread-mode", "split"};
+        std::vector<size_t> ends = {2, 4};
+        StderrSilencer quiet;
+        if (tomo::parse_config_file(storage, ends, cfg, state, "droprl2s") != tomo::kConfigParsed ||
+            tomo::validate_config(cfg) != tomo::kConfigError)
+            fail("conf-file split local reads accepted");
+        if (tomo::parse_config_args({"--thread-mode", "1s"}, cfg, state, 2, "test") !=
+                tomo::kConfigParsed || tomo::validate_config(cfg) != tomo::kConfigParsed)
+            fail("CLI fused override of conf-file refused");
+    }
+    const std::string reorder_refusal = "--reorder 1 requires --thread-mode 1s\n";
+    if (rejection_text({"--reorder", "1"}, true) != reorder_refusal ||
+        rejection_text({"--reorder", "1", "--thread-mode", "2s"}, true) != reorder_refusal)
+        fail("split reorder refusal differs");
+    if (rejection_text({"--thread-mode", "2s", "--reorder", "1"}, true) != reorder_refusal)
+        fail("reverse-order split reorder refusal differs");
+    if (rejection_text({"--reorder", "1", "--thread-mode", "2s"}, true, true) != reorder_refusal ||
+        rejection_text({"--thread-mode", "2s", "--reorder", "1"}, true, true) != reorder_refusal ||
+        rejection_text({"--reorder", "1"}, true, true) != reorder_refusal)
+        fail("conf-file reorder refusal text differs");
+    for (const char* mode : {"1s", "2s", "split"}) {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        if (tomo::parse_config_args({"--thread-mode", mode, "--reorder", "0"},
+                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+            tomo::validate_config(cfg) != tomo::kConfigParsed)
+            fail("reorder zero refused");
+    }
+    for (const char* mode : {"1s", "fused"}) {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        if (tomo::parse_config_args({"--reorder", "1", "--thread-mode", mode},
+                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+            tomo::validate_config(cfg) != tomo::kConfigParsed)
+            fail("fused reorder refused");
+    }
+    {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        std::vector<std::string> storage = {"--reorder", "1", "--thread-mode", "split"};
+        std::vector<size_t> ends = {2, 4};
+        StderrSilencer quiet;
+        if (tomo::parse_config_file(storage, ends, cfg, state, "reordersplit") != tomo::kConfigParsed ||
+            tomo::validate_config(cfg) != tomo::kConfigError)
+            fail("conf-file split reorder accepted");
+        if (tomo::parse_config_args({"--thread-mode", "1s"}, cfg, state, 2, "test") !=
+                tomo::kConfigParsed || tomo::validate_config(cfg) != tomo::kConfigParsed)
+            fail("CLI fused override of conf-file refused");
+    }
     return 0;
 }

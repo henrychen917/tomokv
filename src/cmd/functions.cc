@@ -264,6 +264,16 @@ public:
         return unknown;
     }
 
+    bool deny_oom(Slice name) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& entry : libraries_)
+            for (const FunctionDef& function : entry.second.functions)
+                if (function.callable &&
+                    function_key(std::string_view(name.p, name.n)) == function_key(function.name))
+                    return !(function.flags & (kFlagAllowOom | kFlagNoWrites));
+        return false;
+    }
+
 private:
     void bump();
     bool final_cut_locked() const {
@@ -542,7 +552,7 @@ void get_global_raw(lua_State* state, const char* name) {
 // callbacks it registers resolve `redis` from _G when they later run, and therefore see the real
 // table with call/pcall/setresp.
 bool run_library_body(lua_State* state, Slice code, RegisterSink& sink, bool& compile_failed,
-                      std::string& error) {
+                      std::string& error, uint32_t timeout_ms) {
     compile_failed = false;
     const int base = lua_gettop(state);
     // Lua 5.1 only skips a leading '#' line in luaL_loadfile, never in luaL_loadbuffer, so the
@@ -604,7 +614,7 @@ bool run_library_body(lua_State* state, Slice code, RegisterSink& sink, bool& co
     lua_pushvalue(state, environment);
     lua_setfenv(state, chunk);
     lua_pushvalue(state, chunk);
-    const int status = script_pcall_library(state);
+    const int status = script_pcall_library(state, timeout_ms);
     *registration = RegisterSink{};
     lua_enablereadonlytable(state, environment, 0);
     // Install the immutable runtime globals once after revoking registration.
@@ -705,7 +715,9 @@ bool parse_library_header(Slice source, std::string& engine, std::string& name,
 }
 
 // Validates one library source off the executor threads and harvests its registration metadata.
-bool compile_library(Slice source, LibraryDef& library, std::string& error) {
+// timeout_ms bounds the body as Redis bounds FUNCTION LOAD; persisted-registry loads pass 0
+// (Redis loads RDB/AOF libraries with timeout 0 too).
+bool compile_library(Slice source, LibraryDef& library, std::string& error, uint32_t timeout_ms) {
     if (source.n > kLibraryMaxBytes) {
         error = "library payload exceeds the 1 MiB limit";
         return false;
@@ -722,7 +734,7 @@ bool compile_library(Slice source, LibraryDef& library, std::string& error) {
     sink.defs = &library.functions;
     bool compile_failed = false;
     std::string body_error;
-    const bool ok = run_library_body(state, source, sink, compile_failed, body_error);
+    const bool ok = run_library_body(state, source, sink, compile_failed, body_error, timeout_ms);
     lua_close(state);
     if (!ok) {
         error = compile_failed ? "Error compiling function: " + body_error
@@ -809,7 +821,10 @@ bool function_thread_sync(lua_State* state, std::string& error) {
             bool compile_failed = false;
             std::string body_error;
             const Slice code(library.code.data(), static_cast<uint32_t>(library.code.size()));
-            if (!run_library_body(state, code, sink, compile_failed, body_error)) {
+            // Materialization re-runs a registered body on this thread at its first FCALL.
+            // Bound it like LOAD so a library body can never occupy a worker without limit.
+            if (!run_library_body(state, code, sink, compile_failed, body_error,
+                                  kFunctionLoadTimeoutMs)) {
                 error = "Error materializing library " + library.name + ": " + body_error;
                 lua_pushvalue(state, previous_functions);
                 lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
@@ -835,6 +850,7 @@ bool function_thread_sync(lua_State* state, std::string& error) {
 
 template <bool kNotify, bool kReadonly, typename Prepare>
 bool invoke_fcall(Shard& shard, Op& op, Prepare&& prepare) {
+    script_latency_begin(shard, op);
     uint32_t key_first = 0, key_count = 0;
     if (!command_script_key_range(op, key_first, key_count)) {
         reply_text_error(op, "ERR", "invalid function key declaration");
@@ -1013,12 +1029,34 @@ void function_list(Op& op) {
 }
 
 void reply_function_stats(Op& op) {
+    // Redis functionStatsCommand: BUSY while an EVAL script runs, else the running function's
+    // name, command and duration. A body counts as running once past busy-reply-threshold, the
+    // point from which Redis can process FUNCTION STATS at all.
+    std::vector<std::string> running;
+    uint64_t duration_ms = 0;
+    Server* server = command_server();
+    const int busy = server ? server->script_running_command(running, duration_ms) : 0;
+    if (busy == 1) {
+        reply_err(op.sink(), kScriptBusyEval);
+        return;
+    }
     uint64_t libraries = 0, functions = 0;
     g_functions.counts(libraries, functions);
     const bool resp3 = op.resp3();
     reply_map_header(op.sink(), 2, resp3);
     reply_bulk(op.sink(), Slice("running_script", 14));
-    reply_null(op.sink(), resp3);
+    if (busy == 2) {
+        reply_map_header(op.sink(), 3, resp3);
+        reply_bulk(op.sink(), Slice("name", 4));
+        reply_bulk_string(op, running[1]);
+        reply_bulk(op.sink(), Slice("command", 7));
+        reply_array_header(op.sink(), running.size());
+        for (const auto& arg : running) reply_bulk_string(op, arg);
+        reply_bulk(op.sink(), Slice("duration_ms", 11));
+        reply_int(op.sink(), static_cast<long long>(duration_ms));
+    } else {
+        reply_null(op.sink(), resp3);
+    }
     reply_bulk(op.sink(), Slice("engines", 7));
     reply_map_header(op.sink(), 1, resp3);
     reply_bulk(op.sink(), Slice("LUA", 3));
@@ -1146,8 +1184,10 @@ void function_restore(Op& op) {
     for (const std::string& source : sources) {
         LibraryDef library;
         std::string error;
+        // Redis 7.4 restores with no deadline (rdbFunctionLoad passes timeout 0, so a looping
+        // body never returns); RESTORE takes LOAD's bound here instead.
         if (!compile_library(Slice(source.data(), static_cast<uint32_t>(source.size())), library,
-                             error)) {
+                             error, kFunctionLoadTimeoutMs)) {
             reply_err_string(op, error);
             return;
         }
@@ -1191,8 +1231,8 @@ void reply_function_help(Op& op) {
         "STATS",
         "    Report the running script (always nil here) and per-engine library/function counts.",
         "KILL",
-        "    Terminate the running function. Functions are bounded by an instruction limit and",
-        "    always terminate on their own, so this reports NOTBUSY.",
+        "    Terminate eligible functions that have not executed a write;",
+        "    eligible after busy-reply-threshold; writes make a function UNKILLABLE.",
         "FLUSH [ASYNC|SYNC]",
         "    Drop every library. Both modes are synchronous here.",
         "DUMP",
@@ -1227,7 +1267,7 @@ void cmd_function(Shard&, Op& op) {
         }
         LibraryDef library;
         std::string error;
-        if (!compile_library(op.arg(code_arg), library, error)) {
+        if (!compile_library(op.arg(code_arg), library, error, kFunctionLoadTimeoutMs)) {
             reply_err_string(op, error);
             return;
         }
@@ -1325,7 +1365,7 @@ void cmd_function(Shard&, Op& op) {
             reply_wrong_args(op, "kill");
             return;
         }
-        reply_text_error(op, "NOTBUSY", "No scripts in execution right now.");
+        script_kill_reply(op, true);
         return;
     }
     if (subcommand.eq_icase("help")) {
@@ -1383,7 +1423,8 @@ bool function_snapshot_load(Slice image, bool flush, bool replace, std::string& 
         incoming.reserve(sources.size());
         for (const auto& code : sources) {
             LibraryDef library;
-            if (!compile_library(Slice(code.data(), code.size()), library, error)) return false;
+            // Boot-time registry load: no deadline, as Redis's RDB function load.
+            if (!compile_library(Slice(code.data(), code.size()), library, error, 0)) return false;
             incoming.push_back(std::move(library));
         }
         if (sources.empty()) {
@@ -1407,7 +1448,8 @@ bool function_restore_journal(Slice payload, std::string& error) {
     try {
         for (const auto& source : sources) {
             LibraryDef library;
-            if (!compile_library(Slice(source), library, error)) return false;
+            // AOF replay: no deadline, as Redis replays FUNCTION LOAD from its AOF client.
+            if (!compile_library(Slice(source), library, error, 0)) return false;
             incoming.push_back(std::move(library));
         }
     } catch (const std::bad_alloc&) {
@@ -1443,6 +1485,10 @@ bool function_is_fcall(const Op& op) {
 bool function_metadata_write(const Op& op) {
     const bool fallback = op.spec && (op.spec->flags & CmdFlags::Write);
     return op.argc() > 1 ? g_functions.writes(op.arg(1), fallback) : fallback;
+}
+
+bool function_metadata_deny_oom(const Op& op) {
+    return op.argc() > 1 && g_functions.deny_oom(op.arg(1));
 }
 
 bool function_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*)) {

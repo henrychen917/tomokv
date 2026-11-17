@@ -19,3 +19,8 @@ explains how they interact.
 Headers contain specialized implementation as well as declarations. `.inc` files
 are textually included into their owning class or translation unit. The root
 [Makefile](../Makefile) lists the compiled `.cc` files.
+
+Fused startup and its optional local-read lane live in `core/genthread.cc`;
+`core/reorder.cc` supplies the fused runtime for `--reorder 1` (held admission of
+long reads: `core/reorder_held.h`, `core/reorder_learn.h`). Split startup stays in
+`main.cc` and refuses `--read-local 1` and `--reorder 1` at boot.

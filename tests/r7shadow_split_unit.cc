@@ -1,5 +1,5 @@
 // Production parser/inbox/handler workload; no listener, workers or io_uring setup.
-// A separate process per raw knob makes allocation traces comparable from fresh state.
+// Separate processes make the supported split-zero allocation trace reproducible.
 #define main engagement_main
 #include "reorder_engagement_unit.cc"
 #undef main
@@ -11,18 +11,16 @@ void split(int32_t requested, const std::string& leak) {
     using namespace tomo;
     r7_witness::track_heap = true;
     T::run<ReadLocal>(ThreadMode::Split, requested, true);
-    T::shadow_pipes<ReadLocal>(ThreadMode::Split, requested);
     T::Fixture<ReadLocal> f(ThreadMode::Split, requested);
     auto& server = f.server;
-    T::require(server.cfg().reorder == 0, "split init retained the raw request");
+    T::require(server.cfg().reorder == 0, "split FIFO configuration changed");
     // The ordinary existing signal beat must not enter any R7 path.
     for (uint32_t i = 0; i < kGenthreadExBatchOps; ++i)
         T::require(server.thread(f.owner).sample_depth(1000 + 100 * i),
                    "split signal beat missing");
     // Directed counterfactuals: execute the real forbidden mechanism, not the hook.
     if (leak == "parse") {
-        Client client(-1);
-        r7::ShadowDispatch dispatch(client);
+        (void)r7::priority_enabled(1);
     } else if (leak == "allocation") {
         // Allocate and free it before inspection: a null final pointer is insufficient.
         auto* p = new ModeScheduleStats[server.nthreads()];
@@ -60,7 +58,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "positive") {
         T::require(tomo::command_registry_init(false), "command registry");
         T::run<true>(tomo::ThreadMode::Fused, 1, true);
-        T::shadow_pipes<true>(tomo::ThreadMode::Fused, 1);
+        T::held_engagement(true);
         T::require(r7_witness::paths > 0 && r7_witness::allocations > 0,
                    "instrumented production R7 object did not count positive control");
         std::puts("PASS fused path/allocation positive control");
@@ -69,9 +67,8 @@ int main(int argc, char** argv) {
     T::require(argc == 3 || argc == 4, "usage: split-unit requested read-local [leak]");
     T::require(tomo::command_registry_init(false), "command registry");
     const int32_t requested = std::stoi(argv[1]);
+    T::require(requested == 0, "split reorder requests must be bootable");
     const std::string leak = argc == 4 ? argv[3] : "";
-    if (std::stoi(argv[2]))
-        split<true>(requested, leak);
-    else
-        split<false>(requested, leak);
+    T::require(std::stoi(argv[2]) == 0, "split local reads removed");
+    split<false>(requested, leak);
 }

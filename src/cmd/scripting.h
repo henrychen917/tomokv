@@ -26,6 +26,8 @@ class Shard;
 class FlatStore;
 class Op;
 
+uint64_t script_hint_identity(Slice digest);
+
 enum class ScriptArgStyle : uint8_t {
     Globals,  // EVAL: KEYS/ARGV are installed as globals; the chunk is called with no arguments.
     Params,   // FCALL: the callback is invoked as callback(keys, args).
@@ -54,9 +56,19 @@ lua_State* script_thread_state(ScriptArgStyle style = ScriptArgStyle::Globals);
 // caller owns it and must lua_close() it.
 lua_State* script_new_sandbox_state();
 
-// Consumes a library-body callable, applying the script instruction budget in either interpreter.
-// Returns Lua's pcall status with one error value on failure, including a caught budget error.
-int script_pcall_library(lua_State* state);
+// Redis 7.4 aborts a FUNCTION LOAD whose library body runs longer than this (functions.c
+// LOAD_TIMEOUT_MS) with "FUNCTION LOAD timeout"; persisted-registry loads use no deadline.
+constexpr uint32_t kFunctionLoadTimeoutMs = 500;
+
+// Consumes a library-body callable in either interpreter. A nonzero timeout_ms fails the body
+// with Redis's {err="ERR FUNCTION LOAD timeout"} once that much time has elapsed; zero applies
+// no deadline. Returns Lua's pcall status with one error value on failure.
+int script_pcall_library(lua_State* state, uint32_t timeout_ms = 0);
+
+// Starts a script handler's latency-tracking activation (EVAL/EVALSHA/FCALL forms, before any
+// reply): earlier activations' nested calls are dropped and, while this thread records, a token
+// marks the activation so that its parent records with its nested calls or not at all.
+void script_latency_begin(Shard& shard, Op& op);
 
 // Runs the callable on top of `state` (consumed) under the shard-owner contract: instruction hook,
 // atomic undo/rollback, eviction suspension, notification source hooks and RESP conversion. Writes
@@ -91,7 +103,12 @@ std::string script_clean_error(const char* text, size_t length);
 void script_sync_function_helpers(lua_State* state, uint64_t flush_generation);
 
 struct ScriptStats {
+    uint64_t nested_calls = 0;
+    uint64_t frozen_time_calls = 0;
+    uint64_t unlimited_admissions = 0;
     uint64_t cached_scripts = 0;
+    uint64_t source_cache_hits = 0;
+    uint64_t source_cache_misses = 0;
     uint64_t compile_hits = 0;      // per-thread compiled-chunk cache hits
     uint64_t compile_misses = 0;    // sha compiled into a thread state for the first time
     uint64_t flush_generation = 0;  // SCRIPT FLUSH count; compiled chunks invalidate on change
@@ -131,6 +148,11 @@ bool function_is_fcall(const Op& op);
 // command flags. Unknown functions retain the command's default classification.
 bool function_metadata_write(const Op& op);
 bool script_metadata_write(const Op& op);
+// Redis scriptFlagsToCmdFlags: a declared script (shebang, not eval compatibility mode) or a
+// registered function is deny-oom unless it declares no-writes or allow-oom. Unknown functions,
+// unknown EVALSHA digests and shebang-less scripts keep their command's flags (not deny-oom).
+bool function_metadata_deny_oom(const Op& op);
+bool script_metadata_deny_oom(const Op& op);
 // Execute one admitted callback after EXEC prepares its owner-private versions.
 // False means preparation parked; command errors complete normally with a reply.
 bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*));
@@ -143,5 +165,22 @@ bool function_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(
 // test or allocate cross-script state.
 void script_cross_access_begin(Op& op, uint8_t* access, uint32_t count);
 void script_cross_access_end();
+// Scoped owner admission snapshot for a front-end workbench run.
+void script_memory_admission(const bool* admitted);
+
+// Physical worker lifetime binding; never changed on the command path.
+// A physical IO tenure lends its connection pass to the interpreter. Executor-only
+// workers leave this thread-local binding empty. No process-wide command-path state.
+using ScriptBusyPass = void (*)(void*, Op*, bool, uint64_t);
+void script_bind_busy_pass(void* context, ScriptBusyPass pass);
+Op* script_busy_carrier(Op* carrier);
+void script_bind_worker(uint32_t tid);
+// Redis shared.slowevalerr / shared.slowscripterr (server.c createSharedObjects).
+constexpr const char* kScriptBusyEval =
+    "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+constexpr const char* kScriptBusyFunction =
+    "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+// SCRIPT KILL (function_kill=false) or FUNCTION KILL: Redis scriptKill's replies.
+void script_kill_reply(Op& op, bool function_kill);
 
 }  // namespace tomo

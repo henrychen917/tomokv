@@ -50,6 +50,14 @@ struct PrebuildRequest {
         }
     }
     void execute() {
+        // Dependency-bearing MSETNX must rendezvous all owners before execution.
+        // Production revisits deferred fragments; this directed fixture stages arrivals
+        // explicitly, then retains its one-pass Complete assertion for every fragment.
+        if (state->group_attempt())
+            for (unsigned i = 0; i < state->nsub; ++i) {
+                const auto sid = state->groups[i].shard;
+                f.on(sid, [&] { (void)txn_group_arrive(*state, f.server.shard(sid), op); });
+            }
         for (unsigned i = 0; i < state->nsub; i++) {
             const auto sid = state->groups[i].shard;
             f.on(sid, [&] {
@@ -99,11 +107,11 @@ void check_value(Fixture& f, int32_t sid, const std::string& key, const std::str
 }
 
 void mset_policy(Fixture& f) {
-    for (unsigned size : {64u, 192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 8193u}) {
+    for (unsigned size : {64u, 192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8192u, 8193u}) {
         const auto a = f.key(f.sid_a, "pb-local-" + std::to_string(size));
         const auto b = f.key(f.sid_b, "pb-foreign-" + std::to_string(size));
         const std::string first(size, 'x'), last(size, 'y');
-        PrebuildRequest r(f, {"MSET", a, first, b, first, b, last}, size == 1024);
+        PrebuildRequest r(f, {"MSET", a, first, b, first, b, last}, size == 8193);
         r.execute();
         require(!r.state->aborted.load(), "MSET commits");
         check_value(f, f.sid_a, a, first, r.built[0], !r.built[0]);
@@ -122,7 +130,7 @@ void mset_policy(Fixture& f) {
         check_value(f, f.sid_b, b, small, mixed.built[1]);
         check_value(f, f.sid_b, c, large, mixed.built[2]);
     }
-    const std::string big(1024, 'n');
+    const std::string big(8193, 'n');
     const auto a = f.key(f.sid_a, "pb-nx-a-"), b = f.key(f.sid_b, "pb-nx-b-");
     {
         PrebuildRequest nx(f, {"MSETNX", a, big, b, big});
@@ -222,7 +230,7 @@ SetOutcome run_set(Fixture& f, const std::string& key, const std::vector<std::st
                     "SET seed");
     });
     Op op;
-    std::vector<std::string> args{"SET", key, std::string(1024, 'z')};
+    std::vector<std::string> args{"SET", key, std::string(8193, 'z')};
     args.insert(args.end(), options.begin(), options.end());
     op.reset();
     for (const auto& arg : args) require(op.push_arg(slice(arg)), "SET argv");
@@ -333,7 +341,7 @@ void set_oom_and_discard(Fixture& f) {
 }
 
 void mset_nonatomic_and_migration(Fixture& f) {
-    const std::string value(1024, 'h');
+    const std::string value(8193, 'h');
     const auto a = f.key(f.sid_a, "pb-move-a-"), b = f.key(f.sid_b, "pb-move-b-");
     f.server.set_atomic_enabled(false);
     {
@@ -358,7 +366,7 @@ void mset_nonatomic_and_migration(Fixture& f) {
 void prebuilt_qsbr(Fixture& f) {
     if (!f.armed) return;
     const auto a = f.key(f.sid_a, "pb-grace-a-"), b = f.key(f.sid_b, "pb-grace-b-");
-    const std::string old(1024, 'o'), fresh(1024, 'f');
+    const std::string old(8193, 'o'), fresh(8193, 'f');
     {
         PrebuildRequest r(f, {"MSET", a, old, b, old});
         r.execute();
@@ -474,7 +482,7 @@ struct CoreConcurrencyTest {
                             f.server.placement().ifid_threads(), f.server.placement().ex_threads()),
                 "serverless task inboxes");
         for (bool local : {false, true})
-            for (unsigned size : {192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u}) {
+            for (unsigned size : {192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8192u, 8193u}) {
                 const auto sid = local ? f.sid_a : f.sid_b;
                 // Keep the header's size class distinct from every boundary payload, including
                 // 513 B (the old 512-byte key put both allocations into jemalloc's 640 B class).
@@ -517,7 +525,7 @@ struct CoreConcurrencyTest {
                     require(owner.drain_tasks_unmasked([](const Task&) {}) == queued,
                             "release saturated inbox");
                 });
-                const bool deny = eligible && size == 1024;
+                const bool deny = eligible && size == 8193;
                 if (deny) allocation_audit.start(header, good_size(size));
                 f.workers[0]->call([&] {
                     audit_allocations = deny;
@@ -594,6 +602,9 @@ int main(int argc, char** argv) {
         CoreConcurrencyTest::parser(fresh);
         CoreConcurrencyTest::handoff(fresh);
     }
+    require(!l4prebuild_policy(1024) && !l4prebuild_policy(1025) &&
+                !l4prebuild_policy(8192) && l4prebuild_policy(8193),
+            "8 KiB policy table pinned independently of production constant");
     require(!l4prebuild_policy(kExpectedPrebuildThreshold) &&
                 l4prebuild_policy(kExpectedPrebuildThreshold + 1),
             "exact policy boundary engaged");

@@ -43,6 +43,15 @@ struct ScatterState;
 
 inline constexpr uint32_t kMaxThreads = 128;
 inline constexpr uint32_t kInboxSlots = 1024;
+// Default split drain bound: 128 tasks per producer for reply batching on shallow
+// multi-key pipelines in split mode; execution and snapshot bounds stay separate.
+#ifndef TOMO_SPLIT_DRAIN_CAP
+#define TOMO_SPLIT_DRAIN_CAP 128
+#endif
+static_assert(TOMO_SPLIT_DRAIN_CAP >= 32 && TOMO_SPLIT_DRAIN_CAP <= 4096 &&
+                  TOMO_SPLIT_DRAIN_CAP % 32 == 0,
+              "TOMO_SPLIT_DRAIN_CAP must be a multiple of 32 in [32, 4096]");
+inline constexpr uint32_t kSplitDrainCap = TOMO_SPLIT_DRAIN_CAP;
 // ReadLocalExState<true>::Impl::lane_admit_cap stores capacity in a uint16 field.
 // The physical inbox capacity must fit that representation.
 static_assert(kInboxSlots <= UINT16_MAX, "lane_admit_cap is a uint16");
@@ -62,6 +71,9 @@ struct alignas(64) AtomicAdmissionState {
     // Owner-written: the waiter bit this thread's next doorbell scan starts from, one past the
     // bit it rang last (Server::atomic_ring_credit_waiters), so waiters are rung in turn.
     uint8_t credit_ring_cursor = 0;
+    uint64_t deferred_examined = 0;
+    uint64_t deferred_examined_max = 0;
+    uint64_t deferred_waiting_hwm = 0;
 };
 static_assert(sizeof(AtomicAdmissionState) == 64);
 
@@ -333,7 +345,7 @@ struct ReadLocalThreadState {
     std::atomic<uint64_t> tick{0};
     ReadLocalRetireSink retire_sink{};
     ReadLocalStats stats{};
-    // Published only on actual reader-loop entry/exit, including FLIP. INFO must distinguish
+    // Published only on actual reader-loop entry/exit, in fused mode. INFO must distinguish
     // an enabled boot knob from a live parser/executor lane. No per-operation publication.
     std::atomic<bool> lane_active{false};
 };
@@ -371,18 +383,32 @@ public:
 
     // `nthreads` is the TOTAL thread count, not the io count: any thread can become a producer
     // through a role change. The task slot allocation is deferred until this physical thread has
-    // pinned itself; init_task_inbox_local() then first-touches it from the consumer's local CPU.
+    // pinned itself; init_task_inbox_local() reserves demand-zero slots. First producer writes
+    // place payload pages; boot constructs only the queue metadata.
     void init(uint32_t id, Role r, uint32_t nthreads, uint32_t age_sample_rate,
               uint32_t flip_work_window) {
         id_ = id;
         exec1s_counters[id_] = {};
         role_.store(r, std::memory_order_relaxed);
         nchan_ = nthreads;
-        client_in_ = std::make_unique<ClientChan[]>(nthreads);
-        release_in_ = std::make_unique<ReleaseChan[]>(nthreads);
-        transfer_in_ = std::make_unique<TransferChan[]>(nthreads);
+        client_in_ = make_lazy_array<ClientChan>(nthreads);
+        release_in_ = make_lazy_array<ReleaseChan>(nthreads);
+        transfer_in_ = make_lazy_array<TransferChan>(nthreads);
         sig_.configure_age_sampling(age_sample_rate);
         flip_fingerprint_.configure(flip_work_window);
+    }
+
+    size_t mesh_reserved_bytes() const {
+        return mapping_bytes(nchan_ * sizeof(ClientChan)) +
+               mapping_bytes(nchan_ * sizeof(ReleaseChan)) +
+               mapping_bytes(nchan_ * sizeof(TransferChan)) +
+               (task_in_ ? task_in_->reserved_bytes() : 0);
+    }
+    size_t mesh_touched_bytes() const {
+        return mapping_resident_bytes(client_in_.get(), nchan_ * sizeof(ClientChan)) +
+               mapping_resident_bytes(release_in_.get(), nchan_ * sizeof(ReleaseChan)) +
+               mapping_resident_bytes(transfer_in_.get(), nchan_ * sizeof(TransferChan)) +
+               (task_in_ ? task_in_->touched_bytes() : 0);
     }
 
     bool init_task_inbox_local(const std::vector<uint32_t>& io, const std::vector<uint32_t>& ex) {
@@ -536,7 +562,7 @@ public:
         return read_local_state_->stats;
     }
     // Nullable arm statistics for connection adoption, which also runs with read-local
-    // disabled. Both split and fused boots allocate this state only when the lane is armed.
+    // disabled. Fused boots allocate this state only when the lane is armed.
     ReadLocalArmStats* read_local_arm_stats_or_null() {
         return read_local_state_ ? &read_local_state_->stats.arm : nullptr;
     }
@@ -717,7 +743,7 @@ public:
     // as in drain_task_producer_chunks. Separate templates keep the unbounded drain
     // instantiations independent; ExLoopT::drain_tasks_snapshot uses the capped forms.
     template <bool IofusedPrivateQueue, uint32_t LaneCap, typename Fn>
-    uint32_t drain_tasks_capped(Fn&& fn) {
+    uint32_t drain_tasks_capped(Fn&& fn, bool* hit_bound = nullptr) {
         static_assert(LaneCap != 0);
         uint32_t n = 0;
         for (uint32_t w = 0; w < NotifyMask::kWords; w++) {
@@ -744,6 +770,7 @@ public:
                     task_in_->retire(p);
                     n++;
                     if (++taken == LaneCap) {
+                        if (hit_bound) *hit_bound = true;
                         capped |= 1ull << b;
                         break;
                     }
@@ -755,7 +782,7 @@ public:
     }
 
     template <bool IofusedPrivateQueue, uint32_t LaneCap, typename Fn>
-    uint32_t drain_tasks_unmasked_capped(Fn&& fn) {
+    uint32_t drain_tasks_unmasked_capped(Fn&& fn, bool* hit_bound = nullptr) {
         static_assert(LaneCap != 0);
         uint32_t n = 0;
         Task t;
@@ -775,6 +802,7 @@ public:
                 task_in_->retire(p);
                 n++;
                 if (++taken == LaneCap) {
+                    if (hit_bound) *hit_bound = true;
                     task_notify_.restore((p >> 6) & (NotifyMask::kWords - 1), 1ull << (p & 63));
                     break;
                 }
@@ -1038,6 +1066,8 @@ public:
     void publish_read_local_parked(uint64_t tick) {
         if (tick & kReadLocalParkedBit) std::abort();
         if (!read_local_state_) std::abort();
+        // No owner work runs while parked; release only already-graced reserve.
+        if (auto* cache = read_local_state_->retire_sink.block_cache) cache->release_all();
         read_local_state_->tick.store(tick | kReadLocalParkedBit, std::memory_order_seq_cst);
     }
     void resume_read_local_tick() {
@@ -1100,6 +1130,11 @@ public:
         if (!read_local_state_) return 0;
         const KvBlockCache* cache = read_local_state_->retire_sink.block_cache;
         return cache ? cache->bytes.load(std::memory_order_relaxed) : 0;
+    }
+    uint64_t read_local_block_cache_counter(KvBlockCache::Counter counter) const {
+        const auto* sink = read_local_retire_sink_or_null();
+        return sink && sink->block_cache
+            ? sink->block_cache->counters[counter].load(std::memory_order_relaxed) : 0;
     }
     // The idle path scans every channel directly before parking. Hot drains use masks
     // to visit only active producers, but a missing notification bit must not strand a
@@ -1227,6 +1262,15 @@ public:
             if (client_in_[i].depth() || transfer_in_[i].depth()) return true;
         return false;
     }
+    // Quantum readiness needs actual debt: notification bits may be stale after
+    // an unmasked sweep. Inspect lane depths without consuming or entering the kernel.
+    bool long_yield_inbound_ready(bool fused = false) const {
+        if (fused && ready_.any()) return true;
+        for (uint32_t i = 0; i < nchan_; ++i)
+            if (task_in_->depth(i) || release_in_[i].depth() ||
+                (fused && (client_in_[i].depth() || transfer_in_[i].depth()))) return true;
+        return false;
+    }
     bool any_ex_inbound() const {
         if (task_notify_.any() || release_notify_.any()) return true;
         for (uint32_t i = 0; i < nchan_; i++)
@@ -1280,9 +1324,9 @@ private:
     uint32_t domain_ = kNoDomain;
 
     std::unique_ptr<TaskInbox> task_in_;
-    std::unique_ptr<ClientChan[]> client_in_;
-    std::unique_ptr<ReleaseChan[]> release_in_;
-    std::unique_ptr<TransferChan[]> transfer_in_;
+    LazyArray<ClientChan> client_in_;
+    LazyArray<ReleaseChan> release_in_;
+    LazyArray<TransferChan> transfer_in_;
     std::unique_ptr<std::atomic<uint64_t>[]> command_counts_;
     uint32_t command_count_size_ = 0;
     // Peer producers read task_in_ through transfer_in_ when posting work. This line

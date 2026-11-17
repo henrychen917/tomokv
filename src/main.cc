@@ -3,7 +3,7 @@
 // join. Recovery restores hash material before routing; listeners accept only
 // after their owners load. Guards disarm signals before Server destruction.
 //
-// Fused and split read-local startup live in genthread.cc and rl2s.cc; separating
+// Fused startup lives in genthread.cc; separating
 // their instantiations keeps this translation unit's optimization independent.
 #include "core/boot_support.h"
 #include "core/cfgfix.h"
@@ -208,6 +208,7 @@ int main(int argc, char** argv) {
 
     Config cfg;
     ConfigParseState parse_state;
+    parse_state.quiet_compatibility_warnings = true;
     std::vector<std::string> token_store;  // owns conf-file tokens; Config keeps views into it
     std::vector<const char*> cli_tokens;
 
@@ -240,10 +241,13 @@ int main(int argc, char** argv) {
 #if TOMO_SINGLE_DATABASE
     if (tomokv_multidb_boot(cfg.databases)) return tomokv_multidb_main(argc, argv);
 #endif
+#ifdef TOMO_TORNREG_OFF
+    std::fprintf(stderr, "torn-read protection compiled out: measurement control, not a product build\n");
+#endif
+    cfg_report_compatibility_warnings(cfg);
     // Phase 2: resolve process, transport, command registry and placement state.
     if (!cfgfix_process_boot(cfg)) return 1;
     if (!reorder_available()) cfg.reorder = 0;
-    cfg.reorder = reorder_for_mode(cfg.reorder, cfg.thread_mode);
     // Latch the engine before constructing any Ring. All rings must agree on
     // the doorbell mechanism. No worker exists yet, so this plain store needs
     // no cross-thread synchronization.
@@ -270,6 +274,29 @@ int main(int argc, char** argv) {
     if (!srv.prepare_boot(cfg)) {
         std::fprintf(stderr, "placement/geometry resolution failed\n");
         return 1;
+    }
+
+    ring_read_test_hook();
+    if (cfg.net_io != NetIoEngine::Epoll) {
+        std::vector<int> ring_cpus;
+        if (cfg.pin_threads)
+            for (const auto& thread : srv.placement().threads())
+                ring_cpus.push_back(thread.cpu);
+        unsigned failed_worker = 0;
+        const char* failed_role = nullptr;
+        if (!ring_reserve_boot(srv.placement().total_threads(),
+                               cfg.thread_mode == ThreadMode::Fused,
+                               failed_worker, failed_role,
+                               cfg.pin_threads ? ring_cpus.data() : nullptr)) {
+            cfg_process_sidecar(cfg).configured_uring_fallback = true;
+            cfg.net_io = NetIoEngine::Epoll;
+            g_ring_epoll_mode = true;
+            std::fprintf(stderr,
+                         "WARNING: io_uring worker %u %s ring failed: errno=%d (%s); "
+                         "server is running on epoll (syscall persistence)\n",
+                         failed_worker, failed_role, g_ring_boot_errno,
+                         std::strerror(g_ring_boot_errno));
+        }
     }
 
     // Phase 3: select recovery input and restore its hash material before routing.
@@ -384,11 +411,6 @@ int main(int argc, char** argv) {
         srv.topo().dump(stdout);
         return run_fused_server_selected(srv, aof_base_plan.get(), aof_plans, load_plan.get(),
                                          tls_context.get(), unix_listener, final_shutdown_line);
-    }
-    if (srv.read_local_enabled()) {
-        srv.topo().dump(stdout);
-        return run_split_read_local_server(srv, aof_base_plan.get(), aof_plans, load_plan.get(),
-                                           tls_context.get(), unix_listener, final_shutdown_line);
     }
 
     srv.topo().dump(stdout);

@@ -27,18 +27,15 @@ round-robin to executors.
 
 `1s` has no IO/executor ratio to change, so it rejects `--ratio`, `--flip-auto 1`,
 and runtime `FLIP`. Both modes retain cross-thread owner dispatch. The optional
-local-read lane runs in both modes: the 2s entry selects a dedicated runtime
-whose IO threads remain shard-less (`src/main.cc:325`, `src/core/rl2s.cc:97`,
-`:213`). See
+local-read lane exists in `1s` only: `--read-local 1` with `2s` is refused at boot. The long-read scheduler is also `1s` only: `2s`
+executors are FIFO, and `--reorder 1` with `2s` is refused at boot. See
 [configuration.md](configuration.md#threads-placement-and-execution).
 
 The shipped posture is `thread-mode 2s`, `read-local 0`,
-`key-lb 1`, `client-lb 1`, and `reorder 0` (`src/core/config.h:306`, `:329`,
-`:350`, `:387`). Periodic snapshots use Redis's three clauses,
-`save 3600 1`, `save 300 100`, `save 60 10000` (`src/core/config.h:347`).
+`key-lb 1`, `client-lb 1`, and `reorder 0`. Periodic snapshots use Redis's three clauses,
+`save 3600 1`, `save 300 100`, `save 60 10000`.
 Slowlog is armed: `slowlog-log-slower-than 10000`, `slowlog-max-len 128`,
-and `latency-monitor-threshold 0` (`src/core/config.h:418`,
-`src/cmd/slowlog.h:27`). These are defaults, not a benchmark configuration.
+and `latency-monitor-threshold 0`. These are defaults, not a benchmark configuration.
 
 ## Ownership and routing
 
@@ -70,7 +67,7 @@ flowchart LR
     E --> R[Complete the Op in its ROB]
     R --> W[Connection IO: retire and send]
     W --> C
-    N -. Eligible GET or MGET in either mode .-> L[Local read lane]
+    N -. Eligible GET or MGET in fused mode .-> L[Local read lane]
     L --> R
 ```
 
@@ -96,6 +93,14 @@ flowchart LR
 5. [rob.h](../src/net/rob.h) retires completed replies in issue order, even if
    owners finish out of order. [wb.h](../src/net/wb.h) stages reply bytes and
    iovecs and handles partial sends. IO owns socket submission and completion.
+   A connection with more than one command in flight is served when one of
+   these holds ([wb_rule.h](../src/core/wb_rule.h), `defer`): a pipeline of at
+   most 16 is complete (for up to three visits); a contiguous Done prefix covers
+   half of what is in flight; the ready replies amount to 512 reply units, a
+   reply counting at most 71 bytes (one 64-byte bulk reply), so that the rule
+   means "eight replies" at every value size; or 16,384 raw bytes are ready,
+   so one large reply never waits. Bytes already staged keep their 512-byte
+   escape.
 
 The default [uring.h](../src/net/uring.h) uses a ring per worker, including
 executor wakeups. With `net-io epoll`, [epoll.h](../src/net/epoll.h) handles
@@ -104,6 +109,43 @@ network readiness and tagged eventfd mailboxes replace cross-ring messages.
 possible, with a userspace fallback. TCP listeners use IPv4 and `SO_REUSEPORT`;
 [unix_listener.h](../src/net/unix_listener.h) owns the optional Unix socket.
 
+### Long commands
+
+The yielding paths are command-specific. `BITCOUNT` runs in
+slices of 262,144 bytes in both modes and `SCAN` in slices of 128 entries in
+`1s` ([long_yield.h](../src/cmd/long_yield.h),
+[ex_long_yield.inc](../src/core/ex_long_yield.inc)); between slices the owner
+returns to its loop, and the suspended command is resumed by the long-command
+service of each rotation. The service follows one rule
+([long_yield_budget.h](../src/core/long_yield_budget.h), `kLongYieldRule`): with
+`S` the time since the previous service ended and a quantum `Q` of 50 us, long
+work is guaranteed `min(S, Q)` and may continue up to `max(S, Q)` while no
+short work is visible. With `reorder 0`, entries already prepared in the ring
+(reply sends, wake-ups) are submitted before the service, and that time counts
+toward `S`.
+
+`--reorder 1` (`1s` only) extends this to long reads that cannot be sliced
+([reorder_held.h](../src/core/reorder_held.h), `held_owner_service` in
+[reorder.cc](../src/core/reorder.cc)). The parser stamps each ordinary
+single-owner command Short or Long from a table learned at run time
+([reorder_learn.h](../src/core/reorder_learn.h): execution times sampled per
+command and argument shape; Long when a quarter of the samples are at least
+eight times the typical point command and at least 8 us). An owner that has
+executed short work within the last 10 ms does not run a long read-only command
+on arrival: it keeps it, and the read-only commands of the same connection that
+follow it on that owner, in a private queue, and admits them later through the
+ordinary execution path under the same service rule. From 32 held entries the
+guarantee is `min(held / 32, 4, level)` quanta per rotation whatever short work
+is visible; the level rises by one per 100 ms that the queue stays that deep
+and decays the same way, so a short burst of long reads is absorbed at the
+lowest level and sustained pressure reaches the highest. A connection's order
+is kept: a command that cannot be held admits that connection's held commands
+first. Special commands drain that connection's held work; snapshot
+preparation, hand-off and shutdown drain the owner's held work. Replies still retire in issue order; with `--reorder 1`
+write-back serves a connection's ready replies at once when the next reply
+belongs to a command the parser stamped Long. None of these budgets is a
+wall-time latency guarantee: one handler that cannot yield runs to its end.
+
 ## Storage and reclamation
 
 [flatstore.h](../src/store/flatstore.h) is an open-addressed table with 64-bit
@@ -111,7 +153,18 @@ slots containing a pointer, hash tag, and tombstone bit. Normal incremental
 rehashing uses current and old tables; lookups inspect both and migration moves
 slot words. [kvobj.h](../src/store/kvobj.h) stores a small header, optional key
 length and expiry fields, key bytes, and an inline value, integer, or external
-pointer. Small string values embed in the object's allocation.
+pointer. Newly built noninteger strings through 192 bytes embed in the object.
+With no memory limit, lengths 193..1,024 can embed when allocator-rounded
+single-block cost fits `embed-budget` (default 25 percent above header-plus-value
+cost); zero allows only free embedding. Any nonzero `maxmemory` disables
+embedding above 192 bytes, including during boot recovery. There is no pressure
+switch or hysteresis. Existing objects retain their layout until rebuilt;
+eligible in-place updates can retain it. At budget 25, APPEND on an existing key,
+SETRANGE and bit mutations materialize external storage. Compact collections
+retain their separate 192-byte embedding limit. The fused parser prebuilds
+remote SET/MSET values only above 8 KiB and when read-local is unarmed
+([l4prebuild.cc](../src/cmd/l4prebuild.cc)); otherwise the owner constructs them.
+
 
 [typeval.h](../src/store/typeval.h) defines compact collection storage and
 per-type backing objects. Command-family files own expanded representations,
@@ -135,8 +188,9 @@ expiration. [eviction.h](../src/store/eviction.h) names the policies; store code
 does sampling and eviction against each shard's share of `maxmemory`.
 
 In the ordinary unarmed path, the owner can overwrite eligible string storage
-in place. Arming local reads selects immutable published string replacement in
-the default build. Old objects and detached tables enter an owner-private retire
+in place. Arming local reads selects immutable replacement for ordinary string writes.
+Aligned integer and deadline word-publication paths are exceptions in this
+source; see [Reader contract](ARCHITECTURE.md#local-reads). Old objects and detached tables enter an owner-private retire
 ring. Threads publish quiescence once per fused rotation, after consuming their
 captured foreign pointers. A sealed batch can be reclaimed only after all active
 participants have passed its retirement epoch; parked participants hold no such
@@ -180,11 +234,14 @@ that cut and accounts for the originating connection's program order. Published
 read floors retain versions until every relevant reader has finished. Physical
 collapse is later owner work. See [atomic_mvcc.h](../src/store/atomic_mvcc.h),
 [flatstore_atomic.inc](../src/store/flatstore_atomic.inc), and the commit/read-floor
-machinery in [server.h](../src/core/server.h).
+machinery in [server.h](../src/core/server.h). A recorded one-owner multi-key
+write unit now retains history for every declared key, so a reader holding a
+cut sees the unit all-or-nothing; read-only units do not create this write history.
 
 `atomic 0` leaves ordinary multi-shard mutation waves without that group-wide
-visibility guarantee. It does not remove the mechanism: `EXEC` and staged
-cross-shard scripts force admission when they require a group. A read fanout can
+visibility guarantee, including when MSET races a claim-first script. It does
+not remove the mechanism: `EXEC` and writing cross-shard scripts force admission
+when they require a group. A read fanout can
 hold a common cut even with the public atomic switch off.
 
 [multi.inc](../src/cmd/multi.inc) owns transaction queuing, WATCH state,
@@ -195,13 +252,48 @@ The version resolver repairs same-connection ordering without imposing a total
 order on unrelated clients. Conflicting writes can replace a client's earlier
 value; this is distinct from returning its own stale version.
 
-[scripting.cc](../src/cmd/scripting.cc) embeds Lua and enforces declared-key and
-instruction-limit rules; [functions.cc](../src/cmd/functions.cc) manages function
-libraries. Cross-shard scripts pin declared keys, read a common cut into a private
-workbench, run Lua, validate, and apply through owner tasks. Reservations force
-intervening writes to leave detectable version history. Script conflict retries
-and staging limits are derived in `Server`. [blocking.inc](../src/cmd/blocking.inc)
-registers waits with shard owners while IO keeps the connection's response pending.
+[scripting.cc](../src/cmd/scripting.cc) embeds Lua and enforces declared keys.
+Ordinary script bodies have no instruction-count ceiling. The hook runs every
+1,000 VM instructions: it checks kill requests, shutdown and elapsed time.
+After `busy-reply-threshold` (default 5,000 ms), a process-wide busy word causes
+all IO threads to reject eligible new commands with `BUSY`. The running thread
+services restricted IO from its hook at most once per millisecond. A native
+call must return before that hook can act. Already-dispatched commands and
+connections with unfinished ordering barriers can wait silently; this is not
+Redis's threshold-time response for a command already waiting on the owner.
+`SCRIPT KILL` targets EVAL and `FUNCTION KILL` targets functions; written bodies
+are unkillable. Threshold zero disables busy eligibility, not execution.
+[script_busy.inc](../src/core/script_busy.inc) permits the control commands and
+`SHUTDOWN NOSAVE` while busy. [functions.cc](../src/cmd/functions.cc) applies a
+separate 500 ms deadline to FUNCTION LOAD, RESTORE and first-use library
+materialization; boot snapshot/AOF library recovery has no such deadline.
+
+A cross-shard script runs in one of two ways. **Claim-first** (PLACE, RUN, APPLY) is the
+ordinary one: each participating owner, in its first invocation, builds the script's claims
+on its keys, checks for blind multi-key groups (a completing group is waited for; a crossing
+one makes the script restart), places the claims and reads into a private workbench. There is
+no barrier that waits for every participant to arrive. When all participants have read, the
+Lua body runs once on the coordinator's owner in fused mode or on the
+connection's IO thread in split mode, and
+one APPLY wave installs its writes under a single decision. Crossing blind
+multi-key groups can restart placement; sustained contention has no bounded
+completion-time guarantee. The **optimistic** path
+(PIN, READ, RUN, VALIDATE, APPLY) pins declared keys, reads a common cut into a private
+workbench, runs Lua, validates, and applies through owner tasks. Reservations force
+intervening writes to leave detectable version history. A multi-shard `MULTI`/`EXEC` uses
+the same claims and blind-group checks, but retains an arrival barrier in
+**both** modes. The attempted fused one-wave EXEC was reverted because it could
+wait behind its own connection's earlier write. All participants must also
+finish placement and WATCH validation before any queued command executes.
+Script conflict retries and staging limits are derived in `Server`.
+
+[blocking.inc](../src/cmd/blocking.inc) registers waits with shard owners while
+IO keeps responses pending. When one EXEC or script readies several keys on a
+single shard, waiters are served in ready-key order. There is no global
+ready-key order across shards. Deferred pops now emit keyspace notifications;
+notification order against a rival script writer and SLOWLOG ordering around a
+woken BLPOP remain limitations. Internal blocked-move continuations also prune
+stale cut-window FIFO membership before retrying admission.
 
 ## Local reads
 
@@ -209,29 +301,26 @@ Admission, outstanding-write tracking, and demotion are in
 [io_loop.h](../src/core/io_loop.h), [rob.h](../src/net/rob.h), and
 [read_local.h](../src/core/read_local.h). Execution is in
 [ex_loop.h](../src/core/ex_loop.h). Only eligible GET/MGET commands enter this
-lane, in both 1s and 2s (`src/main.cc:325`, `src/core/rl2s.cc:72`). Connection
+lane, and only in 1s. Connection
 state, outstanding overlapping writes, broad owner routes, and notification or
-store-safety requirements can send them to ordinary owner tasks
-(`src/core/io_loop.h:3390`). **Capacity pressure defers, never demotes.** Quota
+store-safety requirements can send them to ordinary owner tasks. **Capacity pressure defers, never demotes.** Quota
 refusal and lane-full admission both end the parse pass with the frame still
-unconsumed; no local or owner task has been published (`src/core/io_loop.h:3443`).
+unconsumed; no local or owner task has been published.
 
-RYOW is checked by `Rob::read_local_write_conflicts(hash, keyset_touches_hash)`
-(`src/net/rob.h:557`). It first resolves the arming fence, then rejects harmless
+RYOW is checked by `Rob::read_local_write_conflicts(hash, keyset_touches_hash)`. It first resolves the arming fence, then rejects harmless
 probes through the inactive/staged state and tag filter. Its exact path prunes
 retired writes and tests staged/ring hashes, precise keysets, and the live
-conservative overflow generation (`src/net/rob.h:644`). The ring has 64 entries,
-derived from the ROB window (`src/net/rob.h:73`); entries name still-live ROB
+conservative overflow generation. The ring has 64 entries,
+derived from the ROB window; entries name still-live ROB
 operations. The first read arms tracking; pre-arming writes fence reads until
-retirement (`src/net/rob.h:808`). The sidecar is allocated on the first write
-of an armed connection, not at accept (`src/net/rob.h:689`). Cross-client order
+retirement. The sidecar is allocated on the first write
+of an armed connection, not at accept. Cross-client order
 is not a connection RYOW dependency.
 
 If a later write overlaps unresolved local reads, the parser first demotes the
 affected reads and their transitive key-overlap set into owner queues in program
 order. It reserves queue capacity before publishing that change. Conservative
-write sets demote conservatively; unrelated precise reads may remain local
-(`src/core/io_loop.h:2500`, `:2726`). This safety demotion is distinct from lane
+write sets demote conservatively; unrelated precise reads may remain local. This safety demotion is distinct from lane
 admission deferral. Completed replies still retire through the same ROB.
 
 The reader synchronization claim is deliberately narrow. **Ordinary
@@ -240,10 +329,9 @@ They do not change a shard-wide validation sequence. A local GET captures a
 key-checked immutable object and validates `probe_sequence`, the table-topology
 word. Structural moves and atomic physical exchanges bracket changes to that
 word; an interfering change makes the active captured GET path decline to the
-owner instead of recapturing in a loop (`src/store/flatstore.h:943`,
-`src/core/ex_loop.h:1311`). QSBR makes the captured object's lifetime safe even
-if the slot has since changed. Armed in-place overwrite is unconditionally
-refused (`src/store/flatstore.h:2712`).
+owner instead of recapturing in a loop. QSBR makes the captured object's lifetime safe even
+if the slot has since changed. `try_overwrite_read_local` refuses ordinary byte overwrite. Separate aligned
+integer/deadline word-publication paths remain, as recorded in the reader audit.
 
 An atomic candidate can be physically present before it is logically visible.
 [foreign_read_safety.h](../src/store/foreign_read_safety.h) therefore publishes
@@ -257,11 +345,10 @@ uses a short table guard to close a probe-versus-publication race.
 MGET copies a private aggregate reply before accepting its window. For up to
 128 keys it brackets the copy with **every queried filter-cell epoch**, while
 each individual probe validates topology. Larger MGETs instead compare table
-generations across touched shards (`src/core/ex_loop.h:1009`, `:1035`). Stable
+generations across touched shards. Stable
 misses produce nil elements; expired values or unsafe keys force owner execution.
 Production takes one local attempt: failed validation clears the private reply
-and unconditionally jumps to owner demotion before the retained retry body
-(`src/core/ex_loop.h:1282`). The two-attempt loop remains a measurement/test
+and unconditionally jumps to owner demotion before the retained retry body. The two-attempt loop remains a measurement/test
 control, not the shipped retry behavior. Per-operation sequence validation
 still exists. This is a remaining concern against the project contract banning
 seqlocks on the per-operation path; removing retries alone does not establish
@@ -275,14 +362,26 @@ a common time/commit cut, and marks tables before capture. BGSAVE resumes normal
 execution during capture; SAVE keeps execution paused through completion.
 Owners serialize pre-images before mutating unvisited snapshot values and emit
 bounded chunks through the hooks in [format.h](../src/snapshot/format.h).
-One IO owner writes, syncs, and renames the completed file.
+One IO owner writes, syncs, and renames the completed file. While a snapshot
+holds a connection's write on an owner, later scatter/EXEC tasks from that
+connection wait behind it. Snapshot drains service script front-RUN work owed
+to their IO thread, so a split script can complete while a save is draining.
+
+A final shutdown save has no total deadline by default (`shutdown-timeout 0`),
+but cooperative waits fail after ten seconds without progress. A positive
+value selects the configured coordination deadline instead of that stall timer. Failure keeps the server running
+unless shutdown was forced. Worker teardown waits for all worker thread-local
+exit scopes to finish before joining any worker, preventing late wakeups into
+a joined thread's state.
 
 [aof.cc](../src/persist/aof.cc) records logical per-shard streams in checksummed
 binary frames, with one IO writer, group-commit dependencies, and recovery
 validation. Rewriting produces a snapshot base and incremental logs selected by
 a manifest. [aof_stream_owner.h](../src/persist/aof_stream_owner.h) prevents
 physical control records from interleaving inside a large record. Reply
-eligibility also observes the AOF policy's required write/durable frontiers.
+eligibility observes the AOF policy's required write/durable frontiers, with a
+known gap: `appendfsync always` does not delay EXEC replies containing
+PUBLISH/SUBSCRIBE or FUNCTION changes until those effects are durable.
 `net-io` selects uring or syscall file operations. These persistence formats are
 independent of the Redis value codec in [serialize.cc](../src/cmd/serialize.cc).
 
@@ -300,7 +399,7 @@ The continuous balancer and the role controller have different jobs:
 
 - `key-lb 1` and `client-lb 1` independently enable shard-demand sampling and
   client census/movement while retaining the current IO/executor counts. Both
-  default on (`src/core/config.h:306`, `:851`).
+  default on.
   [weighted_lb.h](../src/core/weighted_lb.h)
   partitions sampled demand while enforcing count balance; its policy derives
   sampling rates, jitter bands, move caps, and cooldowns. The controller in
@@ -327,7 +426,7 @@ balancing but has no role-split actuator.
 
 The current source asserts these byte sizes: `Op` 336, `Client` 1984,
 `ThreadCtx` 1408, `Shard` 1440, `FlatStore` 944, `Rob<64>` 192,
-`AtomicEntry` 144, and `Config` **624** (`src/core/config.h:430`). These assertions
+`AtomicEntry` 144, and `Config` **624**. These assertions
 constrain object layout; optional state often
 lives behind owner-managed sidecars.
 

@@ -1,7 +1,5 @@
 // Production R7 inbox drain: real queues, ROBs, owner dispatch and handlers.
 // No listener, io_uring setup, worker loop or timing assertion.
-// Read-local-armed 2s deliberately uses ExLoopT<true>, just like rl2s.cc: that template
-// parameter is a reader capability, not evidence that placement is fused.
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -202,23 +200,31 @@ struct CoreConcurrencyTest {
         CommandSpec long_op = *command_lookup(Slice("BITCOUNT"));
         short_op.handler = short_op.handler_notify = record;
         long_op.handler = long_op.handler_notify = record;
-        constexpr uint32_t count = 64;
+        const uint32_t count = mode == ThreadMode::Split ? 2 * kSplitDrainCap : 64;
         std::vector<std::unique_ptr<Client>> clients;
         std::vector<Task> tasks;
         for (uint32_t i = 0; i < count; i++) {
+            // One ROB slot per connection, all on producer 0, lets the split
+            // witness span two quanta even when one quantum exceeds a ROB.
             clients.push_back(std::make_unique<Client>(-1));
             auto& c = *clients.back();
             f.client(c, i + 1);
-            Task task = f.prepare(c, {Slice(i % 2 ? "GET" : "BITCOUNT"), Slice("probe")});
+            Task task = f.prepare(c, {Slice(i % 2 || use_sweep ? "GET" : "BITCOUNT"), Slice("probe")});
             Op& op = c.rob().at(task.op_id);
-            op.spec = i % 2 ? &short_op : &long_op;
+            op.spec = i % 2 || use_sweep ? &short_op : &long_op;
+            if (reorder) r7::learn_stamp(task, f.server.reorder_learning());
             op.hash = i;  // Stable handler-order identity; neither handler reads the store.
             tasks.push_back(task);
             require(f.loop.self_->post_task_quiet(0, task, f.server.thread(0).sig()),
-                    "publish all 64 owner tasks, spanning two gathers");
+                    "publish all owner tasks");
+        }
+        const bool active = reorder && r7::shadow_available() && !use_sweep;
+        if (active) {
+            auto& held = *f.server.held_owner(f.owner);
+            held.rotation_ns = held.last_short_ns = now_ns();
         }
         observed.clear();
-        const uint32_t drained = [&] {
+        uint32_t drained = [&] {
             if constexpr (ReadLocal) {
                 if (use_sweep) {
                     require(mode == ThreadMode::Fused, "sweep witness must use the fused owner");
@@ -227,31 +233,32 @@ struct CoreConcurrencyTest {
             }
             return f.drain();
         }();
-        require(drained == count && observed.size() == count, "drain lost work or carry");
+        if (mode == ThreadMode::Split) {
+            // Split owners retire at most kSplitDrainCap tasks per producer per turn.
+            // Prove both exact turns; an unbounded drain must fail this witness too.
+            require(drained == kSplitDrainCap && observed.size() == kSplitDrainCap,
+                    "split first producer quantum");
+            const uint32_t second = f.drain();
+            require(second == count - kSplitDrainCap && observed.size() == count,
+                    "split second producer quantum");
+            drained += second;
+        }
+        require(drained == count && observed.size() == (active ? count / 2 : count),
+                "drain lost work or failed to hold long reads");
         std::vector<uint64_t> expected;
-        if (reorder && r7::shadow_available()) {
+        if (active) {
             for (uint32_t i = 1; i < count; i += 2) expected.push_back(i);
+            require(observed == expected && f.server.held_owner(f.owner)->size == count / 2,
+                    "short tasks must pass held reads from other connections");
+            f.loop.held_admit_all(r7::BarrierAdmissions);
             for (uint32_t i = 0; i < count; i += 2) expected.push_back(i);
             const auto& stats = f.server.mode_schedule_stats(f.owner);
             require(stats.reorder_batches.load() == 2 && stats.reorder_permuted_runs.load() > 0,
-                    "fresh production shadow drain did not engage");
-        } else if (reorder) {
-            // Independent service oracle: four short heads then one older long head.
-            uint32_t short_head = 1, long_head = 0;
-            while (long_head < count) {
-                for (uint32_t n = 0; n < 4 && short_head < count; n++, short_head += 2)
-                    expected.push_back(short_head);
-                expected.push_back(long_head);
-                long_head += 2;
-            }
-            const auto& stats = f.server.mode_schedule_stats(f.owner);
-            require(stats.reorder_batches.load() == 2 && stats.reorder_permuted_runs.load() > 0,
-                    "fresh production drain did not engage the two queues");
+                    "fresh production held drain did not engage");
         } else {
             for (uint32_t i = 0; i < count; i++) expected.push_back(i);
         }
-        require(observed == expected,
-                "production handler order disagrees with shadow/R7/FIFO oracle");
+        require(observed == expected, "production handler order disagrees with held/FIFO oracle");
         require(f.loop.xshard_retries_.empty() && f.loop.ordered_deferred_.empty(),
                 "unexpected retry debt");
         for (const auto& task : tasks) {
@@ -261,9 +268,45 @@ struct CoreConcurrencyTest {
         }
         std::printf(
             "PASS R7 production drain %s read-local=%u requested=%d effective=%d: "
-            "64 handlers, %s, empty carry\n",
+            "%u handlers, %s, empty carry\n",
             mode == ThreadMode::Fused ? "1s" : "2s", ReadLocal, requested, reorder,
-            reorder ? (r7::shadow_available() ? "shadow priority" : "R7 4:1") : "FIFO");
+            count, active ? "held reads" : "FIFO");
+    }
+
+    static void held_engagement(bool expect_available) {
+        require(reorder_available() == expect_available,
+                "binary capability differs from expected arm");
+        Fixture<false, true> f(ThreadMode::Fused, 1);
+        const bool armed = f.server.cfg().reorder && r7::shadow_available();
+        Client a(-1), b(-1); f.client(a, 1); f.client(b, 2);
+        auto read = *command_lookup(Slice("BITCOUNT"));
+        auto get = *command_lookup(Slice("GET"));
+        auto write = *command_lookup(Slice("SET"));
+        for (auto* spec : {&read, &get, &write}) spec->handler = spec->handler_notify = record;
+        auto post = [&](Client& c, const CommandSpec& spec, unsigned id) {
+            auto task = f.prepare(c, {Slice(spec.name), Slice("probe")});
+            auto& op = c.rob().at(task.op_id); op.spec = &spec; op.hash = id;
+            if (armed) r7::learn_stamp(task, f.server.reorder_learning());
+            require(f.loop.self_->post_task_quiet(0, task, f.server.thread(0).sig()), "post engagement");
+        };
+        if (armed) {
+            auto& held = *f.server.held_owner(f.owner);
+            held.rotation_ns = held.last_short_ns = now_ns();
+        }
+        observed.clear(); post(a, read, 0); post(b, get, 1); post(a, write, 2);
+        require(f.drain() == 3 && observed == (armed ? std::vector<uint64_t>{1, 0, 2}
+                                                                    : std::vector<uint64_t>{0, 1, 2}),
+                "write forces its held predecessor after another connection passes");
+        if (armed) require(f.server.held_owner(f.owner)->counts[r7::ForcedAdmissions] == 1,
+                           "forced admission mechanism did not fire");
+        // Full short batches reach the ordinary body without constructing queue entries.
+        observed.clear(); post(a, get, 3); post(b, get, 4);
+        const auto before = armed ? f.server.held_owner(f.owner)->counts[r7::UniformBatches] : 0;
+        require(f.drain() == 2 && observed == std::vector<uint64_t>{3, 4}, "uniform batch stays ordinary");
+        if (armed) require(!f.server.held_owner(f.owner)->size &&
+                           f.server.held_owner(f.owner)->counts[r7::UniformBatches] == before + 1,
+                           "uniform batch counter must witness ordinary admission");
+        std::puts("PASS held engagement: bypass, forced own predecessor, uniform ordinary, FIFO twin");
     }
 
     // The ordinary and generated parsers must retain the same active-set work.
@@ -281,17 +324,16 @@ struct CoreConcurrencyTest {
         const std::string key = f.key();
         const std::string wire =
             "*3\r\n$3\r\nSET\r\n$" + std::to_string(key.size()) + "\r\n" + key + "\r\n$1\r\nv\r\n";
-        auto parse = [&]<uint32_t B, bool SplitLocal>() {
-            if constexpr (B == kGenthreadIfidBatchOps && !SplitLocal)
+        auto parse = [&]<uint32_t B>() {
+            if constexpr (B == kGenthreadIfidBatchOps)
                 if (f.server.cfg().reorder)
-                    return io.r7_parse_and_dispatch<false, B, SplitLocal>(&client);
-            return io.parse_and_dispatch<false, B, SplitLocal>(&client);
+                    return io.r7_parse_and_dispatch<false, B>(&client);
+            return io.parse_and_dispatch<false, B>(&client);
         };
         auto dispatch = [&] {
             return mode == ThreadMode::Fused
-                       ? parse.template operator()<kGenthreadIfidBatchOps, false>()
-                   : ReadLocal ? parse.template operator()<0, true>()
-                               : parse.template operator()<0, false>();
+                       ? parse.template operator()<kGenthreadIfidBatchOps>()
+                   : parse.template operator()<0>();
         };
         const uint32_t prefix = wire.size() - 1;
         std::memcpy(client.rbuf(), wire.data(), prefix);
@@ -337,89 +379,15 @@ struct CoreConcurrencyTest {
         for (auto mode : {ThreadMode::Fused, ThreadMode::Split})
 
             for (int32_t requested : {0, 1, -1}) {
+                // Split mode refuses a reorder request at boot (validate_config) and
+                // Server::init no longer turns one into 0, so 0 is the only split fixture.
+                if (mode == ThreadMode::Split && requested != 0) continue;
                 if (mode == ThreadMode::Fused)
                     io_dispatch_membership<false, true>(mode, requested);
                 else
                     io_dispatch_membership<false>(mode, requested);
-                io_dispatch_membership<true>(mode, requested);
+                if (mode == ThreadMode::Fused) io_dispatch_membership<true>(mode, requested);
             }
-    }
-
-    template <bool ReadLocal>
-    static void shadow_pipes(ThreadMode mode, uint32_t requested) {
-        Fixture<ReadLocal> f(mode, requested);
-        const uint32_t reorder = f.server.cfg().reorder;
-        IoLoop io;
-        io.srv_ = &f.server;
-        io.self_ = &f.server.thread(mode == ThreadMode::Fused ? f.owner : 0);
-        if constexpr (ReadLocal) io.fused_executor_ = &f.loop;
-        io.refresh_notify_config();  // Match the production pass before parsing.
-        // Writes exercise the owner scheduler with read-local armed as well. Clean
-        // GETs may legitimately take the read-local lane outside these queues.
-        CommandSpec short_op = *command_lookup(Slice("SET"));
-        CommandSpec long_op = *command_lookup(Slice("BITCOUNT"));
-        short_op.handler = short_op.handler_notify = record;
-        long_op.handler = long_op.handler_notify = record;
-        const std::string key = f.key();
-        std::vector<std::unique_ptr<Client>> clients;
-        uint32_t total = 0;
-        for (const std::string pattern : {"sssLss", "Lssss", "sssLs"}) {
-            clients.push_back(std::make_unique<Client>(-1));
-            Client& c = *clients.back();
-            f.client(c, clients.size());
-            std::string wire;
-            for (char ch : pattern) {
-                const std::string cmd = ch == 'L' ? "BITCOUNT" : "SET";
-                wire += std::string(ch == 'L' ? "*2\r\n$" : "*3\r\n$") +
-                        std::to_string(cmd.size()) + "\r\n" + cmd + "\r\n$" +
-                        std::to_string(key.size()) + "\r\n" + key + "\r\n";
-                if (ch != 'L') wire += "$1\r\nv\r\n";
-            }
-            std::memcpy(c.rbuf(), wire.data(), wire.size());
-            c.commit_read(wire.size());
-            auto parse = [&]<uint32_t B, bool SplitLocal>() {
-                if constexpr (B == kGenthreadIfidBatchOps && !SplitLocal)
-                    if (reorder) return io.r7_parse_and_dispatch<false, B, SplitLocal>(&c);
-                return io.parse_and_dispatch<false, B, SplitLocal>(&c);
-            };
-            const auto result = mode == ThreadMode::Fused
-                                    ? parse.template operator()<kGenthreadIfidBatchOps, false>()
-                                : ReadLocal ? parse.template operator()<0, true>()
-                                            : parse.template operator()<0, false>();
-            require(result == IoLoop::DispatchResult::Progress && c.rpos() == c.rlen() &&
-                        c.rob().in_flight() == pattern.size(),
-                    "real parser did not dispatch the entire pipe");
-            for (uint32_t id = 0; id < pattern.size(); ++id) {
-                Op& op = c.rob().at(id);
-                op.spec = pattern[id] == 'L' ? &long_op : &short_op;
-                op.hash = total++;
-            }
-        }
-        std::vector<Task> queued;
-        f.loop.self_->drain_tasks_unmasked([&](const Task& t) { queued.push_back(t); });
-        require(queued.size() == total, "parser bypassed the production inbox");
-        uint32_t shadows = 0;
-        for (const auto& t : queued) {
-            shadows += r7::shadow_bit(t);
-            require(f.loop.task_shard(t) == f.sid(), "shadow payload changed shard routing");
-            require(f.loop.self_->post_task_quiet(0, t, io.self_->sig()), "requeue parsed tasks");
-        }
-        const bool shadow = reorder && r7::shadow_available();
-        require(shadows == (shadow ? 7u : 0u), "dispatch shadow stamp count/PAD/FIFO witness");
-        observed.clear();
-        const uint32_t drained = f.drain();
-        require(drained == total && observed.size() == total,
-                "production three-pipe drain lost work");
-        const std::vector<uint64_t> expected =
-            shadow    ? std::vector<uint64_t>{0, 11, 1, 12, 2, 13, 6, 3, 14, 7, 4, 15, 8, 5, 9, 10}
-            : reorder ? std::vector<uint64_t>{0, 11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15}
-                      : std::vector<uint64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-        require(observed == expected, "actual parser-to-handler three-pipe order disagrees");
-        for (auto& c : clients)
-            require(c->rob().drain([](Op&) {}) == c->rob().dispatch_id(),
-                    "RESP prefix did not retire in order");
-        std::printf("PASS production parser + three pipes %s read-local=%u reorder=%u shadow=%u\n",
-                    mode == ThreadMode::Fused ? "1s" : "2s", ReadLocal, requested, shadow);
     }
 
     static void database_dispatch(int32_t requested) {
@@ -490,8 +458,9 @@ struct CoreConcurrencyTest {
             require(f.loop.self_->post_task_quiet(f.owner, task, io.self_->sig()),
                     "requeue database pipe");
         }
-        require(r7::shadow_pending(queued[1]) == (f.server.cfg().reorder && r7::shadow_available()),
-                "database stamping lost the same-pipe Long shadow");
+        if (f.server.cfg().reorder && r7::shadow_available())
+            require(r7::learned_length(queued[0], 0) == 2 && r7::learned_length(queued[1], 2) == 0,
+                    "database stamping preserves long read and short write ranks");
         require((f.server.cfg().reorder ? f.loop.r7_drain_tasks<>(true)
                                         : f.loop.drain_tasks<>(true)) == 2,
                 "database pipe did not execute");
@@ -506,149 +475,11 @@ struct CoreConcurrencyTest {
         require(retired == 2 && replies == ":0\r\n+OK\r\n", "database pipe replies/retirement");
         command_bind_server(nullptr);
         std::printf(
-            "PASS reorder database parser %s requested=%d: SELECT, boundary, stamp, shadow, replies\n",
+            "PASS reorder database parser %s requested=%d: SELECT, boundary, stamp, ranks, replies\n",
             kSingleDatabase ? "db0" : "multidb", requested);
     }
 
-    static void shadow_foreign_passes() {
-        Fixture<false, true> f(ThreadMode::Fused, 1);
-        ThreadCtx& foreign = f.server.thread(1);
-        require(foreign.init_task_inbox_local_fused(), "foreign fixture inbox");
-        const int32_t foreign_sid = foreign.shards().front()->id();
-        std::string foreign_key;
-        for (uint32_t i = 0; i < 100000; ++i) {
-            const std::string key = "shadow-foreign-" + std::to_string(i);
-            if (f.server.router().shard_of(FlatStore::hash_key(slice(key))) == foreign_sid) {
-                foreign_key = key;
-                break;
-            }
-        }
-        require(!foreign_key.empty(), "bounded foreign-key search");
-        const std::string local_key = f.key();
-        Client c(-1);
-        f.client(c, 1);
-        IoLoop io;
-        io.srv_ = &f.server;
-        io.self_ = &f.server.thread(0);
-        auto parse = [&](const char* command, const std::string& key) {
-            const std::string cmd = command;
-            const std::string wire = "*2\r\n$" + std::to_string(cmd.size()) + "\r\n" + cmd +
-                                     "\r\n$" + std::to_string(key.size()) + "\r\n" + key + "\r\n";
-            std::memcpy(c.rbuf() + c.rlen(), wire.data(), wire.size());
-            c.commit_read(wire.size());
-            require((f.server.cfg().reorder
-                         ? io.r7_parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c)
-                         : io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c)) ==
-                            IoLoop::DispatchResult::Progress &&
-                        c.rpos() == c.rlen(),
-                    "real parser pass did not dispatch");
-        };
-        parse("BITCOUNT", local_key);
-        parse("GET", foreign_key);  // Separate parse pass AND a different executor.
-        Task long_task, short_task;
-        require(f.loop.self_->drain_tasks_unmasked([&](const Task& t) { long_task = t; }) == 1 &&
-                    foreign.drain_tasks_unmasked([&](const Task& t) { short_task = t; }) == 1,
-                "both owner queues must contain their actual task");
-        require(
-            long_task.op_id == 0 && short_task.op_id == 1 &&
-                r7::shadow_pending(short_task) == (reorder_available() && r7::shadow_available()),
-            "foreign long was lost across the parse boundary");
-        c.rob().at(0).state.store(OpState::Done, std::memory_order_release);
-        require(c.rob().flush_id() == 0 && !r7::shadow_pending(short_task),
-                "foreign completion did not clear before IO retirement");
-        parse("GET", foreign_key);
-        Task cleared;
-        require(foreign.drain_tasks_unmasked([&](const Task& t) { cleared = t; }) == 1 &&
-                    !r7::shadow_bit(cleared),
-                "next parser pass kept a completed long");
-        c.rob().at(1).state.store(OpState::Done, std::memory_order_release);
-        c.rob().at(2).state.store(OpState::Done, std::memory_order_release);
-        require(c.rob().drain([](Op&) {}) == 3, "foreign tasks did not retire in RESP order");
-        std::printf("PASS production shadow across parser passes and executor owners; shadow=%u\n",
-                    (reorder_available() && r7::shadow_available()));
-    }
 
-    static void shadow_demotions(ThreadMode mode) {
-        Fixture<true> f(mode, 1);
-        const bool armed = f.server.cfg().reorder != 0;
-        const bool shadow = armed && r7::shadow_available();
-        IoLoop io;
-        io.srv_ = &f.server;
-        io.self_ = &f.server.thread(mode == ThreadMode::Fused ? f.owner : 0);
-        io.fused_executor_ = &f.loop;
-        io.refresh_notify_config();  // Adopt the armed read-local admission flag.
-        const std::string key = f.key();
-        const std::string read_key = f.key();  // Disjoint from the owner-queued BITCOUNT key.
-        Client a(-1), b(-1);
-        f.client(a, 1);
-        f.client(b, 2);
-        auto frame = [&](const char* command, bool write = false) {
-            const std::string cmd = command;
-            const std::string& target = cmd == "GET" ? read_key : key;
-            return std::string(write ? "*3\r\n$" : "*2\r\n$") + std::to_string(cmd.size()) +
-                   "\r\n" + cmd + "\r\n$" + std::to_string(target.size()) + "\r\n" + target +
-                   (write ? "\r\n$1\r\nv\r\n" : "\r\n");
-        };
-        const std::string wire = frame("BITCOUNT") + frame("GET") + frame("BITCOUNT");
-        std::memcpy(a.rbuf(), wire.data(), wire.size());
-        a.commit_read(wire.size());
-        const auto parsed =
-            mode == ThreadMode::Fused
-                ? (armed ? io.r7_parse_and_dispatch<false, kGenthreadIfidBatchOps>(&a)
-                         : io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(&a))
-                : io.parse_and_dispatch<false, 0, true>(&a);
-        require(parsed == IoLoop::DispatchResult::Progress && a.rob().dispatch_id() == 3 &&
-                    a.rob().pending_read_local(1),
-                "clean GET did not enter the real local lane");
-        const uint64_t id = 1;
-        const ReadLocalFallbackReason reason = ReadLocalFallbackReason::ContextOwnerKey;
-        uint32_t demoted = 0;
-        require((armed ? io.r7_fused_demote_local_read_batch(&a, &id, &reason, 1, demoted)
-                       : io.fused_demote_local_read_batch(&a, &id, &reason, 1, demoted)) &&
-                    demoted == 1,
-                "actual local-read demotion did not post exactly one task");
-        const std::string write = frame("SET", true);
-        std::memcpy(b.rbuf(), write.data(), write.size());
-        b.commit_read(write.size());
-        if (armed)
-            io.r7_parse_and_dispatch<false, kGenthreadIfidBatchOps>(&b);
-        else if (mode == ThreadMode::Fused)
-            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(&b);
-        else
-            io.parse_and_dispatch<false, 0, true>(&b);
-        std::vector<Task> tasks;
-        require(f.loop.self_->drain_tasks_unmasked([&](const Task& t) { tasks.push_back(t); }) == 4,
-                "demotion fixture owner wave missing");
-        require(tasks[0].op_id == 0 && tasks[1].op_id == 2 && tasks[2].op_id == 1 &&
-                    tasks[2].client == &a,
-                "late older-read dispatch window did not open");
-        require(r7::shadow_bit(tasks[2]) == shadow, "demoted read lost shadow hint");
-        if (shadow)
-            require(r7::shadow_id(tasks[2]) == 0 && r7::shadow_pending(tasks[2]),
-                    "demotion captured a younger Long instead of its own preceding Long");
-        CommandSpec short_op = *command_lookup(Slice("GET"));
-        CommandSpec long_op = *command_lookup(Slice("BITCOUNT"));
-        short_op.handler = short_op.handler_notify = record;
-        long_op.handler = long_op.handler_notify = record;
-        for (const auto& t : tasks) {
-            Op& op = t.client->rob().at(t.op_id);
-            op.spec = t.client == &a && t.op_id != 1 ? &long_op : &short_op;
-            op.hash = t.client == &a ? t.op_id : 3;
-            require(f.loop.self_->post_task_quiet(io.self_->id(), t, io.self_->sig()),
-                    "requeue demotion wave");
-        }
-        observed.clear();
-        require((armed ? f.loop.r7_drain_tasks<>(true) : f.loop.drain_tasks<>(true)) == 4 &&
-                    observed == (armed ? std::vector<uint64_t>{3, 0, 2, 1}
-                                       : std::vector<uint64_t>{0, 2, 1, 3}),
-                "scheduler changed established owner order for a late local read");
-        f.loop.compact_local_read_tombstones();
-        require(a.rob().drain([](Op&) {}) == 3 && b.rob().drain([](Op&) {}) == 1,
-                "late read did not retire in RESP order");
-        std::printf(
-            "PASS production read-local demotion %s: older blocker stamp, late owner order, shadow=%u\n",
-            mode == ThreadMode::Fused ? "1s" : "2s", shadow);
-    }
 };
 }  // namespace tomo
 
@@ -665,26 +496,19 @@ int main(int argc, char** argv) {
     T::require(tomo::r7::shadow_available() == (std::string(argv[2]) == "shadow"),
                "shadow capability");
     T::require(tomo::command_registry_init(false), "command registry");
+    T::held_engagement(std::string(argv[1]) == "on");
     T::tracking_lb_drain<false>();
     T::tracking_lb_drain<true>();
     T::io_dispatch_membership_all();
-    for (auto mode : {tomo::ThreadMode::Fused, tomo::ThreadMode::Split})
+    for (auto mode : {tomo::ThreadMode::Fused})
 
         for (uint32_t reorder : {0u, 1u}) T::run<true>(mode, reorder, std::string(argv[1]) == "on");
 
-    for (uint32_t reorder : {0u, 1u})
+    for (uint32_t reorder : {0u})
         T::run<false>(tomo::ThreadMode::Split, reorder, std::string(argv[1]) == "on");
     // The idle/parking sweep is shared by the fused scheduler, so trimming the
     // split owner loop must not silently send this path through FIFO.
     T::run<true>(tomo::ThreadMode::Fused, 1, std::string(argv[1]) == "on", true);
-    for (auto mode : {tomo::ThreadMode::Fused, tomo::ThreadMode::Split})
-
-        for (uint32_t reorder : {0u, 1u}) T::shadow_pipes<true>(mode, reorder);
-
-    for (uint32_t reorder : {0u, 1u}) T::shadow_pipes<false>(tomo::ThreadMode::Split, reorder);
-    T::shadow_foreign_passes();
-    T::shadow_demotions(tomo::ThreadMode::Fused);
-    T::shadow_demotions(tomo::ThreadMode::Split);
     for (int32_t requested : {0, 1}) T::database_dispatch(requested);
     return 0;
 }

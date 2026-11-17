@@ -11,6 +11,7 @@ A HIT for the cross-owner shape = DEBUG SHARDS shows different owners before AND
 attempt and script_crossshard_activations advanced by exactly one.
 """
 import argparse
+import functools
 import json
 import os
 import sys
@@ -21,6 +22,37 @@ from srv import Server, shards_of, geometry_text  # noqa: E402
 from resp import info_dict, b2s, Push  # noqa: E402
 
 SCRIPT = "redis.call('set', KEYS[1], ARGV[1]); redis.call('set', KEYS[2], ARGV[1]); return 1"
+
+# 1.1 (claim11b): a writing multi-shard script claims its keys first and is never escalated. The
+# optimistic READ window and its escalation exist only for a call dispatched from a warm read-only
+# hint (decision b): the escalated phase seeds that hint on W with the non-writing call
+# (ARGV[2] == 'r', no effects, no events) before every forced attempt, and requires the writing
+# call to have used it (script_readonly_hint_uses +1). The same writes, the same expected events.
+HINTED = ("if ARGV[2] == 'w' then redis.call('set', KEYS[1], ARGV[1]); "
+          "redis.call('set', KEYS[2], ARGV[1]) end return 1")
+# The claim-first window (decision a, TomoKV forced runs only): W's script is held claimed and run
+# but not applied (DEBUG SCRIPT-APPLY-DEFER) when a rival SET of KEYS[1] arrives; the rival waits on
+# the claim (atomic_txn_writer_marks). Redis runs the two in arrival order, so the expected stream
+# is the script's four events then the rival's two, T is invalidated for both keys, and the final
+# pair is [rival, value]. Recorded as extra '<shape>_claimed' rows, checked like every shape.
+# TomoKV promises each command's events in its own order, not a global cross-client order
+# (`git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-notifyorder.md`: "No global cross-client order ... is claimed"): the rival's two
+# events may interleave with the script's on the shared keyevent channel. "ordered events" here is
+# therefore: exactly those six frames, the script's four in program order and the rival's two in
+# order; whether the stream also equals Redis's interleaving is recorded (redis_order), not asserted.
+CLAIM_HOLD_US = 300000
+
+
+def interleaving(events, first, second):
+    """True when `events` is exactly an interleaving of the in-order sequences first + second."""
+    @functools.lru_cache(maxsize=None)
+    def fits(i, j):
+        if i + j == len(events):
+            return i == len(first) and j == len(second)
+        frame = events[i + j]
+        return ((i < len(first) and first[i] == frame and fits(i + 1, j)) or
+                (j < len(second) and second[j] == frame and fits(i, j + 1)))
+    return len(events) == len(first) + len(second) and fits(0, 0)
 
 
 def pick_keys(c, is_redis):
@@ -56,6 +88,83 @@ def stat(c, field):
     return int(info_dict(c).get(field, "0"))
 
 
+def collect(sub, trk, want_ev, want_keys, seconds=1.0):
+    """Keyspace events (in arrival order) and invalidation pushes, until everything expected
+    arrived or `seconds` passed."""
+    deadline = time.monotonic() + seconds
+    events, invals = [], []
+    while time.monotonic() < deadline:
+        for f in sub.poll_pushes(0.02):
+            f = b2s(f)
+            if isinstance(f, list) and f and f[0] == "pmessage":
+                events.append((f[2], f[3]))
+        for f in trk.poll_pushes(0.0):
+            if isinstance(f, Push):
+                f = b2s(f)
+                if f[0] == "invalidate":
+                    invals.append(f[1])
+        flat = {x for iv in invals if iv for x in iv}
+        if want_ev <= set(events) and want_keys <= flat:
+            break
+    return events, invals
+
+
+def claimed_attempt(admin, w, rival, trk, sub, k1, k2, val):
+    w.call("SET", k1, "init"); w.call("SET", k2, "init")
+    trk.call("GET", k1); trk.call("GET", k2)
+    time.sleep(0.02)
+    trk.poll_pushes(0.05); sub.poll_pushes(0.05)
+    trk.pushes.clear()
+    names = ("script_run_attempts", "script_claim_first_starts", "script_claim_first_commits",
+             "atomic_txn_writer_marks")
+    before = {n: stat(admin, n) for n in names}
+    held = False
+    assert admin.call("DEBUG", "SCRIPT-APPLY-DEFER", CLAIM_HOLD_US) == "OK"
+    try:
+        w.send("EVAL", SCRIPT, 2, k1, k2, val)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not held:
+            now = {n: stat(admin, n) for n in names}
+            held = (now["script_run_attempts"] > before["script_run_attempts"] and
+                    now["script_claim_first_starts"] > before["script_claim_first_starts"] and
+                    now["script_claim_first_commits"] == before["script_claim_first_commits"] and
+                    stat(admin, "atomic_txn_intents_live") > 0)
+            if not held:
+                time.sleep(0.001)
+    finally:
+        assert admin.call("DEBUG", "SCRIPT-APPLY-DEFER", 0) == "OK"  # later activations only
+    rival.send("SET", k1, "rival")
+    met = False
+    deadline = time.monotonic() + CLAIM_HOLD_US / 2e6
+    while time.monotonic() < deadline and not met:
+        met = stat(admin, "atomic_txn_writer_marks") > before["atomic_txn_writer_marks"]
+        if not met:
+            time.sleep(0.001)
+    still_open = stat(admin, "script_claim_first_commits") == before["script_claim_first_commits"]
+    r = w.read()
+    rr = rival.read()
+    script_events = [("__keyspace@0__:%s" % k1, "set"), ("__keyevent@0__:set", k1),
+                     ("__keyspace@0__:%s" % k2, "set"), ("__keyevent@0__:set", k2)]
+    rival_events = [("__keyspace@0__:%s" % k1, "set"), ("__keyevent@0__:set", k1)]
+    expected = script_events + rival_events  # Redis: the script, then the rival
+    events, invals = collect(sub, trk, set(expected), {k1, k2})
+    # collect() stops once every distinct frame arrived; the rival's frames repeat the script's
+    # KEYS[1] frames, so wait (bounded) for the full count before judging the stream.
+    deadline = time.monotonic() + 1.0
+    while len(events) < len(expected) and time.monotonic() < deadline:
+        more, more_invals = collect(sub, trk, set(), set(), 0.05)
+        events += more
+        invals += more_invals
+    got = b2s(w.call("MGET", k1, k2))
+    assert r == 1 and rr == "OK" and got == ["rival", val], ("claimed window replies", r, rr, got)
+    flat = {x for iv in invals if iv for x in iv}
+    ordered = interleaving(tuple(events), tuple(script_events), tuple(rival_events))
+    detail = {"held": held, "rival_met_claims": met, "window_open": still_open,
+              "events": events, "invalidations": invals, "redis_order": events == expected,
+              "counters": {n: stat(admin, n) - before[n] for n in names}}
+    return held and met and still_open, ordered, {k1, k2} <= flat, detail
+
+
 def run(geom, port, attempts, out, force=False):
     is_redis = geom == "redis"
     srv = Server(geom, port, tag="t1")
@@ -86,6 +195,10 @@ def run(geom, port, attempts, out, force=False):
             for i in range(attempts):
                 st["attempts"] += 1
                 w.call("SET", k1, "init"); w.call("SET", k2, "init")
+                forced = force and not is_redis and shape != 'same_shard'
+                if forced:
+                    # Seed W's read-only hint for HINTED (claims, writes nothing, no events).
+                    assert w.call("EVAL", HINTED, "2", k1, k2, "seed", "r") == 1
                 # enrol both keys for T
                 v1 = trk.call("GET", k1); v2 = trk.call("GET", k2)
                 time.sleep(0.02)
@@ -96,18 +209,22 @@ def run(geom, port, attempts, out, force=False):
                 act0 = 0 if is_redis else stat(admin, "script_crossshard_activations")
                 esc0 = 0 if is_redis else stat(admin, 'script_escalations')
                 val = "v%d" % i
-                if force and not is_redis and shape != 'same_shard':
+                if forced:
                     # FORCE escalates a real conflict; it does not create one.
                     # Pin the lead READ and change that key while the other
                     # shard is parked, including two shards on the same owner.
                     stage0 = stat(admin, 'script_stage_owner_tasks')
                     run0 = stat(admin, 'script_run_attempts')
+                    hint0 = stat(admin, 'script_readonly_hint_uses')
                     assert admin.call('DEBUG', 'SCRIPT-STAGE-DEFER', 1000000) == 'OK'
-                    w.send('EVAL', SCRIPT, 2, k1, k2, val)
+                    w.send('EVAL', HINTED, 2, k1, k2, val, 'w')
                     deadline = time.monotonic() + 0.5
                     while stat(admin, 'script_stage_owner_tasks') == stage0 and time.monotonic() < deadline:
                         time.sleep(0.001)
-                    assert stat(admin, 'script_stage_owner_tasks') == stage0 + 1, 'lead READ window did not open'
+                    window = (stat(admin, 'script_stage_owner_tasks') - stage0,
+                              stat(admin, 'script_readonly_hint_uses') - hint0)
+                    assert window == (1, 1), ('lead READ window did not open (stage tasks, hint uses)',
+                                              window)
                     assert stat(admin, 'script_run_attempts') == run0, 'window already closed'
                     assert admin.call('SET', k1, 'rival') == 'OK'
                     # Consume the rival's actual events/invalidation before
@@ -191,6 +308,28 @@ def run(geom, port, attempts, out, force=False):
                                            "crossshard_activations_delta": act1 - act0,
                                            "escalations_delta": esc1 - esc0})
             res["shapes"][shape] = st
+        if force and not is_redis:
+            rival = srv.conn(name="rival")
+            for shape in ("cross_owner", "same_owner_2shards"):
+                if shape not in shapes:
+                    continue
+                k1, k2 = shapes[shape]
+                st = {"attempts": 0, "hits": 0, "events_ok": 0, "events_missing": 0,
+                      "inval_ok": 0, "inval_missing": 0, "not_hit": 0, "examples": []}
+                for i in range(attempts):
+                    st["attempts"] += 1
+                    armed, ev_ok, inv_ok, detail = claimed_attempt(admin, w, rival, trk, sub,
+                                                                   k1, k2, "c%d" % i)
+                    if len(st["examples"]) < 3 and (not armed or not ev_ok or not inv_ok or i == 0):
+                        st["examples"].append(dict(detail, attempt=i))
+                    if not armed:
+                        st["not_hit"] += 1
+                        continue
+                    st["hits"] += 1
+                    st["events_ok" if ev_ok else "events_missing"] += 1
+                    st["inval_ok" if inv_ok else "inval_missing"] += 1
+                res["shapes"][shape + "_claimed"] = st
+            rival.close()
         res["info_tail"] = {} if is_redis else {
             k: v for k, v in info_dict(admin).items()
             if k.startswith("script_") or k.startswith("notify_") or "tracking" in k}

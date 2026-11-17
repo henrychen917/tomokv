@@ -104,10 +104,16 @@ struct Fixture {
 namespace tomo {
 struct CoreConcurrencyTest {
 #include "shutdown_client_checks.inc"
-    static void busy_snapshot(Fixture& f) {
+    static void busy_snapshot(Fixture& f, bool capped, bool invert_policy = false) {
         auto& server = f.server;
         auto& snapshot = server.snapshot();
         f.reset();
+        if (capped)
+            server.set_shutdown_timeout(10); // the CONFIG SET policy setter
+        else
+            require(cfg_shutdown_timeout(Config{}) == 0 && server.shutdown_save_deadline(1) == 0,
+                    "fresh shutdown timeout defaults to unlimited");
+        if (invert_policy) server.set_shutdown_timeout(capped ? 0 : 10);
         server.set_save_schedule(Config{}.save);
         snapshot.phase_.store(SnapshotManager::Phase::Capture);
         snapshot.writer_tid_.store(server.placement().ifid_threads().front());
@@ -123,9 +129,17 @@ struct CoreConcurrencyTest {
                 "signal yields to the saving owner with BGSAVE still running");
         test_clock_ns += Server::kShutdownSaveWaitNs;
         f.cron();
-        require(!(server.live_save_armed_.load() & Server::kSignalShutdown) &&
-                    !server.shutting_down() && snapshot.in_progress(),
-                "busy shutdown retry is bounded and preserves the running snapshot");
+        if (capped) {
+            require(!(server.live_save_armed_.load() & Server::kSignalShutdown) &&
+                        !server.shutting_down() && snapshot.in_progress(),
+                    "busy shutdown retry is bounded and preserves the running snapshot");
+        } else {
+            test_clock_ns += 100 * Server::kShutdownSaveWaitNs;
+            f.cron();
+            require((server.live_save_armed_.load() & Server::kSignalShutdown) &&
+                        !server.shutting_down() && snapshot.in_progress() && saves == 0,
+                    "default shutdown keeps retrying beyond ten seconds without disturbing BGSAVE");
+        }
         test_clock_ns = 0;
         f.signal();
         f.cron();
@@ -145,6 +159,7 @@ struct CoreConcurrencyTest {
         char path[] = "build/shutdown-owner-XXXXXX";
         require(::mkdtemp(path), "private snapshot directory");
         auto f = std::make_unique<Fixture>(Fused ? ThreadMode::Fused : ThreadMode::Split, path);
+        if (stall) f->server.set_shutdown_timeout(10); // bounded-refusal fixture
         auto& server = f->server;
         auto& writer = server.thread(server.placement().ifid_threads().front());
         g_ring_epoll_mode = true;
@@ -344,6 +359,13 @@ int main(int argc, char** argv) {
     require(command_registry_init(false), "command registry");
     if (argc == 2 && std::strcmp(argv[1], "--without-join-cleanup") == 0)
         CoreConcurrencyTest::shutdown_clients(true, false, true);
+    if (argc == 2 && (std::strcmp(argv[1], "--cap-default") == 0 ||
+                      std::strcmp(argv[1], "--uncap-explicit") == 0)) {
+        auto f = std::make_unique<Fixture>();
+        CoreConcurrencyTest::busy_snapshot(*f, std::strcmp(argv[1], "--uncap-explicit") == 0,
+                                          true);
+        return 0; // the gate must reject a surviving negative control
+    }
     require(argc == 1, "shutdown-unit arguments");
     for (bool epoll : {false, true})
         for (bool fused : {false, true})
@@ -405,7 +427,8 @@ int main(int argc, char** argv) {
     require(f->command({"SHUTDOWN", "ABORT"}) == "-ERR No shutdown in progress.\r\n",
             "ABORT after cancellation has the Redis reply");
     f->reset();
-    CoreConcurrencyTest::busy_snapshot(*f);
+    CoreConcurrencyTest::busy_snapshot(*f, false);
+    CoreConcurrencyTest::busy_snapshot(*f, true);
     f->reset();
     CoreConcurrencyTest::shutdown_hold<false>(f->server);
     CoreConcurrencyTest::shutdown_hold<true>(f->server);

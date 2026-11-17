@@ -29,6 +29,25 @@
 
 namespace tomo {
 
+// Owner-local suppression while executing a reserved-key mutation.
+inline thread_local bool word_publish_suppressed = false;
+
+inline bool word_publish_aligned(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & (alignof(int64_t) - 1)) == 0;
+}
+inline int64_t word_publish_load(const char* p) {
+    if (word_publish_aligned(p))
+        return __atomic_load_n(reinterpret_cast<const int64_t*>(p), __ATOMIC_ACQUIRE);
+    int64_t value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+inline void word_publish_store(char* p, int64_t value) {
+    // The caller checks the byte address before forming any typed pointer.
+    if (!word_publish_aligned(p)) std::abort();
+    __atomic_store_n(reinterpret_cast<int64_t*>(p), value, __ATOMIC_RELEASE);
+}
+
 enum class Type : uint8_t {
     String = 0,
     Hash = 1,
@@ -45,7 +64,12 @@ enum class Enc : uint8_t {
     Compact = 3,  // collection metadata and packed bytes live in the KvObj tail
 };
 
+// Preserve the candidate fast path without size computation.
 inline constexpr uint32_t kEmbedThreshold = 192;
+// Bound header-rebuild copies and batch prefetch.
+inline constexpr uint32_t kEmbedCap = 1024;
+// Four allocator classes per doubling: allow one class of overhead.
+inline constexpr unsigned kEmbedBudgetDivisor = 4;
 
 struct KvObjFlags {
     // Physical layout bit: an eight-byte deadline slot follows klen_ext.  PERSIST writes -1 into
@@ -220,6 +244,13 @@ struct KvObj {
                      (layout & KvObjFlags::KeyExt) ? static_cast<uint8_t>(klen8 + 1) : 0);
     }
 
+    // Header and TTL slot are multiples of eight: only base, extended length field,
+    // and key length affect the residue. Do not decode TTL or form a typed pointer.
+    bool int_word_aligned() const {
+        const uint32_t ext = klen_ext_bytes();
+        return ((reinterpret_cast<uintptr_t>(this) + ext + klen()) & 7u) == 0;
+    }
+
     char* val_ptr() { return key_ptr() + klen(); }
     const char* val_ptr() const { return key_ptr() + klen(); }
 
@@ -232,10 +263,8 @@ struct KvObj {
     bool has_ttl() const { return expire_at_ms() >= 0; }
     int64_t read_local_expire_at_ms(uint8_t stable_flags) const {
         if (!(stable_flags & KvObjFlags::HasTtl)) return -1;
-        int64_t t;
         const uint32_t ext = (stable_flags & KvObjFlags::KeyExt) ? 4u : 0u;
-        std::memcpy(&t, tail() + ext, 8);
-        return t;
+        return word_publish_load(tail() + ext);
     }
     void set_expire_at_ms(int64_t t) {
         // Only valid when the object was built with HasTtl — the slot must already exist.
@@ -275,9 +304,7 @@ struct KvObj {
     }
     int64_t read_local_int_value(uint8_t stable_flags) const {
         const char* value = read_local_key_ptr(stable_flags) + read_local_klen(stable_flags);
-        int64_t v;
-        std::memcpy(&v, value, 8);
-        return v;
+        return word_publish_load(value);
     }
     void set_int_value(int64_t v) { std::memcpy(val_ptr(), &v, 8); }
 
@@ -340,8 +367,8 @@ private:
 static_assert(sizeof(EmbeddedCompact) == 32, "embedded collection metadata must stay compact");
 
 // Resident packed bytes above this size move one-way to the ordinary external wrapper. The limit
-// matches the string embed threshold; allocator-class slack below it is usable in place.
-inline constexpr uint32_t kCollectionEmbedMax = kEmbedThreshold;
+// is independent of string policy; allocator-class slack below it is usable in place.
+inline constexpr uint32_t kCollectionEmbedMax = 192;
 
 inline EmbeddedCompact* embedded_compact(KvObj* o) {
     return reinterpret_cast<EmbeddedCompact*>(o->val_ptr());
@@ -745,9 +772,8 @@ private:
 };
 
 // ---- construction ----------------------------------------------------------------------------
-// Compute header, optional fields, key and representation bytes. A string value at or below
-// kEmbedThreshold can occupy this block; larger strings use an external allocation. The caller
-// rounds this request with good_size and checks allocation failure.
+// Compute header, optional fields, key and physical representation bytes. Construction policy
+// selects the encoding first; the caller rounds this request with good_size.
 inline size_t kvobj_alloc_size(KeyIdentity key_identity, uint32_t vlen, bool has_ttl_slot,
                                Enc enc) {
     size_t n = sizeof(KvObj);
@@ -769,6 +795,27 @@ inline size_t kvobj_alloc_size(KeyIdentity key_identity, uint32_t vlen, bool has
             break;
     }
     return n;
+}
+
+// The allocator classes, including positional key/TTL fields, determine the cost.
+// This predicate is used only when a private string block is about to be built.
+inline const char* string_encoding_name(const KvObj* object) {
+    if (object->is_int()) return "int";
+    return object->encoding() == Enc::Extern ? "raw" : "embstr";
+}
+
+// The size rule at the default budget. maxmemory: the store has a memory limit, so only strings
+// of at most kEmbedThreshold are embedded (FlatStore::string_should_embed).
+inline bool string_embed_fits(KeyIdentity key, uint32_t length, bool ttl, bool maxmemory) {
+    if (length <= kEmbedThreshold) return true;
+    if (maxmemory) return false;
+#ifndef TOMO_EMBEDFIT_NEG_CAP
+    if (length > kEmbedCap) return false;
+#endif
+    const size_t one = good_size(kvobj_alloc_size(key, length, ttl, Enc::Raw));
+    const size_t two = good_size(kvobj_alloc_size(key, length, ttl, Enc::Extern)) +
+                       good_size(length);
+    return one <= two || one - two <= two / kEmbedBudgetDivisor;
 }
 
 // Initialize the complete positional header before any TTL/key/value pointer is decoded.
@@ -830,13 +877,13 @@ inline Slice kvobj_string_value(const KvObj* object, KvObjRawReadBuffer&) {
 }
 
 // Initialize an unpublished raw string in caller-owned mem, sized for the header, optional
-// TTL/extended key and copied key/value. Returns nullptr for null mem or value length above 192;
+// TTL/extended key and copied key/value. Returns nullptr above kEmbedCap or for null mem;
 // no allocation or publication occurs. The caller must supply non-overlapping source bytes and
 // keep mem private until insertion. Forced inlining avoids an extra call on first insertion.
 __attribute__((always_inline)) inline KvObj* /* TOMO_TOOL_BIND kvobj_init_raw_string */
 kvobj_init_raw_string(void* mem, Slice key, Slice val, int64_t expire_at_ms = -1,
                       bool reserve_ttl_slot = false) {
-    if (!mem || val.n > kEmbedThreshold) return nullptr;
+    if (!mem || val.n > kEmbedCap) return nullptr;
     const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
     auto* o = static_cast<KvObj*>(mem);
     o->type = static_cast<uint8_t>(Type::String);
@@ -852,7 +899,7 @@ kvobj_init_raw_string(void* mem, Slice key, Slice val, int64_t expire_at_ms = -1
     }
     if (has_ttl_slot) o->set_expire_at_ms(expire_at_ms);
     // Copy the key through the short-copy helper (which falls back for long keys). The value
-    // uses library memcpy for the complete payload, bounded here by kEmbedThreshold.
+    // uses library memcpy for the complete payload, bounded here by kEmbedCap.
     if (key.n) bytes_copy(o->key_ptr(), key.p, key.n);
     if (val.n) std::memcpy(o->val_ptr(), val.p, val.n);
     return o;
@@ -882,15 +929,17 @@ inline KvObj* /* TOMO_TOOL_BIND kvobj_init_int */ kvobj_init_int(void* mem, Slic
     return o;
 }
 
-// Allocate a class-rounded object; values above kEmbedThreshold or force_raw use a separate
+// Allocate a class-rounded object. The default encoding decision is the legacy threshold;
+// an explicit owner decision selects fit embedding. force_raw always selects an external
 // value block (an empty value needs no extra allocation). Allocation failure returns nullptr
 // without throwing, freeing any partial allocation; callers can report OOM without unwinding.
 inline KvObj* /* TOMO_TOOL_BIND kvobj_new_string */ kvobj_new_string(Slice key, Slice val,
                                                                      int64_t expire_at_ms = -1,
                                                                      bool reserve_ttl_slot = false,
-                                                                     bool force_raw = false) {
+                                                                     bool force_raw = false, int embed = -1) {
     const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
-    const Enc enc = (!force_raw && val.n <= kEmbedThreshold) ? Enc::Raw : Enc::Extern;
+    const Enc enc = (!force_raw && (embed < 0 ? val.n <= kEmbedThreshold : embed != 0))
+                        ? Enc::Raw : Enc::Extern;
     // Request the class-rounded size explicitly. try_overwrite may use good_size(request) bytes;
     // allocators that do not round like jemalloc (including ASAN) must still reserve that space.
     // Requesting just the raw size can let a class-slack overwrite exceed the allocation.
@@ -1115,7 +1164,8 @@ inline KvObj* kvobj_adopt_stream(Slice key, StreamVal*& value, int64_t expire_at
 // slot; later changes retain it even when the logical deadline becomes -1. Strings are copied
 // because their bytes may be borrowed by a zero-copy send. Collections are single-owner and move
 // their external ownership in FlatStore::rewrite_expire().
-inline KvObj* /* TOMO_TOOL_BIND kvobj_reheader */ kvobj_reheader(KvObj* src, int64_t expire_at_ms) {
+inline KvObj* /* TOMO_TOOL_BIND kvobj_reheader */ kvobj_reheader(
+    KvObj* src, int64_t expire_at_ms, int embed = -1) {
     const Type type = static_cast<Type>(src->type);
     const bool reserve_ttl_slot = src->has_ttl_slot();
     KvObj* replacement = nullptr;
@@ -1125,7 +1175,7 @@ inline KvObj* /* TOMO_TOOL_BIND kvobj_reheader */ kvobj_reheader(KvObj* src, int
             src->is_int()
                 ? kvobj_new_int(src->key(), src->int_value(), expire_at_ms, reserve_ttl_slot)
                 : kvobj_new_string(src->key(), kvobj_string_value(src, raw), expire_at_ms,
-                                   reserve_ttl_slot, src->encoding() == Enc::Extern);
+                                   reserve_ttl_slot, embed < 0 && src->encoding() == Enc::Extern, embed);
     } else if (static_cast<Enc>(src->enc) == Enc::Compact) {
         const EmbeddedCompact* embedded = embedded_compact(src);
         const Slice key = src->key();

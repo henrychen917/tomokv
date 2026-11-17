@@ -248,7 +248,7 @@ def main():
     args = parser.parse_args()
     results = []
     for engine in ('uring', 'epoll'):
-        for mode, local in (('1s', 0), ('1s', 1), ('2s', 0), ('2s', 1)):
+        for mode, local in (('1s', 0), ('1s', 1), ('2s', 0)):
             for atomic in (0, 1):
                 for databases in (1, 16):
                     name = f'{engine}-{mode}-rl{local}-a{atomic}-db{databases}'

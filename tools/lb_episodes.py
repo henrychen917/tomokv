@@ -822,7 +822,7 @@ def sampled_episode(sampler, result):
 
 
 def server_command(args, arm, mode, directory):
-    # Match calib/lb-stationary.sh: the default split uses all 16 allowed CPUs.
+    # Match `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:calib/lb-stationary.sh`: the default split uses all 16 allowed CPUs.
     # --ratio specifies whole-server counts, not a ratio scaled to CPU affinity.
     argv = ["taskset", "-c", getattr(args, "server_cores", SERVER_CORES), str(ROOT / arm_table(args)[arm][0]),
             "--bind", "127.0.0.1", "--port", str(args.port), "--thread-mode", mode,

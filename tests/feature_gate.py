@@ -29,7 +29,8 @@ from _gate_process import (Conn, cpus, delta, encode, info, install_signals, lb_
 MODES = ('1s', '2s')
 SWITCHES = ('read-local', 'client-lb', 'reorder', 'flip-auto')
 MATRIX = [f'{mode}-{r}-{c}-{q}-{f}' for mode in MODES
-          for r, c, q, f in itertools.product((0, 1), repeat=4)]
+          for r, c, q, f in itertools.product((0, 1), repeat=4)
+          if mode == '1s' or (r == 0 and q == 0)]
 TOPOLOGY = ('split-home-min', 'fused-home-max-nopin', 'split-shards-auto')
 # The refusal is part of the product surface, so its text is pinned here: a guard that starts
 # rejecting for a different reason is a different guard.
@@ -58,7 +59,7 @@ def config(cell, cpu_list, ratio):
             knobs['ratio'] = ratio
     else:
         mode = '1s' if cell.startswith('fused') else '2s'
-        knobs = {'thread-mode': mode, 'read-local': 1, 'reorder': 0,
+        knobs = {'thread-mode': mode, 'read-local': int(mode == '1s'), 'reorder': 0,
                  'flip-auto': 0, 'atomic': 1, 'key-lb': 0, 'client-lb': 0}
         if cell == 'split-shards-auto':
             knobs.update(shards=-1, ratio=ratio)
@@ -80,7 +81,7 @@ def config(cell, cpu_list, ratio):
 
 
 def inventory(cpu_list, ratio):
-    require(len(MATRIX) == 32 and len(set(MATRIX)) == 32, 'mode/read-local/client-lb/reorder/flip matrix lost a row')
+    require(len(MATRIX) == 20 and len(set(MATRIX)) == 20, 'mode/read-local/client-lb/reorder/flip matrix lost a row')
     values = {}
     for cell in CELLS:
         knobs, argv = config(cell, cpu_list, ratio)

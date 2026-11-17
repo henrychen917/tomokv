@@ -5,6 +5,28 @@ import source_tokens as cpp
 from pathlib import Path
 from _serverfix import main, Server, is_error
 from known_difference import expect
+from config11_cases import numeric_checks, boot_checks, extension_checks
+
+
+def process_rows():
+    root = Path(__file__).resolve().parents[1]
+    path = root / 'src/core/config.h'
+    process = cpp.read(path).split('process_configs[] = {')[1].split('};')[0]
+
+    def expand(text, parent, seen):
+        def include(match):
+            path = (parent / match[1]).resolve()
+            if path in seen:
+                raise ValueError('recursive CONFIG inventory include: ' + str(path))
+            return expand(cpp.read(path), path.parent, seen | {path})
+        return re.sub(r'^\s*#include\s+"([^"]+)"', include, str(text), flags=re.M)
+
+    process = expand(process, path.parent, {path})
+    rows = cpp.findall(r'\{"([^"]+)", "[^"]*", (nullptr|"[^"]*"), '
+                       r'(true|false)(?:, (true|false))?', process)
+    if not rows or len({row[0] for row in rows}) != len(rows):
+        raise ValueError('empty or duplicate CONFIG process inventory')
+    return rows
 
 
 def inventory():
@@ -14,10 +36,9 @@ def inventory():
     enc = cpp.read(root / 'src/core/config.h').split('settings[Count] = {')[1].split('};')[0]
     for name in cpp.findall(r'"([^"]+)"', enc):
         table[name] = 'Encoding'
-    process = cpp.read(root / 'src/core/config.h').split('process_configs[] = {')[1].split('};')[0]
-    for name, choices in cpp.findall(r'\{"([^"]+)", "[^"]*", (nullptr|"[^"]*")', process):
+    for name, choices, _, _ in process_rows():
         table[name] = 'String' if choices == 'nullptr' else 'Process'
-    if not table or not enc or not process:
+    if not table or not enc:
         raise ValueError("empty CONFIG source inventory")
     return table
 
@@ -30,6 +51,9 @@ IMMUTABLE = set('hll-sparse-max-bytes unixsocket unixsocketperm dir dbfilename '
                 'tls-protocols tls-ciphers tls-ciphersuites tls-prefer-server-ciphers '
                 'tracking-table-max-keys databases aclfile enable-debug-command tcp-backlog '
                 'daemonize logfile syslog-enabled syslog-ident syslog-facility pidfile supervised'.split())
+# Also cover compatibility entries absent from this Redis build. Entries present
+# in Redis still use the exact oracle reply below, regardless of this metadata.
+IMMUTABLE |= {name for name, _, immutable, _ in process_rows() if immutable == 'true'}
 
 # These controls are boot-only in TomoKV but mutable in Redis. All other
 # oracle-backed immutable/protected replies must match exactly, too.
@@ -43,13 +67,22 @@ NATIVE_IMMUTABLE = set('net-io thread-mode read-local reorder wb-policy wb-small
 
 def probe(run, mode, label, extra):
     table = inventory()
+    process = process_rows()
+    hidden = {name for name, _, _, hidden in process if hidden == 'true'}
+    added = set(cpp.findall(r'\{"([^"]+)"', cpp.read(
+        Path(__file__).resolve().parents[1] / 'src/core/redis_config_compat.inc')))
     with Server(run, label, mode, extra=extra) as server, server.client() as c:
         if not run.oracle:
             values = c.cmd('CONFIG', 'GET', '*')
             run.check(label + ' every parameter has a type row', sorted(v.decode() for v in values[::2]),
-                      sorted(set(table) - {'key-load-delay'}))
+                      sorted(set(table) - hidden))
         for name, kind in sorted(table.items()):
             old = c.cmd('CONFIG', 'GET', name)
+            if name in added:
+                key = name + ':get-default'
+                run.rows[key] = old
+                if not run.oracle:
+                    run.check(label + ' oracle ' + key, old, run.reference[key])
             if not old:
                 run.check(label + ' oracle-only absence ' + name, run.oracle, True)
                 continue
@@ -128,6 +161,9 @@ def probe(run, mode, label, extra):
                       [b'notify-keyspace-events', b'gKE'])
         run.check(label + ' notify error restore',
                   c.cmd('CONFIG', 'SET', 'notify-keyspace-events', notify_before[1]), b'OK')
+        numeric_checks(run, label, c)
+        extension_checks(run, label, c)
+    boot_checks(run, mode, label, extra)
 
 
 if __name__ == '__main__':

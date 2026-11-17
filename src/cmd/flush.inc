@@ -155,13 +155,15 @@ void flush_after_decision(Server& server, ThreadCtx& self, Ring& ring, ScatterSt
     if (!state.aborted.load(std::memory_order_acquire))
         atomic_flush_counters.units.fetch_add(1, std::memory_order_relaxed);
     state.phase = 2;
-    multi_enqueue_node(server, state.owner_io, state.group_attempt()->retry);
+    // The retry consumer may retire the state as soon as it is published.
+    const uint32_t owner_io = state.owner_io;
+    multi_enqueue_node(server, owner_io, state.group_attempt()->retry);
     // This cold retry inbox is not one of any_io_inbound's park predicates.
     // A conditional wake can race the IO's last retry drain and its park flag:
     // both sides then miss the continuation until the 50 ms idle timeout.
     // Queue a real event even while IO is active, including a fused self-wake.
     // Its next pass refreshes completed read cuts before redispatching collapse.
-    if (auto* target = server.thread(state.owner_io).ring()) {
+    if (auto* target = server.thread(owner_io).ring()) {
         ring.msg_to(*target, ur_tag(UrKind::Wake, nullptr));
         ++self.sig().wakes_sent;
     }
@@ -177,7 +179,9 @@ bool flush_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterState&
                                                                         self.id()) < needed[tid])
             return false;
     state.pending.store(state.nsub, std::memory_order_release);
-    for (uint32_t i = 0; i < state.nsub; ++i) {
+    // The last post lets the wave complete; nothing of the state is read after it.
+    const uint32_t nsub = state.nsub;
+    for (uint32_t i = 0; i < nsub; ++i) {
         const auto sid = state.groups[i].shard;
         auto& owner = server.thread(server.worker_of_shard(sid));
         const Task task{state.commit_client, state.commit_op_id, sid, &state};
@@ -220,6 +224,13 @@ bool flush_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterState&
 // advance the already-admitted collapse continuation and completed read cuts;
 // waiting for the ordinary IO pass here would wait on itself. No parsing,
 // reply retirement, new admission or reader retry occurs in this cold pump.
+//
+// A split claim-first script hands its Lua RUN to this IO (frontlua) and keeps the apply window it
+// opened at admission until its decision, so the drain runs every queued front RUN here, as the
+// ordinary pass would; the owners then close the window when APPLY completes (or this call does,
+// for a run that wrote nothing). While the body runs, the IO counts as already inside a busy pass:
+// the count hook must not start one, because a busy pass parses connections and the snapshot
+// command's own frame is still on this stack.
 uint32_t xshard_flush_snapshot_progress(Server& server, ThreadCtx& writer) {
     auto* loop = static_cast<IoLoop*>(writer.io_role_context_);
     if (!loop) return 0;  // serverless snapshot fixtures have no IO loop
@@ -234,6 +245,19 @@ uint32_t xshard_flush_snapshot_progress(Server& server, ThreadCtx& writer) {
             if (state.kind == Kind::Flush && state.phase == 2) {
                 posted = flush_redispatch<false>(server, writer, loop->ring_, state);
                 work += posted;
+            } else if (state.group_attempt()->script_front_waiting) {
+                const Task task = state.group_attempt()->script_front_task;
+                const bool busy = loop->script_busy_active_;
+                loop->script_busy_active_ = true;
+                // Requeues itself when APPLY finds no task slots, like the ordinary pass, and
+                // submits the owners' wakes.
+                script_front_resume<false, true>(server, writer, loop->ring_, state,
+                                                 task.client->rob().at(task.op_id));
+                loop->script_busy_active_ = busy;
+                if (!task.client->dead()) loop->enqueue_serve(task.client);
+                loop->mark_active(task.client);
+                posted = true;
+                ++work;
             }
         }
         if (!posted) multi_enqueue_node(server, writer.id(), *node);

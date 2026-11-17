@@ -12,7 +12,9 @@ namespace tomo {
                                                                       bool notify) {
     KvObj* previous = shard.store().find_no_touch(hash, key);
     const uint8_t meta = previous ? previous->eviction_meta() : 0;
-    KvObj* replacement = kvobj_new_string(key, value, deadline, reserve_ttl, true);
+    KvObj* replacement = shard.store().embed_budget_percent() == 25
+        ? kvobj_new_string(key, value, deadline, reserve_ttl, true)
+        : shard.store().make_set_string(key, value, deadline, reserve_ttl);
     if (!replacement) return XshardStringStoreResult::Oom;
     replacement->set_eviction_meta(meta);
     const auto result = notify ? shard.store_insert<true>(hash, replacement)

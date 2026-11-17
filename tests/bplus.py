@@ -2,7 +2,7 @@
 """Directed B+ per-key atomic-filter gate. Usage: tests/bplus.py HOST PORT
 
 Boot requirement:
-  --thread-mode 1s|2s --read-local 1
+  --thread-mode 1s --read-local 1
   --atomic 1 --enable-debug-command yes
 
 The test does not infer routing from key names. DEBUG SHARD/LBSIGNALS select a real cross-owner

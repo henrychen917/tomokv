@@ -50,6 +50,9 @@ def canonical(name):
         # IoPipe. Preserve NoBorrow, BatchOps and SplitLocal, including in nested
         # closure names. Enabled historical policies remain distinct.
         if method in ('parse_and_dispatch', 'r7_parse_and_dispatch'):
+            # droprl2s: NoBorrow and BatchOps are the complete current signature.
+            # Keep historical SplitLocal=true distinct; never erase an enabled arm.
+            if len(parts) == 2: continue
             if len(parts) == 7:
                 if parts[3:6] != ['false', 'false', 'false']: continue
                 parts = parts[:3] + parts[6:]
@@ -64,6 +67,8 @@ def canonical(name):
             continue
         policy = method.removeprefix('r7_')
         if policy == 'run_loop':
+            # 1.1 removed SplitLocal. All four surviving booleans are semantic.
+            if len(parts) == 4: continue
             # HasUnix, HasTls, kEp, Fused, SplitLocal all survive. Older loops
             # inserted uint8_t Pipeline before SplitLocal and optionally the
             # historical trailing R7 policy. Only the disabled values map;
@@ -134,7 +139,15 @@ def require_policies(names):
     if not namespaces:
         raise ValueError('missing policy symbols: no production namespace')
     for ns in namespaces:
-        for method in POLICIES:
+        current = any(re.search(re.escape(ns) + r'::IoLoop::run_loop<'
+                               r'(?:true|false), (?:true|false), (?:true|false), (?:true|false)>', n)
+                      for n in names)
+        methods = set(POLICIES)
+        if current:
+            # The ordinary baseline sweep is now inlined into this owner turn.
+            methods.remove('fused_baseline_sweep')
+            methods.add('fused_owner_turn')
+        for method in sorted(methods):
             owner = r'ExLoopT<[^>]+>' if method.startswith('fused_') or method == 'run' else 'IoLoop'
             pattern = re.compile(re.escape(ns) + r'::' + owner + r'::' + method + r'(?:<|\()')
             if not any(pattern.search(name) for name in names):
@@ -404,6 +417,10 @@ def self_test():
     for ns in ('tomo', 'tomo_db0'):
         for prefix in ('', 'r7_'):
             parser = f'{ns}::IoLoop::{prefix}parse_and_dispatch'
+            current = parser + '<false, 32u>(X)'
+            assert canonical(current) == current
+            assert canonical(current.replace('<false', '<true')) != current
+            assert canonical(current.replace('32u', '64u')) != current
             for local in ('false', 'true'):
                 current = parser + f'<false, 32u, {local}>(X)'
                 old = parser + f'<false, 32u, false, {local}>(X)'
@@ -428,7 +445,10 @@ def self_test():
                     changed = parts.copy()
                     changed[index] = 'true' if value == 'false' else 'false'
                     assert canonical(loop + '<' + ', '.join(changed) + '>()') != current
-            for arity in (4, 8):
+            current = loop + '<false, false, true, true>()'
+            assert canonical(current) == current
+            assert canonical(current.replace('true, true', 'true, false')) != current
+            for arity in (3, 8):
                 try:
                     canonical(loop + '<' + ', '.join(['false'] * arity) + '>()')
                 except ValueError as error:

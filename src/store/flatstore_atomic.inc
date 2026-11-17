@@ -38,6 +38,31 @@ void atomic_release_abandoned_script_pins() {
         atomic_activity_->fetch_sub(1, std::memory_order_release);
 }
 
+// Shard ownership hand-off (collapse11). A group record's owner_refs names the counter of the
+// executor that installed it (OwnerRecordRefs / MultiOwnerRecordRefs::nodes in the group's state);
+// that executor counts its records there without atomics, and the counter's drop to zero releases
+// its one reference on the state (group_refs). Records travel with their shard, so after an LB or
+// FLIP transfer the NEW owner's atomic_collapse would decrement the OLD owner's counter while the
+// old owner decrements it for the same group's records on the shards it kept: a lost decrement
+// leaves the state referenced forever, and the owner that does not reach zero publishes nothing to
+// the state's reaper. Server::adopt_shard_owner_state calls this for every moved shard while every
+// executor is held at its drain acknowledgement: each pending record takes its own group reference
+// (the form of records without an owner counter) and returns its share of the old counter,
+// releasing the old owner's reference if it was that counter's last record. The new reference is
+// taken first, so group_refs never passes through zero. Returns the records converted.
+uint32_t atomic_rehome_owner_refs() {
+    if (!atomic_pending_) return 0;
+    uint32_t converted = 0;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        if (!entry->owner_refs || !entry->group_refs) continue;
+        entry->group_refs->fetch_add(1, std::memory_order_relaxed);
+        if (--*entry->owner_refs == 0) entry->group_refs->fetch_sub(1, std::memory_order_release);
+        entry->owner_refs = nullptr;
+        converted++;
+    }
+    return converted;
+}
+
 // Epoch-MVCC is a shard-local pending-entry list so KvObj remains byte-identical. These
 // bindings are installed once at boot; the null tracker pointer below is the complete
 // disabled-feature tax on store accesses.
@@ -65,6 +90,23 @@ bool atomic_has_records() const {
     return atomic_pending_ &&
            (atomic_pending_->live != 0 || atomic_pending_->script_intent_count != 0);
 }
+// self=true is a scatter writer: ordinary group records have no cancellation effect.
+// Plain writers must still visit those groups (including namespace ranges).
+bool atomic_cancel_walk_needed(bool self) {
+    bool needed = atomic_pending_ &&
+        (atomic_pending_->cancel_targets || (!self && atomic_may_have_blind_records()));
+#ifdef TOMO_ATOMHOT_ALWAYS_WALK
+    needed = true;  // Negative control: count actual forced walks, not hypothetical skips.
+#endif
+    if (atomic_pending_) {
+        if (needed) ++atomic_pending_->cancel_walks_taken;
+        else ++atomic_pending_->cancel_walks_skipped;
+    }
+    return needed;
+}
+uint64_t atomic_cancel_targets() const { return atomic_pending_ ? atomic_pending_->cancel_targets : 0; }
+uint64_t atomic_cancel_walks_skipped() const { return atomic_pending_ ? atomic_pending_->cancel_walks_skipped : 0; }
+uint64_t atomic_cancel_walks_taken() const { return atomic_pending_ ? atomic_pending_->cancel_walks_taken : 0; }
 uint32_t atomic_pending_entries() const { return atomic_pending_ ? atomic_pending_->live : 0; }
 uint64_t atomic_cleanup_fast() const { return atomic_pending_ ? atomic_pending_->cleanup_fast : 0; }
 uint64_t atomic_cleanup_slow() const { return atomic_pending_ ? atomic_pending_->cleanup_slow : 0; }
@@ -240,6 +282,7 @@ int atomic_unit_pin(const UnitRef& unit, uint64_t hash, Slice key, bool wildcard
     intent->next = *insertion;
     *insertion = intent;
     ++atomic_pending_->script_intent_count;
+    if (unit.unit_kind == UnitRef::Kind::Txn) ++atomic_pending_->cancel_targets;
     if (first_activity && atomic_activity_)
         atomic_activity_->fetch_add(1, std::memory_order_release);
     return 1;
@@ -257,6 +300,10 @@ uint32_t atomic_remove_unit_intents(Predicate&& remove) {
             continue;
         }
         *link = intent->next;
+        if (atomic_intent_unit(*intent).unit_kind == UnitRef::Kind::Txn) {
+            if (!atomic_pending_->cancel_targets) std::abort();
+            --atomic_pending_->cancel_targets;
+        }
         atomic_free_unit_intent(&atomic_intent_unit(*intent));
         if (!atomic_pending_->script_intent_count) std::abort();
         --atomic_pending_->script_intent_count;
@@ -581,9 +628,10 @@ void atomic_gauge_sub(size_t bytes) {
 
 // A small publication wrapper: unrelated cold MULTI code must not move it
 // across GCC's translation-unit inlining budget on ordinary MSET.
-[[gnu::always_inline]] void atomic_publish_group(void* opaque) {
+[[gnu::always_inline]] void atomic_publish_group(void* opaque, bool cancel_target = true) {
     auto* entry = static_cast<AtomicEntry*>(opaque);
     if (!entry || !entry->count || entry->linked) std::abort();
+    entry->range_padding = cancel_target ? 1 : 0;
     atomic_link_entry(*entry);
     atomic_pending_->finish_group_install();
 }
@@ -643,9 +691,27 @@ bool atomic_prepare_capacity(uint32_t additional) {
     return true;
 }
 
+// An owner admits its entire install pass before exchanging any pointers. Reserve deadline
+// registrations in that same fallible phase, and withdraw them on admission/prepare failure.
+// No expiry sweep runs between admission and install/unadmit. Eviction sampling in a later
+// admission must preserve these reserved hashes while their predecessors are still physical.
+bool atomic_prepare_deadline(const KvObj* incoming) {
+    return !incoming || incoming->expire_at_ms() < 0 ||
+           expires_.insert(hash_key(incoming->key()), incoming->expire_at_ms());
+}
+
+void atomic_unprepare_deadline(const KvObj* incoming) {
+    if (!incoming || incoming->expire_at_ms() < 0) return;
+    const Slice key = incoming->key();
+    const uint64_t hash = hash_key(key);
+    const KvObj* physical = atomic_find_physical(hash, key);
+    if (!physical || physical->expire_at_ms() < 0) untrack_expire(hash);
+}
+
 bool atomic_admit(Slice protected_key, const KvObj* incoming) {
     const size_t bytes = incoming ? kvobj_size(incoming) : 0;
     if (!__builtin_expect(maxmemory_enabled_, false)) {
+        if (!atomic_prepare_deadline(incoming)) return false;
         atomic_version_bytes_ += bytes;
         return true;
     }
@@ -659,6 +725,7 @@ bool atomic_admit(Slice protected_key, const KvObj* incoming) {
     const size_t total = bytes + extra;
     const auto admit = [&] {
         if (incoming && !object_idle_install(hash_key(protected_key), incoming)) return false;
+        if (!atomic_prepare_deadline(incoming)) return false;
         atomic_version_bytes_ += bytes;
         return true;
     };
@@ -692,6 +759,7 @@ bool atomic_admit(Slice protected_key, const KvObj* incoming) {
 }
 
 void atomic_unadmit(const KvObj* incoming) {
+    atomic_unprepare_deadline(incoming);
     if (incoming) atomic_gauge_sub(kvobj_size(incoming));
 }
 
@@ -1127,6 +1195,10 @@ ReadLocalStoreState& read_local_store_state_armed() {
     return *reinterpret_cast<ReadLocalStoreState*>(atomic_pending_);
 }
 
+const ReadLocalStoreState& read_local_store_state_armed() const {
+    return *reinterpret_cast<const ReadLocalStoreState*>(atomic_pending_);
+}
+
 const ReadLocalStoreState& read_local_store_state_required() const {
     const ReadLocalStoreState* state = read_local_store_state();
     if (!state) std::abort();
@@ -1274,6 +1346,10 @@ bool atomic_key_pending(uint64_t hash, Slice key) const {
     entry.conn_next = atomic_pending_->conn_heads[bucket];
     if (entry.conn_next) entry.conn_next->conn_prev = &entry;
     atomic_pending_->conn_heads[bucket] = &entry;
+    if (entry.plain() && entry.group_epoch) entry.range_padding |= 1;
+#ifndef TOMO_ATOMHOT_MISSING_INSTALL
+    if (entry.range_padding & 1) ++atomic_pending_->cancel_targets;
+#endif
     entry.linked = true;
     atomic_pending_->live++;
     if (atomic_entries_) (*atomic_entries_)++;
@@ -1283,6 +1359,10 @@ bool atomic_key_pending(uint64_t hash, Slice key) const {
 }
 
 void atomic_unlink_conn(AtomicEntry& entry) {
+    if (entry.range_padding & 1) {
+        if (!atomic_pending_->cancel_targets) std::abort();
+        --atomic_pending_->cancel_targets;
+    }
     if (entry.group) --atomic_pending_->group_records;
     const uint32_t bucket = static_cast<uint32_t>(mix64(entry.origin_conn_id)) & 63;
     if (entry.conn_prev)
@@ -1536,12 +1616,12 @@ KvObj* atomic_exchange_physical_read_local(uint64_t hash, Slice key, KvObj* repl
                 obj_bytes_ -= kvobj_size(object);
                 if (replacement && table == 0) {
                     if constexpr (!kSingleDatabase) storesize_replace(object, replacement);
-                    (void)track_expire(hash, replacement);
+                    if (replacement->expire_at_ms() < 0) untrack_expire(hash);
                     read_local_slot_store(&tab_[table][slot], make_word(tag, replacement));
                     obj_bytes_ += kvobj_size(replacement);
                 } else {
                     if constexpr (!kSingleDatabase) storesize_replace(object, nullptr);
-                    untrack_expire(hash);
+                    if (!replacement || replacement->expire_at_ms() < 0) untrack_expire(hash);
                     read_local_slot_store(&tab_[table][slot], kTombBit);
                     live_[table]--;
                     tombs_[table]++;
@@ -1561,10 +1641,9 @@ KvObj* atomic_exchange_physical_read_local(uint64_t hash, Slice key, KvObj* repl
         live_[0]++;
         const size_t added_bytes = kvobj_size(replacement);
         obj_bytes_ += added_bytes;
-        // This folded probe bypasses insert_into_read_local and must register expiry itself.
-        // Check the logical deadline, not the physical TTL-slot flag: PERSIST can retain a
-        // slot without a deadline and must not leave a volatile-index entry.
-        (void)track_expire(hash, replacement);
+        // Admission/rollback preflight registered volatile replacements before this exchange.
+        // A persistent replacement still has to clear its predecessor's registration.
+        if (replacement->expire_at_ms() < 0) untrack_expire(hash);
     };
     if (KvObj* object = exchange(0)) return object;
     if (rehashing()) {
@@ -1615,12 +1694,12 @@ KvObj* atomic_exchange_physical(uint64_t hash, Slice key, KvObj* replacement) {
                 obj_bytes_ -= kvobj_size(object);
                 if (replacement && table == 0) {
                     if constexpr (!kSingleDatabase) storesize_replace(object, replacement);
-                    (void)track_expire(hash, replacement);
+                    if (replacement->expire_at_ms() < 0) untrack_expire(hash);
                     tab_[table][slot] = make_word(tag, replacement);
                     obj_bytes_ += kvobj_size(replacement);
                 } else {
                     if constexpr (!kSingleDatabase) storesize_replace(object, nullptr);
-                    untrack_expire(hash);
+                    if (!replacement || replacement->expire_at_ms() < 0) untrack_expire(hash);
                     tab_[table][slot] = kTombBit;
                     live_[table]--;
                     tombs_[table]++;
@@ -1639,8 +1718,7 @@ KvObj* atomic_exchange_physical(uint64_t hash, Slice key, KvObj* replacement) {
         if (insertion_reuses_tomb) tombs_[0]--;
         live_[0]++;
         obj_bytes_ += kvobj_size(replacement);
-        // Same tracker debt as the read-local twin: physical slot presence is not volatility.
-        (void)track_expire(hash, replacement);
+        if (replacement->expire_at_ms() < 0) untrack_expire(hash);
     };
     if (KvObj* object = exchange(0)) return object;
     if (rehashing()) {
@@ -1687,22 +1765,22 @@ bool atomic_recycle_value(KvObj* object) {
 // was requested at. Returns false when the block was not cached and the caller must free it.
 bool read_local_cache_put(KvObj* object, size_t capacity) {
     KvBlockCache* cache = read_local_store_state_armed().retire_sink.block_cache;
-    // Only inline String blocks take part. An Extern object owns a second allocation whose
-    // class is independent of this one, and a collection's block is not what a SET builds.
     if (static_cast<Type>(object->type) != Type::String) return false;
     const Enc encoding = static_cast<Enc>(object->enc);
-    if (encoding != Enc::Raw && encoding != Enc::Int) return false;
-    // A borrowed value is still being handed to the kernel by an io thread. destroy_retired_obj
-    // owns that retention; the cache must not take the block out from under it.
-    if (encoding == Enc::Raw && outstanding_borrows_ && is_borrowed(object->str_data()))
+    if (encoding != Enc::Raw && encoding != Enc::Int && encoding != Enc::Extern) return false;
+    if ((encoding == Enc::Raw || encoding == Enc::Extern) && outstanding_borrows_ &&
+        is_borrowed(object->str_data()))
         return false;
-    // Retirement already subtracted these bytes from obj_bytes_. The cache is deliberately
-    // OUTSIDE logical accounting; a later write accounts the reinitialised block exactly once,
-    // exactly as a fresh allocation would. A nonempty shard uses the existing OWNER bound:
-    // even one live object may retain a full eligible reclaim wave (at most 768 KiB per
-    // owner, also bounded per class). An empty shard admits nothing. Refusal does not trim
-    // existing contents; FLUSH, allocation refusal, pressure refusal and shutdown release it.
-    return cache->put(object, capacity, obj_bytes_ ? KvBlockCache::kMaxBytes : 0);
+    const size_t ceiling = obj_bytes_ ? KvBlockCache::kMaxBytes : 0;
+    if (encoding == Enc::Extern && (object->flags & KvObjFlags::OwnsExtern)) {
+        void* external = object->external_ptr();
+        const size_t bytes = good_size(object->vlen);
+        if (!cache->put(external, bytes, ceiling)) cache->dispose(external, bytes);
+        object->flags &= static_cast<uint8_t>(~KvObjFlags::OwnsExtern);
+    }
+    if (!cache->put(object, capacity, ceiling)) cache->dispose(object, capacity);
+    // Both blocks have been consumed, even if admission rejected either one.
+    return true;
 }
 
 // Armed write path. `allocation` is already good_size()-rounded.
@@ -1762,7 +1840,26 @@ bool atomic_prepare_rollback_capacity(AtomicEntry* end) {
     }
     // A later boundary may retain some predecessors in the chain. Reserving for those too
     // is conservative; no record or predecessor is released if this preflight fails.
-    return restore == 0 || (restore <= UINT32_MAX && atomic_prepare_capacity(restore));
+    if (restore && (restore > UINT32_MAX || !atomic_prepare_capacity(restore))) return false;
+    for (AtomicEntry* entry = atomic_pending_->head; entry != end; entry = entry->next) {
+        if (!entry->group_epoch || !entry->group_aborted ||
+            !entry->group_aborted->load(std::memory_order_acquire))
+            continue;
+        for (uint32_t i = 0; i < entry->count; i++) {
+            if (atomic_prepare_deadline(atomic_live_value(entry->parked()[i]))) continue;
+            // No physical value has changed yet. Remove the successful prefix's temporary
+            // registrations; leave all records available for a later owner cleanup pass.
+            for (AtomicEntry* undo = atomic_pending_->head; undo != end; undo = undo->next) {
+                if (!undo->group_epoch || !undo->group_aborted ||
+                    !undo->group_aborted->load(std::memory_order_acquire))
+                    continue;
+                for (uint32_t j = 0; j < undo->count; j++)
+                    atomic_unprepare_deadline(atomic_live_value(undo->parked()[j]));
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 bool atomic_collapse(uint64_t floor, uint64_t cleanup_cutoff) {
@@ -2001,6 +2098,7 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
                         }
                     }
                     if (boundary) {
+                        atomic_unprepare_deadline(replacement);
                         KvObj* loser = boundary->parked()[boundary_index];
                         if (loser) atomic_gauge_sub(kvobj_size(loser));
                         if (loser != replacement) (this->*retire)(loser);
@@ -2154,6 +2252,15 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
         if (!key.boundary && key.winner && !key.physical) restore++;
     }
     if (restore && !atomic_prepare_capacity(restore)) return false;
+
+    for (AtomicCollapseKey& key : atomic_collapse_keys_) {
+        if (key.boundary || key.physical == key.winner || atomic_prepare_deadline(key.winner))
+            continue;
+        for (AtomicCollapseKey& undo : atomic_collapse_keys_)
+            if (!undo.boundary && undo.physical != undo.winner)
+                atomic_unprepare_deadline(undo.winner);
+        return false;
+    }
 
     // Phase 6: install winners, then retire the deduplicated losing objects.
     for (AtomicCollapseKey& key : atomic_collapse_keys_) {

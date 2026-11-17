@@ -9,7 +9,8 @@
 // unconsumed watch/blind notes are restored on normal return. false means the notes reservation
 // failed before state changed, or the boundary is still closed; only service_multi_chain acts
 // on it. Later allocation failures propagate without restoring cleared notes or removed Tasks.
-// Execution uses the ordinary retry and release-Done publication paths.
+// Execution uses the ordinary retry and release-Done publication paths, in each connection's
+// program order (txn_notes_program_order).
 template <bool IofusedPrivateQueue>
 __attribute__((noinline)) bool service_txn_boundary() {
     // Borrows this owner's recursion flag and restores its previous value on every exit,
@@ -48,6 +49,7 @@ __attribute__((noinline)) bool service_txn_boundary() {
     } catch (const std::bad_alloc&) {
         return false;
     }
+    txn_notes_program_order(notes);
     // Only this owner clears notes. Every refusal below reinstates its bit.
     for (Shard* shard : self_->shards()) {
         if (pending[shard->id()] & Shard::TxnServeNote) shard->set_blocking_dirty();
@@ -71,6 +73,26 @@ __attribute__((noinline)) bool service_txn_boundary() {
     return clear;
 }
 
+// SAME-CONNECTION PROGRAM ORDER for one boundary batch (hot8hang11). `notes` holds every markless
+// Task in queue order, and none of them is in a parked index while the batch runs. Queue order is
+// not program order: atomic_deferred_ appends a re-parked head behind younger tasks of its own
+// connection. Run in that order, a younger bare atomic group part finds no parked predecessor
+// (has_parked_predecessor cannot see an older part waiting in this batch) and installs on a key
+// ahead of its connection's older part; the age-blind own-undecided check then makes the two groups
+// wait for each other's undecided record forever. Same-connection program order is the only
+// ordering dependency between these Tasks (FlatStore::atomic_has_own_undecided), so the batch runs
+// grouped by connection, oldest op first; one group's shard parts (equal op ids) need no order.
+// In place, no allocation, cannot throw; an already ordered batch costs one linear pass.
+static void txn_notes_program_order(std::vector<Task>& notes) {
+    const auto before = [](const Task& a, const Task& b) {
+        const auto ca = reinterpret_cast<uintptr_t>(a.client);
+        const auto cb = reinterpret_cast<uintptr_t>(b.client);
+        return ca != cb ? ca < cb : a.op_id < b.op_id;
+    };
+    if (!std::is_sorted(notes.begin(), notes.end(), before))
+        std::sort(notes.begin(), notes.end(), before);
+}
+
 // Contract: the owner drains its event-ready transaction queue without recursion. A new unit
 // first closes boundary notes; a placed continuation may finish without that wait. The queue
 // transfers each popped Task to execute_resumed, which owns subsequent deferral/completion.
@@ -87,6 +109,10 @@ __attribute__((noinline)) uint32_t service_multi_chain() {
             !service_txn_boundary<IofusedPrivateQueue>())
             break;
         if (!multi_retries_.ready_head) break;
+        if (!multi_exec_wait_ready(multi_retries_.ready_head->task, self_->id(), true)) {
+            multi_retries_.clear_runnable(*multi_retries_.ready_head);
+            continue;
+        }
         const Task next = multi_retries_.pop_runnable();
         srv_->note_txn(self_->id(), TxnCounter::FastPolls);
         execute_resumed<IofusedPrivateQueue>(next);

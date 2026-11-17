@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from lbstall_artifacts import Elf
 
 
-def off_roles(binary):
+def off_roles(binary, *, shared=False):
     elf = Elf(binary.path)
     owner, locals_ = '', set()
     for symbol in elf.symbols:
@@ -64,8 +64,16 @@ def off_roles(binary):
             ancestors = set()
             if armed(name): reason = 'explicit R7 specialization'
             elif body['addr'] in locals_:
-                prove_local(body['addr'], ancestors)
-                reason = 'STB_LOCAL in reorder.cc; all incoming paths local or armed'
+                try:
+                    prove_local(body['addr'], ancestors)
+                except AssertionError:
+                    if not shared:
+                        raise
+                    # 1.1 shares some local clones with ordinary callers. They
+                    # must remain in the full byte/inventory proof, never be
+                    # excluded merely because their STT_FILE is reorder.cc.
+                else:
+                    reason = 'STB_LOCAL in reorder.cc; all incoming paths local or armed'
             if reason:
                 if audit.category(name):
                     removed.append(dict(name=name, address=hex(body['addr']), reason=reason,
@@ -332,6 +340,30 @@ def paper1_inventory_delta(expected):
     return expected
 
 
+def v11_inventory(binary):
+    """Exact GCC 13.3/a8d5b95df6 ordinary bodies after droprl2s/reorderlearn.
+
+    Every emitted clone stays in the byte audit. Inlined baseline work is
+    covered by its fused owner-turn caller. Historical inventories remain
+    available for their frozen links, including their old split-local bodies.
+    """
+    expected = json.loads((Path(__file__).parent / 'fixtures/reorder-v11-inventory.json').read_text())['bodies']
+    actual = {name: len(bodies) for name, bodies in binary.groups.items() if audit.category(name)}
+    assert actual == expected, ('v11 named inventory differs: missing=' +
+                               repr(sorted(set(expected) - set(actual))) + ' extra=' +
+                               repr(sorted(set(actual) - set(expected))) + ' clones=' +
+                               repr([name for name in actual.keys() & expected.keys()
+                                     if actual[name] != expected[name]]))
+    for name in actual:
+        for body in binary.groups[name]:
+            for instruction in body['ins']:
+                assert not re.search(r'::(?:r7_|held_|learn_)|::r7::|::fused_owner_turn<true>', instruction), \
+                    'reorder policy reachable directly from ordinary body: ' + name + ': ' + instruction
+    return Counter({ns: sum(count for name, count in expected.items()
+                            if ('tomo_db0' if 'tomo_db0::' in name else 'tomo') == ns)
+                    for ns in ('tomo', 'tomo_db0')})
+
+
 def exec1s_inventory(binary, *, snapshot_capped=False, wave14=False, flipfix7=False, wave15=False,
                      paper1=False):
     """Keep wave8's inventory, explicitly account for fused sweep outlining.
@@ -432,7 +464,7 @@ if __name__ == '__main__':
     parser.add_argument('pre')
     parser.add_argument('post')
     parser.add_argument('output')
-    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1'), default='r7',
+    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1', 'v11'), default='v11',
                         help='wbrule/splitlocal retain historical inventories; overlapaxe requires the surviving bodies')
     args = parser.parse_args()
     out = Path(args.output)
@@ -440,7 +472,8 @@ if __name__ == '__main__':
     audit.self_test()
     pre = audit.Binary(args.pre, out, literal_pools=True)
     post = audit.Binary(args.post, out, literal_pools=True)
-    excluded = {'pre': off_roles(pre), 'post': off_roles(post)}
+    excluded = {'pre': off_roles(pre, shared=args.inventory == 'v11'),
+                'post': off_roles(post, shared=args.inventory == 'v11')}
     rows = audit.compare(pre, post, out)
     # The boot-selected db0 runtime duplicates the historical 168-body inventory;
     # the old single-runtime audit had 169. Later inventory deltas are explicit.
@@ -519,6 +552,8 @@ if __name__ == '__main__':
                                        flipfix7=args.inventory in ('flipfix7', 'wave15', 'paper1'),
                                        wave15=args.inventory in ('wave15', 'paper1'),
                                        paper1=args.inventory == 'paper1')
+    if args.inventory == 'v11':
+        for binary in (pre, post): expected = v11_inventory(binary)
     counts = Counter('tomo_db0' if 'tomo_db0::' in row['name'] else 'tomo' for row in rows)
     assert counts == expected, f'off-path inventory changed: {counts}, expected {expected}'
     def inventory(binary):

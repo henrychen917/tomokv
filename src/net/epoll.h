@@ -34,6 +34,7 @@
 // edge is owed", false means "there may be more, retry without waiting".
 #pragma once
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -87,6 +88,11 @@ public:
         const int n = ::epoll_wait(fd_, events_, kMaxEvents, timeout_ms);
         n_ = n > 0 ? n : 0;
         return n_;
+    }
+    // Re-entrant connection passes borrow a stack batch, preserving an outer wait's events.
+    int wait_into(epoll_event* events, int capacity) {
+        const int n = ::epoll_wait(fd_, events, capacity, 0);
+        return n > 0 ? n : 0;
     }
     const epoll_event& event(int i) const { return events_[i]; }
 

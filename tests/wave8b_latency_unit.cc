@@ -71,7 +71,7 @@ static void transitions() {
     latency_tracking_forget(child);
     latency_tracking_forget_client(client);
     latency_tracking_retry(parent, child);
-    latency_tracking_script_begin(parent);
+    latency_tracking_script_begin(0, parent);
     latency_tracking_part(0, parent, fresh);
     latency_tracking_script_part(0, parent, child, fresh);
     latency_tracking_record(0, child, 1000);

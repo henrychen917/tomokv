@@ -42,9 +42,6 @@
 
 namespace tomo {
 
-namespace r7 {
-class ShadowLongIndex;
-}
 class Client;
 struct MultiSession;
 void multi_session_destroy(MultiSession* session);
@@ -125,6 +122,9 @@ public:
     SegmentQueue& operator=(const SegmentQueue&) = delete;
 
     bool empty() const { return size_ == 0; }
+    size_t retained_metadata_bytes() const {
+        return segs_ == inline_ ? 0 : cap_ * sizeof(ReplySegment);
+    }
     // Cold FLIP drain only: owned socket bytes may survive a role transition;
     // borrowed storage still names an executor and must be released first.
     bool has_borrow() const {
@@ -221,6 +221,7 @@ public:
                 std::free(const_cast<char*>(s.ptr));
         }
         head_ = size_ = offset_ = 0;
+        release_large_metadata();
     }
 
     // Drop segments from the TAIL back to `keep` entries; returns the bytes removed. Only ever
@@ -241,7 +242,10 @@ public:
                 std::free(const_cast<char*>(s.ptr));
             size_--;
         }
-        if (!size_) head_ = offset_ = 0;
+        if (!size_) {
+            head_ = offset_ = 0;
+            release_large_metadata();
+        }
         return bytes;
     }
 
@@ -265,13 +269,27 @@ private:
         cap_ = ncap;
     }
 
+    void release_large_metadata() {
+#ifndef TOMO_EXECRETAIN_REMOVED
+        if (!size_ && segs_ != inline_ && cap_ * sizeof(ReplySegment) > kOutputRetain) {
+            std::free(segs_);
+            segs_ = inline_;
+            cap_ = Inline;
+            ++reply_retention_releases;
+        }
+#endif
+    }
+
     void pop_front() {
         ReplySegment& s = segs_[head_];
         if (s.kind == SegmentKind::Buf) std::free(const_cast<char*>(s.ptr));
         head_++;
         size_--;
         offset_ = 0;
-        if (!size_) head_ = 0;
+        if (!size_) {
+            head_ = 0;
+            release_large_metadata();
+        }
     }
 
     void clear_without_releases() {
@@ -302,6 +320,9 @@ private:
 // use unchecked malloc). safe_to_release is only one part of the lifetime fence described below.
 class Client {
 public:
+    // IO-owned ROB-slot hints; executors never inspect or modify this word.
+    uint64_t& reorder_long_slots() { return reorder_long_slots_; }
+    void reorder_mark_long(uint64_t id) { reorder_long_slots_ |= uint64_t{1} << (id & 63); }
     explicit Client(int fd) : fd_(fd) {
         rbuf_ = static_cast<char*>(std::malloc(kRbufInitial));
         rcap_ = kRbufInitial;
@@ -498,6 +519,25 @@ public:
             if (n > obuf_bytes_) std::abort();
             obuf_bytes_ -= n;
         }
+#ifndef TOMO_EXECRETAIN_REMOVED
+        // One connection-wide streak: a large send through either buffer resets it.
+        // No clocks on completion; the existing idle cron handles quiet connections.
+        if (n && write_drained()) {
+            const size_t capacity = std::max(buf_[0].cap(), buf_[1].cap());
+            if (send_buf().size() < capacity / 4) {
+                if (output_small_sends_ < 16) ++output_small_sends_;
+            } else output_small_sends_ = 0;
+            const bool release = output_small_sends_ == 16;
+            if (release && send_buf().cap() > kOutputRetain) {
+                release_retained_send_buffer();
+            }
+        }
+#endif
+    }
+    [[gnu::cold]] [[gnu::noinline]] void release_retained_send_buffer() {
+        send_buf().shrink_to_inline();
+        wsent_ = 0;
+        ++reply_retention_releases;
     }
     bool write_drained() const { return wsent_ >= buf_[fill_ ^ 1].size(); }
 
@@ -515,6 +555,11 @@ public:
         const size_t send_size = buf_[fill_ ^ 1].size();
         const uint64_t send_remaining = send_size > wsent_ ? send_size - wsent_ : 0;
         return buf_[fill_].size() + send_remaining + segments_.byte_size();
+    }
+    size_t retained_reply_heap_bytes() const {
+        size_t bytes = rob_.retained_reply_heap_bytes() + segments_.retained_metadata_bytes();
+        for (const auto& b : buf_) if (b.cap() > kWbufInline) bytes += b.cap();
+        return bytes;
     }
     uint32_t output_list_length() const { return segments_.size(); }
 
@@ -600,6 +645,7 @@ public:
             if (bytes > obuf_bytes_) std::abort();
             obuf_bytes_ -= bytes;
         }
+
         return borrowed;
     }
     template <typename ReleaseFn>
@@ -861,7 +907,6 @@ public:
 private:
     friend class IdleBuffers;
     // --- io-hot scalars, packed: touched together on every pass ---------------------------------
-    friend class r7::ShadowLongIndex;
     int fd_ = -1;
     uint32_t rlen_ = 0;                // bytes received
     uint32_t rpos_ = 0;                // bytes parsed
@@ -909,11 +954,10 @@ private:
     Session session_;                // 68..71
     uint8_t wb_deferrals_ = 0;       // 72: IO-only padding before ROB
     uint32_t inline_scanned_ = 0;    // 76..79: cursor relative to rpos_; IO-only padding
-    // R7-only IO state in the 80..127 alignment area. Deliberately
-    // uninitialized here: the armed parser initializes at dispatch_id == 0.
-    // These words have no initialization store on ordinary Client construction.
-    uint64_t r7_long_slots_;
-    uint64_t r7_long_newest_;
+    // Consume eight reserved IO bytes, preserving all following offsets.
+    uint64_t reorder_long_slots_ = 0;  // 80..87, travels with a migrated Client
+    uint8_t output_small_sends_ = 0;  // 88: owner-only completed-send hysteresis
+    uint8_t io_reserved_[7];
     RespFrontier multibulk_;  // 96..127: IO-only alignment hole
 
     // --- the ROB (manages its own cross-thread layout) ------------------------------------------

@@ -13,6 +13,7 @@ struct /* TOMO_TOOL_BIND MultiOwnerRetryNode */ MultiOwnerRetryNode {
     Task task;
     bool fast = false;
     bool markless = false;
+    uint8_t wait_reason = 255;  // owner-private, in existing node padding
     MultiOwnerRetryNode *ready_prev = nullptr, *ready_next = nullptr;
     bool runnable = false;
     ~MultiOwnerRetryNode() { TOMO_ASSERT(!lane.load(std::memory_order_relaxed)); }
@@ -95,6 +96,14 @@ struct TxnRetryQueues {
         else
             ready_head = &node;
         ready_tail = &node;
+    }
+    void clear_runnable(MultiOwnerRetryNode& node) {
+        if (node.ready_prev) node.ready_prev->ready_next = node.ready_next;
+        else ready_head = node.ready_next;
+        if (node.ready_next) node.ready_next->ready_prev = node.ready_prev;
+        else ready_tail = node.ready_prev;
+        node.ready_prev = node.ready_next = nullptr;
+        node.runnable = false;
     }
     Task pop_runnable() {
         auto& node = *ready_head;

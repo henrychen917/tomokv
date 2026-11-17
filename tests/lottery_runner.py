@@ -233,8 +233,21 @@ def main():
                         help='fresh campaign directory (default build/lottery/runs/<UTC stamp>)')
     parser.add_argument('--server-cpus', default='112-119')
     parser.add_argument('--client-cpus', default='120-127')
-    parser.add_argument('--port', type=int, default=25300)
+    parser.add_argument('--port', type=int, default=None)
+    parser.add_argument('--ports', help='authorized inclusive port range; three ports are required')
     args = parser.parse_args()
+    if args.ports:
+        try:
+            first, last = map(int, args.ports.split('-'))
+        except ValueError:
+            parser.error('--ports requires FIRST-LAST')
+        if not 1024 <= first <= last <= 32767 or last - first < 2:
+            parser.error('--ports must contain at least three ports within 1024-32767')
+        args.port = first if args.port is None else args.port
+        if not first <= args.port <= last - 2:
+            parser.error('three consecutive --port values must fit --ports')
+    elif args.port is None:
+        args.port = 25300
     rows = registry()
     if args.list:
         for r in rows:

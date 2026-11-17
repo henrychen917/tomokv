@@ -509,7 +509,7 @@ def commands(args):
 def errors(args):
     failures = []
     expected = RespError('MISCONF Errors writing to the AOF file: File too large')
-    for policy, reorder in ((p, r) for p in ('no', 'everysec') for r in (0, 1)):
+    for policy, reorder in ((p, r) for p in ('no', 'everysec') for r in ((0, 1) if args.mode == '1s' else (0,))):
         try:
             extra = ['--appendonly', 'yes', '--appendfsync', policy]
             if not args.oracle:

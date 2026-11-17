@@ -75,8 +75,35 @@ namespace tomo {
 // resets the sample. No object pointers are owned here.
 struct StoreSizeState {
     uint64_t sample_cursor = 0;
+    // Single owner writes; INFO observes without touching the value or table.
+    std::atomic<uint64_t> external_inplace{0};
     std::atomic<uint64_t> avg_deadline{0};
     std::atomic<bool> field_ttl_attention{false};
+    // Owner-written lifetime INFO counters, isolated from monitoring and read-local hot fields.
+    alignas(64) uint64_t word_publish_incr = 0;
+    uint64_t word_publish_ttl = 0;
+    uint64_t word_publish_unaligned = 0;
+    // Owner state and cold observer counters; no table/object layout changes.
+    uint8_t embed_budget_percent = 25;
+    std::atomic<unsigned> embed_budget_published{25};
+    uint64_t embed_memory_limit = 0;  // configured limit, never a temporary admission lift
+    std::atomic<uint64_t> extern_built{0};
+    std::atomic<uint64_t> embed_free{0}, embed_budget{0};
+    // Free since the memory-pressure switch went away: keeps the 192-byte size that
+    // src/cmd/storesize.cc asserts. Drop it together with that assertion.
+    uint64_t reserved_ = 0;
+};
+
+// Keep custom-percentage arithmetic off the default quarter-budget branch.
+[[gnu::noinline]] inline size_t embed_percent_allowance(size_t two, unsigned percent) {
+    return (two * percent) / 100;
+}
+
+// Private construction result; reuse allocator classes and the owner diagnostic pointer.
+// This is stack state, never part of a published object or a locked layout.
+struct StringBuildCosts {
+    size_t one = 0, two = 0, header = 0, payload = 0;
+    StoreSizeState* state = nullptr;
 };
 
 // Allocation-failure injection, compiled when NDEBUG is absent, as in the Makefile's default
@@ -124,7 +151,8 @@ inline uint64_t mix64(uint64_t h);
 // Growth normally migrates kMigrateSlotsPerOp slots per insert/sample into table 1;
 // finish_migration can drain the remainder at insert's occupancy backstop, which the current
 // step size and growth trigger keep out of reach (see insert).
-// Sampling counts empty slots against its budget and preserves a cursor between calls.
+// Sampling counts live deadlines against its budget (a dead slot costs 1/20 of a unit) and
+// preserves a cursor between calls.
 // A zero population releases larger/migrating tables; a minimum-size table keeps its
 // buffer and clears 16 state bytes, avoiding allocation for small recurring populations.
 class ExpireIndex {
@@ -176,8 +204,10 @@ public:
                 if (wanted > std::numeric_limits<size_t>::max() / uint64_t{2}) return false;
                 wanted *= uint64_t{2};
             }
-            if (!begin_rehash(static_cast<size_t>(wanted))) return false;
-            migrate(kMigrateSlotsPerOp);
+            // Growth is best effort: when its allocation fails, register in the current table,
+            // which still has a free slot (the trigger is 70% occupancy); the next insert
+            // retries the growth. insert_raw fails only on a full table (stall11 S4).
+            if (begin_rehash(static_cast<size_t>(wanted))) migrate(kMigrateSlotsPerOp);
         }
         // A deadline re-registered while the move is in flight must leave the old table, or live_
         // double-counts it until the migration catches up.
@@ -197,15 +227,24 @@ public:
         return removed;
     }
 
+    // The budget counts LIVE deadlines examined; a dead slot (empty or tombstone) is a one-byte
+    // read and costs 1/kSampleDeadPerLive of a unit, as Redis's activeExpireCycle scans up to 20
+    // buckets per sampled key. When dead slots spent the whole budget, a reaped (tombstoned) or
+    // sparse index looked barren, and an idle owner parked 50 ms per barren pass while expired
+    // keys stayed indexed: 100,000 keys took 4 to 8 s in split mode (stall11 S5). A pass still
+    // probes at most `budget` deadlines and reads at most kSampleDeadPerLive * budget slots.
+    static constexpr uint32_t kSampleDeadPerLive = 20;
     template <typename Fn>
     uint32_t sample(uint32_t budget, Fn&& fn) {
         // Sampling is the pass that still runs when writes have stopped, so it is also what
         // guarantees a migration finishes rather than sitting half-done forever.
         if (rehashing()) migrate(kMigrateSlotsPerOp);
         uint32_t checked = 0;
+        uint64_t dead = 0;
+        const uint64_t dead_limit = uint64_t{budget} * kSampleDeadPerLive;
         // Capacities are re-read every iteration: fn() may erase the last live deadline, and that
         // releases the tables underneath this loop.
-        while (checked < budget) {
+        while (checked < budget && dead < dead_limit) {
             // Slots below migrate_ have already been moved out; sampling them would spend the
             // budget on a region that cannot hold a deadline, and a barren pass is exactly what
             // makes an idle owner park instead of expiring.
@@ -214,12 +253,19 @@ public:
             if (!total || size() == 0) break;
             if (cursor_ >= total) cursor_ = 0;
             const size_t pos = cursor_++;
-            checked++;
             if (pos < old_left) {
                 const size_t slot = migrate_ + pos;
-                if (states(0)[slot] == kLive) fn(hashes_[0][slot]);
+                if (states(0)[slot] != kLive) {
+                    dead++;
+                    continue;
+                }
+                checked++;
+                fn(hashes_[0][slot]);
             } else if (states(1)[pos - old_left] == kLive) {
+                checked++;
                 fn(hashes_[1][pos - old_left]);
+            } else {
+                dead++;
             }
         }
         return checked;
@@ -558,6 +604,18 @@ struct ReadLocalStoreState {
 };
 static_assert(std::is_standard_layout_v<ReadLocalStoreState>);
 static_assert(offsetof(ReadLocalStoreState, atomic) == 0);
+// v1.0 offsets plus one cache line (AtomicPendingState's cancellation census): ordinary armed
+// writes use the retire binding; structural/atomic writes additionally touch the topology
+// bracket, pending witness and foreign-read filter. Which fields share a line is what is
+// locked: each offset is v1.0's plus 64.
+static_assert(sizeof(AtomicPendingState) % 64 == 1352 % 64);
+static_assert(offsetof(ReadLocalStoreState, probe_sequence) == 1352 + 64);
+static_assert(offsetof(ReadLocalStoreState, retire_sink) == 1360 + 64);
+static_assert(offsetof(ReadLocalStoreState, resize_retirement) == 1400 + 64);
+static_assert(offsetof(ReadLocalStoreState, table_mutation_depth) == 1408 + 64);
+static_assert(offsetof(ReadLocalStoreState, pending_count) == 1412 + 64);
+static_assert(offsetof(ReadLocalStoreState, foreign_reads) == 1472 + 64);
+static_assert(sizeof(ReadLocalStoreState) == 1472 + 64 + sizeof(ForeignReadSafety));
 
 // Hash-field TTLs, defined in src/cmd/t_hash_ttl.cc. The store owns the ATTENTION (which keys carry
 // field deadlines, and the bounded cycle that revisits them); the hash lane owns the reap itself,
@@ -1305,6 +1363,54 @@ public:
         return atomic_pending_ && atomic_pending_->live != 0;
     }
 
+    uint64_t external_inplace_overwrites() const {
+        return storesize_state()->external_inplace.load(std::memory_order_relaxed);
+    }
+
+    // External mutations retain the header and the external allocation. Equality of classes
+    // keeps both resident accounting and sdallocx's reconstructed size exact after length changes.
+    // Frozen snapshot objects and transaction/script predecessors always use replacement.
+    OverwriteResult try_external_patch(uint64_t h, Slice key, Slice bytes, uint32_t offset,
+                                       uint32_t length, bool preserve_ttl) {
+#ifdef TOMO_VALCOST_PRE
+        return OverwriteResult::NotPossible;
+#endif
+        if (read_local_enabled_) return OverwriteResult::NotPossible;
+        KvObj* o = find_without_touch(h, key);
+        if (!o || !o->is_type(Type::String) || o->encoding() != Enc::Extern ||
+            !(o->flags & KvObjFlags::OwnsExtern) ||
+            (!preserve_ttl && o->has_ttl_slot()) || length <= kEmbedThreshold ||
+            good_size(length) != good_size(o->vlen) ||
+            uint64_t(offset) + bytes.n > length)
+            return OverwriteResult::NotPossible;
+        if ((snapshot_active_ && find_in(1, h, key) == o) || atomic_needs_version(h, key))
+            return OverwriteResult::NotPossible;
+        const char* data = o->str_data();
+        if (outstanding_borrows_ && is_borrowed(data)) return OverwriteResult::NotPossible;
+        if (__builtin_expect(maxmemory_enabled_, false)) {
+            if (!make_room_for(key, kvobj_size(o))) return OverwriteResult::MaxmemoryOom;
+            touch(o);
+        }
+        char* target = const_cast<char*>(data);
+        if (offset > o->vlen) std::memset(target + o->vlen, 0, offset - o->vlen);
+        std::memcpy(target + offset, bytes.p, bytes.n);
+        o->init_nonraw_length(length);
+        auto& counter = storesize_state()->external_inplace;
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return OverwriteResult::Updated;
+    }
+
+    OverwriteResult try_publish_int(uint64_t h, KvObj* object, int64_t value);
+    uint64_t word_publish_incr() const {
+        return storesize_state()->word_publish_incr;
+    }
+    uint64_t word_publish_ttl() const {
+        return storesize_state()->word_publish_ttl;
+    }
+    uint64_t word_publish_unaligned() const {
+        return storesize_state()->word_publish_unaligned;
+    }
+
     // Same-size-CLASS overwrite, allocation-free. Asking for 88 bytes gets 96, so a value that grew
     // or shrank a little still fits what was already paid for. The test is equality of CLASS rather
     // than "new <= old" because good_size() is recomputed from the header — letting the real
@@ -1314,9 +1420,16 @@ public:
             return try_overwrite_read_local(h, key, val);
         KvObj* o = find_without_touch(h, key);
         if (!o) return OverwriteResult::NotPossible;
+        if (o->is_type(Type::String) && o->encoding() == Enc::Extern)
+            return try_external_patch(h, key, val, 0, val.n, false);
+#ifdef TOMO_EMBEDFIT_NEG_CONVERT
+        if (o->encoding() == Enc::Raw && val.n > kEmbedThreshold)
+            return OverwriteResult::NotPossible;
+#endif
         if (o->encoding() != Enc::Raw) return OverwriteResult::NotPossible;
         if (o->flags & KvObjFlags::HasTtl) return OverwriteResult::NotPossible;  // SET clears TTL
-        if (val.n > kEmbedThreshold) return OverwriteResult::NotPossible;        // becomes Extern
+        if (val.n > kEmbedCap)
+            return OverwriteResult::NotPossible;
         const size_t want = kvobj_alloc_size(o->key().identity(), val.n, false, Enc::Raw);
         if (good_size(want) != kvobj_capacity(o)) return OverwriteResult::NotPossible;
 
@@ -1347,32 +1460,142 @@ public:
         return try_overwrite(h, key, val);
     }
 
-    // Armed SET builds a fresh string block, release-publishes it on insertion, and retires
-    // the displaced block through QSBR so foreign readers cannot see partially written bytes.
-    // Inline values use the owner's post-grace cache, then alloc_raw on a miss. Extern values
-    // keep their independent allocation and use kvobj_new_string. Unarmed writes also use
-    // kvobj_new_string, behind the read_local_enabled_ branch.
+    unsigned embed_budget_percent() const { return storesize_state()->embed_budget_percent; }
+
+    void set_embed_budget(unsigned percent) {
+        TOMO_ASSERT(percent <= 100);
+#ifdef TOMO_EMBEDBUDGET_NEG_IGNORE
+        percent = 25;
+#endif
+        auto& state = *storesize_state();
+        state.embed_budget_percent = static_cast<uint8_t>(percent);
+        state.embed_budget_published.store(percent, std::memory_order_relaxed);
+    }
+
+    const StoreSizeState& embed_fit_stats() const { return *storesize_state(); }
+
+    // Server::init gives every store its configured limit before recovery loads it, for the
+    // construction layout only: admission and the idle clock wait for the first owner pass
+    // (configure_maxmemory), which keeps this value current from then on.
+    void set_embed_memory_limit(uint64_t shard_limit) {
+        storesize_state()->embed_memory_limit = shard_limit;
+    }
+
+    // The layout is decided only at construction, never on in-place writes.
+    bool string_should_embed(Slice key, uint32_t length, bool ttl, bool free_only = false, StringBuildCosts* costs = nullptr) {
+        if (length <= kEmbedThreshold) return true;
+        auto& state = *storesize_state();
+        if (costs) costs->state = &state;
+        // While maxmemory is on, the OBJECT IDLETIME clock (object_idle.h) is indexed by object
+        // address and its leaves stay charged to the budget until the limit is removed. Over the
+        // threshold a string is a header plus a value block, as in v1.0, so the clock indexes
+        // small headers: blocks of up to kEmbedCap on pages shared with the thread's other shards
+        // would cost a leaf each and leave eviction nothing to free. embed_memory_limit holds the
+        // configured limit from Server::init on, so boot recovery, which inserts before the first
+        // owner pass applies maxmemory, builds the same layout.
+#ifndef TOMO_EMBEDFIT_NEG_MAXMEMORY
+        if (maxmemory_enabled_ || state.embed_memory_limit) return false;
+#endif
+#ifndef TOMO_EMBEDFIT_NEG_CAP
+        if (length > kEmbedCap) return false;
+#endif
+        const size_t one = good_size(kvobj_alloc_size(key.identity(), length, ttl, Enc::Raw));
+        const size_t header = good_size(kvobj_alloc_size(key.identity(), length, ttl, Enc::Extern));
+        const size_t payload = good_size(length);
+        const size_t two = header + payload;
+        if (costs) { costs->one = one; costs->two = two; costs->header = header; costs->payload = payload; }
+        if (one <= two) return true;
+        if (free_only) return false;
+        const unsigned percent = state.embed_budget_percent;
+        // Keep the default quarter calculation; other percentages divide by a constant,
+        // never by a runtime divisor. All arithmetic uses allocator-rounded byte sizes.
+        const size_t allowance = percent == 25 ? two / kEmbedBudgetDivisor
+                                               : embed_percent_allowance(two, percent);
+        return one - two <= allowance;
+    }
+    void record_string_build(uint32_t length, const KvObj* object, const StringBuildCosts& costs) {
+        if (!object || length <= kEmbedThreshold) return;
+        auto& state = costs.state ? *costs.state : *storesize_state();
+        if (object->encoding() == Enc::Extern) {
+            state.extern_built.store(state.extern_built.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+            return;
+        }
+        const size_t one = costs.one, two = costs.two;
+        if (one <= two) state.embed_free.store(state.embed_free.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+        else {
+            state.embed_budget.store(state.embed_budget.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+        }
+    }
+
+    bool can_load_fit_string(Type type, uint8_t encoding) const {
+        return type == Type::String &&
+               (encoding == static_cast<uint8_t>(Enc::Raw) ||
+                encoding == static_cast<uint8_t>(Enc::Extern));
+    }
+
+    // Owner construction retains the existing cache and atomic value pool.
+    KvObj* make_fit_string(Slice key, Slice value, int64_t expire_at_ms,
+                                             bool reserve_ttl_slot, bool atomic_value = false,
+                                             bool free_only = false) {
+        const bool ttl = reserve_ttl_slot || expire_at_ms >= 0;
+        StringBuildCosts costs;
+        const bool embed = string_should_embed(key, value.n, ttl, free_only, &costs);
+        KvObj* object = nullptr;
+        if (embed && atomic_value) {
+            const size_t allocation =
+                costs.one ? costs.one : good_size(kvobj_alloc_size(key.identity(), value.n, ttl, Enc::Raw));
+            object = kvobj_init_raw_string(atomic_acquire_value_block(allocation), key, value,
+                                           expire_at_ms, reserve_ttl_slot);
+        } else {
+            auto* cache = read_local_enabled_
+                ? read_local_store_state_armed().retire_sink.block_cache : nullptr;
+            const size_t allocation = costs.one
+                ? (embed ? costs.one : costs.header)
+                : good_size(kvobj_alloc_size(key.identity(), value.n, ttl, embed ? Enc::Raw : Enc::Extern));
+            void* memory = cache ? cache->allocate(allocation) : alloc_raw(allocation);
+            if (!memory) return nullptr;
+            if (embed) {
+                object = kvobj_init_raw_string(memory, key, value, expire_at_ms, reserve_ttl_slot);
+            } else {
+                const size_t payload = costs.payload ? costs.payload : good_size(value.n);
+                void* external = cache ? cache->allocate(payload, true) : alloc_raw(payload);
+                if (!external) {
+                    if (cache) cache->dispose(memory, allocation);
+                    else free_sized(memory, allocation);
+                    return nullptr;
+                }
+                object = kvobj_init_int(memory, key, 0, expire_at_ms, reserve_ttl_slot);
+                object->enc = static_cast<uint8_t>(Enc::Extern);
+                object->flags |= KvObjFlags::OwnsExtern;
+                object->init_nonraw_length(value.n);
+                std::memcpy(external, value.p, value.n);
+                std::memcpy(object->val_ptr(), &external, sizeof(external));
+            }
+        }
+        record_string_build(value.n, object, costs);
+        return object;
+    }
+
+    // Only armed SETs use the owner's post-grace cache. Extern strings need
+    // independent class-rounded blocks for their header and their value.
     KvObj* make_set_string(Slice key, Slice value, int64_t expire_at_ms = -1,
                            bool reserve_ttl_slot = false) {
-        if (__builtin_expect(read_local_enabled_, false) && value.n <= kEmbedThreshold) {
-            const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
-            const size_t allocation =
-                good_size(kvobj_alloc_size(key.identity(), value.n, has_ttl_slot, Enc::Raw));
-            void* memory = read_local_cache_take(allocation);
-            if (!memory) {
-                memory = alloc_raw(allocation);
+        if (value.n <= kEmbedThreshold) {
+            if (__builtin_expect(read_local_enabled_, false)) {
+                auto* cache = read_local_store_state_armed().retire_sink.block_cache;
+                const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
+                const size_t allocation =
+                    good_size(kvobj_alloc_size(key.identity(), value.n, has_ttl_slot, Enc::Raw));
+                void* memory = cache->allocate(allocation);
+                return memory ? kvobj_init_raw_string(memory, key, value, expire_at_ms,
+                                                     reserve_ttl_slot) : nullptr;
             }
-            if (!memory) {
-                // The allocator refused. The cache is holding physical memory nothing needs;
-                // hand it back and ask exactly once more before reporting OOM.
-                read_local_cache_release_all();
-                memory = alloc_raw(allocation);
-            }
-            return memory
-                       ? kvobj_init_raw_string(memory, key, value, expire_at_ms, reserve_ttl_slot)
-                       : nullptr;
+            return kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
         }
-        return kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
+        return make_fit_string(key, value, expire_at_ms, reserve_ttl_slot);
     }
 
     KvObj* make_set_int(Slice key, int64_t value, int64_t expire_at_ms = -1,
@@ -1381,14 +1604,7 @@ public:
             const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
             const size_t allocation =
                 good_size(kvobj_alloc_size(key.identity(), 0, has_ttl_slot, Enc::Int));
-            void* memory = read_local_cache_take(allocation);
-            if (!memory) {
-                memory = alloc_raw(allocation);
-            }
-            if (!memory) {
-                read_local_cache_release_all();
-                memory = alloc_raw(allocation);
-            }
+            void* memory = read_local_store_state_armed().retire_sink.block_cache->allocate(allocation);
             return memory ? kvobj_init_int(memory, key, value, expire_at_ms, reserve_ttl_slot)
                           : nullptr;
         }
@@ -1525,9 +1741,18 @@ public:
         auto* clock = object_idle_slot()->load(std::memory_order_acquire);
         return clock ? clock->idle(object, cached_now_ms_) : 0;
     }
+    // The idle clock leaves out a string embedded over the threshold. The store builds none while
+    // maxmemory is configured (string_should_embed), so such an object was built before the limit
+    // was enabled at run time; indexing it would charge a 2,048-byte leaf per page of up-to-1 KiB
+    // blocks to the budget and evict the data it shares pages with. OBJECT IDLETIME reads 0 for it
+    // until it is rebuilt (any write that changes its size class, a TTL change or a reload).
+    static bool object_idle_indexes(const KvObj* object) {
+        return !(object->is_type(Type::String) && object->encoding() == Enc::Raw &&
+                 kvobj_read_local_raw_length(object) > kEmbedThreshold);
+    }
     [[gnu::noinline]] bool object_idle_install(uint64_t hash, const KvObj* object) {
         auto* clock = object_idle_slot()->load(std::memory_order_acquire);
-        if (!clock) return true;
+        if (!clock || !object_idle_indexes(object)) return true;
         uint32_t stamp = ObjectIdleClock::clock(cached_now_ms_);
         if (no_touch_) {
             auto* old = find_resident(hash, object->key());
@@ -1538,7 +1763,7 @@ public:
     }
     [[gnu::noinline]] size_t object_idle_allocation_bytes(const KvObj* object) const {
         const auto* clock = object_idle_slot()->load(std::memory_order_relaxed);
-        return clock ? clock->allocation_bytes(object) : 0;
+        return clock && object_idle_indexes(object) ? clock->allocation_bytes(object) : 0;
     }
     static void reclaim_object_idle(void* owner, void* payload, size_t bytes) {
         // The owner drains its retire ring before shard migration or teardown.
@@ -1560,7 +1785,8 @@ public:
             const auto now = ObjectIdleClock::clock(cached_now_ms_);
             bool complete = true;
             for_each([&](KvObj* object) {
-                if (complete) complete = fresh->install(object, now, bytes);
+                if (complete && object_idle_indexes(object))
+                    complete = fresh->install(object, now, bytes);
             });
             if (!complete) return false;
             obj_bytes_ += bytes;
@@ -1583,6 +1809,7 @@ public:
         const bool clock = configure_object_idle(enabled);
         maxmemory_enabled_ = enabled;
         maxmemory_limit_ = shard_limit;
+        storesize_state()->embed_memory_limit = shard_limit;
         maxmemory_policy_ = policy;
         maxmemory_samples_ = samples == 0 ? 1 : (samples > 64 ? 64 : samples);
         return clock;
@@ -1607,6 +1834,8 @@ public:
     }
 
     enum class TtlResult : uint8_t { Missing, NoChange, Updated, Oom, MaxmemoryOom };
+    // Called by the armed existing-slot deadline path; NoChange selects replacement.
+    TtlResult try_publish_deadline(uint64_t h, KvObj* object, int64_t value);
 
     TtlResult set_expire(uint64_t h, Slice key, int64_t expire_at_ms) {
         if (__builtin_expect(read_local_enabled_, false))
@@ -1614,9 +1843,12 @@ public:
         KvObj* old = find(h, key);
         if (!old) return TtlResult::Missing;
         if (old->has_ttl_slot()) {
+            // Register a key that becomes volatile before writing its deadline (stall11 S4).
+            const bool registers = register_new_deadline(h, old, expire_at_ms);
+            if (registers && !expires_.insert(h, expire_at_ms)) return TtlResult::Oom;
             if constexpr (!kSingleDatabase) storesize_deadline(old, expire_at_ms);
             old->set_expire_at_ms(expire_at_ms);
-            (void)track_expire(h, old);
+            if (!registers) (void)track_expire(h, old);
             return TtlResult::Updated;
         }
         return rewrite_expire(h, old, expire_at_ms);
@@ -1628,9 +1860,12 @@ public:
         KvObj* old = find_notify(h, key, sink);
         if (!old) return TtlResult::Missing;
         if (old->has_ttl_slot()) {
+            // Register a key that becomes volatile before writing its deadline (stall11 S4).
+            const bool registers = register_new_deadline(h, old, expire_at_ms);
+            if (registers && !expires_.insert(h, expire_at_ms)) return TtlResult::Oom;
             if constexpr (!kSingleDatabase) storesize_deadline(old, expire_at_ms);
             old->set_expire_at_ms(expire_at_ms);
-            (void)track_expire(h, old);
+            if (!registers) (void)track_expire(h, old);
             return TtlResult::Updated;
         }
         return rewrite_expire(h, old, expire_at_ms);
@@ -1837,6 +2072,9 @@ public:
                 if (o->eviction_meta() == 0) initialize_meta(o);
             }
         }
+        // Use the existing OOM result so callers do not turn an allocation failure into a
+        // generic keyspace-insert error. Do this before removing any old-table predecessor.
+        if (o->expire_at_ms() >= 0 && !track_expire(h, o)) return InsertResult::MaxmemoryOom;
         // Evict any copy still in the old table FIRST, or it outlives a later delete of the new one
         // and the key resurrects — see the header.
         if (rehashing()) {
@@ -2003,11 +2241,13 @@ public:
     // cadence, not inside any logical operation. Expiring there could physically delete a
     // key between MGET fan-out fragments, outside their pinned cut, and tear the logical read.
     template <typename Fn>
-    uint64_t scan(uint64_t cursor, uint32_t count, Fn&& fn, bool expire_on_visit = true) {
+    uint64_t scan(uint64_t cursor, uint32_t count, Fn&& fn, bool expire_on_visit = true,
+                  uint64_t* progress = nullptr, uint32_t slice_homes = UINT32_MAX) {
         if (!tab_[0]) return 0;
         const uint64_t slot_budget = static_cast<uint64_t>(count) * 10;
-        uint32_t homes = 0;
-        uint64_t slots = 0;
+        uint64_t homes = progress ? progress[0] : 0;
+        uint64_t slots = progress ? progress[1] : 0;
+        const uint64_t stop = homes + slice_homes;
         do {
             if (!rehashing()) {
                 slots +=
@@ -2036,7 +2276,8 @@ public:
                     cursor = scan_cursor_next(cursor, large_mask);
                 } while (cursor & (small_mask ^ large_mask));
             }
-        } while (cursor && homes < count && slots < slot_budget);
+        } while (cursor && homes < count && slots < slot_budget && homes < stop);
+        if (progress) { progress[0] = homes; progress[1] = slots; }
         return cursor;
     }
 
@@ -2045,6 +2286,81 @@ public:
     void prefetch(uint64_t h) const {
         if (tab_[0]) __builtin_prefetch(&tab_[0][slot_start(0, h)], 0, 3);
         if (tab_[1]) __builtin_prefetch(&tab_[1][slot_start(1, h)], 0, 3);
+    }
+
+    // Owner-only hint capture. The pointer lives only until this sweep call returns,
+    // before execution, migration, expiry or reclamation can run on this owner.
+    KvObj* prefetch_weave_object(uint64_t h, bool prefetch_object) const {
+        for (int t = 0; t < 2; ++t) {
+            if (!tab_[t]) continue;
+            uint32_t i = slot_start(t, h);
+            for (uint32_t probe = 0; probe < std::min(8u, cap_[t]); ++probe) {
+                const uint64_t word = tab_[t][i];
+                if (!word) break;
+                KvObj* o = ptr_of(word);
+                if (o && tag_of_word(word) == tag_of(h)) {
+                    if (prefetch_object) {
+                        __builtin_prefetch(o, 0, 3);
+                        __builtin_prefetch(reinterpret_cast<const void*>(
+                            reinterpret_cast<uintptr_t>(o) + 64), 0, 3);
+                    }
+                    return o; // A collision is still a live owner object; hints need no lookup.
+                }
+                i = (i + 1) & mask_[t];
+            }
+        }
+        return nullptr;
+    }
+
+#ifndef TOMO_RLWRITE_NO_SWEEP
+    // A write under local reads builds a new object and retires the old one: it reads the
+    // old header and key and never the old value. Kept out of line so that the ordinary
+    // sweep below stays small enough to be inlined into the batch loop, as it was before
+    // this arm existed (measured: inline in the caller it is 43 cycles per SET cheaper).
+    __attribute__((noinline))
+    void prefetch_weave_armed_write(KvObj* o) const {
+        if (!o) return;
+        // Only the old header/key is consumed by immutable replacement. In
+        // particular do not follow the old external value pointer here.
+        const Slice old_key = o->key();
+        const uintptr_t first = reinterpret_cast<uintptr_t>(old_key.p) & ~uintptr_t(63);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(old_key.p) + old_key.n;
+        for (uintptr_t at = first; at < end; at += 64) {
+            __builtin_prefetch(reinterpret_cast<const void*>(at), 0, 3);
+#ifdef TOMO_RLWRITE_KEY_WITNESS
+            TOMO_RLWRITE_KEY_WITNESS(reinterpret_cast<const void*>(at));
+#endif
+            read_local_store_state_armed().retire_sink.block_cache->count(KvBlockCache::KeyHints);
+        }
+    }
+#endif
+
+    void prefetch_weave_value(KvObj* o, Slice key, bool write,
+                              uint32_t replacement_length, uint64_t& lines,
+                              uint64_t& writes) const {
+#ifndef TOMO_RLWRITE_NO_SWEEP
+        if (__builtin_expect(write && read_local_enabled_, 0)) {
+            prefetch_weave_armed_write(o);
+            return;
+        }
+#endif
+        if (!o || !o->is_type(Type::String) || o->encoding() == Enc::Int) return;
+        const bool intent = write && !read_local_enabled_ &&
+            o->encoding() == Enc::Extern && (o->flags & KvObjFlags::OwnsExtern) &&
+            !o->has_ttl_slot() && replacement_length > kEmbedThreshold &&
+            good_size(replacement_length) == good_size(o->vlen) && o->key().key_eq(key);
+        const Slice value = o->str_value();
+        // Cover cap-sized values including an unaligned tail. The current cap
+        // gives 17 lines (1088 bytes) per hint key, also for larger values.
+        const uintptr_t first = reinterpret_cast<uintptr_t>(value.p) & ~uintptr_t(63);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(value.p) + value.n;
+        for (unsigned line = 0; line < (kEmbedCap + 63u) / 64u + 1u &&
+                                first + line * 64 < end; ++line) {
+            const void* address = reinterpret_cast<const void*>(first + line * 64);
+            if (intent) { __builtin_prefetch(address, 1, 3); ++writes; }
+            else __builtin_prefetch(address, 0, 3);
+            ++lines;
+        }
     }
 
     // One hash for the whole server: the router takes its bucket from the low bits and FlatStore
@@ -2121,6 +2437,13 @@ private:
     }
 
     void untrack_expire(uint64_t hash) { expires_.erase(hash); }
+    // A deadline that turns a persistent key volatile needs a NEW index registration, which can
+    // fail to allocate. Deadline writers register first and fail the command on false, so no
+    // key carries a deadline that active expiry, INFO and volatile-* eviction cannot see
+    // (stall11 S4, AUD-C C3). An already-volatile key is registered: the index is hash-only.
+    static bool register_new_deadline(uint64_t, const KvObj* object, int64_t deadline) {
+        return deadline >= 0 && object->expire_at_ms() < 0;
+    }
 
     // Owner-local resumable serializer state. value borrows the object until the write gate
     // or traversal finishes this record; header bytes and offsets belong to the cursor.
@@ -2517,7 +2840,9 @@ private:
         KvObj* o = find_hash_in(0, hash);
         if (!o && rehashing()) o = find_hash_in(1, hash);
         if (o && deadline(hash, o) < 0) {
-            untrack_expire(hash);
+            // Atomic admission can have pre-registered a replacement's deadline while this
+            // persistent predecessor is still physical. Admission/unadmit owns that entry;
+            // sampling must not erase it before the rest of the owner install pass finishes.
             return nullptr;
         }
         return o;
@@ -2935,6 +3260,7 @@ private:
     // pointer; outstanding wire borrows can still retain it. Try the owner's block cache,
     // then let destroy_retired_obj preserve any wire borrow or destroy the block.
     static void read_local_reclaim_object(void* owner, void* payload, size_t capacity);
+    static void read_local_reclaim_string(void* owner, void* payload, size_t record);
 
     static void read_local_reclaim_atomic_object(void* owner, void* payload, size_t capacity);
 
@@ -3046,6 +3372,7 @@ private:
     int64_t snapshot_cut_ms_ = 0;
     uint32_t snapshot_new_cap_ = 0;
     // Reserved separator storage keeps FlatStore at 944 bytes and the named ranges apart.
+    // Byte 0 is spare again after removing the embedding study mode.
     // Bytes 4..11 hold the storesize pointer via memcpy; bytes 12..19 hold the constructed,
     // aligned atomic ObjectIdleClock pointer used by acquire/release publication.
     // Preserve these occupied bytes and FlatStoreLayoutLock when assigning spare storage.

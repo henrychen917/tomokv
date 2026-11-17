@@ -1,6 +1,6 @@
 // Extends the existing admission survivor row; never starts a server or worker.
 // Every fixture constructs its window deterministically. Controls are generated
-// from this same source and the production header by tools/archive/tests/atomiccollapse_controls.py.
+// from this same source and the production header by `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tests/atomiccollapse_controls.py`.
 namespace tomo {
 struct FlatStoreRegressionTest {
     static AtomicPendingState* pending(FlatStore& s) { return s.atomic_pending_; }

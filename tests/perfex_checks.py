@@ -48,10 +48,20 @@ def instructions(binary, symbol):
 
 
 def batch_check(binary):
-    rows = symbols(binary, r"unsigned int tomo(?:_db0)?::ExLoopT<(?:true|false)>::"
-                   r"(?:drain_tasks<32u, false>\(bool\)|"
-                   r"drain_tasks_read_local_interleaved<false>\(bool, bool&\))")
-    require(len(rows) == 6, f"expected all six ordinary drain bodies, found {len(rows)}")
+    pattern = (r"unsigned int tomo(?:_db0)?::ExLoopT<(?:true|false)>::"
+               r"(?:r7_)?(?:drain_tasks<[^>]+>\(bool\)|"
+               r"drain_tasks_read_local_interleaved<[^>]+>\(bool, bool&\))")
+    rows = symbols(binary, pattern)
+    expected = set()
+    for ns in ("tomo", "tomo_db0"):
+        for prefix in ("", "r7_"):
+            for fused in (("false", "true") if not prefix else ("true",)):
+                expected.add(f"unsigned int {ns}::ExLoopT<{fused}>::{prefix}drain_tasks<32u, false>(bool)")
+            expected.add(f"unsigned int {ns}::ExLoopT<true>::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)")
+    actual = [row[2] for row in rows]
+    require(len(actual) == len(set(actual)) and set(actual) == expected,
+            f"drain inventory changed: missing={sorted(expected - set(actual))}, "
+            f"extra={sorted(set(actual) - expected)}")
     failed = []
     for row in rows:
         code = instructions(binary, row)
@@ -64,40 +74,110 @@ def batch_check(binary):
     require(not failed, f"EX4.13: {len(failed)} drain bodies zero their batch before receiving a Task")
 
 
-def clock_check(binary):
-    """Follow the sample_depth(false) edge until the next signal beat.
+def clock_inventory(binary):
+    # Split mode links only ExLoopT<false>::run. Fused execution lives in the
+    # ordinary and priority IO loops, with every listener/backend specialization.
+    # Enumerate names, rather than counts, so additions and removals fail closed.
+    pattern = (r"(?:void )?tomo(?:_db0)?::(?:ExLoopT<(?:true|false)>::run"
+               r"|IoLoop::(?:r7_)?run_loop<[^>]+, true>)\(\)")
+    rows = symbols(binary, pattern)
+    expected = set()
+    for ns in ("tomo", "tomo_db0"):
+        expected.add(f"{ns}::ExLoopT<false>::run()")
+        for method in ("run_loop", "r7_run_loop"):
+            for unix in ("false", "true"):
+                for tls in ("false", "true"):
+                    for epoll in ("false", "true"):
+                        expected.add(f"void {ns}::IoLoop::{method}<{unix}, {tls}, {epoll}, true>()")
+    actual = [row[2] for row in rows]
+    require(len(actual) == len(set(actual)) and set(actual) == expected,
+            f"executor run inventory changed: missing={sorted(expected - set(actual))}, "
+            f"extra={sorted(set(actual) - expected)}")
+    return rows
 
-    A CLOCK_THREAD_CPUTIME_ID call must be reachable from the true edge and
-    unreachable from the false edge. Unknown control flow fails closed. This
-    checks linked code in both namespaces and both executor capabilities.
+
+def cpu_clock_sites(code, helpers):
+    """Recognize inline clock_gettime(3) or one direct thread_cpu_ns call.
+
+    Never trust the helper's name alone: its emitted body must still read the
+    thread CPU clock. Do not follow arbitrary calls or recursive wrappers.
     """
-    rows = symbols(binary, r"tomo(?:_db0)?::ExLoopT<(?:true|false)>::run\(\)")
-    require(len(rows) == 4, f"expected four executor run bodies, found {len(rows)}")
+    clocks = set()
+    for i, (_, op, args) in enumerate(code):
+        if not op.startswith("call"):
+            continue
+        helper = re.fullmatch(r"([0-9a-f]+) <(tomo(?:_db0)?::thread_cpu_ns\(\))>", args)
+        if helper:
+            address = int(helper[1], 16)
+            require(address in helpers, f"missing CPU-clock helper body: {args}")
+            require(cpu_clock_sites(helpers[address], {}),
+                    f"{helper[2]}: CPU-time diagnostic was removed")
+            clocks.add(i)
+        elif "clock_gettime" in args:
+            for _, prev_op, prev_args in reversed(code[max(0, i - 16):i]):
+                require(not prev_op.startswith("call"), "clock ID not visible before call")
+                if prev_args.endswith(",%edi"):
+                    if prev_op == "mov" and prev_args == "$0x3,%edi":
+                        clocks.add(i)
+                    break
+            else:
+                raise AssertionError("unknown clock ID")
+    return clocks
+
+
+def clock_check(binary):
+    """CPU time is reachable only from sample_depth(true), in every linked owner loop.
+
+    Follow the false edge until the next signal beat. Unknown control flow and
+    changes to the split/fused/priority inventory in either namespace fail closed.
+    """
+    rows = clock_inventory(binary)
+    helpers = {row[0]: instructions(binary, row) for row in
+               symbols(binary, r"tomo(?:_db0)?::thread_cpu_ns\(\)")}
     failed = []
+    control_checked = False
     for row in rows:
         code = instructions(binary, row)
         index = {line[0]: i for i, line in enumerate(code)}
         beats = [i for i, (_, op, args) in enumerate(code)
                  if op.startswith("call") and "::ThreadCtx::sample_depth(" in args]
         require(len(beats) == 1, f"{row[2]}: signal beat missing/ambiguous")
-        clocks = set()
-        for i, (_, op, args) in enumerate(code):
-            if not op.startswith("call") or "clock_gettime" not in args:
-                continue
-            for _, prev_op, prev_args in reversed(code[max(0, i - 16):i]):
-                if prev_op.startswith("call"):
-                    raise AssertionError(f"{row[2]}: clock ID not visible before call")
-                if prev_args.endswith(",%edi"):
-                    if prev_op == "mov" and prev_args == "$0x3,%edi":
-                        clocks.add(i)
-                    break
-            else:
-                raise AssertionError(f"{row[2]}: unknown clock ID")
+        clocks = cpu_clock_sites(code, helpers)
         require(clocks, f"{row[2]}: CPU-time diagnostic was removed")
+        if not control_checked and any("::thread_cpu_ns()" in code[i][2] for i in clocks):
+            # Doctor the actual linked disassembly, not a name-only fixture.
+            removed = [(addr, "nop", "") if i in clocks else (addr, op, args)
+                       for i, (addr, op, args) in enumerate(code)]
+            require(not cpu_clock_sites(removed, helpers), "removed diagnostic control survived")
+            wrong_clock = {addr: [(pc, op, "$0x1,%edi" if args == "$0x3,%edi" else args)
+                                  for pc, op, args in body] for addr, body in helpers.items()}
+            for label, mutant in (("empty helper", {addr: [] for addr in helpers}),
+                                  ("wrong helper clock", wrong_clock)):
+                try:
+                    cpu_clock_sites(code, mutant)
+                except AssertionError as error:
+                    require("CPU-time diagnostic was removed" in str(error), str(error))
+                    print(f"PASS clock negative control: {label}: {error}", flush=True)
+                else:
+                    raise AssertionError(f"{label} control survived")
+            print("PASS clock negative control: removed loop diagnostic has no CPU-clock sites", flush=True)
+            control_checked = True
         beat = beats[0]
-        require(code[beat + 1][1:] == ("test", "%al,%al"), "unknown signal-beat result test")
-        branch = beat + 2
-        require(code[branch][1] in ("je", "jne"), "unknown signal-beat branch")
+        result_test = beat + 1
+        # GCC may retain the beat in another GPR before testing AL. Accept one
+        # register-only copy of EAX; it cannot clobber AL or change the flags.
+        if result_test < len(code) and code[result_test][1] == "mov" and re.fullmatch(
+                r"%eax,%(?:ebx|ecx|edx|esi|edi|ebp|r(?:[89]|1[0-5])d)", code[result_test][2]):
+            result_test += 1
+        require(result_test < len(code) and code[result_test][1:] == ("test", "%al,%al"),
+                "unknown signal-beat result test")
+        branch = result_test + 1
+        # Fused loops retain the boolean for later scheduling. GCC may move
+        # that value after TEST; MOV preserves the flags consumed by JE/JNE.
+        while branch < len(code) and code[branch][1] in ("mov", "movzbl", "movzbq"):
+            branch += 1
+        require(branch < len(code) and code[branch][1] in ("je", "jne"),
+                f"{row[2]}: unknown signal-beat branch")
 
         def target(i):
             arg = code[i][2].split()[0]

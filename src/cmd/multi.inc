@@ -1,4 +1,8 @@
+#ifndef TOMO_EXECONEWAVE_TEST
+#define TOMO_EXECONEWAVE_TEST(n) false
+#endif
 #include "txn_retry_queue.h"
+#include "multi_args.h"
 // multi.inc -- MULTI/EXEC/DISCARD/WATCH/UNWATCH on the epoch-MVCC seam.
 //
 // This file is textually included by xshard.cc.  It shares the command-image helpers in the same
@@ -9,6 +13,8 @@
 #include "acl_categories_generated.h"
 
 namespace tomo {
+
+uint64_t TxnKeyName::hash_slice(Slice key) { return FlatStore::hash_key(key); }
 
 void multi_database_stats(Shard&, DatabaseStatsTable&, uint64_t cut, uint64_t origin_conn_id);
 
@@ -133,7 +139,7 @@ MultiVerb multi_verb(const CommandSpec* spec) {
 struct MultiQueuedCommand {
     const CommandSpec* spec = nullptr;
     MultiVerb verb = MultiVerb::Other;
-    std::vector<std::string> argv;
+    MultiArgs argv;
 };
 
 struct MultiWatchedKey {
@@ -213,10 +219,16 @@ struct MultiCommand {
 };
 
 enum class MultiStateKind : uint8_t { Execute, WatchAdd, Unwatch, Close };
-enum class MultiFinalReply : uint8_t { Exec, Ok, ExecAbort, ExecDiskError };
+enum class MultiFinalReply : uint8_t { Exec, Ok, ExecAbort, ExecDiskError, ExecOom };
+
+// Redis shared.oomerr, and execCommandAbort's text when EXEC itself is refused for it.
+constexpr const char* kMultiOomError = "OOM command not allowed when used memory > 'maxmemory'.";
+constexpr const char* kMultiExecAbortOom =
+    "EXECABORT Transaction discarded because of: OOM command not allowed when used memory > "
+    "'maxmemory'.";
 
 struct MultiWriteKey {
-    std::string key;
+    std::string_view key;
     uint64_t hash = 0;
     int32_t shard = -1;
     uint8_t ns = 0;
@@ -238,6 +250,14 @@ struct MultiWriteKeyEqual {
     }
 };
 
+struct MultiStatePool {
+    MultiExecState* idle = nullptr;
+    uint64_t reuses = 0;
+    ~MultiStatePool();
+};
+
+inline constexpr size_t kExecArenaRetain = 128 * 1024;
+
 struct MultiSession {
     bool active = false;
     bool queue_error = false;
@@ -247,9 +267,24 @@ struct MultiSession {
 #endif
     uint32_t last_attempts = 0;
     std::vector<MultiQueuedCommand> queue;
+    std::shared_ptr<MultiArgArena> arena;
+    std::shared_ptr<MultiStatePool> pool;
+    uint64_t arena_reuses = 0;  // IO-private debug witness
     uint64_t query_bytes = 0;  // Redis query accounting: argv payload plus one pointer per arg
+    // Logical database of the next queued command for the maxmemory admission: -1 = the
+    // connection's own, >= 0 = selected by a queued SELECT, -2 = unknown (a queued SWAPDB).
+    int16_t queued_db = -1;
     void clear_queue() {
         queue.clear();
+#ifndef TOMO_EXECRETAIN_REMOVED
+        // Published commands keep their own shared generation until owner cleanup.
+        if (arena && (arena->bytes.capacity() > kExecArenaRetain ||
+                      arena->ranges.capacity() * sizeof(MultiArgArena::Range) > kExecArenaRetain)) {
+            arena.reset();
+            ++exec_retention_releases;
+        }
+        if (queue.capacity() > 64) decltype(queue){}.swap(queue);
+#endif
         query_bytes = 0;
     }
     std::vector<MultiWatchedKey> watched;
@@ -259,7 +294,36 @@ struct MultiSession {
 #include "flip_session.inc"
 #include "flip_liveness.inc"
 
-struct MultiOwnerRecordRefs {
+// One participant's owner-private progress and retry links never share a line
+// with another participant or the IO-prepared command/claim vectors.
+#ifdef TOMO_EXECWAVE_UNPADDED
+struct alignas(8) MultiParticipantSlot {
+#else
+struct alignas(64) MultiParticipantSlot {
+#endif
+    uint32_t cursor = 0;
+    uint8_t watch_done = 0, joined = 0, final_done = 0, aof_done = 0, noted = 0;
+    uint16_t intents = 0;
+    std::atomic<bool> aborted{false};
+    TxnPlaceBlocker blocker;
+    MultiOwnerRetryNode retry;
+};
+#ifndef TOMO_EXECWAVE_UNPADDED
+static_assert(alignof(MultiParticipantSlot) == 64);
+static_assert(sizeof(MultiParticipantSlot) % 64 == 0);
+#endif
+// Non-owning member projections retain the existing indexing vocabulary. Only
+// IO binds them, before task publication; all storage belongs to participants.
+template <auto Member> struct MultiParticipantView {
+    MultiParticipantSlot* data = nullptr;
+    decltype(auto) operator[](size_t i) const { return data[i].*Member; }
+    explicit operator bool() const { return data != nullptr; }
+    template <class T> void assign(size_t n, T value) {
+        for (size_t i = 0; i < n; ++i) (*this)[i] = value;
+    }
+};
+
+struct alignas(64) MultiOwnerRecordRefs {
     // `nodes` is also the pointer retained by every AtomicEntry installed on this executor. Writer
     // owners begin at one so cleanup cannot release the state's pre-count before the owner has run
     // all of its outer shard tasks through the transaction's final decision.
@@ -272,7 +336,11 @@ struct MultiOwnerRecordRefs {
 // cut, so a transaction that carries one has to pin a cut too; SnapshotCut is the shared header
 // that lets it do so through the connection-owning IO thread's ScatterArenaPool, which is the one
 // object allowed to write that thread's published cleanup floor (see xshard.h).
-struct alignas(8) MultiExecState : SnapshotCut {
+struct alignas(64) MultiExecState : SnapshotCut {
+    std::shared_ptr<MultiStatePool> recycling;
+    std::vector<std::unique_ptr<MultiCommand>> spare_commands;
+    std::vector<std::vector<TxnClaim>> spare_claims;
+    std::vector<std::vector<uint32_t>> spare_shard_commands;
     ~MultiExecState() {
         notify_discard_batch(notify.exchange(nullptr));
         for (auto& targets : database_watch)
@@ -294,7 +362,6 @@ struct alignas(8) MultiExecState : SnapshotCut {
     // more than one owner -- the only shape that can straddle a foreign ticket, and therefore the
     // only shape that pays for a cut.  A write-only or single-owner transaction registers nothing.
     bool exec_read_fanout = false;
-    bool read_cut_sampled = false;
     bool read_only = true;
     // Empty map retains the cold WATCH/cleanup fixture identity indexing.
     // Execute states discover slots before publication; owners only read it.
@@ -330,32 +397,33 @@ struct alignas(8) MultiExecState : SnapshotCut {
     std::vector<int32_t> shards;
     // IO builds these in transaction order. Each cursor has exactly one shard-owner writer.
     std::vector<std::vector<uint32_t>> shard_commands;
-    std::vector<uint32_t> shard_cursors;
-    std::vector<uint8_t> watch_shard_done;
-    std::vector<uint8_t> execution_joined;
-    std::vector<uint8_t> final_shard_done;
-    std::vector<uint8_t> aof_shard_done;
-    std::vector<uint8_t> execution_noted;
-    std::vector<uint16_t> per_shard_intents;
+    MultiParticipantView<&MultiParticipantSlot::cursor> shard_cursors;
+    MultiParticipantView<&MultiParticipantSlot::watch_done> watch_shard_done;
+    MultiParticipantView<&MultiParticipantSlot::joined> execution_joined;
+    MultiParticipantView<&MultiParticipantSlot::final_done> final_shard_done;
+    MultiParticipantView<&MultiParticipantSlot::aof_done> aof_shard_done;
+    MultiParticipantView<&MultiParticipantSlot::noted> execution_noted;
+    MultiParticipantView<&MultiParticipantSlot::intents> per_shard_intents;
     // A remote cancellation must not change a running collection handler's
     // selected object from its private clone to a mutable predecessor. The
     // parent word decides visibility immediately (cancelled remains epoch 0);
     // only this shard's owner releases its private overlay at finalization.
-    std::unique_ptr<std::atomic<bool>[]> shard_aborted;
+    MultiParticipantView<&MultiParticipantSlot::aborted> shard_aborted;
     std::vector<MultiOwnerRecordRefs> owner_record_refs;
     // Local-only EXECs never prepare a scatter child. Its 64 cached pointers
     // belong to the lowered-child path, not every two-INCR transaction.
     std::unique_ptr<ScatterArenaPool> scatter_pool;
-    MultiDecision decision;
-    bool doomed = false;  // published by finalized
-    MultiRetryNode retry;
+    alignas(64) MultiDecision decision;
+    alignas(64) MultiRetryNode retry;
     uint64_t exec_op_id = UINT64_MAX;
     uint32_t attempt = 0;
     bool has_publication = false;
     bool publication_started = false;  // IO-owned after all participant tasks finish
     bool has_subscription = false;
     size_t io_cursor = 0;
-    std::atomic<bool> backoff{false};
+    alignas(64) std::atomic<bool> backoff{false};
+    bool doomed = false;  // published by finalized
+    bool read_cut_sampled = false;
     uint64_t retry_after_ns = 0;
     std::atomic<uint32_t> record_refs{0};
     bool record_refs_precounted = false;
@@ -372,11 +440,163 @@ struct alignas(8) MultiExecState : SnapshotCut {
     // server's transactions out of a half-applied snapshot.
     std::atomic<bool> apply_open{false};
     std::atomic<uint32_t> tasks_pending{0};
-    std::atomic<NotifyBatch*> notify{nullptr};
-    std::shared_ptr<AofGroupDecision> aof_group;
-    std::unique_ptr<TxnPlaceBlocker[]> place_blockers;
-    std::unique_ptr<MultiOwnerRetryNode[]> owner_retries;
+    alignas(64) std::atomic<NotifyBatch*> notify{nullptr};
+    alignas(64) std::shared_ptr<AofGroupDecision> aof_group;
+    MultiParticipantView<&MultiParticipantSlot::blocker> place_blockers;
+    MultiParticipantView<&MultiParticipantSlot::retry> owner_retries;
+    std::unique_ptr<MultiParticipantSlot[]> participants;
+    uint32_t participant_capacity = 0;
+    void bind_participants() {
+        shard_cursors.data = participants.get();
+        watch_shard_done.data = participants.get();
+        execution_joined.data = participants.get();
+        final_shard_done.data = participants.get();
+        aof_shard_done.data = participants.get();
+        execution_noted.data = participants.get();
+        per_shard_intents.data = participants.get();
+        shard_aborted.data = participants.get();
+        place_blockers.data = participants.get();
+        owner_retries.data = participants.get();
+    }
+
 };
+
+MultiStatePool::~MultiStatePool() { delete idle; }
+// Cold owner-only sample of requested heap capacities, excluding allocator overhead.
+static size_t multi_recycled_state_bytes(const MultiExecState& state) {
+    auto bytes = [](const auto& v) {
+        return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
+    };
+    size_t total = sizeof(state) + state.participant_capacity * sizeof(MultiParticipantSlot) +
+        bytes(state.commands) + bytes(state.spare_commands) + bytes(state.claims) +
+        bytes(state.spare_claims) + bytes(state.shard_commands) + bytes(state.spare_shard_commands) +
+        bytes(state.shard_slots) + bytes(state.watched) + bytes(state.write_keys) +
+        bytes(state.database_swaps) + bytes(state.shards) + bytes(state.owner_record_refs) +
+        state.write_key_set.bucket_count() * sizeof(void*);
+    for (const auto& v : state.spare_claims) total += bytes(v);
+    for (const auto& v : state.spare_shard_commands) total += bytes(v);
+    for (const auto& c : state.spare_commands) {
+        total += sizeof(*c) + bytes(c->key_args) + bytes(c->key_shards) +
+            bytes(c->participants) + bytes(c->shard_done) + bytes(c->values) + bytes(c->exec_argv);
+        if (c->op) total += sizeof(Op) + c->op->retained_heap_bytes();
+    }
+    return total;
+}
+size_t multi_recycled_bytes(const MultiSession* session) {
+    return session && session->pool && session->pool->idle
+        ? multi_recycled_state_bytes(*session->pool->idle) : 0;
+}
+
+namespace {
+void recycle_multi_command(MultiCommand& command) {
+    auto keep_key_args = std::move(command.key_args);
+    keep_key_args.clear();
+    auto keep_key_shards = std::move(command.key_shards);
+    keep_key_shards.clear();
+    auto keep_participants = std::move(command.participants);
+    keep_participants.clear();
+    auto keep_shard_done = std::move(command.shard_done);
+    keep_shard_done.clear();
+    auto keep_values = std::move(command.values);
+    keep_values.clear();
+    auto keep_exec_argv = std::move(command.exec_argv);
+    keep_exec_argv.clear();
+    auto keep_op = std::move(command.op);
+    if (keep_op) {
+        keep_op->reset();
+#ifndef TOMO_EXECRETAIN_REMOVED
+        if (keep_op->release_recycled_burst()) ++exec_retention_releases;
+#endif
+    }
+    command.~MultiCommand();
+    new (&command) MultiCommand;
+    command.op = std::move(keep_op);
+    command.key_args = std::move(keep_key_args);
+    command.key_shards = std::move(keep_key_shards);
+    command.participants = std::move(keep_participants);
+    command.shard_done = std::move(keep_shard_done);
+    command.values = std::move(keep_values);
+    command.exec_argv = std::move(keep_exec_argv);
+}
+void recycle_multi_state(MultiExecState* state) {
+    auto pool = std::move(state->recycling);
+    if (!pool || pool->idle) { delete state; return; }
+#ifndef TOMO_EXECRETAIN_REMOVED
+    if (state->commands.size() > 64 || state->participant_capacity > 64) {
+        ++exec_retention_releases;
+        delete state;
+        return;
+    }
+#endif
+    for (auto& command : state->commands) recycle_multi_command(*command);
+    state->spare_commands.swap(state->commands);
+    for (auto& claims : state->claims) claims.clear();
+    for (auto& commands : state->shard_commands) commands.clear();
+    state->spare_claims.swap(state->claims);
+    state->spare_shard_commands.swap(state->shard_commands);
+    // The old destructor released foreign blockers and checked retry unlinking.
+    // Do the same before retaining these arrays, with no outstanding owner task.
+    for (uint32_t i = 0; i < state->participant_capacity; ++i) {
+        state->owner_retries[i].~MultiOwnerRetryNode();
+        new (&state->owner_retries[i]) MultiOwnerRetryNode;
+        if (state->place_blockers) state->place_blockers[i].clear();
+        state->shard_aborted[i].store(false, std::memory_order_relaxed);
+    }
+    auto keep_participants = std::move(state->participants);
+    const auto keep_participant_capacity = state->participant_capacity;
+    auto keep_write_key_set = std::move(state->write_key_set);
+    keep_write_key_set.clear();
+    auto keep_commands = std::move(state->commands);
+    keep_commands.clear();
+    auto keep_claims = std::move(state->claims);
+    keep_claims.clear();
+    auto keep_shard_commands = std::move(state->shard_commands);
+    keep_shard_commands.clear();
+    auto keep_shard_slots = std::move(state->shard_slots);
+    keep_shard_slots.clear();
+    auto keep_watched = std::move(state->watched);
+    keep_watched.clear();
+    auto keep_write_keys = std::move(state->write_keys);
+    keep_write_keys.clear();
+    auto keep_database_swaps = std::move(state->database_swaps);
+    keep_database_swaps.clear();
+    auto keep_shards = std::move(state->shards);
+    keep_shards.clear();
+    auto keep_owner_record_refs = std::move(state->owner_record_refs);
+    keep_owner_record_refs.clear();
+    auto keep_spare_commands = std::move(state->spare_commands);
+    auto keep_spare_claims = std::move(state->spare_claims);
+    auto keep_spare_shard_commands = std::move(state->spare_shard_commands);
+    state->~MultiExecState();
+    new (state) MultiExecState;
+    state->participants = std::move(keep_participants);
+    state->bind_participants();
+    state->participant_capacity = keep_participant_capacity;
+    state->write_key_set = std::move(keep_write_key_set);
+    state->commands = std::move(keep_commands);
+    state->claims = std::move(keep_claims);
+    state->shard_commands = std::move(keep_shard_commands);
+    state->shard_slots = std::move(keep_shard_slots);
+    state->watched = std::move(keep_watched);
+    state->write_keys = std::move(keep_write_keys);
+    state->database_swaps = std::move(keep_database_swaps);
+    state->shards = std::move(keep_shards);
+    state->owner_record_refs = std::move(keep_owner_record_refs);
+    state->spare_commands = std::move(keep_spare_commands);
+    state->spare_claims = std::move(keep_spare_claims);
+    state->spare_shard_commands = std::move(keep_spare_shard_commands);
+#ifndef TOMO_EXECRETAIN_REMOVED
+    // Bound the whole retained state rather than individual claim vectors: 32
+    // small commands targeting one owner must retain their warmed claim storage.
+    if (multi_recycled_state_bytes(*state) > 2 * 1024 * 1024) {
+        ++exec_retention_releases;
+        delete state;
+        return;
+    }
+#endif
+    pool->idle = state;
+}
+}
 
 namespace {
 
@@ -385,11 +605,27 @@ void multi_notify_source(Shard& shard, Op& source, uint32_t order) {
     notify_execute_source(shard, source, order);
 }
 
-void multi_ring_participants(MultiExecState& state) {
+enum class MultiWaveBell { General, Placement };
+void multi_ring_participants(MultiExecState& state, uint32_t caller, bool changed = true,
+                             [[maybe_unused]] MultiWaveBell event = MultiWaveBell::General,
+                             const std::vector<int32_t>* recipients = nullptr) {
     if (state.server->thread_mode() != ThreadMode::Fused) return;
-    for (int32_t sid : state.shards)
-        fused_owner_bells[state.server->worker_of_shard(sid)].runnable.store(
-            true, std::memory_order_release);
+#ifdef TOMO_EXECWAVE_DROP_BARRIER
+    // Negative-control build only: lose the placement release notification.
+    if (event == MultiWaveBell::Placement) return;
+#endif
+    bool seen[kMaxThreads] = {};
+    for (int32_t sid : recipients ? *recipients : state.shards) {
+        const auto owner = state.server->worker_of_shard(sid);
+        if (!changed || owner == caller || seen[owner] ||
+            fused_owner_bells[owner].runnable.load(std::memory_order_acquire)) {
+            state.server->note_txn(caller, TxnCounter::ExecWaveBellSkips);
+            continue;
+        }
+        seen[owner] = true;
+        fused_owner_bells[owner].runnable.store(true, std::memory_order_release);
+        state.server->note_txn(caller, TxnCounter::ExecWaveBells);
+    }
 }
 
 void multi_enqueue_node(Server& server, uint32_t io, MultiRetryNode& node) {
@@ -625,7 +861,8 @@ void destroy_multi_children(MultiExecState& state) {
         xshard_destroy(command->scatter, *state.scatter_pool, state.owner_io);
         command->scatter = nullptr;
     }
-    if (state.scatter_pool) state.scatter_pool->reap_deferred();
+    // Unrelated deferred arenas are reaped once at the IO pass boundary.
+    // Child destruction above already releases every child whose references are zero.
 }
 
 void destroy_multi_state(MultiExecState* state) {
@@ -640,7 +877,7 @@ void destroy_multi_state(MultiExecState* state) {
     notify_discard_batch(state->notify.exchange(nullptr, std::memory_order_acq_rel));
     destroy_multi_children(*state);
     release_admission(*state);
-    delete state;
+    recycle_multi_state(state);
 }
 
 bool multi_engine_policy_refusal(const Op& op) {
@@ -667,12 +904,33 @@ bool multi_subscription(MultiVerb verb) {
            verb == MultiVerb::V_ssubscribe || verb == MultiVerb::V_sunsubscribe;
 }
 
-bool queued_copy(const Op& op, MultiQueuedCommand& out) {
+bool queued_copy(const Op& op, MultiQueuedCommand& out,
+                 std::shared_ptr<MultiArgArena> arena = {}) {
     out.spec = op.spec;
     out.verb = multi_verb(op.spec);
     try {
-        out.argv.reserve(op.argc());
-        for (uint32_t i = 0; i < op.argc(); i++) out.argv.emplace_back(op.arg(i).p, op.arg(i).n);
+        if (!arena) arena = std::make_shared<MultiArgArena>();
+        const size_t first = arena->ranges.size();
+        size_t bytes = 0;
+        for (uint32_t i = 0; i < op.argc(); ++i) bytes += op.arg(i).n;
+        const size_t required_bytes = arena->bytes.size() + bytes;
+        const size_t required_ranges = first + op.argc();
+#ifdef TOMO_EXECSETUP_NO_REUSE
+        arena->bytes.reserve(required_bytes);
+        arena->ranges.reserve(required_ranges);
+#else
+        // Amortize the first large transaction too, not just later reuse.
+        if (required_bytes > arena->bytes.capacity())
+            arena->bytes.reserve(std::max(required_bytes, arena->bytes.capacity() * 2));
+        if (required_ranges > arena->ranges.capacity())
+            arena->ranges.reserve(std::max(required_ranges, arena->ranges.capacity() * 2));
+#endif
+        for (uint32_t i = 0; i < op.argc(); ++i) {
+            const auto arg = op.arg(i);
+            arena->ranges.push_back({arena->bytes.size(), arg.n});
+            arena->bytes.insert(arena->bytes.end(), arg.p, arg.p + arg.n);
+        }
+        out.argv = {std::move(arena), first, op.argc()};
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -776,7 +1034,7 @@ bool multi_sort_dereferences(const MultiQueuedCommand& queued) {
             continue;
         }
         if (!(word.eq_icase("by") || word.eq_icase("get")) || i + 1 >= argc) continue;
-        const std::string& pattern = queued.argv[++i];
+        const auto pattern = queued.argv[++i];
         // `#` is the element and a pattern with no '*' is a constant nil: neither reads a key.
         const bool self = word.eq_icase("get") && pattern.size() == 1 && pattern[0] == '#';
         if (!self && pattern.find('*') != std::string::npos) return true;
@@ -799,10 +1057,10 @@ bool multi_xshard_stage_has_group(const MultiCommand& command, uint32_t stage, i
 }
 
 bool make_child_op(MultiCommand& command) {
-    command.op = std::make_unique<Op>();
+    if (!command.op) command.op = std::make_unique<Op>();
     command.op->reset();
     command.op->spec = command.queued.spec;
-    for (const std::string& arg : command.queued.argv)
+    for (const auto arg : command.queued.argv)
         if (!command.op->push_arg(Slice(arg.data(), static_cast<uint32_t>(arg.size()))))
             return false;
     return true;
@@ -843,7 +1101,7 @@ bool normalize_multi_blocking_pop(MultiCommand& command) {
         command.exec_argv.emplace_back(alias);
         command.exec_argv.push_back(std::to_string(command.queued.argv.size() - 2));
         for (uint32_t i = 1; i + 1 < command.queued.argv.size(); i++)
-            command.exec_argv.push_back(command.queued.argv[i]);
+            command.exec_argv.emplace_back(command.queued.argv[i]);
         const bool right_or_max =
             kind == MultiBlockingPop::Brpop || kind == MultiBlockingPop::Bzpopmax;
         command.exec_argv.emplace_back(list ? (right_or_max ? "RIGHT" : "LEFT")
@@ -856,7 +1114,7 @@ bool normalize_multi_blocking_pop(MultiCommand& command) {
         command.exec_argv.reserve(command.queued.argv.size() - 1);
         command.exec_argv.emplace_back(alias);
         for (uint32_t i = 2; i < command.queued.argv.size(); i++)
-            command.exec_argv.push_back(command.queued.argv[i]);
+            command.exec_argv.emplace_back(command.queued.argv[i]);
         command.pop_reply_shape = static_cast<uint8_t>(PopReplyShape::Mpop);
     }
 
@@ -939,7 +1197,7 @@ void add_write_key(MultiExecState& state, const MultiCommand& command, uint32_t 
     const uint32_t arg = command.key_args[index];
     const Slice key = command.op->arg(arg);
     const int32_t shard = command.key_shards[index];
-    MultiWriteKey candidate{std::string(key.p, key.n), FlatStore::hash_key(key), shard,
+    MultiWriteKey candidate{key.sv(), FlatStore::hash_key(key), shard,
                             static_cast<uint8_t>(key.ns),
                             !(command.queued.verb == MultiVerb::V_xreadgroup)};
     const auto [position, inserted] = state.write_key_set.emplace(candidate);
@@ -959,23 +1217,24 @@ void add_write_key(MultiExecState& state, const MultiCommand& command, uint32_t 
 
 bool command_has_owner_work(const MultiCommand& command);
 
-Slice txn_claim_slice(const TxnClaim& claim) {
-    return claim.key.empty()
-               ? Slice{}
-               : Slice(claim.key.data() + 1, static_cast<uint32_t>(claim.key.size() - 1),
-                       static_cast<uint8_t>(claim.key[0]));
-}
+Slice txn_claim_slice(const TxnClaim& claim) { return claim.key.slice(); }
 
 void txn_add_claim(std::vector<TxnClaim>& claims, Slice key, TxnClaimMode mode,
-                   bool whole = false) {
-    std::string owned = whole ? std::string{} : database_owned_key(key);
+                   bool whole = false, bool borrow = false) {
+    const auto hash = whole ? 0 : FlatStore::hash_key(key);
+    TxnKeyName name = whole ? TxnKeyName{} : TxnKeyName::borrowed(key, hash);
     for (auto& claim : claims) {
-        if (claim.key == owned) {
+        if (claim.hash == hash && claim.key == name) {
             if (mode == TxnClaimMode::Write) claim.mode = mode;
             return;
         }
     }
-    claims.push_back({std::move(owned), whole ? 0 : FlatStore::hash_key(key), mode});
+    if (!whole && !borrow) name = TxnKeyName(database_owned_key(key));
+    claims.push_back({std::move(name), hash, mode});
+}
+void txn_add_arena_claim(std::vector<TxnClaim>& claims, Slice key, TxnClaimMode mode,
+                         bool whole = false) {
+    txn_add_claim(claims, key, mode, whole, true);
 }
 
 void txn_cap_claims(std::vector<TxnClaim>& claims) {
@@ -993,8 +1252,12 @@ uint32_t ensure_state_slot(MultiExecState& state, int32_t sid) {
     if (state.shard_slots.empty()) return static_cast<uint32_t>(sid);
     if (state.shard_slots[sid] != 255 || state.claims.size() == 256) return state.shard_slots[sid];
     const auto slot = state.claims.size();
-    state.claims.emplace_back();
-    state.shard_commands.emplace_back();
+    if (slot < state.spare_claims.size())
+        state.claims.push_back(std::move(state.spare_claims[slot]));
+    else state.claims.emplace_back();
+    if (slot < state.spare_shard_commands.size())
+        state.shard_commands.push_back(std::move(state.spare_shard_commands[slot]));
+    else state.shard_commands.emplace_back();
     state.shard_slots[sid] = static_cast<uint8_t>(slot);
     return static_cast<uint32_t>(slot);
 }
@@ -1006,19 +1269,26 @@ void add_state_shard(MultiExecState& state, int32_t sid) {
     add_shard(state.shards, sid);
 }
 void allocate_participant_state(MultiExecState& state, uint32_t count) {
-    state.owner_retries = std::make_unique<MultiOwnerRetryNode[]>(count);
-    for (uint32_t slot = 0; slot < count; ++slot)
+    if (count > state.participant_capacity) {
+        state.participants = std::make_unique<MultiParticipantSlot[]>(count);
+        state.bind_participants();
+        state.participant_capacity = count;
+        if (state.server) state.server->note_txn(state.owner_io, TxnCounter::ExecWaveSlots, count);
+    }
+    for (uint32_t slot = 0; slot < count; ++slot) {
+        state.owner_retries[slot].~MultiOwnerRetryNode();
+        new (&state.owner_retries[slot]) MultiOwnerRetryNode;
         state.owner_retries[slot].markless = state.kind != MultiStateKind::Execute;
+        if (state.place_blockers) state.place_blockers[slot].clear();
+        state.shard_aborted[slot].store(false, std::memory_order_relaxed);
+    }
     state.shard_cursors.assign(count, 0);
     state.watch_shard_done.assign(count, 0);
-    if (state.kind == MultiStateKind::Execute)
-        state.place_blockers = std::make_unique<TxnPlaceBlocker[]>(count);
     state.execution_joined.assign(count, 0);
     state.final_shard_done.assign(count, 0);
     state.aof_shard_done.assign(count, 0);
     state.execution_noted.assign(count, 0);
     state.per_shard_intents.assign(count, 0);
-    state.shard_aborted = std::make_unique<std::atomic<bool>[]>(count);
 }
 
 void prepare_claims(MultiExecState& state) {
@@ -1033,12 +1303,12 @@ void prepare_claims(MultiExecState& state) {
         state.read_only &= !writes;
         const auto mode = writes ? TxnClaimMode::Write : TxnClaimMode::Read;
         for (size_t i = 0; i < command->key_args.size(); ++i)
-            txn_add_claim(state.claims[ensure_state_slot(state, command->key_shards[i])],
-                          command->op->arg(command->key_args[i]), mode);
+            txn_add_arena_claim(state.claims[ensure_state_slot(state, command->key_shards[i])],
+                                command->op->arg(command->key_args[i]), mode);
         if (child)
             for (uint32_t i = 0; i < child->key_count; ++i)
-                txn_add_claim(state.claims[ensure_state_slot(state, child->keys[i].shard)],
-                              command->op->arg(child->keys[i].arg), mode);
+                txn_add_arena_claim(state.claims[ensure_state_slot(state, child->keys[i].shard)],
+                                    command->op->arg(child->keys[i].arg), mode);
         const bool whole =
             loader || (command->queued.verb == MultiVerb::V_scan) ||
             (child && ((child->kind == Kind::Sort && child->sort_options.deref) ||
@@ -1047,7 +1317,7 @@ void prepare_claims(MultiExecState& state) {
                        child->kind == Kind::Keys));
         if (whole)
             for (int32_t sid : command->participants)
-                txn_add_claim(state.claims[state.slot(sid)], {},
+                txn_add_arena_claim(state.claims[state.slot(sid)], {},
                               loader || (writes && child && child->kind == Kind::AllShards)
                                   ? TxnClaimMode::Write
                                   : TxnClaimMode::Read,
@@ -1057,7 +1327,7 @@ void prepare_claims(MultiExecState& state) {
     // command accesses them. Inactive namespace aliases are validation-only.
     for (const auto& watched : state.watched) {
         if ((*state.database_map)[watched.db] != watched.ns) continue;
-        txn_add_claim(state.claims[state.slot(watched.shard)],
+        txn_add_arena_claim(state.claims[state.slot(watched.shard)],
                       Slice(watched.key.data(), watched.key.size(), watched.ns),
                       state_writes_key(state, watched) ? TxnClaimMode::Write : TxnClaimMode::Read);
     }
@@ -1070,7 +1340,7 @@ void prepare_claims(MultiExecState& state) {
             for (const auto& claim : state.claims[state.slot(key.shard)])
                 if (claim.key.size() == key.key.size() + 1 &&
                     static_cast<uint8_t>(claim.key[0]) == key.ns &&
-                    claim.key.compare(1, std::string::npos, key.key) == 0)
+                    claim.key.slice().sv() == key.key)
                     return true;
             return false;
         };
@@ -1094,7 +1364,11 @@ bool prepare_commands(Server& server, MultiExecState& state,
         uint8_t logical_db = state.client->session().db_index;
         std::unique_ptr<AclPerm> acl_permissions;
         for (MultiQueuedCommand& queued : queue) {
-            auto command = std::make_unique<MultiCommand>();
+            std::unique_ptr<MultiCommand> command;
+            if (!state.spare_commands.empty()) {
+                command = std::move(state.spare_commands.back());
+                state.spare_commands.pop_back();
+            } else command = std::make_unique<MultiCommand>();
             if (swaps) command->watch_map = std::make_unique<DatabaseMap::Map>(routing_map);
             command->notify_order_base = static_cast<uint32_t>(state.commands.size()) * 0x10000u;
             command->queued = std::move(queued);
@@ -1121,7 +1395,7 @@ bool prepare_commands(Server& server, MultiExecState& state,
             uint32_t acl_denied_arg = UINT32_MAX;
             const AclDeniedReason acl_denied =
                 acl_check_multi(state.client->acl_user_idx(), *command->queued.spec,
-                                command->queued.argv, acl_permissions, &acl_denied_arg);
+                                *command->op, acl_permissions, &acl_denied_arg);
             if (acl_denied != AclDeniedReason::None) {
                 command->kind = MultiCommandKind::Prebuilt;
                 command->key_args.clear();
@@ -1148,7 +1422,7 @@ bool prepare_commands(Server& server, MultiExecState& state,
                         signals.acl_access_denied_channel++;
                     const uint32_t object_arg =
                         acl_denied_arg < command->queued.argv.size() ? acl_denied_arg : 0;
-                    const std::string& object = command->queued.argv[object_arg];
+                    const auto object = command->queued.argv[object_arg];
                     const char* username = acl_username(state.client->acl_user_idx());
                     acl_log_denial(server.thread(state.owner_io), *state.client, acl_denied,
                                    AclLogContext::Multi,
@@ -1218,7 +1492,7 @@ bool prepare_commands(Server& server, MultiExecState& state,
                 }
             }
             if (command->kind == MultiCommandKind::Scan &&
-                !command_prepare_scan_route(server, *command->op))
+                !command_prepare_scan_route(server, *command->op, state.client->ifid_thread(), state.client->id()))
                 command->kind = MultiCommandKind::Prebuilt;
             if (command->kind == MultiCommandKind::Unsupported &&
                 (command->queued.spec->flags &
@@ -1360,8 +1634,25 @@ bool prepare_commands(Server& server, MultiExecState& state,
 
 MultiExecState* allocate_state(Server& server, Client& client, uint32_t owner_io,
                                MultiStateKind kind, uint64_t age_ns = 0) {
-    auto* state = new (std::nothrow) MultiExecState;
+    std::shared_ptr<MultiStatePool> pool;
+#ifndef TOMO_EXECSETUP_NO_REUSE
+    if (kind == MultiStateKind::Execute) {
+        auto* session = ensure_multi_session(client);
+        if (!session) return nullptr;
+        try {
+            if (!session->pool) session->pool = std::make_shared<MultiStatePool>();
+        } catch (const std::bad_alloc&) { return nullptr; }
+        pool = session->pool;
+    }
+#endif
+    auto* state = pool ? std::exchange(pool->idle, nullptr) : nullptr;
+    if (state) {
+        ++pool->reuses;
+        server.note_txn(owner_io, TxnCounter::SetupStateReuses);
+    }
+    else state = new (std::nothrow) MultiExecState;
     if (!state) return nullptr;
+    state->recycling = std::move(pool);
     state->decision.owner = state;
     if (kind == MultiStateKind::Execute) {
         state->decision.age_ns = age_ns ? age_ns : now_ns();
@@ -1489,6 +1780,10 @@ void set_state_reply(MultiExecState& state, Op& public_op) {
         state.server->aof().reply_write_error(public_op, true);
         return;
     }
+    if (state.final_reply == MultiFinalReply::ExecOom) {
+        reply_err(public_op.sink(), kMultiExecAbortOom);
+        return;
+    }
     if (state.final_reply == MultiFinalReply::Ok) {
         reply_ok(public_op.sink());
         return;
@@ -1526,7 +1821,7 @@ bool load_clone(Shard& shard, Slice key, KvObj* visible, KvObj*& clone) {
     if (!visible) return true;
     ObjectImage image;
     if (!serialize_object(visible, image)) return false;
-    return load_object_image(key, image, shard.type_limits(), clone) == SnapshotHookStatus::Ok &&
+    return load_object_image(key, image, shard.type_limits(), clone, shard.store()) == SnapshotHookStatus::Ok &&
            clone;
 }
 
@@ -1613,7 +1908,10 @@ MultiPrepareWrite prepare_write_key(Server& server, MultiExecState& state, Shard
                                     uint64_t hash, uint32_t owner_thread_id,
                                     const void* watch_token = nullptr,
                                     std::atomic<uint32_t>* watch_refs = nullptr,
-                                    bool signal_watch = true) {
+                                    bool signal_watch = true,
+                                    const Slice* replacing = nullptr,
+                                    bool* replacement_installed = nullptr,
+                                    bool* replacement_new = nullptr) {
     if (!watch_token) watch_token = &state;
     if (!multi_touch_key(state, shard, hash, key, true)) return MultiPrepareWrite::Retry;
     if (!watch_refs) watch_refs = &state.watch_refs;
@@ -1648,7 +1946,7 @@ MultiPrepareWrite prepare_write_key(Server& server, MultiExecState& state, Shard
                 return multi_state_owns_epoch(state, group_epoch);
             }))
         g_exec_order_late.fetch_add(1, std::memory_order_relaxed);
-    if (!shard.watch_txn_write_ready(key, state)) return MultiPrepareWrite::Retry;
+    if (!shard.watch_txn_write_ready(key, state, hash)) return MultiPrepareWrite::Retry;
     // Placement reserves ordering; actual command effects signal the mutation.
     (void)signal_watch;
     const auto snapshot = shard.store().snapshot_prepare_write(hash, key);
@@ -1669,7 +1967,17 @@ MultiPrepareWrite prepare_write_key(Server& server, MultiExecState& state, Shard
     shard.store().atomic_set_read_context(UINT64_MAX, state.origin_conn_id);
     KvObj* visible = shard.store().find(hash, key);
     KvObj* clone = nullptr;
-    if (!load_clone(shard, key, visible, clone)) {
+    bool loaded = true;
+    if (replacing) {
+        int64_t integer = 0;
+        clone = parse_i64(*replacing, integer)
+                    ? shard.store().make_set_int(key, integer)
+                    : shard.store().make_set_string(key, *replacing);
+        loaded = clone != nullptr;
+    } else {
+        loaded = load_clone(shard, key, visible, clone);
+    }
+    if (!loaded) {
         shard.store().atomic_clear_read_epoch();
         return MultiPrepareWrite::Error;
     }
@@ -1699,6 +2007,11 @@ MultiPrepareWrite prepare_write_key(Server& server, MultiExecState& state, Shard
     // release the state's last reference between two of this owner's own installs.
     if (!owner_progress.completion_sentinel || !*owner_refs) std::abort();
     (*owner_refs)++;
+    if (replacing) {
+        *replacement_installed = true;
+        *replacement_new = visible == nullptr;
+        server.note_txn(owner_thread_id, TxnCounter::ExecWaveBlindSets);
+    }
     // Keep the transaction overlay selected for the handler and later keys in this command.
     shard.store().atomic_set_read_context(UINT64_MAX, state.origin_conn_id);
     return MultiPrepareWrite::Ready;
@@ -1754,7 +2067,7 @@ bool prepare_local_write_keys(Server& server, MultiExecState& state, MultiComman
         const Slice key = command.op->arg(arg);
         const uint64_t hash = FlatStore::hash_key(key);
         if (!multi_touch_key(state, shard, hash, key, true) ||
-            !shard.watch_txn_write_ready(key, state))
+            !shard.watch_txn_write_ready(key, state, hash))
             return false;
         const auto snapshot = shard.store().snapshot_prepare_write(hash, key);
         if (snapshot == FlatStore::SnapshotWriteResult::Pending) return false;
@@ -1858,6 +2171,11 @@ __attribute__((always_inline)) inline bool execute_local_command(Server& server,
             Shard& shard;
             uint32_t owner;
         } context{server, state, command, shard, owner_thread_id};
+        struct BusyCarrier {
+            Op* previous;
+            explicit BusyCarrier(Op* carrier) : previous(script_busy_carrier(carrier)) {}
+            ~BusyCarrier() { script_busy_carrier(previous); }
+        } busy_carrier(&state.client->rob().at(state.exec_op_id));
         const bool completed = script_execute_exec(shard, *command.op, &context, [](void* raw) {
             auto& c = *static_cast<Context*>(raw);
             if (!prepare_local_write_keys(c.server, c.state, c.command, c.shard, c.owner))
@@ -1871,6 +2189,44 @@ __attribute__((always_inline)) inline bool execute_local_command(Server& server,
         if (completed) complete_child_zc(shard, *command.op);
         shard.store().atomic_clear_read_epoch();
         return completed;
+    }
+    // Build the final SET candidate before installing any layer. A failed
+    // allocation leaves the predecessor intact; never install a tombstone and
+    // hope the ordinary handler can allocate its replacement afterwards.
+    { // Plain SET prepares its final candidate without cloning the predecessor.
+        bool replacing_set = command.op->argc() == 3 && command.op->cmd_name().eq_icase("set");
+#ifdef TOMO_EXECWAVE_BLIND_GET
+        // Negative-control build only: incorrectly discard SET GET's old-value reply.
+        replacing_set |= command.op->argc() == 4 && command.op->cmd_name().eq_icase("set") &&
+                         command.op->arg(3).eq_icase("get");
+#endif
+        if (replacing_set && !shard.store().maxmemory_enabled()) {
+            const Slice value = command.op->arg(2);
+            bool installed = false, new_key = false;
+            const auto prepared = prepare_write_key(server, state, shard, command.op->key(),
+                command.op->hash, owner_thread_id, nullptr, nullptr, true,
+                &value, &installed, &new_key);
+            if (prepared == MultiPrepareWrite::Retry) return false;
+            if (prepared == MultiPrepareWrite::Error) {
+                state.decision.aborted.store(true, std::memory_order_release);
+                return true;
+            }
+            if (installed) {
+                if (command.op->spec->flags & CmdFlags::NotifySelected)
+                    multi_notify_source(shard, *command.op, command.notify_order_base);
+                WatchMutationScope watch_scope(shard, &state, &state.decision.epoch,
+                    &state.decision.aborted, &state.watch_refs, state.client);
+                if (new_key) notify_record(shard, *command.op, NOTIFY_NEW, NotifyEventId::New,
+                                           command.op->key());
+                notify_record(shard, *command.op, NOTIFY_STRING, NotifyEventId::Set,
+                              command.op->key());
+                reply_ok(command.op->sink());
+                shard.store().atomic_clear_read_epoch();
+                return true;
+            }
+            // A parent-private head already avoids cloning. Preserve the existing
+            // handler and its in-place/replacement behavior for that case.
+        }
     }
     if (!prepare_local_write_keys(server, state, command, shard, owner_thread_id)) return false;
     if (command.op->spec->flags & CmdFlags::NotifySelected)
@@ -1952,8 +2308,9 @@ bool execute_cross_command(Server& server, MultiExecState& state, MultiCommand& 
     for (size_t i = 0; i < command.key_args.size(); ++i) {
         if (command.key_shards[i] != shard.id()) continue;
         const Slice key = op.arg(command.key_args[i]);
-        if (!multi_touch_key(state, shard, FlatStore::hash_key(key), key, !read_kind) ||
-            (!read_kind && !shard.watch_txn_write_ready(key, state)))
+        const uint64_t hash = FlatStore::hash_key(key);
+        if (!multi_touch_key(state, shard, hash, key, !read_kind) ||
+            (!read_kind && !shard.watch_txn_write_ready(key, state, hash)))
             return false;
     }
     shard.store().atomic_set_read_context(multi_read_cut(state), state.origin_conn_id);
@@ -2092,38 +2449,66 @@ void multi_local_runnable(MultiExecState& state, int32_t current,
             promoter->promote(promoter->context, state.owner_retries[state.slot(sid)]);
 }
 
+template <int Arrival = -1>
 __attribute__((always_inline)) inline bool /* TOMO_TOOL_BIND execute_watch_phase */
 execute_watch_phase(MultiExecState& state, Shard& shard,
-                    const MultiRetryPromoter* promoter = nullptr) {
+                    const MultiRetryPromoter* promoter = nullptr,
+                    ExecPollWait* diagnostic_wait = nullptr) {
+    // Production uses explicit template arguments; only internal fixture callers
+    // need to resolve the immutable boot mode here.
+    if constexpr (Arrival == -1) {
+#ifdef TOMO_EXECONEWAVE_RESTORE_ARRIVAL
+        return execute_watch_phase<true>(state, shard, promoter, diagnostic_wait);
+#else
+        if (state.server->thread_mode() == ThreadMode::Fused)
+            return execute_watch_phase<false>(state, shard, promoter, diagnostic_wait);
+        return execute_watch_phase<true>(state, shard, promoter, diagnostic_wait);
+#endif
+    }
+    const auto waiting = [&](ExecPollWait reason) {
+        if (diagnostic_wait) *diagnostic_wait = reason;
+        return false;
+    };
     if (state.watch_shard_done[state.slot(static_cast<uint32_t>(shard.id()))]) return true;
     if (state.kind == MultiStateKind::Execute && !state.read_only &&
         state.final_reply != MultiFinalReply::ExecAbort &&
         !state.decision.aborted.load(std::memory_order_acquire)) {
         uint8_t& noted = state.execution_noted[state.slot(shard.id())];
-        if (state.shards.size() != 1 && !(noted & 4u)) {
-            // No shard holds anything until every participant has passed
-            // program order and its blind-candidate arrival scan.
-            if (txn_blind_scan(shard, state.claims[state.slot(shard.id())], &state) !=
-                TxnBlind::Clear)
-                return false;
-            noted |= 4u;
-            if (state.watch_arrived.fetch_add(1, std::memory_order_acq_rel) + 1 ==
-                state.shards.size())
-                multi_local_runnable(state, shard.id(), promoter);
-            multi_ring_participants(state);
+        if constexpr (Arrival) {
+            if (!TOMO_EXECONEWAVE_TEST(5)) {
+                if (state.shards.size() != 1 && !(noted & 4u)) {
+                    // No shard holds anything until every participant has passed
+                    // program order and its blind-candidate arrival scan.
+                    if (txn_blind_scan(shard, state.claims[state.slot(shard.id())], &state) !=
+                        TxnBlind::Clear)
+                        return waiting(ExecPollWait::OlderUnit);
+                    noted |= 4u;
+                    const bool arrived = state.watch_arrived.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                        state.shards.size();
+                    if (arrived)
+                        multi_local_runnable(state, shard.id(), promoter);
+                    multi_ring_participants(state, state.server->worker_of_shard(shard.id()), arrived);
+                }
+                if (state.shards.size() != 1 &&
+                    state.watch_arrived.load(std::memory_order_acquire) != state.shards.size()) {
+                    return waiting(ExecPollWait::Arrival);
+                }
+            }
         }
-        if (state.shards.size() != 1 &&
-            state.watch_arrived.load(std::memory_order_acquire) != state.shards.size())
-            return false;
         if (state.debug_place_deadline && shard.id() != state.shards.front() &&
             now_ns() < state.debug_place_deadline)
-            return false;
-        const auto blind = txn_blind_scan(shard, state.claims[state.slot(shard.id())], &state);
-        if (blind == TxnBlind::Completing) return false;
+            return waiting(ExecPollWait::Delay);
+        auto blind = TOMO_EXECONEWAVE_TEST(3) ? TxnBlind::Clear :
+            txn_blind_scan(shard, state.claims[state.slot(shard.id())], &state);
+        if (TOMO_EXECONEWAVE_TEST(2) && blind == TxnBlind::Crossing) blind = TxnBlind::Completing;
+        if (blind == TxnBlind::Completing) return waiting(ExecPollWait::OlderUnit);
         if (blind == TxnBlind::Crossing) {
             TxnPhase placing = TxnPhase::Placing;
             if (state.decision.phase.compare_exchange_strong(placing, TxnPhase::Wounded,
                                                              std::memory_order_acq_rel)) {
+                if (!Arrival && state.shards.size() > 1)
+                    state.server->note_exec_onewave(state.server->worker_of_shard(shard.id()),
+                                                    Server::ExecOnewaveCounter::BlindRestarts);
                 state.backoff.store(true, std::memory_order_relaxed);
                 multi_cancel_decision(state.decision, shard.id(), TxnCounter::BlindRestarts);
             }
@@ -2138,7 +2523,7 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
                                           true};
             claim.unit_kind = 1;
             if (!shard.watch_place_unit(state.claims[state.slot(shard.id())], claim, promoter))
-                return false;
+                return waiting(ExecPollWait::OlderUnit);
             noted |= 16u;  // placed, including a subsequent WATCH validation wait
         }
     }
@@ -2149,7 +2534,7 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
                             watched.ns);
             if (!shard.watch_add(key, state.client, state.watch_generation, watched.db)) {
                 shard.note_txn_boundary(Shard::TxnWatchNote);
-                return false;
+                return waiting(ExecPollWait::Watch);
             }
         }
     } else if (state.kind == MultiStateKind::Execute &&
@@ -2165,7 +2550,7 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
                     key, state.client, state.watch_generation, &state, &state.decision.epoch,
                     &state.decision.aborted, &state.watch_refs, state_writes_key(state, watched),
                     &state, !state.read_only))
-                return false;
+                return waiting(ExecPollWait::Watch);
         }
         if (state.client->watch_dirty()) {
             state.watch_failed.store(true, std::memory_order_release);
@@ -2180,7 +2565,7 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
             if (!shard.watch_write_ready(Slice(
                     watched.key.data(), static_cast<uint32_t>(watched.key.size()), watched.ns))) {
                 shard.note_txn_boundary(Shard::TxnWatchNote);
-                return false;
+                return waiting(ExecPollWait::Watch);
             }
             shard.watch_remove(
                 Slice(watched.key.data(), static_cast<uint32_t>(watched.key.size()), watched.ns),
@@ -2201,7 +2586,7 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
                     state.server->note_txn(
                         state.server->worker_of_shard(shard.id()),
                         state.read_only ? TxnCounter::Readonly : TxnCounter::Executed);
-            } else {
+            } else if (!TOMO_EXECONEWAVE_TEST(6)) {
                 // Finish an observed wound before the finalizer can mistake
                 // it for a terminal execution error at undecided epoch zero.
                 uint64_t zero = 0;
@@ -2211,7 +2596,8 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
             }
         }
         state.watch_phase_done.store(true, std::memory_order_release);
-        multi_ring_participants(state);
+        multi_ring_participants(state, state.server->worker_of_shard(shard.id()), true,
+                                MultiWaveBell::Placement);
         multi_local_runnable(state, shard.id(), promoter);
     }
     return true;
@@ -2384,10 +2770,162 @@ bool multi_wb_prefix_hold(Client& client) {
 }
 #endif
 
+// Only local transaction work whose cleanup needs no owner is done here. WATCH outside MULTI and
+// watched DISCARD/UNWATCH/RESET/EXEC must stay outside a running activation (answered BUSY).
+// Redis processCommand order during a busy script: no-multi refusal, then BUSY for commands
+// without ALLOW_BUSY (rejectCommand aborts an EXEC with that reason, execCommandAbort), then
+// queueing. So inside MULTI the ALLOW_BUSY commands are QUEUED (SHUTDOWN: "not allowed inside
+// a transaction"), WATCH answers its own error, and each such reply keeps the queue contiguous.
+MultiBusy multi_busy_local(Server& server, Client& client, Op& op, uint32_t io, bool allow_busy,
+                           const char* busy_reason) {
+    auto* session = client.multi_session();
+    if (session && session->pending) return MultiBusy::Busy;
+    const bool queueing = session && session->active;
+    const bool watched = session && !session->watched.empty();
+    const MultiVerb verb = multi_verb(op.spec);
+    const auto id = client.rob().dispatch_id();
+    auto local = [&] {
+        if (queueing && id != session->next_queue_op_id) session->queue_error = true;
+        MultiExecState* dispatch = nullptr;
+        const auto action = multi_handle_io(server, client, op, io, dispatch);
+        if ((action != MultiIoAction::LocalDone && action != MultiIoAction::LocalRejected) ||
+            dispatch)
+            std::abort();
+        if (queueing) session->next_queue_op_id = id + 1;
+        return MultiBusy::Done;
+    };
+    if (verb == MultiVerb::V_multi || verb == MultiVerb::V_discard || verb == MultiVerb::V_unwatch) {
+        // MULTI only opens local queue state. An active UNWATCH is queued locally;
+        // an inactive UNWATCH or DISCARD with watches requires owner cleanup.
+        if (watched && verb != MultiVerb::V_multi && !(verb == MultiVerb::V_unwatch && queueing))
+            return MultiBusy::Busy;
+        return local();
+    }
+    if (verb == MultiVerb::V_exec) {
+        // discardTransaction also unwatches; with watched keys that needs the owners.
+        if (watched) return MultiBusy::Busy;
+        if (session) {
+            session->active = false;
+            session->queue_error = false;
+            session->clear_queue();
+        }
+        client.next_watch_generation();
+        client.clear_watch_dirty();
+        char text[256];
+        std::snprintf(text, sizeof(text), "EXECABORT Transaction discarded because of: %s",
+                      busy_reason);
+        reply_err(op.sink(), text);
+        return MultiBusy::Done;
+    }
+    if (!queueing) return MultiBusy::Pass;
+    if (verb == MultiVerb::V_watch || allow_busy) return local();
+    return MultiBusy::Pass;
+}
+
 void multi_mark_queue_error(Client& client) {
     MultiSession* session = client.multi_session();
     if (session && session->active) session->queue_error = true;
 }
+
+namespace {
+// MAXMEMORY ADMISSION OF A TRANSACTION, AS REDIS processCommand DOES IT.
+// Redis refuses a deny-oom command with shared.oomerr when performEvictions() cannot bring used
+// memory under maxmemory: inside MULTI at queue time (rejectCommand flags the transaction, so EXEC
+// answers EXECABORT ... previous errors), and EXEC itself when a queued command is deny-oom
+// (execCommandAbort). TomoKV admits writes per shard (maxmemory / shards): an owner refuses a new
+// key once its shard cannot take one more key's slot (budget_admit, make_room_for). The IO asks
+// the same question of each shard's published statistics. An evicting policy is assumed to make
+// room, as the owner will when the command runs, unless even an empty shard is too small.
+bool multi_shard_full(Server& server, const LiveConfigSnapshot& config, uint32_t sid) {
+    constexpr uint64_t slot = FlatStore::kSlotOverheadPerKey;
+    const uint64_t limit = config.maxmemory / server.nshards();
+    if (config.policy != MaxmemoryPolicy::NoEviction) return slot > limit;
+    const Shard& shard = server.shard(static_cast<int32_t>(sid));
+    const uint64_t keys = shard.published_size();
+    return shard.published_obj_bytes() + (keys + 1) * slot > limit;
+}
+
+bool multi_any_shard_full(Server& server, const LiveConfigSnapshot& config) {
+    for (uint32_t sid = 0; sid < server.nshards(); ++sid)
+        if (multi_shard_full(server, config, sid)) return true;
+    return false;
+}
+
+// `stamped` carries the queued command's argv with its database namespaces. A keyless deny-oom
+// command (FUNCTION LOAD, SUBSCRIBE, a zero-key script) and a command whose database is not known
+// before EXEC (after a queued SWAPDB) are refused when any shard is full.
+[[gnu::cold, gnu::noinline]] bool multi_command_oom(Server& server,
+                                                    const LiveConfigSnapshot& config,
+                                                    const MultiQueuedCommand& queued, Op& stamped,
+                                                    bool db_known) {
+    if (!db_known) return multi_any_shard_full(server, config);
+    std::vector<uint32_t> args;
+    command_key_args(queued, args);
+    if (args.empty()) return multi_any_shard_full(server, config);
+    for (uint32_t arg : args)
+        if (multi_shard_full(server, config,
+                             server.router().shard_of(FlatStore::hash_key(stamped.arg(arg)))))
+            return true;
+    return false;
+}
+
+// Queue time. `op` is the live frame, already stamped with the connection's database.
+bool multi_queue_oom(Server& server, Client& client, MultiSession& session, Op& op,
+                     const MultiQueuedCommand& queued, uint32_t io) {
+    if (__builtin_expect(!server.maxmemory_configured(), true)) return false;
+    const LiveConfigSnapshot config = server.live_config_snapshot(io);
+    if (!config.maxmemory || !command_metadata_deny_oom(op)) return false;
+    if (session.queued_db < 0 || static_cast<uint8_t>(session.queued_db) == client.session().db_index)
+        return multi_command_oom(server, config, queued, op, session.queued_db != -2);
+    // A queued SELECT moved this command to another database: stamp a copy for it.
+    Op probe;
+    probe.spec = queued.spec;
+    for (uint32_t i = 0; i < op.argc(); ++i)
+        if (!probe.push_arg(op.arg(i))) return multi_any_shard_full(server, config);
+    if constexpr (!kSingleDatabase)
+        multidb_stamp(server, probe, static_cast<uint8_t>(session.queued_db));
+    return multi_command_oom(server, config, queued, probe, true);
+}
+
+// EXEC: Redis refuses EXEC when any queued command is deny-oom and memory is still over the
+// limit. Replays the queue's SELECTs as prepare_commands does.
+[[gnu::cold, gnu::noinline]] bool multi_exec_oom_slow(Server& server, Client& client,
+                                                      const MultiSession& session,
+                                                      const LiveConfigSnapshot& config) {
+    uint8_t db = client.session().db_index;
+    bool db_known = true;
+    for (const MultiQueuedCommand& queued : session.queue) {
+        if (queued.verb == MultiVerb::V_select && queued.argv.size() > 1) {
+            uint8_t selected = db;
+            if (multidb_parse_index(Slice(queued.argv[1].data(), queued.argv[1].size()),
+                                    server.cfg().databases, selected))
+                db = selected;
+            continue;
+        }
+        if (queued.verb == MultiVerb::V_swapdb) {
+            db_known = false;
+            continue;
+        }
+        Op probe;
+        probe.spec = queued.spec;
+        bool copied = true;
+        for (const auto& arg : queued.argv)
+            copied &= probe.push_arg(Slice(arg.data(), static_cast<uint32_t>(arg.size())));
+        if (!copied) return multi_any_shard_full(server, config);
+        if (!command_metadata_deny_oom(probe)) continue;
+        if constexpr (!kSingleDatabase) multidb_stamp(server, probe, db);
+        if (multi_command_oom(server, config, queued, probe, db_known)) return true;
+    }
+    return false;
+}
+
+bool multi_exec_oom(Server& server, Client& client, const MultiSession& session, uint32_t io) {
+    if (session.queue.empty() || __builtin_expect(!server.maxmemory_configured(), true))
+        return false;
+    const LiveConfigSnapshot config = server.live_config_snapshot(io);
+    return config.maxmemory && multi_exec_oom_slow(server, client, session, config);
+}
+}  // namespace
 
 MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t owner_io,
                               MultiExecState*& dispatch) {
@@ -2407,6 +2945,7 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
         } else {
             session->active = true;
             session->queue_error = false;
+            session->queued_db = -1;
             session->next_queue_op_id = client.rob().dispatch_id() + 1;
 #ifdef TOMO_EXEC1S_WB
             session->wb_block_start = client.rob().dispatch_id();
@@ -2531,6 +3070,29 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
             reply_err(op.sink(), "ERR EXEC without MULTI");
             return MultiIoAction::LocalDone;
         }
+        // Redis checks maxmemory before the disk error: rejectCommand(EXEC) -> execCommandAbort,
+        // whose discardTransaction also unwatches.
+        if (__builtin_expect(multi_exec_oom(server, client, *session, owner_io), false)) {
+            MultiExecState* cleanup = nullptr;
+            if (!session->watched.empty()) {
+                cleanup = prepare_unwatch_state(server, client, owner_io, *session,
+                                                MultiStateKind::Unwatch, MultiFinalReply::ExecOom);
+                if (!cleanup) {
+                    reply_err(op.sink(), "ERR out of memory");
+                    return MultiIoAction::LocalDone;
+                }
+            }
+            session->active = session->queue_error = false;
+            session->clear_queue();
+            if (cleanup) {
+                session->pending = dispatch = cleanup;
+                return MultiIoAction::Dispatch;
+            }
+            client.next_watch_generation();
+            client.clear_watch_dirty();
+            reply_err(op.sink(), kMultiExecAbortOom);
+            return MultiIoAction::LocalRejected;
+        }
         if (server.aof().failed()) {
             bool writes = false;
             for (const auto& queued : session->queue) {
@@ -2582,7 +3144,13 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
             return MultiIoAction::LocalDone;
         }
         state->admitted = true;
-        server.atomic_apply_open(owner_io, state->apply_open);
+        // snapstall12: the snapshot apply window opens at PUBLICATION (multi_dispatch_attempt), not
+        // here. An admitted EXEC that publication refuses (an owner inbox or this IO's read-cut
+        // window full) waits unpublished in session->pending, and only its IO's parse pass can
+        // publish it -- which script_window_resume holds back while a snapshot barrier is armed. A
+        // window opened here made that cut drain wait for it forever (chaos11: SAVE/BGSAVE/
+        // BGREWRITEAOF stalled with every owner queue empty). Unpublished, it has installed nothing
+        // a cut could split; it publishes, and opens its window, after the barrier clears.
         state->admission_generation = generation;
         state->reset_watch = true;
         state->watched = std::move(session->watched);
@@ -2671,10 +3239,47 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
         return MultiIoAction::LocalDone;
     }
     MultiQueuedCommand queued;
-    if (!queued_copy(op, queued)) {
+    try {
+#ifdef TOMO_EXECSETUP_NO_REUSE
+        // Allocation falsifier, defined only by the serverless control target.
+        if (session->queue.empty()) session->arena.reset();
+#endif
+        if (!session->arena || (session->queue.empty() && session->arena.use_count() != 1))
+            session->arena = std::make_shared<MultiArgArena>();
+        if (session->queue.empty()) {
+            if (session->arena->bytes.capacity()) {
+                ++session->arena_reuses;
+                server.note_txn(owner_io, TxnCounter::SetupArenaReuses);
+            }
+            session->arena->bytes.clear();
+            session->arena->ranges.clear();
+        }
+    } catch (const std::bad_alloc&) {
         session->queue_error = true;
         reply_err(op.sink(), "ERR out of memory");
         return MultiIoAction::LocalDone;
+    }
+    if (!queued_copy(op, queued, session->arena)) {
+        session->queue_error = true;
+        reply_err(op.sink(), "ERR out of memory");
+        return MultiIoAction::LocalDone;
+    }
+    // Redis processCommand refuses for memory before queueing; rejectCommand flags the
+    // transaction. The copy's arena bytes are reclaimed with the queue.
+    if (__builtin_expect(multi_queue_oom(server, client, *session, op, queued, owner_io), false)) {
+        session->queue_error = true;
+        reply_err(op.sink(), kMultiOomError);
+        return MultiIoAction::LocalRejected;
+    }
+    if constexpr (!kSingleDatabase) {
+        if (__builtin_expect(queued.verb == MultiVerb::V_select, false)) {
+            uint8_t selected = 0;
+            if (session->queued_db != -2 && op.argc() > 1 &&
+                multidb_parse_index(op.arg(1), server.cfg().databases, selected))
+                session->queued_db = selected;
+        } else if (__builtin_expect(queued.verb == MultiVerb::V_swapdb, false)) {
+            session->queued_db = -2;
+        }
     }
     try {
         session->queue.push_back(std::move(queued));
@@ -2683,7 +3288,7 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
         reply_err(op.sink(), "ERR out of memory");
         return MultiIoAction::LocalDone;
     }
-    for (const std::string& arg : session->queue.back().argv)
+    for (const auto arg : session->queue.back().argv)
         session->query_bytes += arg.size() + sizeof(void*);
     reply_simple(op.sink(), "QUEUED");
     return MultiIoAction::LocalDone;
@@ -2786,6 +3391,11 @@ bool multi_dispatch_attempt(Server& server, ThreadCtx& self, ScatterArenaPool& p
     // A pending EXEC may survive queue or snapshot-window backpressure while shard ownership
     // migrates. Derive owner sentinels only on the final, no-failure path immediately before the
     // first task can become visible, so their slots match the routes used by this publication.
+    // This is also where an admitted EXEC's snapshot apply window opens: a first attempt
+    // (snapstall12; not at admission) and a retry alike. Both arrive right after a snapshot-barrier
+    // check (atomic_try_admit, or script_window_resume clearing a refused frame's backpressure, or
+    // txn_retry_held), so a cut drain never waits on a window that only the barrier's release can
+    // publish.
     if (!dispatch->apply_open.load(std::memory_order_relaxed))
         server.atomic_apply_open(self.id(), dispatch->apply_open);
     dispatch->exec_op_id = op_id;
@@ -2856,15 +3466,22 @@ bool multi_dispatch_entry_impl(IoLoop& loop, Client& client, Op& op, uint32_t co
     if (auto* tracking = loop.climon_conn_find(client.id())) {
         tracking->tracking_dispatch =
             tracking->tracking_on && (!clientcompat_post() || !multi_session_active(client));
-        if (action == MultiIoAction::LocalDone && was_queueing && !multi_session_active(client))
+        if ((action == MultiIoAction::LocalDone || action == MultiIoAction::LocalRejected) &&
+            was_queueing && !multi_session_active(client))
             tracking->caching_armed = false;
     }
     if (was_queueing) queue_session->next_queue_op_id = op_id + 1;
-    if (action == MultiIoAction::LocalDone) {
-        if (latency_started && (op.spec->flags & CmdFlags::Transaction))
+    if (action == MultiIoAction::LocalDone || action == MultiIoAction::LocalRejected) {
+        // A rejected command is not executed: Redis counts it in rejected_calls and records no
+        // latency sample for it.
+        const bool rejected = action == MultiIoAction::LocalRejected;
+        if (!rejected && latency_started && (op.spec->flags & CmdFlags::Transaction))
             latency_tracking_finish(loop.self_->id(), op, latency_started);
         client.advance_parse(consumed);
-        loop.self_->note_command(op.spec->id);
+        if (rejected)
+            loop.self_->note_command_rejected(op.spec->id);
+        else
+            loop.self_->note_command(op.spec->id);
         loop.flip_fingerprint_note(*op.spec, op);
         loop.finish_prebuilt(&client, op);
         return true;
@@ -2939,7 +3556,8 @@ MultiExecState* multi_rebuild_attempt(MultiExecState& previous) {
     try {
         std::vector<MultiQueuedCommand> queue;
         queue.reserve(previous.commands.size());
-        // Old child Ops retain slices into these strings until record retirement.
+        // Old child Ops and the replacement retain the immutable arena generation
+        // until their independent record-retirement fences complete.
         for (const auto& command : previous.commands) queue.push_back(command->queued);
         next->watched = previous.watched;
         if (!prepare_commands(server, *next, queue)) throw std::bad_alloc();
@@ -3041,8 +3659,8 @@ bool multi_exec_io_commands(IoLoop& loop, MultiExecState& state) {
                 return false;
         } else if (verb == MultiVerb::V_publish || verb == MultiVerb::V_spublish) {
             auto chain = std::make_shared<PubSubNotificationChain>();
-            chain->items.push_back(PubSubNotificationItem{command.queued.argv[1],
-                                                          command.queued.argv[2], &child,
+            chain->items.push_back(PubSubNotificationItem{std::string(command.queued.argv[1]),
+                                                          std::string(command.queued.argv[2]), &child,
                                                           verb == MultiVerb::V_spublish});
             chain->completed = multi_io_child_completed;
             chain->completion = &state;
@@ -3085,8 +3703,14 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
             pending = node->next;
             if (node->kind == MultiRetryNode::Kind::Group) {
                 auto& previous = *static_cast<ScatterState*>(node->unit);
-                Client* client = previous.commit_client;
-                if (previous.kind == Kind::Script)
+                const auto& attempt = *previous.group_attempt();
+                Client* client = attempt.script_front_waiting ? attempt.script_front_task.client
+                                                             : previous.commit_client;
+                if (attempt.script_front_waiting)
+                    script_front_resume<IofusedPrivateQueue>(
+                        *loop.srv_, *loop.self_, loop.ring_, previous,
+                        client->rob().at(attempt.script_front_task.op_id));
+                else if (previous.kind == Kind::Script)
                     script_escalate_redispatch<IofusedPrivateQueue>(
                         *loop.srv_, *loop.self_, loop.ring_, loop.scatter_pool_, previous);
                 else
@@ -3125,7 +3749,7 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
                                   (command->queued.verb == MultiVerb::V_spublish)))
                                 continue;
                             chain->items.push_back(PubSubNotificationItem{
-                                command->queued.argv[1], command->queued.argv[2], command->op.get(),
+                                std::string(command->queued.argv[1]), std::string(command->queued.argv[2]), command->op.get(),
                                 (command->queued.verb == MultiVerb::V_spublish)});
                         }
                         chain->completed = [](void* context) {
@@ -3238,6 +3862,9 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
             }
         }
         if (!room) break;
+        // The last owner task of an ownerless unit destroys it (multi_execute_task's tail), so
+        // the state is marked published before the first task can be seen, never after.
+        multi_internal_dispatch_started(state);
         for (uint32_t i = 0; i < count; i++) {
             const int32_t sid = multi_dispatch_shard(state, i);
             ThreadCtx& owner = loop.srv_->thread(loop.srv_->worker_of_shard(sid));
@@ -3251,7 +3878,6 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
             }();
             if (!posted) std::abort();
         }
-        multi_internal_dispatch_started(state);
         loop.pending_multi_cleanups_.pop_front();
         work++;
     }
@@ -3278,6 +3904,13 @@ void multi_close_entry(IoLoop& loop, Client& client) {
     // close_client's !closing() block would free such a member with its pointer still queued.
     // Living in this out-of-line function keeps close_client, which the IO templates inline into
     // parse_and_dispatch, byte-identical to PRE. A no-op for a connection that never queued.
+    // Script routing metadata and its scatter pointer are IO-published and remain stable
+    // until retirement. Publish close without reading IO-owned Client flags on a peer EX.
+    for (uint64_t id = client.rob().flush_id(); id < client.rob().dispatch_id(); ++id) {
+        Op& op = client.rob().at(id);
+        if (op.spec && (op.spec->flags & CmdFlags::ScriptRoute))
+            if (auto* state = op.scatter_state()) script_front_cancel(*state);
+    }
     script_window_forget(*loop.srv_, loop.self_->id(), client);
     if (MultiExecState* cleanup = multi_prepare_close(*loop.srv_, client, loop.self_->id()))
         loop.pending_multi_cleanups_.push_back(cleanup);
@@ -3371,6 +4004,45 @@ bool multi_task_tagged(const Task& task) {
     return (reinterpret_cast<uintptr_t>(task.scatter) & kMultiTaskTag) != 0;
 }
 
+bool multi_task_connection_barrier(const Task& task) {
+    const auto& state = *reinterpret_cast<const MultiExecState*>(
+        reinterpret_cast<uintptr_t>(task.scatter) & ~kMultiTaskTag);
+    if (state.database_publish || state.kind == MultiStateKind::Close) return false;
+    constexpr uint32_t global = CmdFlags::Admin | CmdFlags::AllShards |
+        CmdFlags::ConfigRoute | CmdFlags::PubSub | CmdFlags::FlipAsync;
+    for (const auto& command : state.commands)
+        if (!command->queued.spec || (command->queued.spec->flags & global)) return false;
+    return true;
+}
+
+// A posted task pins this attempt until its owner completes. IO retries build a
+// replacement only after all old tasks finish; no claim bytes are read from a child
+// ScatterState, whose groups can change while other shard tasks wait at a barrier.
+uint32_t multi_weave_keys(const Task& task, int32_t shard, WeaveKey* out, uint32_t cap, bool* keyless) {
+    const auto* state = reinterpret_cast<const MultiExecState*>(
+        reinterpret_cast<uintptr_t>(task.scatter) & ~kMultiTaskTag);
+    if (state->kind != MultiStateKind::Execute || shard < 0 ||
+        state->decision.aborted.load(std::memory_order_acquire)) {
+        if (keyless) *keyless = true;
+        return 0;
+    }
+    const auto slot = state->slot(shard);
+    // These two fields have exactly one writer: this shard's owner. Hint arrival
+    // once, not each continuation of placement/execution/finalization.
+    if (state->watch_shard_done[slot] || (state->execution_noted[slot] & 4u)) {
+        if (keyless) *keyless = true;
+        return 0;
+    }
+    uint32_t n = 0;
+    for (const auto& claim : state->claims[slot]) {
+        if (n == cap) break;
+        if (claim.key.empty()) continue; // whole-shard dependency has no probe key
+        if (out) out[n] = {claim.hash, claim.key.slice(), 0, false, true};
+        ++n;
+    }
+    return n;
+}
+
 bool multi_task_owns_epoch(const Task& task, const void* group_epoch) {
     const uintptr_t tagged = reinterpret_cast<uintptr_t>(task.scatter);
     const auto* state = reinterpret_cast<const MultiExecState*>(tagged & ~kMultiTaskTag);
@@ -3446,22 +4118,167 @@ MultiOwnerRetryNode& multi_owner_retry_node(const Task& task) {
     return state.owner_retries[state.slot(task.shard)];
 }
 
+// Only the owner writes its own counters: a load and a store, never a locked add on the
+// waiting path.
+static inline void exec_wait_note(std::atomic<uint64_t>& counter) {
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+// Retry queues retain ownership/lifetime while the owner samples an existing
+// release-published barrier word. No remote links or owner-private fields are read.
+bool multi_exec_wait_ready(const Task& task, uint32_t owner, bool event) {
+    auto& state = *reinterpret_cast<MultiExecState*>(
+        reinterpret_cast<uintptr_t>(task.scatter) & ~kMultiTaskTag);
+    auto& server = *state.server;
+#ifdef TOMO_EXECWAIT_NO_GUARD
+    return true;
+#endif
+    auto& counters = server.exec_poll_counters(owner);
+    // Always let the normal dispatch path forward a stale route.
+    if (server.worker_of_shard(task.shard) != owner) return true;
+    const auto reason = static_cast<ExecPollWait>(state.owner_retries[state.slot(task.shard)].wait_reason);
+    bool ready;
+    switch (reason) {
+    case ExecPollWait::Arrival:
+        ready = state.watch_arrived.load(std::memory_order_acquire) == state.shards.size() ||
+                state.decision.aborted.load(std::memory_order_acquire);
+        break;
+    case ExecPollWait::Placement:
+        ready = state.watch_phase_done.load(std::memory_order_acquire);
+        break;
+    case ExecPollWait::Decision:
+        ready = state.finalized.load(std::memory_order_acquire);
+        break;
+    default:
+        if (!event) exec_wait_note(counters.wait_backstops);
+        return true;
+    }
+#ifdef TOMO_EXECWAIT_DROP_RELEASE
+    ready = false;
+#endif
+#ifdef TOMO_EXECWAIT_BACKSTOP
+    if (ready) {
+        exec_wait_note(counters.wait_backstops);
+        return true;
+    }
+#endif
+    exec_wait_note(ready ? counters.wait_releases : counters.wait_skips);
+    return ready;
+}
+
+// This snapshot reads only the running shard owner's fields. Shared publications
+// by peers do not count as this task advancing. The command done bytes capture
+// stage work even when the shard cursor has not moved yet.
+struct ExecPollProgress {
+    uint32_t cursor;
+    uint64_t command_steps = 0;
+    uint8_t watch, joined, noted;
+    ExecPollProgress(const MultiExecState& state, uint32_t sid)
+        : cursor(state.shard_cursors[state.slot(sid)]),
+          watch(state.watch_shard_done[state.slot(sid)]),
+          joined(state.execution_joined[state.slot(sid)]),
+          noted(state.execution_noted[state.slot(sid)] & (4u | 16u)) {
+        for (uint32_t index : state.shard_commands[state.slot(sid)]) {
+            const auto& done = state.commands[index]->shard_done;
+            command_steps += done[done.size() == 1 ? 0 : sid];
+        }
+    }
+    bool operator==(const ExecPollProgress&) const = default;
+};
+struct ExecPollOff { void record(ExecPollWait) {} };
+struct ExecPollObservation {
+    MultiExecState& state;
+    uint32_t sid, owner;
+    bool resumed;
+    ExecPollProgress before;
+    ExecPollObservation(MultiExecState& s, uint32_t shard, uint32_t tid)
+        : state(s), sid(shard), owner(tid),
+          resumed(s.execution_noted[s.slot(shard)] & 32u), before(s, shard) {
+        // Existing spare owner-local noted bit. Reset with the participant at admission.
+        state.execution_noted[state.slot(sid)] |= 32u;
+    }
+    void record(ExecPollWait wait) {
+#ifdef TOMO_EXECPOLL_DROP_OBSERVATION
+        // Negative control: real tasks still finish, but the diagnostic must fail.
+        return;
+#endif
+        const bool advanced = wait == ExecPollWait::Complete ||
+                              !(before == ExecPollProgress(state, sid));
+        state.server->exec_poll_counters(owner)
+            .values[resumed][advanced][static_cast<unsigned>(wait)].fetch_add(
+                1, std::memory_order_relaxed);
+    }
+};
+
+// Pre-handler program-order holds share the same owner-local observation bit.
+// The caller has already checked routing, so no foreign participant state is read.
+void multi_exec_poll_dispatch_wait(const Task& task, uint32_t owner) {
+    const auto tagged = reinterpret_cast<uintptr_t>(task.scatter);
+    auto& state = *reinterpret_cast<MultiExecState*>(tagged & ~kMultiTaskTag);
+    ExecPollObservation observation(state, task.shard, owner);
+    observation.record(ExecPollWait::OlderUnit);
+}
+
+template <bool Arrival, bool Tracked>
+__attribute__((noinline, cold)) static MultiTaskResult multi_execute_task_diagnostic(
+    Server& server, const Task& task, Shard& shard, uint32_t owner_thread_id, uint32_t owner_domain,
+    AofOwnerContext* aof_context, const MultiRetryPromoter* promoter) {
+    constexpr bool Diagnostic = true;
+#include "multi_execute.inc"
+}
+
+template <bool Arrival>
 __attribute__((noinline, cold)) static MultiTaskResult multi_execute_task_tracked(
     Server& server, const Task& task, Shard& shard, uint32_t owner_thread_id, uint32_t owner_domain,
     AofOwnerContext* aof_context, const MultiRetryPromoter* promoter) {
     constexpr bool Tracked = true;
+    constexpr bool Diagnostic = false;
 #include "multi_execute.inc"
 }
 
-MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shard,
+template <bool Arrival>
+[[gnu::cold]] [[gnu::noinline]] MultiTaskResult multi_execute_task_mode(Server& server, const Task& task, Shard& shard,
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
                                    const MultiRetryPromoter* promoter) {
+    if (__builtin_expect(server.debug_exec_poll(owner_thread_id), false)) {
+        if (server.latency_tracking())
+            return multi_execute_task_diagnostic<Arrival, true>(server, task, shard, owner_thread_id,
+                                                       owner_domain, aof_context, promoter);
+        return multi_execute_task_diagnostic<Arrival, false>(server, task, shard, owner_thread_id,
+                                                    owner_domain, aof_context, promoter);
+    }
     if (__builtin_expect(server.latency_tracking(), false))
-        return multi_execute_task_tracked(server, task, shard, owner_thread_id, owner_domain,
+        return multi_execute_task_tracked<Arrival>(server, task, shard, owner_thread_id, owner_domain,
                                           aof_context, promoter);
     constexpr bool Tracked = false;
+    constexpr bool Diagnostic = false;
 #include "multi_execute.inc"
+}
+
+#define TOMO_MULTI_ENTRY(name, arrival) \
+MultiTaskResult name(Server& server, const Task& task, Shard& shard, \
+                    uint32_t owner_thread_id, uint32_t owner_domain, \
+                    AofOwnerContext* aof_context, const MultiRetryPromoter* promoter) { \
+    return multi_execute_task_mode<arrival>(server, task, shard, owner_thread_id, \
+                                            owner_domain, aof_context, promoter); \
+}
+TOMO_MULTI_ENTRY(multi_execute_task_split, true)
+#ifdef TOMO_EXECONEWAVE_RESTORE_ARRIVAL
+TOMO_MULTI_ENTRY(multi_execute_task_fused, true)
+#else
+TOMO_MULTI_ENTRY(multi_execute_task_fused, false)
+#endif
+#undef TOMO_MULTI_ENTRY
+
+MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shard,
+                                  uint32_t owner_thread_id, uint32_t owner_domain,
+                                  AofOwnerContext* aof_context, const MultiRetryPromoter* promoter) {
+    if (server.thread_mode() == ThreadMode::Fused)
+        return multi_execute_task_fused(server, task, shard, owner_thread_id,
+                                       owner_domain, aof_context, promoter);
+    return multi_execute_task_split(server, task, shard, owner_thread_id,
+                                   owner_domain, aof_context, promoter);
 }
 
 void multi_retire(Client& client, Op& op, std::vector<MultiExecState*>& deferred) {
@@ -3590,7 +4407,7 @@ uint64_t multi_session_memory(const Client& client) {
     if (!session) return 0;
     uint64_t bytes = 0;
     for (const MultiQueuedCommand& command : session->queue)
-        for (const std::string& arg : command.argv) bytes += arg.size();
+        for (const auto arg : command.argv) bytes += arg.size();
     return bytes;
 }
 
@@ -3606,7 +4423,11 @@ uint64_t multi_session_query_bytes(const Client& client) {
 
 namespace {
 
-std::string watch_key_string(Slice key) { return database_owned_key(key); }
+[[maybe_unused]] std::string watch_key_string(Slice key) { return database_owned_key(key); }
+
+TxnKeyName watch_key_name(Slice key) {
+    return TxnKeyName::borrowed(key, FlatStore::hash_key(key));
+}
 
 template <typename Fn>
 void for_each_spec_key(Op& op, Fn&& fn) {
@@ -3659,6 +4480,7 @@ bool txn_reservation_live(const Shard::WatchReservation& r) {
 }
 bool /* TOMO_TOOL_BIND txn_wound */ txn_wound(const Shard::WatchReservation& holder, Shard& shard,
                                               Server& server) {
+    if (TOMO_EXECONEWAVE_TEST(4)) return false;
     auto view = txn_unit_view(holder);
     TxnPhase placing = TxnPhase::Placing;
     if (!view.phase->compare_exchange_strong(placing, TxnPhase::Wounded, std::memory_order_acq_rel))
@@ -3668,6 +4490,13 @@ bool /* TOMO_TOOL_BIND txn_wound */ txn_wound(const Shard::WatchReservation& hol
     // CAS first; that must neither lose the count nor suppress the abort store.
     server.note_txn(server.worker_of_shard(shard.id()),
                     holder.unit_kind == 1 ? TxnCounter::Wounds : TxnCounter::GroupWounds);
+    if (holder.unit_kind == 2) {
+        // Only claim-first script holders contribute to this counter.
+        const auto& state = *static_cast<const ScatterState*>(holder.token);
+        if (state.kind == Kind::Script && state.group_attempt())
+            server.note_script_onewave(server.worker_of_shard(shard.id()),
+                                        Server::ScriptOnewaveCounter::Wounds);
+    }
     holder.epoch->compare_exchange_strong(zero, kAtomicCancelledEpoch, std::memory_order_acq_rel);
     holder.aborted->store(true, std::memory_order_release);
     return true;
@@ -3677,7 +4506,7 @@ bool /* TOMO_TOOL_BIND txn_wound */ txn_wound(const Shard::WatchReservation& hol
 #include "txn_key_queue.inc"
 
 uint64_t Shard::watch_writer_stamp(Slice key, const void* token, bool whole) const {
-    const auto found = watch_reservations_.find(whole ? std::string{} : watch_key_string(key));
+    const auto found = watch_reservations_.find(whole ? TxnKeyName{} : watch_key_name(key));
     if (found == watch_reservations_.end()) return 0;
     for (const auto& r : found->second.marks)
         if ((TOMO_TXN_REGISTRY_VISIT(), r.entry_kind == 2) && r.token == token)
@@ -3686,7 +4515,7 @@ uint64_t Shard::watch_writer_stamp(Slice key, const void* token, bool whole) con
 }
 
 bool Shard::watch_writer_mark(Slice key, const void* token, bool whole, uint64_t stamp) {
-    const auto owned = whole ? std::string{} : watch_key_string(key);
+    const auto owned = whole ? TxnKeyName{} : watch_key_name(key);
     if (auto found = watch_reservations_.find(owned); found != watch_reservations_.end())
         for (const auto& r : found->second.marks)
             if ((TOMO_TXN_REGISTRY_VISIT(), r.entry_kind == 2) && r.token == token)
@@ -3704,7 +4533,7 @@ bool Shard::watch_writer_mark(Slice key, const void* token, bool whole, uint64_t
 }
 
 bool Shard::watch_writer_unmark(Slice key, const void* token, bool whole) {
-    const auto found = watch_reservations_.find(whole ? std::string{} : watch_key_string(key));
+    const auto found = watch_reservations_.find(whole ? TxnKeyName{} : watch_key_name(key));
     if (found == watch_reservations_.end()) return false;
     auto& list = found->second.marks;
     const auto removed = std::erase_if(list, [&](const auto& r) {
@@ -3767,7 +4596,7 @@ void Shard::watch_writer_check(Slice key, bool whole, uint64_t stamp) {
     } else {
         if (auto it = watch_reservations_.find(""); it != watch_reservations_.end())
             check(it->second.held);
-        if (auto it = watch_reservations_.find(watch_key_string(key));
+        if (auto it = watch_reservations_.find(watch_key_name(key));
             it != watch_reservations_.end())
             check(it->second.held);
     }
@@ -3780,7 +4609,7 @@ void Shard::watch_writer_check(Slice key, bool whole, uint64_t stamp) {
 // reservation is kept. Only an undecided BLOCKING reservation -- the EXEC validate claim --
 // makes this return false; an undecided atomic-group write reservation is left in place and
 // answers "ready", because nothing may wait on it (Shard::WatchReservation::blocking).
-bool Shard::watch_finalize_queue(const std::string& key, TxnKeyQueue& queue) {
+bool Shard::watch_finalize_queue(const TxnKeyName& key, TxnKeyQueue& queue) {
     auto& list = queue.held;
     bool blocked = false;
     std::array<uint64_t, 4> dirty{};
@@ -3809,8 +4638,18 @@ bool Shard::watch_finalize_queue(const std::string& key, TxnKeyQueue& queue) {
         if (reservation.refs) reservation.refs->fetch_sub(1, std::memory_order_release);
     }
     list.erase(list.begin() + keep, list.end());
-    if (dirty[0] || dirty[1] || dirty[2] || dirty[3]) {
-        auto watchers = watchers_.find(key);
+    if (!watchers_.empty() && (dirty[0] || dirty[1] || dirty[2] || dirty[3])) {
+#ifdef TOMO_EXECSETUP_NO_REUSE
+        auto watchers = watchers_.find(key.encoded());
+#else
+        // queue belongs to this map. Use its owned encoding, not a fresh string
+        // from a borrowed claim: deciding a reservation must not allocate.
+        const auto registered = watch_reservations_.find(key);
+        TOMO_ASSERT(registered != watch_reservations_.end());
+        if (server_)
+            server_->note_txn(server_->worker_of_shard(id()), TxnCounter::SetupKeyProbes);
+        auto watchers = watchers_.find(registered->first.owned_encoding());
+#endif
         if (watchers != watchers_.end()) {
             for (const WatchEntry& entry : watchers->second)
                 if ((dirty[entry.db / 64] & (uint64_t{1} << (entry.db % 64))) && entry.client &&
@@ -3821,7 +4660,7 @@ bool Shard::watch_finalize_queue(const std::string& key, TxnKeyQueue& queue) {
     return !blocked;
 }
 
-bool Shard::watch_finalize_reservation(const std::string& key) {
+bool Shard::watch_finalize_reservation(const TxnKeyName& key) {
     auto found = watch_reservations_.find(key);
     if (found == watch_reservations_.end()) return true;
     const bool ready = watch_finalize_queue(key, found->second);
@@ -3854,7 +4693,7 @@ void Shard::watch_prune_stale(const std::string& key) {
 }
 
 bool Shard::watch_add(Slice key, Client* client, uint64_t generation, uint16_t db) {
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     if (!watch_write_ready(key)) return false;
     bool pending = false;
     store_.atomic_visit_unit_records(FlatStore::hash_key(key), key, false, [&](AtomicEntry& e) {
@@ -3883,7 +4722,7 @@ bool Shard::watch_add(Slice key, Client* client, uint64_t generation, uint16_t d
 }
 
 void Shard::watch_remove(Slice key, Client* client, uint64_t generation) {
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     auto found = watchers_.find(owned);
     if (found == watchers_.end()) return;
     auto& entries = found->second;
@@ -3905,7 +4744,7 @@ bool Shard::watch_validate_and_reserve(Slice key, Client* client, uint64_t gener
                                        const void* token, std::atomic<uint64_t>* epoch,
                                        std::atomic<bool>* aborted, std::atomic<uint32_t>* refs,
                                        bool mutates, MultiExecState* unit, bool reserve) {
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     watch_finalize_reservation(owned);
     // A key that was alive when this client armed the WATCH and whose deadline has since elapsed is
     // a change, even when nothing has reaped it yet: redis aborts EXEC in that case whether the
@@ -3939,8 +4778,10 @@ bool Shard::watch_validate_and_reserve(Slice key, Client* client, uint64_t gener
 }
 
 template <bool Fifo>
-bool Shard::watch_key_ready_impl(const std::string& owned, const void* token, bool all_units,
+bool Shard::watch_key_ready_impl(const TxnKeyName& owned, const void* token, bool all_units,
                                  uint64_t stamp) {
+    if (server_)
+        server_->note_txn(server_->worker_of_shard(id()), TxnCounter::SetupKeyProbes);
     const auto found = watch_reservations_.find(owned);
     if (found == watch_reservations_.end()) return true;
     auto& queue = found->second;
@@ -3983,21 +4824,26 @@ bool Shard::watch_key_ready_impl(const std::string& owned, const void* token, bo
     return true;
 }
 
-bool Shard::watch_key_ready(const std::string& owned, const void* token, bool all_units) {
+bool Shard::watch_key_ready(const TxnKeyName& owned, const void* token, bool all_units) {
     return watch_key_ready_impl<false>(owned, token, all_units);
 }
 
 bool Shard::watch_write_ready(Slice key, const void* token) {
     return !has_watches() || (watch_key_ready("", token, false) &&
-                              watch_key_ready(watch_key_string(key), token, false));
+                              watch_key_ready(watch_key_name(key), token, false));
 }
 bool Shard::watch_group_write_ready(Slice key, const void* token) {
     return !has_watches() || (watch_key_ready("", token, true) &&
-                              watch_key_ready(watch_key_string(key), token, true));
+                              watch_key_ready(watch_key_name(key), token, true));
 }
 
 bool Shard::watch_txn_write_ready(Slice key, MultiExecState& state) {
-    if (watch_group_write_ready(key, &state)) return true;
+    return watch_txn_write_ready(key, state, FlatStore::hash_key(key));
+}
+bool Shard::watch_txn_write_ready(Slice key, MultiExecState& state, uint64_t hash) {
+    if (!has_watches() || (watch_key_ready("", &state, true) &&
+                          watch_key_ready(TxnKeyName::borrowed(key, hash), &state, true)))
+        return true;
     server_->note_txn(server_->worker_of_shard(id()), TxnCounter::OrderViolations);
     return false;
 }
@@ -4008,7 +4854,7 @@ void Shard::watch_reserve_write(Slice key, Client* writer, uint64_t writer_gener
     if (watchers_.empty()) return;
     // A later WATCH cannot enter while this key has an undecided record. Only
     // existing registrations need a dirty reservation for this decision.
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     if (auto existing = watch_reservations_.find(owned); existing != watch_reservations_.end())
         for (WatchReservation& reservation : existing->second.held)
             if ((TOMO_TXN_REGISTRY_VISIT(), reservation.token == token)) {
@@ -4030,7 +4876,7 @@ void Shard::watch_reserve_write(Slice key, Client* writer, uint64_t writer_gener
 
 // Appends one reservation, leaving the map unchanged on allocation failure. Returns false when the
 // caller must abort its unit rather than proceed with an unrecorded reservation.
-bool Shard::watch_append_reservation(const std::string& key, const WatchReservation& reservation,
+bool Shard::watch_append_reservation(const TxnKeyName& key, const WatchReservation& reservation,
                                      TxnWaiter* handle) {
     try {
         auto& queue = watch_reservations_[key];
@@ -4064,7 +4910,7 @@ bool Shard::watch_append_reservation(const std::string& key, const WatchReservat
 
 void Shard::watch_write_committed(Slice key, Client*, uint64_t) {
     if (!has_watches()) return;
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     if (!watch_write_ready(key)) return;
     watch_prune_stale(owned);
     auto found = watchers_.find(owned);
@@ -4078,7 +4924,7 @@ void Shard::watch_write_committed(Slice key, Client*, uint64_t) {
 
 void Shard::watch_physical_delete(Slice key, bool expired) {
     if (!has_watches()) return;
-    const std::string owned = watch_key_string(key);
+    const std::string owned = watch_key_name(key);
     watch_prune_stale(owned);
     const auto found = watchers_.find(owned);
     if (found == watchers_.end()) return;

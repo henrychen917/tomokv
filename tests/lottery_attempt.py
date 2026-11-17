@@ -36,10 +36,10 @@ def run(argv, directory, name, env):
 
 def attempt(row, args):
     family, job = row['family'], row['job']
-    if family == 'xmove':
-        raise ValueError('NOT RUN: D2/V4 live inter-hop witness retired; '
-                         'the moverfix unit proves probe/push/claim conservation, '
-                         'but does not provide a candidate-binary W6 hit')
+    if family == 'xmove' and job == 'debug-1':
+        raise ValueError('RETIRED W6 atomic-on: transaction write claims exclude the '
+                         'foreign push between source gather and atomic apply; '
+                         'the probe/push/live-claim window belongs to atomic 0')
     if family == 'flip saturated' and os.environ.get('GATE_PROOF_NO_RATES') == '1':
         raise ValueError('NOT RUN: saturated FLIP uses memtier; '
                          'correctness-only authorization excludes load generators')
@@ -81,6 +81,9 @@ def attempt(row, args):
         os.environ['ASAN_OPTIONS'] = env['ASAN_OPTIONS'] = 'detect_leaks=0:abort_on_error=1'
         env['GATE_CANDIDATE_BINARY'] = str(binary)
     logs, counts, boots = [], [], []
+    windowed = family in ('atomic_torn', 'execatomic', 'snapshot groups', 'xmove')
+    if windowed:
+        env['LOTTERY_WINDOW_DIR'] = str(directory / 'windows')
 
     def battery(script, arguments, name):
         return run([sys.executable, str(ROOT / 'tests/lottery_test_driver.py'),
@@ -91,7 +94,7 @@ def attempt(row, args):
         with server(binary, args.server_cpus, args.port, directory / name,
                     shape + list(extra)) as (admin, child):
             before = info(admin)
-            path = None if existing else directory / (name + '.trace')
+            path = None if existing or windowed else directory / (name + '.trace')
             if path:
                 admin.must('DEBUG', 'LOTTERY', 'ARM', mask, str(path))
             record = dict(pid=child.pid, before=before, trace=path and str(path),
@@ -228,8 +231,22 @@ def attempt(row, args):
     record = boots[-1]
     if 'after' not in record or not record.get('stopped'):
         raise ValueError('server exited before its witness interval closed')
-    events = trace(record['trace'], record['pid']) if record['trace'] else ()
-    counts.append(observed(row, events, log, record['before'], record['after']))
+    if windowed:
+        from collections import Counter
+        total = Counter()
+        receipts = sorted((directory / 'windows').glob('*.json'))
+        if not receipts:
+            raise ValueError('no complete observation intervals')
+        for receipt in receipts:
+            window = json.loads(receipt.read_text())
+            if window.get('stopped') is not True or window.get('pid') != record['pid']:
+                raise ValueError('incomplete or wrong-process observation interval')
+            total.update(observed(row, trace(window['trace'], record['pid']), log,
+                                  record['before'], record['after']))
+        counts.append(dict(total))
+    else:
+        events = trace(record['trace'], record['pid']) if record['trace'] else ()
+        counts.append(observed(row, events, log, record['before'], record['after']))
     if family == 'snapshot capture/reload':
         # Reload rows always create a fresh witnessed capture first. Capture
         # rows also retain the exact disk oracle instead of trusting BGSAVE OK.

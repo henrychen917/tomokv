@@ -4,6 +4,8 @@
 // IO-thread call. Client metadata lives in a cold, locked catalog here rather than enlarging the
 // 1984-byte Client. Store handlers still receive only (Shard&, Op&) and never touch a socket.
 #include "command.h"
+#include "../core/scan_spread.h"
+#include "long_yield.h"
 #include "blocking.h"
 #include "acl.h"
 #include "auth.h"
@@ -11,6 +13,9 @@
 #include "debug.h"
 #include "debug_sleep.h"
 #include "info_stats.h"
+#include "info_compat.h"
+#include <sys/utsname.h>
+#include <sys/time.h>
 #include "network_config.h"
 #include "hll.h"
 #include "t_sort.h"
@@ -60,9 +65,6 @@
 namespace tomo {
 void debug_xread_registration_command(Op& op);
 namespace {
-
-constexpr uint64_t kScanInnerMask = (uint64_t{1} << 56) - 1;
-constexpr uint64_t kMaxInnerCursor = (uint64_t{1} << 33) - 1;
 
 Server* g_server = nullptr;
 thread_local Client* g_client = nullptr;
@@ -403,9 +405,12 @@ void add_config(const char* name, ConfigKind kind, uint64_t value) {
     g_config.push_back(ConfigValue{name, kind, std::to_string(value)});
 }
 
+uint64_t g_redis_ignored_options = 0;  // Cold, protected by ConfigLock.
+
 void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     ConfigLock lock;
     g_config.clear();
+    g_redis_ignored_options = cfg.process_config_id ? process_config_values.at(cfg.process_config_id - 1).ignored_options : 0;
     for (size_t i = 0; i < kProcessConfigCount; ++i) {
         const auto& spec = process_configs[i];
         g_config.push_back({spec.name, ConfigKind::Process, cfg_process_value(cfg, i),
@@ -437,10 +442,18 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
                               : cfg.appendfsync == AppendFsyncPolicy::No   ? "no"
                                                                            : "everysec";
     g_config.push_back({"appendfsync", ConfigKind::Enum, appendfsync});
-    // Boot-only: reported so an operator can confirm which engine a running
-    // server actually chose, and refused by CONFIG SET rather than silently accepted.
+    // Boot-only configured choice. INFO reports the effective engine and fallback;
+    // rewriting a transient boot fallback must preserve the next boot's choice.
     g_config.push_back(
-        {"net-io", ConfigKind::Enum, cfg.net_io == NetIoEngine::Epoll ? "epoll" : "uring", true});
+        {"net-io", ConfigKind::Enum,
+#ifdef TOMO_FIXPACK_ENGINE_CONTROL
+         cfg.net_io == NetIoEngine::Epoll ? "epoll" : "uring",
+#else
+         (cfg.net_io == NetIoEngine::Epoll &&
+          !(cfg.process_config_id && process_config_values.at(cfg.process_config_id - 1).configured_uring_fallback))
+             ? "epoll" : "uring",
+#endif
+         true});
     g_config.push_back({"thread-mode", ConfigKind::Enum,
                         cfg.thread_mode == ThreadMode::Fused ? "1s" : "2s", true});
     g_config.push_back({"read-local", ConfigKind::Unsigned, std::to_string(cfg.read_local), true});
@@ -510,6 +523,7 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     add_config("proto-max-bulk-len", ConfigKind::Bytes, cfg.proto_max_bulk_len);
     add_config("client-query-buffer-limit", ConfigKind::Bytes, cfg.client_query_buffer_limit);
     add_config("zc-min", ConfigKind::Unsigned, cfg.zc_min);
+    add_config("embed-budget", ConfigKind::Unsigned, unsigned(cfg.embed_budget));
     // Capability, not a second tuning knob: a lane capture is protected only
     // through its QSBR rotation, not through a potentially delayed socket send.
     // Owner fallbacks still obey zc-min, so reporting that value as zero would
@@ -692,6 +706,7 @@ bool normalize_config(const ConfigValue& entry, Slice input, std::string& out, c
             }
             int64_t low = 0, high = LONG_MAX;
             if (!std::strcmp(entry.name, "zc-min")) high = UINT32_MAX;
+            if (!std::strcmp(entry.name, "embed-budget")) high = 100;
             if (!std::strcmp(entry.name, "port")) high = 65535;
             if (!std::strcmp(entry.name, "maxmemory-samples")) {
                 low = 1;
@@ -941,7 +956,7 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
         } else {
             // The old TomoKV spelling accepted leading zeroes and bare bytes only.
             const int network =
-                item->kind == ConfigKind::Bool
+                (item->kind == ConfigKind::Bool || item->kind == ConfigKind::Process)
                     ? -1
                     : normalize_network_config(item->name, op.arg(i + 1), value, config_error);
             normalized = network >= 0 ? network == 1
@@ -1522,6 +1537,11 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_int(op.sink(), FlatStore::foreign_read_filter_index(hash));
         return;
     }
+    // Cold sum of independent owner counters; no process-wide hot RMW.
+    if (eq_icase(subcommand, "unit-history-keys") && op.argc() == 2) {
+        reply_int(op.sink(), g_server ? g_server->unit_history_keys() : 0);
+        return;
+    }
     if (eq_icase(subcommand, "atomic-plain-stale-cuts") && op.argc() == 2) {
         reply_int(op.sink(), xshard_plain_stale_cuts());
         return;
@@ -1707,6 +1727,28 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
     // has armed every key and the cut has been chosen. A plain write landing in that park must be
     // forced through MVCC by the reservation; if it is not, the activation reads one key from
     // before the write and another from after it and never notices. Production 0.
+    // 1 selects all levels; explicit mask bits 2/4/8 select Client/Op/key+slot.
+    if (eq_icase(subcommand, "ex-weave-state") && op.argc() == 2) {
+        if (!g_server) { reply_err(op.sink(), "ERR no server context"); return; }
+        std::string body;
+        for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
+            const auto& stat = g_server->ex_weave_stats(worker);
+            appendf(body, "owner=%u", worker);
+            const unsigned indices[] = {2, 8, 9};
+            const char* counts[] = {"batches", "batch_tasks", "keys"};
+            for (unsigned i = 0; i < 3; ++i)
+                appendf(body, " %s=%llu", counts[i], static_cast<unsigned long long>(
+                    stat.counts[indices[i]].load(std::memory_order_relaxed)));
+            const char* names[] = {"mode", "switches_on", "switches_off", "probes",
+                                   "cost_off", "cost_on", "outliers"};
+            for (unsigned i = 0; i < 7; ++i)
+                appendf(body, " %s=%llu", names[i], static_cast<unsigned long long>(
+                    stat.feedback[i].load(std::memory_order_relaxed)));
+            body += "\r\n";
+        }
+        reply_bulk(op.sink(), Slice(body.data(), body.size()));
+        return;
+    }
     if (eq_icase(subcommand, "script-stage-defer") && op.argc() == 3) {
         uint64_t microseconds = 0;
         if (!parse_u64(op.arg(2), microseconds) || microseconds > 10000000) {
@@ -1719,6 +1761,175 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         }
         g_server->set_debug_script_stage_defer(static_cast<uint32_t>(microseconds));
         reply_ok(op.sink());
+        return;
+    }
+    if (eq_icase(subcommand, "reorder-state") && op.argc() == 2 && g_server) {
+        std::string body;
+        if (const auto* owners = g_server->held_owners()) {
+            for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
+                body += "owner=" + std::to_string(worker);
+                for (unsigned i = 0; i < r7::HeldCounters; ++i)
+                    body += std::string(" ") + r7::held_fields[i] + "=" +
+                        std::to_string(owners[worker].snapshot[i].load(std::memory_order_relaxed));
+                body += "\r\n";
+            }
+        }
+        reply_bulk(op.sink(), Slice(body.data(), body.size()));
+        return;
+    }
+    if (eq_icase(subcommand, "long-yield-diagnostics") && (op.argc() == 2 || op.argc() == 3)) {
+        uint64_t diagnostic_shard = 0;
+        if (!g_server || (op.argc() == 3 && (!command_parse_scan_cursor(op.arg(2), diagnostic_shard) ||
+                                           diagnostic_shard >= g_server->nshards()))) {
+            reply_err(op.sink(), "ERR invalid diagnostic shard"); return;
+        }
+        const auto& d = long_yield_diagnostics;
+        std::string out;
+        auto field = [&](const char* name, uint64_t value) {
+            out += name; out += ':'; out += std::to_string(value); out += "\r\n";
+        };
+        field("owner", g_server->worker_of_shard(shard.id()));
+        field("rotations_pending", d.rotations);
+        field("rotations_serviced", d.serviced);
+        field("rotations_missed", d.missed);
+        field("yielding_entries", d.yielding_entries);
+        field("early_submit_rotations", d.early_submit_rotations);
+        field("early_submit_entries", d.early_submit_entries);
+        field("early_submit_ns", d.early_submit_ns);
+        field("service_calls", d.calls);
+        field("service_ran", d.ran);
+        field("service_empty", d.empty);
+        field("service_frozen", d.frozen);
+        field("service_stopped", d.stopped);
+        field("rotations_retry", d.retry);
+        field("rotations_deferred", d.deferred);
+        field("admissions", d.admissions);
+        field("pending", d.pending);
+        field("pending_max", d.pending_max);
+        field("batch_refused", d.refused);
+        field("park_pending", d.park_pending);
+        field("gave_way", d.gave_way);
+        field("gap_max_ns", d.gap_max_ns);
+        field("gap_max_rotations", d.gap_max_rotations);
+        for (unsigned i = 0; i < 6; ++i) {
+            const auto name = "gap_bucket_" + std::to_string(i);
+            field(name.c_str(), d.gap_hist[i]);
+        }
+        reply_bulk(op.sink(), Slice(out.data(), out.size()));
+        return;
+    }
+    if (eq_icase(subcommand, "scan-spread-drains") && op.argc() == 2 && g_server) {
+        uint64_t total = 0;
+        for (uint32_t t = 0; t < g_server->nthreads(); ++t)
+            total += g_server->scan_spread_stats(t).split_drains.load(std::memory_order_relaxed);
+        reply_int(op.sink(), total);
+        return;
+    }
+    if (eq_icase(subcommand, "scan-spread-starts") && op.argc() == 2 && g_server) {
+        reply_array_header(op.sink(), g_server->nshards());
+        for (uint32_t sh = 0; sh < g_server->nshards(); ++sh) {
+            uint64_t total = 0;
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t)
+                total += g_server->scan_spread_stats(t).starts[sh].load(std::memory_order_relaxed);
+            reply_int(op.sink(), total);
+        }
+        return;
+    }
+    // One diagnostic subcommand: DEBUG EXEC-POLL 0|1 arms observations;
+    // DEBUG EXEC-POLL returns per-owner cumulative counters (take deltas).
+    if (eq_icase(subcommand, "exec-poll") && g_server) {
+        if (op.argc() == 3) {
+            uint64_t value = 0;
+            if (!parse_u64(op.arg(2), value) || value > 1) {
+                reply_err(op.sink(), "ERR expected 0 or 1");
+                return;
+            }
+            g_server->set_debug_exec_poll(value != 0);
+            reply_ok(op.sink());
+            return;
+        }
+        if (op.argc() == 2) {
+            std::string out;
+            for (uint32_t owner = 0; owner < g_server->nthreads(); ++owner)
+                for (unsigned resumed = 0; resumed < 2; ++resumed)
+                    for (unsigned advanced = 0; advanced < 2; ++advanced)
+                        for (unsigned wait = 0; wait < static_cast<unsigned>(ExecPollWait::Count);
+                             ++wait) {
+                            out += std::to_string(owner) + " " + (resumed ? "resume " : "initial ") +
+                                   (advanced ? "advanced " : "wait ") + exec_poll_wait_names[wait] +
+                                   " " + std::to_string(g_server->exec_poll_counters(owner)
+                                                           .values[resumed][advanced][wait].load(
+                                                               std::memory_order_relaxed)) + "\n";
+                        }
+            for (uint32_t owner = 0; owner < g_server->nthreads(); ++owner) {
+                const auto& c = g_server->exec_poll_counters(owner);
+                out += std::to_string(owner) + " skips " + std::to_string(c.wait_skips.load()) +
+                       " releases " + std::to_string(c.wait_releases.load()) +
+                       " backstops " + std::to_string(c.wait_backstops.load()) + "\n";
+            }
+            reply_bulk(op.sink(), Slice(out.data(), out.size()));
+            return;
+        }
+    }
+    if (eq_icase(subcommand, "rl-drain") && g_server) {
+        if (op.argc() != 2) {
+            reply_err(op.sink(), "ERR RL-DRAIN takes no arguments");
+            return;
+        }
+        if (op.argc() == 2) {
+            std::string out;
+            for (uint32_t tid = 0; tid < g_server->nthreads(); ++tid) {
+                const auto& c = g_server->rl_drain_counters(tid);
+                out += std::to_string(tid);
+                out += " turns " +
+                       std::to_string(c.turns.load(std::memory_order_relaxed));
+                out += " carry " +
+                       std::to_string(c.carry.load(std::memory_order_relaxed));
+                out += " carry_max " +
+                       std::to_string(c.carry_max.load(std::memory_order_relaxed));
+                out += " pressure_episodes " +
+                       std::to_string(c.pressure_episodes.load(std::memory_order_relaxed));
+                out += " boundaries " +
+                       std::to_string(c.boundaries.load(std::memory_order_relaxed));
+                out += " boundary_entries " +
+                       std::to_string(c.boundary_entries.load(std::memory_order_relaxed));
+                out += " boundary_max " +
+                       std::to_string(c.boundary_max.load(std::memory_order_relaxed));
+                out += " parser_drains " +
+                       std::to_string(c.parser_drains.load(std::memory_order_relaxed));
+                out += " parser_entries " +
+                       std::to_string(c.parser_entries.load(std::memory_order_relaxed));
+                out += "\n";
+            }
+            reply_bulk(op.sink(), Slice(out.data(), out.size()));
+            return;
+        }
+    }
+    if (eq_icase(subcommand, "reorder-learn") && g_server && op.argc() == 3) {
+        if (eq_icase(op.arg(2), "table") || eq_icase(op.arg(2), "stats")) {
+            const auto out = g_server->reorder_learning_debug(eq_icase(op.arg(2), "table"));
+            reply_bulk(op.sink(), Slice(out.data(), out.size()));
+        } else {
+            reply_err(op.sink(), "ERR REORDER-LEARN expects TABLE|STATS");
+        }
+        return;
+    }
+    if (eq_icase(subcommand, "embed-fit") && op.argc() == 3 && g_server) {
+        if (eq_icase(op.arg(2), "state")) {
+            std::string out;
+            for (uint32_t sid = 0; sid < g_server->nshards(); ++sid) {
+                const auto& state = g_server->shard(sid).store().embed_fit_stats();
+                out += "shard " + std::to_string(sid);
+                out += " budget_percent " + std::to_string(state.embed_budget_published.load(std::memory_order_relaxed));
+                out += " external " + std::to_string(state.extern_built.load(std::memory_order_relaxed));
+                out += " embedded_free " + std::to_string(state.embed_free.load(std::memory_order_relaxed));
+                out += " embedded_budget " + std::to_string(state.embed_budget.load(std::memory_order_relaxed));
+                out += "\n";
+            }
+            reply_bulk(op.sink(), Slice(out.data(), out.size()));
+        } else {
+            reply_err(op.sink(), "ERR EMBED-FIT expects STATE");
+        }
         return;
     }
     if ((eq_icase(subcommand, "script-apply-defer") ||
@@ -2231,6 +2442,23 @@ void cmd_config(Shard& sh, Op& op) {
                         } else
                             update.first->value = update.second;
                     }
+                    if (!std::strcmp(update.first->name, "busy-reply-threshold") ||
+                        !std::strcmp(update.first->name, "lua-time-limit")) {
+                        if (g_server) g_server->set_script_time_limit(std::stoll(update.second));
+                        for (auto& alias : g_config)
+                            if (!std::strcmp(alias.name, "busy-reply-threshold") ||
+                                !std::strcmp(alias.name, "lua-time-limit")) alias.value = update.second;
+                    }
+                    if (!std::strcmp(update.first->name, "shutdown-timeout") && g_server)
+                        g_server->set_shutdown_timeout(static_cast<uint32_t>(std::stoul(update.second)));
+                    if (update.first->kind == ConfigKind::Process) {
+                        const int index = cfg_process_find(Slice(update.first->name, std::strlen(update.first->name)));
+                        const auto& spec = process_configs[index];
+                        if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") && update.second != spec.value) {
+                            ++g_redis_ignored_options;
+                            std::fprintf(stderr, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
+                        }
+                    }
                     if (!std::strcmp(update.first->name, "client-output-buffer-limit")) {
                         ClientOutputBufferLimits parsed;
                         const ClientOutputBufferLimits defaults;
@@ -2437,6 +2665,8 @@ void cmd_config(Shard& sh, Op& op) {
             const uint32_t v = static_cast<uint32_t>(value);
             if (!std::strcmp(update.first->name, "zc-min"))
                 sh.set_zc_min(v);
+            else if (!std::strcmp(update.first->name, "embed-budget"))
+                sh.store().set_embed_budget(v);
             else if (!std::strcmp(update.first->name, "stream-node-max-bytes"))
                 stream_limits.node_max_bytes = v;
             else if (!std::strcmp(update.first->name, "stream-node-max-entries"))
@@ -2649,14 +2879,17 @@ void cmd_info(Shard&, Op& op) {
              atomic_scan_holds = 0, blocking_waiters = 0, atomic_gauge_underflows = 0,
              atomic_exec_order_holds = 0, watch_reservation_waits = 0,
              watch_reservation_coexist = 0, watch_reservation_precommit_aborts = 0;
-    uint64_t hash_field_expires = 0, expired_hash_fields = 0;
+    uint64_t atomic_cancel_walks_skipped = 0, atomic_cancel_walks_taken = 0,
+             atomic_deferred_examined = 0, atomic_deferred_examined_max = 0,
+             atomic_deferred_waiting_hwm = 0;
+    uint64_t hash_field_expires = 0, expired_hash_fields = 0, external_inplace = 0;
     uint64_t foreign_read_unsafe_refs = 0, foreign_read_occupied_cells = 0,
              foreign_read_wildcard_cells = 0, foreign_read_saturated_cells = 0,
              foreign_read_poisoned_shards = 0;
     uint64_t plain_accepts = 0, tls_accepts = 0, tls_handshakes_started = 0,
              tls_handshakes_completed = 0, tls_handshakes_failed = 0, tls_connections_freed = 0,
              tls_want_read = 0, tls_want_write = 0, tls_ciphertext_input = 0,
-             tls_plaintext_input = 0, tls_ciphertext_output = 0, tls_plaintext_output = 0,
+             tls_plaintext_input = 0, tls_input_drains = 0, tls_ciphertext_output = 0, tls_plaintext_output = 0,
              tls_zc_suppressed = 0, tls_ktls_active = 0, tls_ktls_fallback = 0;
     // --net-io epoll only. Both stay zero on the io_uring engine, which is what makes them usable
     // as a live FIRED-MECHANISM proof: a test that claims to be running on epoll and sees
@@ -2673,6 +2906,7 @@ void cmd_info(Shard&, Op& op) {
                 if (!want_stats) continue;
                 hash_field_expires += sh.store().field_expire_count();
                 expired_hash_fields += sh.store().field_expired();
+                external_inplace += sh.store().external_inplace_overwrites();
                 hits += sh.stats().hits;
                 misses += sh.stats().misses;
                 expired += sh.stats().expired;
@@ -2692,6 +2926,8 @@ void cmd_info(Shard&, Op& op) {
                 watch_reservation_coexist += sh.stats().watch_reservation_coexist;
                 watch_reservation_precommit_aborts += sh.stats().watch_reservation_precommit_aborts;
                 atomic_pending_entries += sh.store().atomic_pending_entries();
+                atomic_cancel_walks_skipped += sh.store().atomic_cancel_walks_skipped();
+                atomic_cancel_walks_taken += sh.store().atomic_cancel_walks_taken();
                 atomic_cleanup_fast += sh.store().atomic_cleanup_fast();
                 atomic_cleanup_slow += sh.store().atomic_cleanup_slow();
                 foreign_read_unsafe_refs += sh.store().foreign_read_unsafe_refs();
@@ -2726,6 +2962,7 @@ void cmd_info(Shard&, Op& op) {
                 tls_want_write += sig.tls_want_write;
                 tls_ciphertext_input += sig.tls_ciphertext_input_bytes;
                 tls_plaintext_input += sig.tls_plaintext_input_bytes;
+                tls_input_drains += sig.tls_input_drains;
                 tls_ciphertext_output += sig.tls_ciphertext_output_bytes;
                 tls_plaintext_output += sig.tls_plaintext_output_bytes;
                 tls_zc_suppressed += sig.tls_zc_suppressed;
@@ -2733,6 +2970,12 @@ void cmd_info(Shard&, Op& op) {
                 tls_ktls_fallback += sig.tls_ktls_fallback;
                 epoll_events += sig.epoll_events;
                 epoll_recvs += sig.epoll_recvs;
+                const auto& deferred = g_server->thread(t).atomic_admission_state();
+                atomic_deferred_examined += deferred.deferred_examined;
+                atomic_deferred_examined_max = std::max(atomic_deferred_examined_max,
+                                                        deferred.deferred_examined_max);
+                atomic_deferred_waiting_hwm = std::max(atomic_deferred_waiting_hwm,
+                                                      deferred.deferred_waiting_hwm);
                 net_input_bytes += sig.net_input_bytes.load(std::memory_order_relaxed);
                 net_output_bytes += sig.net_output_bytes.load(std::memory_order_relaxed);
                 if (const WbEngine* wb = g_server->thread(t).wb_engine()) {
@@ -2912,7 +3155,33 @@ void cmd_info(Shard&, Op& op) {
             info_run_id(), static_cast<unsigned>(g_server ? g_server->cfg().port : 0),
             static_cast<unsigned long long>(uptime),
             static_cast<unsigned long long>(uptime / 86400), info_executable(), info_config_file());
+        appendf(body, "uring_boot_fallback:%u\r\nuring_boot_errno:%d\r\n"
+                "uring_boot_reduced_rings:%u\r\n",
+                g_ring_boot_fallback ? 1u : 0u, g_ring_boot_errno, g_ring_boot_reduced_rings);
+        appendf(body, "config_rewrite_normalized_values:%llu\r\n",
+                static_cast<unsigned long long>(config_rewrite_normalized_values()));
+        appendf(body, "lazy_mapping_advice_refused:%u\r\n",
+                lazy_mapping_advice_refused.load(std::memory_order_relaxed));
+        utsname system{};
+        if (::uname(&system) == 0)
+            appendf(body, "os:%s %s %s\r\n", system.sysname, system.release, system.machine);
+        timeval wall{};
+        if (::gettimeofday(&wall, nullptr) == 0)
+            appendf(body, "server_time_usec:%llu\r\n",
+                    static_cast<unsigned long long>(wall.tv_sec) * 1000000ull + wall.tv_usec);
+        {
+            ConfigLock lock;
+            appendf(body, "redis_ignored_config_options:%llu\r\n", static_cast<unsigned long long>(g_redis_ignored_options));
+        }
+        const uint32_t config_id = g_server ? g_server->cfg().process_config_id : 0;
+        appendf(body, "bind_ipv6_addresses_skipped:%llu\r\n",
+                static_cast<unsigned long long>(config_id ? process_config_values.at(config_id - 1).skipped_ipv6_binds : 0));
         info_stats_build_fields(body);
+        if (g_server) {
+            for (uint32_t sid = 0; sid < g_server->nshards(); ++sid)
+                appendf(body, "embed_budget_shard_%u:%u\r\n", sid,
+                        g_server->shard(sid).store().embed_fit_stats().embed_budget_published.load(std::memory_order_relaxed));
+        }
         appendf(body, "hz:%u\r\nconfigured_hz:%u\r\n",
                 g_server ? g_server->client_hz() : ClientHz::kDefault,
                 g_server ? g_server->configured_hz() : ClientHz::kDefault);
@@ -2952,7 +3221,8 @@ void cmd_info(Shard&, Op& op) {
         if (g_server && g_server->cfg().reorder)
             append_mode_schedule_info(body, g_server->mode_schedule_stats(), g_server->nthreads());
         if (g_server && g_server->cfg().reorder)
-            append_reorder_info(body, g_server->mode_schedule_stats(), g_server->nthreads());
+            append_reorder_info(body, g_server->mode_schedule_stats(), g_server->nthreads(),
+                                g_server->held_owners());
         if (g_server && g_server->thread_mode() == ThreadMode::Fused) {
             appendf(body,
                     "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n"
@@ -3037,6 +3307,7 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(g_server ? g_server->climon_monitors() : 0),
                 static_cast<unsigned long long>(blocking_keys),
                 static_cast<unsigned long long>(blocking_on_nokey));
+        appendf(body, "maxclients:%u\r\n", g_server ? g_server->maxclients() : 0u);
     }
     if (want_memory) {
         // used_memory follows the same accounted basis that admits/evicts writes and that MEMORY
@@ -3073,6 +3344,18 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(used_memory_peak), alloc_backend(),
             static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(resident),
             static_cast<unsigned long long>(block_cache));
+        uint64_t mesh_reserved = 0, mesh_touched = 0;
+        if (g_server)
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                mesh_reserved += g_server->thread(t).mesh_reserved_bytes();
+                mesh_touched += g_server->thread(t).mesh_touched_bytes();
+            }
+        appendf(body, "mesh_reserved_bytes:%llu\r\nmesh_touched_bytes:%llu\r\n",
+                static_cast<unsigned long long>(mesh_reserved),
+                static_cast<unsigned long long>(mesh_touched));
+        appendf(body, "used_memory_human:%s\r\nused_memory_peak_human:%s\r\nused_memory_overhead:%llu\r\n",
+                info_memory_human(used_memory).c_str(), info_memory_human(used_memory_peak).c_str(),
+                static_cast<unsigned long long>(used_memory - obj_bytes));
 #if TOMO_SINGLE_DATABASE
         // Keep each compiler variant's ordinary inlining decisions: the db0
         // renderer remains here; the multi-DB renderer is in info_stats.cc.
@@ -3088,13 +3371,17 @@ void cmd_info(Shard&, Op& op) {
         info_stats_memory_fields(body, allocated, resident);
     }
     if (info_section(op, "PERSISTENCE")) {
+        body += "# Persistence\r\n";
+        appendf(body, "rdb_last_bgsave_time_sec:%lld\r\n", static_cast<long long>(g_server ? g_server->snapshot().last_bgsave_duration_sec.load(std::memory_order_relaxed) : -1));
+        appendf(body, "shutdown_unlimited_saves:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->shutdown_unlimited_saves.load(std::memory_order_relaxed) : 0));
         uint64_t preimages = 0;
         if (g_server)
             for (uint32_t i = 0; i < g_server->nshards(); i++)
                 preimages += g_server->shard(static_cast<int32_t>(i)).store().snapshot_preimages();
         appendf(
             body,
-            "# Persistence\r\nloading:%u\r\nrdb_changes_since_last_save:%llu\r\n"
+            "loading:%u\r\nrdb_changes_since_last_save:%llu\r\n"
             "rdb_bgsave_in_progress:%u\r\nrdb_last_save_time:%lld\r\n"
             "rdb_last_bgsave_status:%s\r\nrdb_saves:%llu\r\n"
             "rdb_scheduled_saves:%llu\r\n"
@@ -3163,16 +3450,112 @@ void cmd_info(Shard&, Op& op) {
         const FunctionStats functions = function_stats();
         const AtomicTripwireCounts tripwire = atomic_tripwire_counts();
         const auto sampled_rates = info_stats_rates();
+        uint64_t word_incr = 0, word_ttl = 0, word_unaligned = 0;
+        if (g_server) {
+            for (uint32_t i = 0; i < g_server->nshards(); ++i) {
+                const auto& store = g_server->shard(static_cast<int32_t>(i)).store();
+                word_incr += store.word_publish_incr();
+                word_ttl += store.word_publish_ttl();
+                word_unaligned += store.word_publish_unaligned();
+            }
+        }
+        appendf(body, "# Stats\r\nword_publish_incr:%llu\r\nword_publish_ttl:%llu\r\n"
+                      "word_publish_unaligned:%llu\r\n",
+                static_cast<unsigned long long>(word_incr),
+                static_cast<unsigned long long>(word_ttl),
+                static_cast<unsigned long long>(word_unaligned));
+        if (g_server) {
+            uint64_t bounded = 0, max_tasks = 0;
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                auto& stats = g_server->split_drain_stats(t);
+                bounded += stats.bounded.load(std::memory_order_relaxed);
+                max_tasks = std::max(max_tasks, stats.max_tasks.load(std::memory_order_relaxed));
+            }
+            appendf(body, "split_drains_bounded:%llu\r\nsplit_drain_max_tasks:%llu\r\n",
+                    (unsigned long long)bounded, (unsigned long long)max_tasks);
+            uint64_t walks = 0, spread = 0;
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                auto& stats = g_server->scan_spread_stats(t);
+                walks += stats.walks.load(std::memory_order_relaxed);
+                spread += stats.spread.load(std::memory_order_relaxed);
+            }
+            appendf(body, "scan_walks_started:%llu\r\nscan_spread_walks_started:%llu\r\n",
+                    (unsigned long long)walks, (unsigned long long)spread);
+        }
+        if (g_server) {
+            uint64_t slices = 0, timed = 0, drained = 0, max_ns = 0;
+            uint64_t rules[3]{};
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                auto& stats = g_server->long_yield_service_stats(t);
+                for (unsigned r = 0; r < 3; ++r) rules[r] += stats.rule_slices[r].load(std::memory_order_relaxed);
+                slices += stats.slices.load(std::memory_order_relaxed);
+                timed += stats.timed.load(std::memory_order_relaxed);
+                drained += stats.drained.load(std::memory_order_relaxed);
+                max_ns = std::max(max_ns, stats.max_ns.load(std::memory_order_relaxed));
+            }
+            for (unsigned r = 0; r < 3; ++r)
+                appendf(body, "long_yield_rule_%u_slices:%llu\r\n", r, (unsigned long long)rules[r]);
+            appendf(body, "long_yield_rule:%u\r\n", kLongYieldRule);
+            appendf(body, "long_yield_quantum_slices:%llu\r\nlong_yield_quanta_timed:%llu\r\n"
+                          "long_yield_quanta_drained:%llu\r\nlong_yield_quantum_max_ns:%llu\r\n"
+                          "long_yield_quantum_ns:%llu\r\n",
+                    (unsigned long long)slices, (unsigned long long)timed,
+                    (unsigned long long)drained, (unsigned long long)max_ns,
+                    (unsigned long long)kLongYieldQuantumNs);
+        }
+        if (g_server) {
+            uint64_t commands = 0, slices = 0, resumptions = 0, bounded = 0;
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                auto& stats = g_server->long_yield_scan_stats(t);
+                bounded += stats.bounded.load(std::memory_order_relaxed);
+                commands += stats.commands.load(std::memory_order_relaxed);
+                slices += stats.slices.load(std::memory_order_relaxed);
+                resumptions += stats.resumptions.load(std::memory_order_relaxed);
+            }
+            appendf(body, "long_yield_scan_commands:%llu\r\nlong_yield_scan_slices:%llu\r\n"
+                          "long_yield_scan_resumptions:%llu\r\nlong_yield_scan_bounded:%llu\r\n",
+                    (unsigned long long)commands, (unsigned long long)slices,
+                    (unsigned long long)resumptions, (unsigned long long)bounded);
+        }
+        if (g_server) {
+            uint64_t commands = 0, slices = 0, resumptions = 0, pins = 0;
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                auto& stats = g_server->long_yield_stats(t);
+                commands += stats.commands.load(std::memory_order_relaxed);
+                slices += stats.slices.load(std::memory_order_relaxed);
+                resumptions += stats.resumptions.load(std::memory_order_relaxed);
+                pins += stats.pins.load(std::memory_order_relaxed);
+            }
+            appendf(body, "long_yield_commands:%llu\r\nlong_yield_slices:%llu\r\n"
+                          "long_yield_resumptions:%llu\r\nlong_yield_pins:%llu\r\n",
+                    (unsigned long long)commands, (unsigned long long)slices,
+                    (unsigned long long)resumptions, (unsigned long long)pins);
+        }
+        static constexpr const char* cache_names[] = {
+            "rlalloc_alloc_object", "rlalloc_alloc_external", "rlalloc_cache_takes",
+            "rlalloc_cache_puts", "rlalloc_put_bound_rejects", "rlalloc_allocator_frees",
+            "rlwrite_block_hints", "rlwrite_string_reclaims", "rlwrite_key_hints"};
+        for (unsigned c = 0; c < KvBlockCache::Count; ++c) {
+            uint64_t total = 0;
+            if (g_server)
+                for (uint32_t t = 0; t < g_server->nthreads(); ++t)
+                    total += g_server->thread(t).read_local_block_cache_counter(
+                        static_cast<KvBlockCache::Counter>(c));
+            appendf(body, "%s:%llu\r\n", cache_names[c], static_cast<unsigned long long>(total));
+        }
+#ifdef TOMO_TORNREG_OFF
+        appendf(body, "tornreg_control:off\r\n");
+#endif
         appendf(
             body,
-            "# Stats\r\ntotal_connections_received:%llu\r\nrejected_connections:%llu\r\n"
+            "total_connections_received:%llu\r\nrejected_connections:%llu\r\n"
             "total_commands_processed:%llu\r\nkeyspace_hits:%llu\r\nkeyspace_misses:%llu\r\n"
             "expired_keys:%llu\r\nactive_expire_reap_lag_ms_max:%llu\r\n"
             "evicted_keys:%llu\r\ninstantaneous_ops_per_sec:%llu\r\n"
             "instantaneous_input_kbps:%.2f\r\ninstantaneous_output_kbps:%.2f\r\n"
             "latest_fork_usec:0\r\n"
             "expired_subkeys:%llu\r\nexpired_hash_fields:%llu\r\nhash_field_expires:%llu\r\n"
-            "keyspace_rehashes:%llu\r\n"
+            "external_inplace_overwrites:%llu\r\nkeyspace_rehashes:%llu\r\n"
             "total_net_input_bytes:%llu\r\ntotal_net_output_bytes:%llu\r\n"
             "sends_submitted:%llu\r\nshort_writes:%llu\r\nbytes_sent:%llu\r\n"
             "peer_aborts:%llu\r\nsend_errors:%llu\r\n"
@@ -3183,6 +3566,9 @@ void cmd_info(Shard&, Op& op) {
             "acl_pubsub_clients_killed:%llu\r\nacl_perm_retired:%llu\r\n"
             "atomic_groups:%llu\r\natomic_inflight:%llu\r\n"
             "atomic_predecessor_reads:%llu\r\natomic_chain_max:%llu\r\n"
+            "atomic_cancel_walks_skipped:%llu\r\natomic_cancel_walks_taken:%llu\r\n"
+            "atomic_deferred_examined:%llu\r\natomic_deferred_examined_max:%llu\r\n"
+            "atomic_deferred_waiting_hwm:%llu\r\n"
             "atomic_cleanup_fast:%llu\r\natomic_cleanup_slow:%llu\r\n"
             "atomic_promotions:%llu\r\natomic_window_stalls:%llu\r\n"
             "atomic_cut_window_refusals:%llu\r\n"
@@ -3209,12 +3595,20 @@ void cmd_info(Shard&, Op& op) {
             "atomic_tripwire_collapse_undelete:%llu\r\n"
             "atomic_tripwire_collapse_write_other:%llu\r\n"
             "atomic_credit_pool:%u\r\natomic_credit_debt:%u\r\n"
+            "exec_onewave_invocations:%llu\r\n"
+            "exec_onewave_blind_restarts:%llu\r\nexec_onewave_wounds:%llu\r\n"
+            "script_onewave_place_invocations:%llu\r\nscript_onewave_arrival_parks:%llu\r\n"
+            "script_onewave_wait_polls:%llu\r\nscript_onewave_blind_restarts:%llu\r\n"
+            "script_onewave_wounds:%llu\r\n"
             "script_stage_owner_tasks:%llu\r\nscript_run_attempts:%llu\r\n"
             "script_validate_owner_tasks:%llu\r\nscript_apply_owner_tasks:%llu\r\n"
             "script_crossshard_activations:%llu\r\nscript_group_commits:%llu\r\n"
             "script_group_occ_retries:%llu\r\nscript_group_occ_giveups:%llu\r\n"
             "script_staged_bytes_total:%llu\r\nscript_crossshard_window_refusals:%llu\r\n"
             "script_crossshard_window_waits:%llu\r\n"
+            "script_claim_first_starts:%llu\r\nscript_claim_first_commits:%llu\r\n"
+            "script_readonly_hint_uses:%llu\r\nscript_front_runs:%llu\r\n"
+            "script_wave_inline_runs:%llu\r\nscript_wave_claim_arenas:%llu\r\n"
             "script_escalations:%llu\r\nscript_escalated_commits:%llu\r\n"
             "script_group_aborts_oom:%llu\r\n"
             "script_keys_armed:%llu\r\nscript_keys_released:%llu\r\n"
@@ -3229,6 +3623,7 @@ void cmd_info(Shard&, Op& op) {
             "pubsub_delivery_batches:%llu\r\npubsub_forwarded_stale:%llu\r\n"
             "client_query_buffer_limit_disconnections:%llu\r\n"
             "client_output_buffer_limit_disconnections:%llu\r\n"
+            "client_close_fence_waits:%llu\r\nclient_close_fence_wait_max_us:%llu\r\n"
             "notify_events_fired:%llu\r\nnotify_events_dropped:%llu\r\n"
             "client_scatter_requests:%llu\r\nclient_scatter_io_responses:%llu\r\n"
             "plain_connections_received:%llu\r\ntls_connections_received:%llu\r\n"
@@ -3236,6 +3631,7 @@ void cmd_info(Shard&, Op& op) {
             "tls_handshakes_completed:%llu\r\ntls_handshakes_failed:%llu\r\n"
             "tls_want_read:%llu\r\ntls_want_write:%llu\r\n"
             "tls_ciphertext_input_bytes:%llu\r\ntls_plaintext_input_bytes:%llu\r\n"
+            "tls_input_drains:%llu\r\n"
             "tls_ciphertext_output_bytes:%llu\r\ntls_plaintext_output_bytes:%llu\r\n"
             "tls_zc_suppressed:%llu\r\n"
             "tls_ktls_active:%llu\r\ntls_ktls_fallback:%llu\r\n"
@@ -3243,8 +3639,10 @@ void cmd_info(Shard&, Op& op) {
             "blocking_waiters:%llu\r\n"
             "script_flush_generation:%llu\r\nscript_interpreter_builds:%llu\r\n"
             "script_chunk_cache_hits:%llu\r\nscript_chunk_cache_misses:%llu\r\n"
-            "script_readonly_rejections:%llu\r\n"
-            "script_effect_writes:%llu\r\nscript_failed_after_effects:%llu\r\n"
+            "script_source_cache_hits:%llu\r\nscript_source_cache_misses:%llu\r\n"
+            "script_extended_calls:%llu\r\nscript_frozen_time_calls:%llu\r\n"
+            "script_unlimited_admissions:%llu\r\nscript_readonly_rejections:%llu\r\n"
+            "script_effect_writes:%llu\r\nscript_failed_after_effects:%llu\r\nscript_busy_passes:%llu\r\nscript_busy_replies:%llu\r\nscript_kills:%llu\r\nscript_kill_refused_written:%llu\r\nscript_shutdown_unwinds:%llu\r\n"
             "function_generation:%llu\r\nfunction_calls:%llu\r\n"
             "function_thread_rebuilds:%llu\r\nfunction_readonly_rejections:%llu\r\n"
             "monitor_feed_lines:%llu\r\nmonitor_forwarded_stale:%llu\r\n"
@@ -3268,6 +3666,7 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(expired_subkeys),
             static_cast<unsigned long long>(expired_hash_fields),
             static_cast<unsigned long long>(hash_field_expires),
+            static_cast<unsigned long long>(external_inplace),
             static_cast<unsigned long long>(keyspace_rehashes),
             static_cast<unsigned long long>(net_input_bytes),
             static_cast<unsigned long long>(net_output_bytes),
@@ -3288,6 +3687,11 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(g_server ? g_server->atomic_inflight() : 0),
             static_cast<unsigned long long>(atomic_predecessor_reads),
             static_cast<unsigned long long>(atomic_chain_max),
+            static_cast<unsigned long long>(atomic_cancel_walks_skipped),
+            static_cast<unsigned long long>(atomic_cancel_walks_taken),
+            static_cast<unsigned long long>(atomic_deferred_examined),
+            static_cast<unsigned long long>(atomic_deferred_examined_max),
+            static_cast<unsigned long long>(atomic_deferred_waiting_hwm),
             static_cast<unsigned long long>(atomic_cleanup_fast),
             static_cast<unsigned long long>(atomic_cleanup_slow),
             static_cast<unsigned long long>(atomic_promotions),
@@ -3322,6 +3726,14 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(tripwire.collapse_write_other),
             g_server ? g_server->atomic_credit_pool() : 0,
             g_server ? g_server->atomic_credit_debt() : 0,
+            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Invocations) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::BlindRestarts) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Wounds) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Place) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::ArrivalParks) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::WaitPolls) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::BlindRestarts) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Wounds) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_stage_owner_tasks() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_run_attempts() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_validate_owner_tasks() : 0),
@@ -3336,6 +3748,12 @@ void cmd_info(Shard&, Op& op) {
                                                      : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_crossshard_window_waits()
                                                      : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(0) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(1) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(2) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_front_runs() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_wave_stat(false) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_wave_stat(true) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_escalations() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_escalated_commits() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_group_aborts_oom() : 0),
@@ -3364,6 +3782,8 @@ void cmd_info(Shard&, Op& op) {
                 query_limit_disconnections.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(
                 g_server ? g_server->client_output_buffer_limit_disconnections() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->close_fence_waits() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->close_fence_wait_max_us() : 0),
             static_cast<unsigned long long>(g_server ? g_server->notify_events_fired() : 0),
             static_cast<unsigned long long>(g_server ? g_server->notify_events_dropped() : 0),
             static_cast<unsigned long long>(g_server ? g_server->client_scatter_requests() : 0),
@@ -3378,6 +3798,7 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(tls_want_write),
             static_cast<unsigned long long>(tls_ciphertext_input),
             static_cast<unsigned long long>(tls_plaintext_input),
+            static_cast<unsigned long long>(tls_input_drains),
             static_cast<unsigned long long>(tls_ciphertext_output),
             static_cast<unsigned long long>(tls_plaintext_output),
             static_cast<unsigned long long>(tls_zc_suppressed),
@@ -3390,9 +3811,19 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(scripting.state_rebuilds),
             static_cast<unsigned long long>(scripting.compile_hits),
             static_cast<unsigned long long>(scripting.compile_misses),
+            static_cast<unsigned long long>(scripting.source_cache_hits),
+            static_cast<unsigned long long>(scripting.source_cache_misses),
+            static_cast<unsigned long long>(scripting.nested_calls),
+            static_cast<unsigned long long>(scripting.frozen_time_calls),
+            static_cast<unsigned long long>(scripting.unlimited_admissions),
             static_cast<unsigned long long>(scripting.ro_rejections),
             static_cast<unsigned long long>(scripting.effect_writes),
             static_cast<unsigned long long>(scripting.failed_after_effects),
+            static_cast<unsigned long long>(g_server ? g_server->script_busy_passes() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_busy_replies() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_kills() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_kill_refused_written() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->script_shutdown_unwinds() : 0),
             static_cast<unsigned long long>(functions.generation),
             static_cast<unsigned long long>(functions.calls),
             static_cast<unsigned long long>(functions.thread_rebuilds),
@@ -3424,6 +3855,23 @@ void cmd_info(Shard&, Op& op) {
             // must fail, not pass.
             static_cast<unsigned long long>(g_server ? g_server->barrier_owner_overlaps() : 0),
             static_cast<unsigned long long>(g_server ? g_server->barrier_releases_held() : 0));
+        if (g_server) for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+            const auto& idle = g_server->idle_stats(t);
+            const auto& sig = g_server->thread(t).sig();
+            appendf(body, "idle_thread_%u:parks=%llu,wakes_sent=%llu,wakes_recv=%llu,"
+                          "empty_passes=%llu,spin_passes=%llu,shortened=%llu\r\n",
+                    t, static_cast<unsigned long long>(idle.parks.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(sig.wakes_sent),
+                    static_cast<unsigned long long>(sig.wakes_recv),
+                    static_cast<unsigned long long>(idle.empty_passes.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(idle.spin_passes.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(idle.shortened.load(std::memory_order_relaxed)));
+        }
+        for (unsigned i = 0; i < 1; ++i) {
+            static constexpr const char* names[] = {"s1a_xread_cuts"};
+            body += std::string(names[i]) + ":" +
+                std::to_string(g_server ? g_server->s1a_count(i) : 0) + "\r\n";
+        }
         const auto& f = atomic_flush_counters;
         body += "atomic_flush_units:" + std::to_string(f.units.load()) + "\r\n";
         body += "atomic_flush_range_reads:" + std::to_string(f.range_reads.load()) + "\r\n";
@@ -3433,6 +3881,31 @@ void cmd_info(Shard&, Op& op) {
         body += "atomic_flush_collapses:" + std::to_string(f.collapses.load()) + "\r\n";
         body += "atomic_flush_slow_collapses:" + std::to_string(f.slow_collapses.load()) + "\r\n";
         body += "atomic_flush_slow_work:" + std::to_string(f.slow_work.load()) + "\r\n";
+        for (unsigned i = 0; i < 12; ++i) {
+            const char* names[] = {"ex_weave_object_prefetches", "ex_weave_value_prefetches",
+                                   "ex_weave_batches", "ex_weave_tag_misses",
+                                   "ex_weave_write_prefetches", "ex_weave_fragments",
+                                   "ex_weave_fragment_keys", "ex_weave_gate_skips",
+                                   "ex_weave_batch_tasks", "ex_weave_keys",
+                                   "ex_weave_unit_tasks", "ex_weave_unit_keys"};
+            appendf(body, "%s:%llu\r\n", names[i],
+                    static_cast<unsigned long long>(g_server ? g_server->ex_weave_total(i) : 0));
+        }
+        uint64_t owners_on = 0, switches = 0, probes = 0;
+        if (g_server) for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
+            const auto& feedback = g_server->ex_weave_stats(worker).feedback;
+            owners_on += feedback[0].load(std::memory_order_relaxed) != 0;
+            switches += feedback[1].load(std::memory_order_relaxed) +
+                        feedback[2].load(std::memory_order_relaxed);
+            probes += feedback[3].load(std::memory_order_relaxed);
+        }
+        appendf(body, "ex_weave_owners_on:%llu\r\nex_weave_switches:%llu\r\nex_weave_probes:%llu\r\n",
+                static_cast<unsigned long long>(owners_on),
+                static_cast<unsigned long long>(switches),
+                static_cast<unsigned long long>(probes));
+        appendf(body, "ex_chain_prefetch_batches:%llu\r\nex_chain_prefetch_tasks:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->ex_chain_total(false) : 0),
+                static_cast<unsigned long long>(g_server ? g_server->ex_chain_total(true) : 0));
         appendf(body, "script_waiters_peak:%llu\r\n",
                 static_cast<unsigned long long>(g_server ? g_server->script_waiters_peak() : 0));
         appendf(body, "script_stage_watch_tasks:%llu\r\n",
@@ -3460,7 +3933,23 @@ void cmd_info(Shard&, Op& op) {
                                                      "atomic_txn_poll_skips",
                                                      "atomic_txn_fifo_waits",
                                                      "atomic_txn_fifo_passes",
-                                                     "atomic_txn_writer_promotions"};
+                                                     "atomic_txn_writer_promotions",
+                                                     "atomic_txn_setup_arena_reuses",
+                                                     "atomic_txn_setup_state_reuses",
+                                                     "atomic_txn_setup_key_probes",
+                                                     "atomic_deferred_tasks",
+                                                     "atomic_deferred_polls",
+                                                     "exec_wave_bells",
+                                                     "exec_wave_bell_skips",
+                                                     "exec_wave_blind_sets",
+                                                     "exec_wave_slots",
+                                                     "retained_exec_bytes",
+                                                     "retained_reply_bytes",
+                                                     "exec_retention_releases",
+                                                     "reply_retention_releases",
+                                                     "tls_shutdown_drains",
+                                                     "tls_forced_closes",
+                                                     "tls_empty_drain_guards"};
         static_assert(std::size(txn_fields) == static_cast<unsigned>(TxnCounter::Count));
         for (unsigned i = 0; i < std::size(txn_fields); ++i)
             appendf(body, "%s:%llu\r\n", txn_fields[i],
@@ -3594,6 +4083,7 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(read_local.mget_fallback_seq_churn),
                 static_cast<unsigned long long>(read_local.mget_fallback_generation));
     }
+    if (g_server && want_stats) g_server->wb_byte_stats(body);
     error_stats_info(body, want_stats, want_errors);
     if (info_section(op, "CPU")) info_stats_cpu_fields(body);
     if (info_section(op, "REPLICATION"))
@@ -3772,16 +4262,56 @@ struct ScanCommandVisitor {
     }
 };
 
+}  // namespace
+
+bool long_yield_scan_step(Shard& sh, Op& op, ScanYieldState& state) {
+    const uint32_t count = state.remaining;
+    auto walk = ScanCursor::decode(state.cursor);
+    std::vector<Slice> keys;
+    keys.reserve(std::min<uint32_t>(std::min(count, state.limit), 1024));
+    const Slice match(state.match.data(), state.match.size());
+    const Slice type(state.type.data(), state.type.size());
+    const uint64_t inner = sh.store().scan(walk.position, count,
+                                          ScanCommandVisitor{op, type, match, keys}, true,
+                                          state.progress, state.limit);
+    // Copy before another owner task can replace, expire or delete these objects.
+    for (Slice key : keys) state.keys.emplace_back(key.p, key.n);
+    state.cursor = walk.next(inner, g_server->nshards());
+    // Bound retained output by the initial shard population plus one ordinary
+    // sub-step. Churn may otherwise repeatedly introduce/duplicate names over a
+    // huge COUNT. End only at a complete, client-valid sub-step cursor. Without
+    // mutations this limit cannot fire: a shard traversal emits each live key once.
+    const bool bounded = state.keys.size() > state.key_limit;
+    if (bounded) g_server->long_yield_scan_stats(g_server->worker_of_shard(sh.id())).bounded.fetch_add(
+        1, std::memory_order_relaxed);
+    return !inner || state.progress[0] >= count ||
+           state.progress[1] >= uint64_t(count) * 10 || bounded;
+}
+void long_yield_scan_reply(Op& op, const ScanYieldState& state) {
+    char cursor[24];
+    const uint32_t length = u64_to_dec(cursor, state.cursor);
+    auto sink = op.sink();
+    reply_array_header(sink, 2);
+    reply_bulk(sink, Slice(cursor, length));
+    reply_array_header(sink, state.keys.size());
+    for (const auto& key : state.keys) reply_bulk(sink, Slice(key.data(), key.size()));
+}
+
+namespace {
+
 void cmd_scan(Shard& sh, Op& op) {
     uint64_t outer = 0;
     if (!command_parse_scan_cursor(op.arg(1), outer)) {
         reply_err(op.sink(), "ERR invalid cursor");
         return;
     }
-    const uint32_t shard_id = static_cast<uint32_t>(outer >> 56);
-    uint64_t inner = outer & kScanInnerMask;
+    // Routing records the chosen start in the existing Op hash word.
+    if (!outer) outer = op.hash;
+    auto walk = ScanCursor::decode(outer);
+    const uint32_t shard_id = walk.shard;
+    uint64_t inner = walk.position;
     if (!g_server || shard_id >= g_server->nshards() ||
-        shard_id != static_cast<uint32_t>(sh.id()) || inner > kMaxInnerCursor) {
+        shard_id != static_cast<uint32_t>(sh.id()) || !walk.valid(g_server->nshards())) {
         reply_err(op.sink(), "ERR invalid cursor");
         return;
     }
@@ -3825,14 +4355,21 @@ void cmd_scan(Shard& sh, Op& op) {
         }
     }
 
+    if (__builtin_expect(long_yield_hook.scan_op == &op &&
+                         count > long_yield_hook.scan_limit, false)) {
+        ScanYieldState state;
+        state.cursor = outer; state.remaining = count; state.limit = long_yield_hook.scan_limit;
+        state.key_limit = sh.store().size();
+        state.match.assign(match.p, match.n);
+        state.type.assign(type.p ? type.p : "", type.n);
+        long_yield_hook.scan_start(long_yield_hook.context, sh, op, std::move(state));
+        return;
+    }
+
     std::vector<Slice> keys;
     keys.reserve(std::min<uint32_t>(count, 1024));
     inner = sh.store().scan(inner, count, ScanCommandVisitor{op, type, match, keys});
-    uint64_t next = 0;
-    if (inner)
-        next = (static_cast<uint64_t>(shard_id) << 56) | inner;
-    else if (shard_id + 1 < g_server->nshards())
-        next = static_cast<uint64_t>(shard_id + 1) << 56;
+    const uint64_t next = walk.next(inner, g_server->nshards());
 
     char cursor[24];
     const uint32_t cursor_len = u64_to_dec(cursor, next);
@@ -3894,7 +4431,7 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"FLUSHALL", 1, 2, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0, 0},
     {"FLUSHDB", 1, 2, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0, 0},
     {"RANDOMKEY", 1, 1, CmdFlags::Readonly | CmdFlags::AllShards, cmd_xshard_only, 0, 0, 0},
-    {"SCAN", 2, -1, CmdFlags::Readonly | CmdFlags::CursorShard, cmd_scan, 0, 0, 0},
+    {"SCAN", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible | CmdFlags::CursorShard, cmd_scan, 0, 0, 0},
     {"KEYS", 2, 2, CmdFlags::Readonly | CmdFlags::Admin | CmdFlags::MultiShard, cmd_xshard_only, 0,
      0, 0},
     {"SORT", 2, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard, cmd_xshard_only, 1,
@@ -4348,7 +4885,7 @@ void command_client_reset_meta(Client* client) {
     slowlog_note_client_name(client->id(), "", 0);
 }
 
-bool command_prepare_scan_route(Server& server, Op& op) {
+bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker, uint64_t connection_id) {
     if (op.spec->flags & CmdFlags::SubcmdRoute) return command_prepare_subcmd_route(server, op);
     if (op.spec->flags & CmdFlags::ScriptRoute) return command_prepare_script_route(server, op);
     if (op.spec->flags & CmdFlags::StreamRoute) {
@@ -4358,15 +4895,29 @@ bool command_prepare_scan_route(Server& server, Op& op) {
     }
     uint64_t cursor = 0;
     if (!command_parse_scan_cursor(op.arg(1), cursor) ||
-        (cursor & kScanInnerMask) > kMaxInnerCursor) {
+        !ScanCursor::decode(cursor).valid(server.nshards())) {
         reply_err(op.sink(), "ERR invalid cursor");
         return false;
     }
-    const uint32_t shard = static_cast<uint32_t>(cursor >> 56);
-    if (shard >= server.nshards()) {
-        reply_err(op.sink(), "ERR invalid cursor");
-        return false;
+    if (!cursor) {
+        if (worker == UINT32_MAX) worker = g_thread ? g_thread->id() : 0;
+        auto& stats = server.scan_spread_stats(worker);
+        stats.walks.fetch_add(1, std::memory_order_relaxed);
+        // Thread mode is fixed by boot configuration. Split executors retain
+        // legacy starts; already-tagged continuations bypass this start-only gate.
+        if (server.thread_mode() == ThreadMode::Fused) {
+            // Accepted connections already have unique monotonic IDs. Reuse them;
+            // do not introduce a process-wide walk counter. Ownerless unit callers
+            // use the per-producer rotating sequence instead.
+            const uint32_t start = connection_id
+                ? uint32_t((connection_id - 1) % server.nshards())
+                : scan_spread_start(stats.sequence++, worker, server.nshards());
+            cursor = ScanCursor{start, start, 0, true}.encode();
+            stats.spread.fetch_add(1, std::memory_order_relaxed);
+            stats.starts[start].fetch_add(1, std::memory_order_relaxed);
+        }
     }
+    const uint32_t shard = ScanCursor::decode(cursor).shard;
     op.hash = cursor;
     op.shard = static_cast<int32_t>(shard);
     return true;

@@ -33,6 +33,44 @@ __attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { 
 void* operator new[](std::size_t size) { return ::operator new(size); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+// Aligned allocations (script attempts and their participant slots, EXEC participant and
+// owner-progress storage) must exercise the same OOM injection and be counted, through the same
+// malloc/free domain as the fixture.
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    if (fail_new_after >= 0 && fail_new_after-- == 0) {
+        fail_new_after = -1;
+        allocation_failed = true;
+        throw std::bad_alloc();
+    }
+#ifdef TOMO_EXEC1S_ALLOCATIONS
+    exec1s_allocated += size;
+#endif
+    const auto a = static_cast<std::size_t>(alignment);
+    const auto bytes = ((size ? size : 1) + a - 1) / a * a;
+    if (void* p = std::aligned_alloc(a, bytes)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+    return ::operator new(size, alignment);
+}
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size, alignment);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+    return ::operator new(size, alignment, std::nothrow);
+}
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }
+
+
 // Keep nothrow allocations in the same malloc/free domain as this fixture's
 // throwing allocator. ASAN otherwise supplies nothrow new while our delete
 // frees its result, reporting an allocator mismatch in read-local teardown.
@@ -48,6 +86,7 @@ void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
 }
 void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+
 
 using namespace tomo;
 namespace {
@@ -309,7 +348,7 @@ void txn_intents(Server& server) {
         multi_retry_signal.pending.store(false);
     }
     static_assert(sizeof(AtomicScriptIntent) == 32);
-    static_assert(sizeof(AtomicPendingState) == 1352);
+    static_assert(sizeof(AtomicPendingState) == 1416);
     auto& store = server.shard(0).store();
     const std::string key = key_on(server, 0, "txn-intent");
     const auto hash = FlatStore::hash_key(slice(key));
@@ -405,8 +444,32 @@ void txn_intents(Server& server) {
     }
 }
 
+void txn_group_slot_oom(Server& server) {
+    ScatterState state;
+    ShardGroup group[1]{};
+    KeyRef keys[2]{};
+    group[0].shard = keys[0].shard = 0;
+    keys[1].shard = 1;
+    state.server = &server;
+    state.kind = Kind::Copy;
+    state.atomic_apply = true;
+    state.groups = group;
+    state.group_cap = state.nsub = 1;
+    state.keys = keys;
+    state.key_count = 2;
+    allocation_failed = false;
+    // Attempt, compact slots, then widened placement groups. Every allocation
+    // must finish before an external state pointer can name attempt-owned data.
+    fail_new_after = 2;
+    const bool prepared = txn_group_prepare(state, server, 0);
+    require(!prepared && allocation_failed && !state.group_attempt(), "participant expansion OOM");
+    require(state.groups == group && state.group_cap == 1 && state.nsub == 1,
+            "participant expansion OOM leaves original group storage intact");
+}
+
 void txn_group(Server& server) {
-    static_assert(sizeof(ScatterState) == 896);
+    // scriptwave isolates pending from immutable snapshot and owner reference lines.
+    static_assert(sizeof(ScatterState) == 1024);
     static_assert(sizeof(Shard::WatchReservation) == 88);
     static_assert(offsetof(Shard::WatchReservation, dirty_databases) == 56);
     const auto a = key_on(server, 0, "txn-group-a");
@@ -553,12 +616,19 @@ void txn_help(Server& server) {
             require(
                 server.shard(key.shard).watch_add(slice(key.key), &client, state->watch_generation),
                 "WATCH arrival registry armed");
-        require(!execute_watch_phase(*state, server.shard(0)),
-                "first fragment waits for all participants before reserving");
-        require(server.shard(0).watch_write_ready(slice(a)),
-                "a writer cannot hide missing EXEC fragments behind a WATCH claim");
-        require(!execute_watch_phase(*state, server.shard(0)) && state->watch_arrived.load() == 1,
-                "arrival is counted once per shard");
+        if (kExecFusedOnewave && server.thread_mode() == ThreadMode::Fused) {
+        require(execute_watch_phase(*state, server.shard(0)) &&
+                    !state->watch_phase_done.load(),
+                "first fragment places but commands await all WATCH validations");
+        require(!server.shard(0).watch_write_ready(slice(a)),
+                "first placement already blocks ordinary writers");
+        } else {
+            require(!execute_watch_phase(*state, server.shard(0)) &&
+                        !state->watch_phase_done.load() && state->watch_arrived.load() == 1,
+                    "split first arrival waits without placement");
+            require(server.shard(0).watch_write_ready(slice(a)),
+                    "split arrival holds no claim");
+        }
         require(execute_watch_phase(*state, server.shard(1)) &&
                     execute_watch_phase(*state, server.shard(0)),
                 "all arrivals allow the existing WATCH validation barrier to finish");
@@ -989,46 +1059,14 @@ void lua_case(Server& server, const std::string& name) {
         require(call({"EVAL", "return {err='ERR bad\\r\\n:42'}", "0"}) == "-ERR bad  :42\r\n",
                 "error has exactly one frame");
     } else if (name == "library_limit") {
-        for (const char* body : {"while true do end",
-                                 "redis.register_function('late',function() return 1 end); "
-                                 "while true do end"}) {
-            const auto before = function_stats().libraries;
-            const auto reply = call({"FUNCTION", "LOAD", std::string("#!lua name=spin\n") + body});
-            require(reply.starts_with("-") && reply.find("instruction limit") != std::string::npos,
-                    "FUNCTION LOAD budget failure rejects the entire library");
-            require(function_stats().libraries == before, "timed out library was not registered");
-        }
-        // scriptfix2 correctly removes pcall from the registration environment.
-        // Check that public boundary, then keep the caught-timeout regression at
-        // the real library-call seam with a sandbox that exposes pcall.
-        const auto before = function_stats().libraries;
         const auto reply = call({"FUNCTION", "LOAD",
-                                 "#!lua name=spin\n"
-                                 "pcall(function() while true do end end); "
-                                 "redis.register_function('late',function() return 1 end)"});
-        require(reply.starts_with("-ERR Error registering functions:") &&
-                    reply.find("nonexistent global variable 'pcall'") != std::string::npos,
-                "FUNCTION LOAD cannot access pcall");
-        require(function_stats().libraries == before,
-                "invalid registration environment leaves no library");
-        lua_State* state = script_new_sandbox_state();
-        require(state != nullptr, "library timeout sandbox allocated");
-        require(luaL_loadstring(state,
-                                "local ok=pcall(function() while true do end end); return 42") == 0,
-                "caught library timeout chunk compiled");
-        require(script_pcall_library(state) == LUA_ERRRUN && lua_gettop(state) == 1 &&
-                    std::string(lua_tostring(state, -1)) ==
-                        "ERR function library exceeded the instruction limit",
-                "library-call budget failure is terminal even when caught");
-        lua_settop(state, 0);
-        require(luaL_loadstring(state, "return 7") == 0 && script_pcall_library(state) == 0 &&
-                    lua_gettop(state) == 0,
-                "library-call context and stack recover after timeout");
-        lua_close(state);
+            "#!lua name=spin\nlocal n=0; for i=1,1000000 do n=n+i end; "
+            "redis.register_function('late',function() return 7 end)"});
+        require(reply == "$4\r\nspin\r\n", "registration has no automatic instruction limit");
+        require(call({"FCALL", "late", "0"}) == ":7\r\n", "long registration installed");
     } else if (name == "instruction_limit") {
-        require(call({"EVAL", "local ok=pcall(function() while true do end end); return 42", "0"})
-                    .starts_with("-BUSY"),
-                "caught instruction-limit error still fails the activation");
+        require(call({"EVAL", "local ok,n=pcall(function() local n=0; for i=1,1000000 do n=n+i end; return n end); return n", "0"}) ==
+                    ":500000500000\r\n", "long script completes without automatic stop");
     }
     require(call({"EVAL", "return 7", "0"}) == ":7\r\n", "interpreter remains usable");
 }
@@ -1054,27 +1092,160 @@ void stage_flag(Server& server) {
 #include "atomic_plain_checks.inc"
 #include "txnorder_checks.inc"
 
+
+static void wordpub_commands(Server& server) {
+    struct Case { const char* initial; const char* cmd; const char* arg; bool ttl; bool updates; };
+    const Case cases[] = {
+        {"41", "INCR", nullptr, false, true},
+        {"41", "DECR", nullptr, false, true},
+        {"41", "INCRBY", "123", false, true},
+        {"41", "DECRBY", "123", false, true},
+        {"41", "INCR", nullptr, true, true},
+        {"9223372036854775807", "INCR", nullptr, false, false},
+        {"-9223372036854775808", "DECR", nullptr, false, false},
+        {"hello", "INCR", nullptr, false, false},
+        {nullptr, "INCR", nullptr, false, false},
+    };
+    unsigned index = 0;
+    for (const auto& c : cases) {
+        std::string baseline_reply;
+        int64_t baseline_value = 0, baseline_deadline = -1;
+        uint8_t baseline_meta = 0;
+        // Compare two real product paths; there is no publication enable latch.
+        for (bool suppressed : {true, false}) {
+            word_publish_suppressed = true;
+            const std::string key = "wordpub-command-" + std::to_string(index++);
+            auto& store = server.shard(sid(server, key)).store();
+            require(store.configure_maxmemory(true, 1 << 25, MaxmemoryPolicy::AllKeysLfu, 5),
+                    "wordpub command LFU enabled");
+            if (c.initial) require(local(server, {"SET", key, c.initial}) == "+OK\r\n", "setup SET");
+            if (c.ttl) require(local(server, {"PEXPIREAT", key, "4000000000000"}) == ":1\r\n",
+                               "setup TTL");
+            const auto h = FlatStore::hash_key(slice(key));
+            auto* before = store.find_no_touch(h, slice(key));
+            if (before) before->set_eviction_meta(25);
+            store.set_no_touch(!c.updates);
+            const auto counter = store.word_publish_incr();
+            word_publish_suppressed = suppressed;
+            std::vector<std::string> args{c.cmd, key};
+            if (c.arg) args.emplace_back(c.arg);
+            const auto reply = local(server, std::move(args));
+            auto* after = store.find_no_touch(h, slice(key));
+            if (suppressed) {
+                baseline_reply = reply;
+                baseline_value = after && after->is_int() ? after->int_value() : 0;
+                baseline_deadline = store.deadline(h, after);
+                baseline_meta = after ? after->eviction_meta() : 0;
+                if (c.updates) require(after != before, "claim-suppressed integer replacement");
+            } else {
+                require(reply == baseline_reply, "wordpub command reply matches claim-suppressed replacement");
+                require((after && after->is_int() ? after->int_value() : 0) == baseline_value,
+                        "wordpub command value matches claim-suppressed replacement");
+                require(store.deadline(h, after) == baseline_deadline, "wordpub command TTL matches claim-suppressed replacement");
+                require((after ? after->eviction_meta() : 0) == baseline_meta,
+                        "wordpub command eviction metadata matches replacement");
+                if (c.updates) require(after == before, "unarmed command integer stays in place");
+                require(store.word_publish_incr() - counter == (c.updates ? 1 : 0),
+                        "wordpub command counter exact");
+            }
+        }
+    }
+    // Numeric SET remains a replacement with unconditional word publication.
+    const std::string set_key = "wordpub-numeric-set";
+    word_publish_suppressed = false;
+    require(local(server, {"SET", set_key, "1"}) == "+OK\r\n", "numeric SET setup");
+    auto& store = server.shard(sid(server, set_key)).store();
+    const auto h = FlatStore::hash_key(slice(set_key));
+    auto* previous = store.find_no_touch(h, slice(set_key));
+    require(local(server, {"SET", set_key, "2"}) == "+OK\r\n", "numeric SET update");
+    require(store.find_no_touch(h, slice(set_key)) != previous, "numeric SET still replaces");
+    Client watcher(-1);
+    watcher.set_id(871);
+    require(multi_io(server, watcher, {"WATCH", set_key}) == "+OK\r\n", "wordpub WATCH");
+    previous = store.find_no_touch(h, slice(set_key));
+    require(local(server, {"INCR", set_key}) == ":3\r\n", "watched word publication");
+    require(store.find_no_touch(h, slice(set_key)) == previous, "WATCH without claims permits publication");
+    require(multi_io(server, watcher, {"MULTI"}) == "+OK\r\n", "watched MULTI");
+    require(multi_io(server, watcher, {"GET", set_key}) == "+QUEUED\r\n", "watched queued GET");
+    require(multi_io(server, watcher, {"EXEC"}) == "*-1\r\n", "in-place INCR invalidates WATCH");
+    // Exercise the actual INCR and expiry handlers with armed storage, without workers.
+    struct FixtureCache {
+        KvBlockCache blocks;
+        ~FixtureCache() { blocks.release_all(); }
+    };
+    static FixtureCache fixture_cache;
+    for (const std::string key : {std::string("abcdefgh"), std::string("abc")}) {
+        word_publish_suppressed = true;
+        require(local(server, {"SET", key, "5"}) == "+OK\r\n", "armed setup value");
+        auto& armed_store = server.shard(sid(server, key)).store();
+        require(armed_store.prepare_read_local(), "armed command state");
+        armed_store.configure_read_local(true,
+            {nullptr, [](void*, void* owner, void* p, size_t n,
+                         ReadLocalRetireSink::ReclaimFn reclaim) { reclaim(owner, p, n); },
+             &fixture_cache.blocks});
+        const auto key_hash = FlatStore::hash_key(slice(key));
+        auto* before = armed_store.find_no_touch(key_hash, slice(key));
+        const bool aligned = word_publish_aligned(before->val_ptr());
+        const auto unaligned_before = armed_store.word_publish_unaligned();
+        word_publish_suppressed = false;
+        require(local(server, {"INCR", key}) == ":6\r\n", "armed command increment");
+        require((armed_store.find_no_touch(key_hash, slice(key)) == before) == aligned,
+                "armed command identity follows alignment");
+        require(armed_store.word_publish_unaligned() == unaligned_before,
+                "armed command alignment counter");
+        word_publish_suppressed = true;
+        require(local(server, {"PEXPIREAT", key, "4000000000000"}) == ":1\r\n",
+                "armed setup deadline slot");
+        before = armed_store.find_no_touch(key_hash, slice(key));
+        const auto ttl_before = armed_store.word_publish_ttl();
+        word_publish_suppressed = false;
+        require(local(server, {"EXPIRE", key, "1000000"}) == ":1\r\n", "EXPIRE word");
+        require(local(server, {"PEXPIRE", key, "1000000000"}) == ":1\r\n", "PEXPIRE word");
+        require(local(server, {"EXPIREAT", key, "4000000000"}) == ":1\r\n", "EXPIREAT word");
+        require(local(server, {"PEXPIREAT", key, "4000000000000"}) == ":1\r\n", "PEXPIREAT word");
+        require(local(server, {"PERSIST", key}) == ":1\r\n", "PERSIST word");
+        require(armed_store.find_no_touch(key_hash, slice(key)) == before &&
+                    armed_store.word_publish_ttl() - ttl_before == 5,
+                "all deadline commands preserve aligned slot identity");
+    }
+    const auto info = local(server, {"INFO", "stats"});
+    require(info.find("word_publish_incr:") != std::string::npos &&
+                info.find("word_publish_ttl:") != std::string::npos &&
+                info.find("word_publish_unaligned:") != std::string::npos, "INFO witnesses registered");
+    word_publish_suppressed = false;
+}
+
 int main(int argc, char** argv) {
-    require(argc == 2, "one named regression is required");
+    require(argc == 2 || argc == 4, "regression [1s|2s atomic] is required");
     require(command_registry_init(false), "command registry");
     Config cfg;
     cfg.databases = 1;
     const std::string name = argv[1];
+    if (name == "wordpub_commands") cfg.enable_debug_command = DebugCommandMode::Yes;
     if (name == "watch_oom_db16") cfg.databases = 16;
     if (name.starts_with("plain_")) cfg.atomic = name.ends_with("_1") ? 1 : 0;
+    if (argc == 4) {
+        require(std::string(argv[2]) == "1s" || std::string(argv[2]) == "2s", "known thread mode");
+        require(std::string(argv[3]) == "0" || std::string(argv[3]) == "1", "known atomic mode");
+        cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.atomic = argv[3][0] - '0';
+    }
     cfg.shards = 16;
     cfg.even_ifid = 6;
     cfg.even_ex = 2;
     cfg.key_lb = cfg.client_lb = 0;
     cfg.flip_auto = 0;
-    // Exercise the fixed production instruction budget, including caught-limit failure.
+    cfg_process_store(cfg, cfg_process_find(Slice("busy-reply-threshold")), "50");
+    // Exercise terminal time-budget failure, including caught errors.
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg),
             "16-shard, 6:2 owner geometry initialized");
     command_bind_server(&server);
     std::string acl_error;
     require(acl_initialize(server, cfg, acl_error), "default ACL initialized");
-    if (name.starts_with("txnorder_"))
+    if (name == "wordpub_commands")
+        wordpub_commands(server);
+    else if (name.starts_with("txnorder_"))
         txnorder_checks(server, name);
     else if (name.starts_with("plain_"))
         atomic_plain_checks(server, name);

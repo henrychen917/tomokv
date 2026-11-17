@@ -91,7 +91,7 @@ class FeatureFailures(unittest.TestCase):
 
     def test_full_inventory_and_values(self):
         feature.inventory('8-15', '6:2')
-        self.assertEqual(len(feature.CELLS), 35)
+        self.assertEqual(len(feature.CELLS), 23)
         self.assertEqual(sum(cell.endswith('-1') and cell.startswith('1s-')
                              for cell in feature.MATRIX), 8)
         saved = feature.MATRIX
@@ -331,7 +331,7 @@ class LedgerWiring(unittest.TestCase):
         if kind == 'feature':
             definitions = gate[gate.index('job_feature_cell(){'):gate.index('job_asan_batteries(){')]
         # Execute the production shell verdict branches, replacing only the CPU-work boundary.
-        # In the quick block the 35 feature rows and ABBA self-test remain separate assertions.
+        # In the quick block the 23 feature rows and ABBA self-test remain separate assertions.
         prelude = '''PASS=0
 FAIL=0
 CORES=8-15
@@ -414,13 +414,13 @@ say(){ :; }
             with self.subTest(rc=rc):
                 rows = self.run_block('feature', rc)
                 self.assertEqual([row[1] for row in rows[:-1]], ['feature ' + cell for cell in feature.CELLS])
-                self.assertEqual([row[0] for row in rows[:-1]], ['FAIL' if rc else 'ok'] * 35)
+                self.assertEqual([row[0] for row in rows[:-1]], ['FAIL' if rc else 'ok'] * 23)
                 self.assertEqual(rows[-1][:2], ['ok', 'ABBA comparison + saturation negative controls'])
 
     def test_quick_abba_self_test_is_one_independent_failure_row(self):
         for rc in (1, 3):
             rows = self.run_block('feature', abba_rc=rc)
-            self.assertEqual([row[0] for row in rows], ['ok'] * 35 + ['FAIL'])
+            self.assertEqual([row[0] for row in rows], ['ok'] * 23 + ['FAIL'])
             self.assertEqual(rows[-1][1], 'ABBA comparison + saturation negative controls')
 
     def test_multidb_rows_fail_independently(self):
@@ -479,7 +479,7 @@ py(){
             for rc in (1, 3):
                 with self.subTest(helper=helper, rc=rc):
                     rows = self.run_block('feature', abba_rc=rc, abba_helper=helper)
-                    self.assertEqual([row[0] for row in rows], ['ok'] * 35 + ['FAIL'])
+                    self.assertEqual([row[0] for row in rows], ['ok'] * 23 + ['FAIL'])
                     self.assertEqual(rows[-1][1], 'ABBA comparison + saturation negative controls')
 
     def test_headline_abba_emits_zero_scored_rows(self):
@@ -1925,9 +1925,9 @@ timeout(){
         rows, calls = self.run_rows()
         selections = 'watch lifetime drain route snapshot config notify'.split()
         self.assertEqual(rows, [['ok', 'core concurrency ' + case] for case in selections] +
-                         [['ok', f'read-local topology demotion ({mode})'] for mode in ('1s', '2s')])
+                         [['ok', f'read-local topology demotion ({mode})'] for mode in ('1s',)])
         self.assertEqual([case for mode, case in calls if mode == 'tsan'], selections)
-        self.assertEqual([case for mode, case in calls if mode == 'control'], selections + ['1s', '2s'])
+        self.assertEqual([case for mode, case in calls if mode == 'control'], selections + ['1s'])
         self.assertEqual([case for mode, case in calls if mode == 'negative'],
                          ['slowlog-completion-negative'])
 
@@ -1935,29 +1935,29 @@ timeout(){
         for failure in ('status', 'witness'):
             with self.subTest(failure=failure):
                 rows, _ = self.run_rows(slowlog_failure=failure)
-                self.assertEqual([row[0] for row in rows], ['ok', 'FAIL'] + ['ok'] * 7)
+                self.assertEqual([row[0] for row in rows], ['ok', 'FAIL'] + ['ok'] * 6)
 
     def test_core_runtime_report_unavailability_and_missing_witness_all_fail(self):
         for failure in ('runtime', 'report', 'unavailable', 'witness', 'control'):
             with self.subTest(failure=failure):
                 # Poison the independent topology witnesses too: this job now emits nine rows.
                 rows, calls = self.run_rows(failure=failure, topology_failure='witness')
-                self.assertEqual([row[0] for row in rows], ['FAIL'] * 9)
+                self.assertEqual([row[0] for row in rows], ['FAIL'] * 8)
                 if failure == 'control':
                     self.assertTrue(all(mode == 'control' for mode, _ in calls))
         rows, calls = self.run_rows(ready=False, topology_failure='witness')
-        self.assertEqual([row[0] for row in rows], ['FAIL'] * 9)
+        self.assertEqual([row[0] for row in rows], ['FAIL'] * 8)
         self.assertTrue(all(mode in ('control', 'negative') for mode, _ in calls))
 
     def test_topology_rows_require_ready_success_and_exact_witness(self):
         for failure in ('build', 'runtime', 'witness', 'wrong-mode', 'suffix'):
             with self.subTest(failure=failure):
                 rows, calls = self.run_rows(topology_failure=failure)
-                self.assertEqual([row[0] for row in rows], ['ok'] * 7 + ['FAIL'] * 2)
-                self.assertEqual(rows[-2:], [['FAIL', f'read-local topology demotion ({mode})']
-                                            for mode in ('1s', '2s')])
+                self.assertEqual([row[0] for row in rows], ['ok'] * 7 + ['FAIL'])
+                self.assertEqual(rows[-1:], [['FAIL', f'read-local topology demotion ({mode})']
+                                            for mode in ('1s',)])
                 self.assertEqual([case for mode, case in calls if case in ('1s', '2s')],
-                                 [] if failure == 'build' else ['1s', '2s'])
+                                 [] if failure == 'build' else ['1s'])
 
     def test_waits_keeps_existing_rows_and_adds_one_tsan_execution(self):
         rows, calls = self.run_rows(kind='waits')
@@ -2387,7 +2387,7 @@ class FlushMeritSelfTests(unittest.TestCase):
     """Maintainer-only instruments share the existing serverless harness row."""
     def run_instrument(self, name):
         root = Path(__file__).resolve().parents[1]
-        result = subprocess.run([sys.executable, str(root / 'calib' / name), '--selftest'],
+        result = subprocess.run([sys.executable, str(root / 'tests' / 'survey' / name), '--selftest'],
                                 cwd=root, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('selftest: PASS', result.stdout)

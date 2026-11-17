@@ -184,6 +184,11 @@ elif SECTION == "lfu":
     must("CONFIG", "SET", "maxmemory", str(limit))
     lane_armed = info_num("read_local") == 1
     fill("lfuhot", 20, sz=value_size)
+    # The premise of the 1,000-byte choice above: these values are EXTERNAL strings (OBJECT
+    # ENCODING raw), so the idle clock indexes small headers. A build that embeds them (1.1
+    # embedfit did, with 8- to 19-byte keys) must fail here, at the cause, not in the hot set.
+    premise = [cmd("OBJECT", "ENCODING", k) for k in ("lfucalibration:0", "lfuhot:0", "lfuhot:19")]
+    check("allkeys-lfu: premise: the 1,000-byte values are raw", premise == [b"raw"] * 3, premise)
     lane0 = info_num("read_local_keyspace_hits") or 0
     # The hot set is read THROUGH the pressure, not in a burst before each fill, and that is what
     # makes this row deterministic instead of a coin flip. Our LFU counter has five header bits and

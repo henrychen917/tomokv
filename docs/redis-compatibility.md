@@ -1,6 +1,6 @@
 # Redis compatibility
 
-TomoKV v1.0 targets Redis 7.4 command semantics on a single node and supports
+TomoKV v1.1 targets Redis 7.4 command semantics on a single node and supports
 RESP2 and RESP3, including `HELLO 3`. Use Redis client libraries or `redis-cli`
 to connect. A supported command name does not imply support for every Redis
 subcommand, option, encoding, or operational feature.
@@ -34,7 +34,7 @@ key migration are outside the single-node scope.
 - `WAIT` cannot obtain replica acknowledgements. `WAITAOF` with a positive
   local-fsync count is unimplemented.
 
-Logical databases **are** supported. `databases` defaults to `1` and accepts
+Logical databases **are** supported. `databases` defaults to `16` and accepts
 `1` through `256`; `SELECT`, `MOVE`, `COPY ... DB`, and `SWAPDB` preserve database
 identity through pipelines and transactions. One executable includes both a
 single-keyspace runtime and a namespace-aware runtime, selected at startup.
@@ -47,9 +47,12 @@ staged cross-shard scripts have their own group admission even at `atomic 0`.
 Read cuts select retained MVCC versions; they are not a general snapshot
 promise against unversioned plain writes.
 
-Scripts use a VM-instruction budget rather than Redis's wall-clock busy
-threshold. Cross-shard scripts stage declared keys in a bounded private
-workbench and can fail on resource limits or repeated conflicts. See
+Scripts use `busy-reply-threshold` (alias `lua-time-limit`) to become eligible
+for BUSY replies; the former VM-instruction limit is removed. Explicit kills
+remain subject to write safety. Cross-shard scripts claim declared keys and
+use bounded private state; resource limits or crossing writes can still prevent
+completion. The [release notes](RELEASE-1.1.md) record remaining BUSY, notification,
+and durability differences. See
 [ordering and atomicity](ARCHITECTURE.md#ordering-and-atomicity) and
 [configuration](configuration.md#threads-placement-and-execution) for details
 and limits of the concurrency contract.
@@ -68,7 +71,9 @@ RSS cap. INFO values and their accounting boundaries are documented in the
 
 ## Configuration round-tripping
 
-Start with [tomokv.conf](../tomokv.conf), not an unmodified Redis configuration.
+Start with [tomokv.conf](../tomokv.conf). The
+[Redis configuration inventory](configuration.md#accepted-redis-compatibility-settings)
+distinguishes active, stored and inert-only settings.
 Unknown boot options cause startup to fail. The runtime CONFIG table is a
 subset of boot options; some settings are immutable and must be supplied at
 startup. See the [configuration reference](configuration.md) for the accepted

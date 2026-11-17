@@ -365,6 +365,7 @@ def main():
     os.environ['LC_ALL'] = 'C'
     legs = []
     for read_local in map(int, a.read_local.split(',')):
+        if a.mode == "2s" and read_local: continue
         for databases in map(int, a.databases.split(',')):
             for rep in range(a.repeats):
                 row = repetition(a, read_local, databases, rep)

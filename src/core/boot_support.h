@@ -1,5 +1,5 @@
 // Boot presentation and disposable TCP/TLS bind probes for main.cc, genthread.cc,
-// rl2s.cc and reorder.cc. Callers own workers, boot barriers, real listeners and
+// reorder.cc. Callers own workers, boot barriers, real listeners and
 // failure unwind. Probes close before activation; they do not reserve a port.
 #pragma once
 

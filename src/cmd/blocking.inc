@@ -491,6 +491,17 @@ struct MultiRetrySignal {
 static_assert(sizeof(MultiRetrySignal) == 1);
 constinit thread_local MultiRetrySignal multi_retry_signal;
 thread_local bool blocking_tls_defer_plain = false;
+// stall11 S3 candidate: keys made ready while publication was deferred (EXEC, scripts), in the
+// order they were made ready on this owner. Redis serves blocked clients in that order; the
+// deferred path only marked the shard dirty, and the sweep then served queues in hash-table
+// order. Filled only for shards with blocking waiters; served at the next sweep of this owner.
+struct BlockingDeferredReady {
+    Shard* shard;
+    uint64_t hash;
+    std::string key;
+    uint8_t ns;
+};
+thread_local std::vector<BlockingDeferredReady> blocking_tls_deferred_ready;
 
 void blocking_count_parked(BlockingState& state) {
     if (!state.counted.exchange(true, std::memory_order_acq_rel)) {
@@ -798,6 +809,14 @@ bool blocking_run_direct(BlockingState& state, Shard& shard, ThreadCtx& self, Ri
     BlockingKey& key = state.keys[state.selected];
     const Slice key_slice = blocking_key_slice(key);
     Op& op = state.client->rob().at(state.op_id);
+    // A wake served inside the producer's command records the pop's events in the producer's
+    // notification context. A deferred wake (after EXEC, a cross-owner script, the owner's
+    // blocking cycle) runs with none, and the pop's lpop/rpop/zpop*/del events were dropped
+    // (stall11 S6). Give that waiter its own context, as its first execution has
+    // (blocking_execute_impl): the events publish with the woken command's completion.
+    const bool own_notify =
+        !shard.notify_carrier() && (op.spec->flags & CmdFlags::NotifySelected) != 0;
+    NotifyExecutionScope notify_scope(shard, &op, own_notify);
     // A resumed waiter is a different command from the producer's active
     // timing frame. Own its execution slice until completion, excluding sleep.
     const SlowlogArm arm{state.server->slowlog_log_slower_than(),
@@ -1569,6 +1588,12 @@ void blocking_publish_key(Shard& shard, uint64_t hash, const char* key, uint32_t
         // A script/EXEC or an unpublished plain version must retain readiness
         // without letting another command consume its intermediate state.
         shard.set_blocking_dirty();
+        try {
+            blocking_tls_deferred_ready.push_back(
+                BlockingDeferredReady{&shard, hash, std::string(key, key_len), ns});
+        } catch (const std::bad_alloc&) {
+            // The dirty flag still guarantees service, in hash-table order.
+        }
         return;
     }
     BlockingRegistry* registry = blocking_registry_get(shard, false);
@@ -1630,9 +1655,29 @@ bool blocking_defer_plain_publication(bool defer) {
     return previous;
 }
 
+// stall11 S3 candidate: serve the deferred ready keys in signal order. A shard that moved to
+// another owner meanwhile is skipped; its dirty flag makes the new owner sweep it.
+static uint32_t blocking_serve_deferred_ready(ThreadCtx& self, Ring& ring) {
+    if (blocking_tls_deferred_ready.empty() || blocking_tls_defer_plain) return 0;
+    std::vector<BlockingDeferredReady> ready;
+    ready.swap(blocking_tls_deferred_ready);
+    uint32_t work = 0;
+    for (const BlockingDeferredReady& item : ready) {
+        Shard& shard = *item.shard;
+        if (!shard.has_blocking_waiters() || shard.server()->worker_of_shard(shard.id()) != self.id())
+            continue;
+        if (BlockingRegistry* registry = blocking_registry_get(shard, false))
+            work += registry->publish(shard, item.hash,
+                                      Slice(item.key.data(), static_cast<uint32_t>(item.key.size()), item.ns),
+                                      shard.now_ms(), self, ring);
+    }
+    return work;
+}
+
 void blocking_script_publication_finished(bool previous) {
     blocking_tls_defer_plain = previous;
     if (previous || !blocking_tls_self) return;
+    if (blocking_tls_ring) (void)blocking_serve_deferred_ready(*blocking_tls_self, *blocking_tls_ring);
     for (Shard* shard : blocking_tls_self->shards()) blocking_cleanup_published(*shard);
 }
 
@@ -1663,7 +1708,7 @@ void blocking_cleanup_published(Shard& shard) {
 
 uint32_t blocking_owner_cycle(Server&, ThreadCtx& self, Ring& ring, int64_t now_ms,
                               bool timeout_beat) {
-    uint32_t work = 0;
+    uint32_t work = blocking_serve_deferred_ready(self, ring);
     for (Shard* shard : self.shards()) {
         if (!shard->has_blocking_waiters()) continue;
         BlockingRegistry* registry = blocking_registry_get(*shard, false);

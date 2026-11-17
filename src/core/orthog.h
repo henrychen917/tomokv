@@ -20,6 +20,7 @@
 #endif
 
 namespace tomo {
+namespace r7 { struct HeldOwner; }
 
 struct ReorderResult {
     uint32_t multi_client_runs = 0;
@@ -70,6 +71,7 @@ __attribute__((noinline, cold)) inline void append_mode_schedule_info(
     body.append(row, static_cast<size_t>(n));
 }
 
-void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint32_t nthreads);
+void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint32_t nthreads,
+                         const r7::HeldOwner* held = nullptr);
 
 }  // namespace tomo

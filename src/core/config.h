@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <array>
+#include <arpa/inet.h>
 #include <climits>
 #include <cctype>
 #include <cstdio>
@@ -48,6 +49,7 @@ namespace tomo {
 
 inline bool cfg_parse_u32(const char* s, uint32_t& out);
 inline bool cfg_parse_u64(const char* s, uint64_t& out);
+inline bool cfg_parse_memory(const char* s, size_t n, uint64_t& out);
 
 inline bool cfg_split_args(const char* line, std::vector<std::string>& out);
 
@@ -58,9 +60,14 @@ inline bool cfg_split_args(const char* line, std::vector<std::string>& out);
 struct ProcessConfigSpec {
     const char* name;
     const char* value;
-    const char* choices;  // null: string; "integer": signed int; otherwise comma-separated enum
+    const char* choices;  // null: string; integer/memory/memory-percent: numeric; otherwise enum
     bool immutable;
     bool hidden = false;
+    bool compatibility = false;
+    bool inert_only = false;
+    unsigned arity = 1;
+    int64_t minimum = INT_MIN;
+    uint64_t maximum = INT_MAX;
 };
 // Process defaults and units: daemonize=no and syslog-enabled=no are yes/no switches;
 // logfile="", pidfile="", syslog-ident="redis" are strings/paths; syslog-facility=local0,
@@ -78,16 +85,63 @@ inline constexpr ProcessConfigSpec /* TOMO_TOOL_BIND process_configs */ process_
     {"pidfile", "", nullptr, true},
     {"supervised", "no", "upstart, systemd, auto, no", true},
     {"key-load-delay", "0", "integer", false, true},
+#include "redis_config_compat.inc"
 };
 inline constexpr size_t kProcessConfigCount = std::size(process_configs);
-inline std::vector<std::array<std::string, kProcessConfigCount>> process_config_values;
+struct ProcessConfigValues : std::array<std::string, kProcessConfigCount> {
+    // Set only when boot selects a different effective transport.
+    bool configured_uring_fallback = false;
+    uint64_t ignored_options = 0;
+    uint64_t skipped_ipv6_binds = 0;
+    std::vector<std::string> skipped_ipv6_addresses;
+};
+inline std::vector<ProcessConfigValues> process_config_values;
 inline int cfg_process_find(Slice name) {
     for (size_t i = 0; i < kProcessConfigCount; ++i)
         if (name.eq_icase(process_configs[i].name)) return static_cast<int>(i);
     return -1;
 }
-inline bool cfg_process_normalize(int index, Slice input, std::string& out, std::string& error) {
+inline bool cfg_process_normalize_value(int index, Slice input, std::string& out, std::string& error) {
     const auto& spec = process_configs[index];
+    const auto range_error = [&] {
+        error = "argument must be between " + std::to_string(spec.minimum) + " and " +
+                std::to_string(spec.maximum) + " inclusive";
+        return false;
+    };
+    if (spec.choices && (!std::strcmp(spec.choices, "memory") ||
+                         !std::strcmp(spec.choices, "memory-percent"))) {
+        const bool percent = !std::strcmp(spec.choices, "memory-percent");
+        uint64_t bytes = 0;
+        if (!cfg_parse_memory(input.p, input.n, bytes)) {
+            int64_t value = 0;
+            bool parsed_percent = false;
+            if (percent && input.n > 1 && input.p[input.n - 1] == '%') {
+                const auto parsed = std::from_chars(input.p, input.p + input.n - 1, value);
+                parsed_percent = parsed.ec == std::errc{} && parsed.ptr == input.p + input.n - 1 &&
+                                 value >= 0 && std::to_string(value) == input.sv().substr(0, input.n - 1);
+            }
+            if (!parsed_percent) {
+                error = percent ? "argument must be a memory or percent value"
+                                : "argument must be a memory value";
+                return false;
+            }
+            // Redis stores a percent as a negative signed value. Memory parsing
+            // also preserves its unsigned wrap before the signed bounds check.
+            bytes = uint64_t(0) - static_cast<uint64_t>(value);
+        }
+        if (percent && static_cast<int64_t>(bytes) < 0) {
+            if (static_cast<int64_t>(bytes) < spec.minimum) {
+                error = "percentage argument must be less or equal to " + std::to_string(-spec.minimum);
+                return false;
+            }
+            out = std::to_string(uint64_t(0) - bytes) + '%';
+        } else {
+            if ((!percent && bytes < static_cast<uint64_t>(spec.minimum)) || bytes > spec.maximum)
+                return range_error();
+            out = std::to_string(bytes);
+        }
+        return true;
+    }
     if (!spec.choices) {
         out.assign(input.p, strnlen(input.p, input.n));
         return true;
@@ -103,10 +157,8 @@ inline bool cfg_process_normalize(int index, Slice input, std::string& out, std:
             error = "argument couldn't be parsed into an integer";
             return false;
         }
-        if (value < INT_MIN || value > INT_MAX) {
-            error = "argument must be between -2147483648 and 2147483647 inclusive";
-            return false;
-        }
+        if (value < spec.minimum || (value >= 0 && static_cast<uint64_t>(value) > spec.maximum))
+            return range_error();
         out = std::to_string(value);
         return true;
     }
@@ -126,6 +178,26 @@ inline bool cfg_process_normalize(int index, Slice input, std::string& out, std:
                 ? "argument must be 'yes' or 'no'"
                 : std::string("argument(s) must be one of the following: ") + spec.choices;
     return false;
+}
+
+// Cold compatibility normalization is shared by boot and serialized CONFIG SET.
+inline bool cfg_process_normalize(int index, Slice input, std::string& out, std::string& error) {
+    const auto& spec = process_configs[index];
+    if (!cfg_process_normalize_value(index, input, out, error)) return false;
+    if (spec.arity > 1) {
+        std::vector<std::string> words;
+        if (!cfg_split_args(out.c_str(), words) || words.size() != spec.arity) {
+            error = "wrong number of arguments";
+            return false;
+        }
+        if ((!std::strcmp(spec.name, "replicaof") || !std::strcmp(spec.name, "slaveof")) &&
+            Slice(words[0]).eq_icase("no") && Slice(words[1]).eq_icase("one")) out.clear();
+    }
+    if (spec.inert_only && out != spec.value) {
+        error = "TomoKV is single-node: replication, cluster and modules are unsupported; only the inert Redis default is accepted";
+        return false;
+    }
+    return true;
 }
 
 // Parse space-separated percentile values without sorting or deduplication. An empty
@@ -590,6 +662,8 @@ struct Config {
     // Boot affinity switch; default true. --no-pin (or file pin no) disables pinning.
     // There is no numeric argument or 0/-1 sentinel.
     bool pin_threads = true;
+    // Live embedding overhead percentage; occupies existing alignment padding.
+    uint8_t embed_budget = 25;
     // Boot key-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
     // The shared controller is allocated only if either balancer is enabled.
     uint32_t key_lb = 1;
@@ -676,9 +750,9 @@ struct Config {
     // Live request bulk bound in bytes; default 512 MiB, 0/-1 invalid; range 1 MiB..LONG_MAX.
     // The independent 32-bit Slice/receive-cursor representation still bounds actual frames.
     uint64_t proto_max_bulk_len = 512ull * 1024 * 1024;
-    // Live owner-GET borrow threshold in bytes; default 16384, 0 disables, -1 invalid.
+    // Live owner-GET borrow threshold in bytes; default 8192, 0 disables, -1 invalid.
     // Multi-key gather uses min(zc-min, ValueSlot::kInline); local-read replies always copy.
-    uint32_t zc_min = 16384;
+    uint32_t zc_min = 8192;
     // Live eviction budget in bytes; default 0 disables eviction-path work, -1 invalid.
     uint64_t maxmemory = 0;
     // Live eviction-policy enum; default noeviction; parse_maxmemory_policy lists accepted names.
@@ -776,15 +850,59 @@ inline const char* cfg_process_value(const Config& cfg, size_t index) {
                ? process_config_values.at(cfg.process_config_id - 1)[index].c_str()
                : process_configs[index].value;
 }
-inline void cfg_process_store(Config& cfg, size_t index, std::string value) {
+inline ProcessConfigValues& cfg_process_sidecar(Config& cfg) {
     if (!cfg.process_config_id) {
-        if (value == process_configs[index].value) return;
-        std::array<std::string, kProcessConfigCount> values;
+        ProcessConfigValues values;
         for (size_t i = 0; i < kProcessConfigCount; ++i) values[i] = process_configs[i].value;
         process_config_values.push_back(std::move(values));
         cfg.process_config_id = process_config_values.size();
     }
-    process_config_values.at(cfg.process_config_id - 1)[index] = std::move(value);
+    return process_config_values.at(cfg.process_config_id - 1);
+}
+inline void cfg_process_store(Config& cfg, size_t index, std::string value) {
+    if (!cfg.process_config_id && value == process_configs[index].value) return;
+    auto& sidecar = cfg_process_sidecar(cfg);
+    const auto& spec = process_configs[index];
+    if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") && value != spec.value)
+        ++sidecar.ignored_options;
+    if (!std::strcmp(spec.name, "busy-reply-threshold") || !std::strcmp(spec.name, "lua-time-limit")) {
+        sidecar[cfg_process_find(Slice("busy-reply-threshold"))] = value;
+        sidecar[cfg_process_find(Slice("lua-time-limit"))] = value;
+    }
+    // Redis's legacy CPU-list spellings name the same boot setting.
+    static constexpr const char* cpu_aliases[][2] = {
+        {"server-cpulist", "server_cpulist"}, {"bio-cpulist", "bio_cpulist"},
+        {"aof-rewrite-cpulist", "aof_rewrite_cpulist"}, {"bgsave-cpulist", "bgsave_cpulist"}};
+    for (const auto& pair : cpu_aliases)
+        if (!std::strcmp(spec.name, pair[0]) || !std::strcmp(spec.name, pair[1])) {
+            sidecar[cfg_process_find(Slice(pair[0], std::strlen(pair[0])))] = value;
+            sidecar[cfg_process_find(Slice(pair[1], std::strlen(pair[1])))] = value;
+        }
+    sidecar[index] = std::move(value);
+}
+
+// The single-database image first parses to select the actual runtime. Emit its
+// collected warnings only if that image is selected, avoiding duplicate boot warnings.
+inline void cfg_report_compatibility_warnings(const Config& cfg, std::FILE* diagnostics = stderr) {
+    if (!cfg.process_config_id) return;
+    const auto& sidecar = process_config_values.at(cfg.process_config_id - 1);
+    for (size_t index = 0; index < kProcessConfigCount; ++index) {
+        const auto& spec = process_configs[index];
+        if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") &&
+            sidecar[index] != spec.value)
+            std::fprintf(diagnostics, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
+    }
+    for (const auto& address : sidecar.skipped_ipv6_addresses)
+        std::fprintf(diagnostics, "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n", address.c_str());
+}
+
+// Final-save budget: zero is unlimited. No clock is read by this pure helper.
+inline uint64_t cfg_shutdown_deadline(uint64_t now, uint32_t seconds) {
+    return seconds ? now + uint64_t(seconds) * 1000000000ull : 0;
+}
+inline uint32_t cfg_shutdown_timeout(const Config& cfg) {
+    const int index = cfg_process_find(Slice("shutdown-timeout", 16));
+    return static_cast<uint32_t>(std::strtoul(cfg_process_value(cfg, index), nullptr, 10));
 }
 
 inline Slice cfg_requirepass(const Config& cfg) {
@@ -795,8 +913,8 @@ inline Slice cfg_requirepass(const Config& cfg) {
 // Boot-latched shadow-scheduling capability; the offline layout twin disables it.
 bool reorder_available();
 
-// Cold boot selection shared by the executable and serverless fixtures. Split IO
-// flushes independently, so shadow priority is enabled only in fused mode.
+// Capability query for INFO and serverless fixtures. Boot validation refuses
+// split priority requests before the offline twin can disable scheduling.
 inline int32_t reorder_for_mode(int32_t requested, ThreadMode mode) {
     return mode == ThreadMode::Fused ? requested : 0;
 }
@@ -960,6 +1078,7 @@ struct ConfigParseState {
     int ratio_source = 0;  // 0 = unset, 1 = conf, 2 = cli
     int place_source = 0;
     int save_source = 0;
+    bool quiet_compatibility_warnings = false;  // First image's database-selection parse only.
 };
 
 // Keep this boot-only conversion out of the already large parser/IO translation unit.
@@ -997,13 +1116,56 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
         const int process =
             !std::strncmp(a, "--", 2) ? cfg_process_find(Slice(a + 2, std::strlen(a + 2))) : -1;
         if (process >= 0) {
-            const char* value = next(nullptr);
+            const auto& spec = process_configs[process];
+            const char* value = nullptr;
+            std::string combined;
+            if (spec.arity == 1) {
+                value = next(nullptr);
+            } else {
+                std::vector<std::string> words;
+                // A CLI option ends at the next -- token, even when its value
+                // is missing. File parsing supplies one physical directive.
+                while (i + 1 < argc && (source == 1 || std::strncmp(args[i + 1], "--", 2))) {
+                    value = next(nullptr);
+                    const auto word = value_slice(value);
+                    words.emplace_back(word.p, word.n);
+                }
+                if (words.size() == 1) {
+                    const std::string quoted = std::move(words[0]);
+                    words.clear();
+                    if (!cfg_split_args(quoted.c_str(), words)) words.clear();
+                }
+                if (words.size() != spec.arity) {
+                    std::fprintf(diagnostics, "%s: wrong number of arguments\n", a);
+                    return kConfigError;
+                }
+                // Retain argument boundaries when passing through the shared
+                // CONFIG normalizer, including empty and quoted string tokens.
+                for (const auto& word : words) {
+                    if (!combined.empty()) combined += ' ';
+                    if (!word.empty() && word.find_first_of(" \t\r\n\"'\\") == std::string::npos) {
+                        combined += word;
+                    } else {
+                        combined += '"';
+                        for (char ch : word) {
+                            if (ch == '"' || ch == '\\') combined += '\\';
+                            combined += ch;
+                        }
+                        combined += '"';
+                    }
+                }
+            }
             std::string normalized, error;
-            if (!value || !cfg_process_normalize(process, value_slice(value), normalized, error)) {
+            const Slice input = spec.arity == 1 ? value_slice(value)
+                                               : Slice(combined.data(), combined.size());
+            if (!value || !cfg_process_normalize(process, input, normalized, error)) {
                 std::fprintf(diagnostics, "%s: %s\n", a,
                              value ? error.c_str() : "wrong number of arguments");
                 return kConfigError;
             }
+            if (!st.quiet_compatibility_warnings && spec.compatibility &&
+                std::strcmp(spec.name, "shutdown-timeout") && normalized != spec.value)
+                std::fprintf(diagnostics, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
             cfg_process_store(cfg, process, std::move(normalized));
             continue;
         }
@@ -1072,9 +1234,35 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--tls-prefer-server-ciphers wants yes or no\n");
                 return kConfigError;
             }
-        } else if (!std::strcmp(a, "--bind"))
-            cfg.bind_addr = next("127.0.0.1");
-        else if (!std::strcmp(a, "--unixsocket"))
+        } else if (!std::strcmp(a, "--bind")) {
+            const char* selected = nullptr;
+            while (i + 1 < argc && std::strncmp(args[i + 1], "--", 2)) {
+                const char* address = args[++i];
+                if (*address == '-') ++address;
+                in_addr ipv4{};
+                in6_addr ipv6{};
+                if (!std::strcmp(address, "*")) address = "0.0.0.0";
+                if (!std::strcmp(address, "::*") || ::inet_pton(AF_INET6, address, &ipv6) == 1) {
+                    auto& sidecar = cfg_process_sidecar(cfg);
+                    ++sidecar.skipped_ipv6_binds;
+                    sidecar.skipped_ipv6_addresses.emplace_back(address);
+                    if (!st.quiet_compatibility_warnings)
+                        std::fprintf(diagnostics, "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n", address);
+                    continue;
+                }
+                if (::inet_pton(AF_INET, address, &ipv4) != 1 ||
+                    (selected && std::strcmp(selected, address))) {
+                    std::fprintf(diagnostics, "--bind requires one distinct IPv4 address; multiple IPv4 listeners require accept-dispatch support\n");
+                    return kConfigError;
+                }
+                selected = address;
+            }
+            if (!selected) {
+                std::fprintf(diagnostics, "--bind has no supported IPv4 address\n");
+                return kConfigError;
+            }
+            cfg.bind_addr = selected;
+        } else if (!std::strcmp(a, "--unixsocket"))
             cfg.unixsocket = next("");
         else if (!std::strcmp(a, "--unixsocketperm")) {
             if (!cfg_parse_unixsocketperm(next(nullptr), cfg.unixsocketperm)) {
@@ -1574,12 +1762,20 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "%s: %s\n", a, error);
                 return kConfigError;
             }
+        } else if (!std::strcmp(a, "--embed-budget")) {
+            const char* v = next(nullptr);
+            uint32_t percent = 0;
+            if (!v || !cfg_parse_u32(v, percent) || percent > 100) {
+                std::fprintf(diagnostics, "--embed-budget wants a percentage from 0 to 100\n");
+                return kConfigError;
+            }
+            cfg.embed_budget = static_cast<uint8_t>(percent);
         } else if (!std::strcmp(a, "--zc-min")) {
             const char* v = next(nullptr);
             if (!cfg_parse_u32(v, cfg.zc_min)) {
                 std::fprintf(
                     diagnostics,
-                    "--zc-min wants a uint32 byte count (0 disables; 16384 suggested when enabled)\n");
+                    "--zc-min wants a uint32 byte count (0 disables; 8192 suggested when enabled)\n");
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--atomic")) {
@@ -1622,7 +1818,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  file. See tomokv.conf in the repo root for the annotated full set.\n"
                 "  threading: --thread-mode 2s|1s --read-local 0|1 (defaults 2s, 0)\n"
                 "             (split/fused are mode aliases)\n"
-                "    --reorder 0|1 (default 0) fused off/on shadow priority; 2s stays FIFO\n"
+                "    --reorder 0|1 (default 0) fused off/on shadow priority; 1 requires --thread-mode 1s\n"
                 "    --wb-policy 0|1 (default 1) flush-all|composite half\n"
                 "    --wb-small-pipe 0..64 (default 16; 0 = half rule)\n"
                 "    --wb-complete-visits 0..255 (default 3; 0 = unbounded)\n"
@@ -1635,6 +1831,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  key planner: --key-lb-damping -1|0|N (default -1, 0 = PRE policy)\n"
                 "  flip controller: --flip-auto 0|1\n"
                 "    --zc-min N                  owner GET borrows at >= N bytes (0=off; local reads copy)\n"
+                "    --embed-budget PERCENT      embedding allocation overhead (0..100; default 25)\n"
                 "  cache: --maxmemory BYTES --maxmemory-policy POLICY\n"
                 "         --maxmemory-samples N (1..64, default 5)\n"
                 "  limits: --maxclients N --timeout SECONDS --tcp-keepalive SECONDS\n"
@@ -1681,6 +1878,11 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 prog);
             return kConfigHelp;
         } else {
+            if (!std::strcmp(a, "--include") || !std::strcmp(a, "--rename-command") ||
+                !std::strcmp(a, "--loadmodule")) {
+                std::fprintf(diagnostics, "%s is unsupported: include needs ordered recursive file expansion; rename-command needs registry and ACL remapping; modules cannot be loaded\n", a);
+                return kConfigError;
+            }
             std::fprintf(diagnostics, "unknown argument '%s' (see --help)\n", a);
             return kConfigError;
         }
@@ -1693,6 +1895,10 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
 // locale object, without publishing state. Returns Parsed or the first Error with a
 // stderr diagnostic; numeric field validation also relies on the individual parsers.
 inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cfg) {
+    if (cfg.embed_budget > 100) {
+        std::fprintf(stderr, "--embed-budget wants a percentage from 0 to 100\n");
+        return kConfigError;
+    }
     if (cfg.wb_small_pipe > kRobWindow || cfg.wb_complete_visits > UINT8_MAX) {
         std::fprintf(stderr, "--wb-small-pipe wants 0..64; --wb-complete-visits wants 0..255\n");
         return kConfigError;
@@ -1707,6 +1913,14 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
     }
     if (cfg.shard_home && !*cfg.shard_home) {
         std::fprintf(stderr, "--shard-home must contain shard:thread pairs\n");
+        return kConfigError;
+    }
+    if (cfg.thread_mode == ThreadMode::Split && cfg.read_local) {
+        std::fprintf(stderr, "--read-local 1 requires --thread-mode 1s\n");
+        return kConfigError;
+    }
+    if (cfg.thread_mode == ThreadMode::Split && cfg.reorder == 1) {
+        std::fprintf(stderr, "--reorder 1 requires --thread-mode 1s\n");
         return kConfigError;
     }
     if (cfg.reorder > 1) {
@@ -1960,8 +2174,15 @@ inline bool load_conf_file(const char* path, std::vector<std::string>& store,
         // Preserve each directive's arity before flattening storage. An omitted value is
         // different from an explicit empty string, and cannot consume the next line.
         const bool valueless = words[0] == "no-pin" || words[0] == "help";
-        const bool variadic =
-            words[0] == "user" || words[0] == "save" || words[0] == "client-output-buffer-limit" ||
+        const int process = cfg_process_find(Slice(words[0].data(), words[0].size()));
+        if (process >= 0 && words.size() != process_configs[process].arity + 1 &&
+            !(process_configs[process].arity > 1 && words.size() == 2)) {
+            config_file_error(lineno, first, "wrong number of arguments");
+            return false;
+        }
+        const bool variadic = (process >= 0 && process_configs[process].arity != 1) ||
+            words[0] == "rename-command" || words[0] == "loadmodule" ||
+            words[0] == "bind" || words[0] == "user" || words[0] == "save" || words[0] == "client-output-buffer-limit" ||
             words[0] == "shutdown-on-sigint" || words[0] == "shutdown-on-sigterm" ||
             words[0] == "latency-tracking-info-percentiles";
         if ((valueless && words.size() != 1) ||
@@ -2013,6 +2234,7 @@ __attribute__((noipa)) inline int parse_config_file(
             else if (reason)
                 std::fputs(reason, stderr);
         }
+        if (rc == kConfigParsed && reason && *reason) std::fputs(reason, stderr);
         std::free(reason);
         if (rc != kConfigParsed) return rc;
         begin = end;

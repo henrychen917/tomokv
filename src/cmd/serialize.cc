@@ -1352,10 +1352,15 @@ void cmd_restore_impl(Shard& shard, Op& op) {
         const SnapshotTypeHooks& hooks = snapshot_type_hooks(decoded.type);
         const Slice native(reinterpret_cast<const char*>(decoded.payload.data()),
                            static_cast<uint32_t>(decoded.payload.size()));
-        const SnapshotHookStatus loaded = hooks.load
-                                              ? hooks.load(op.key(), decoded.encoding, expire_at_ms,
-                                                           native, shard.type_limits(), restored)
-                                              : SnapshotHookStatus::Corrupt;
+        SnapshotHookStatus loaded;
+        if (shard.store().can_load_fit_string(decoded.type, decoded.encoding)) {
+            restored = shard.store().make_set_string(op.key(), native, expire_at_ms);
+            loaded = restored ? SnapshotHookStatus::Ok : SnapshotHookStatus::Oom;
+        } else {
+            loaded = hooks.load ? hooks.load(op.key(), decoded.encoding, expire_at_ms, native,
+                                              shard.type_limits(), restored)
+                                : SnapshotHookStatus::Corrupt;
+        }
         if (loaded != SnapshotHookStatus::Ok || !restored) {
             if (restored) kvobj_free(restored);
             if (loaded == SnapshotHookStatus::Oom)

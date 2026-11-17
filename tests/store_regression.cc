@@ -782,6 +782,119 @@ static void deadline_allocation_failure() {
             "extended deadline still expires");
 }
 
+// fix3a D3: every insertion path must reserve attention before changing the value.
+static void deadline_insert_failure() {
+    for (bool armed : {false, true}) {
+        for (unsigned shape = 0; shape < 3; shape++) {
+            FlatStore s(64);
+            arm(s, armed);
+            s.set_cached_now_ms(100);
+            const std::string key = keys_at_slots(64, 50, 1, "deadline-")[0];
+            KvObj* old = shape ? put(s, key, "old") : nullptr;
+            if (shape == 2) {
+                require(s.atomic_prepare_capacity(50) && s.rehashing(),
+                        "old value held in the source table of a resize");
+            }
+            const size_t bytes = s.object_bytes();
+            KvObj* incoming = string_object(key, "new", 200);
+            flatstore_debug_fail_table_allocations(1);
+            require(s.insert(hash(key), incoming) == FlatStore::InsertResult::MaxmemoryOom,
+                    "insert refuses an unregistered deadline");
+            require(g_flatstore_table_alloc_failures.load() == 0,
+                    "insert reached the failing deadline allocation");
+            require(s.find(hash(key), slice(key)) == old && s.expire_count() == 0 &&
+                        s.object_bytes() == bytes,
+                    "failed insert preserves value, expiry count and accounting");
+            kvobj_free(incoming);
+            put(s, key, "new", 200);
+            s.set_cached_now_ms(201);
+            for (unsigned i = 0; i < 32 && s.size(); i++) s.active_expire(1024);
+            require(s.size() == 0 && s.expire_count() == 0,
+                    "retry is actively reaped without a key lookup");
+        }
+    }
+}
+
+static void deadline_atomic_failure() {
+    for (bool armed : {false, true}) {
+        for (bool limited : {false, true}) {
+            Group g({"atomic-deadline"});
+            FlatStore s(64);
+            arm(s, armed);
+            s.set_cached_now_ms(100);
+            const auto& key = g.state.keys[0];
+            KvObj* old = put(s, key, "old");
+            if (limited) s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::VolatileRandom, 64);
+            g.prepare(s);
+            KvObj* incoming = string_object(key, "new", 200);
+            // Remove eviction-clock allocation from the injected table allocation's path.
+            if (limited) require(s.object_idle_install(hash(key), incoming), "clock prepared");
+            flatstore_debug_fail_table_allocations(1);
+            require(!s.atomic_admit(slice(key), incoming),
+                    "atomic admission refuses an unregistered deadline");
+            require(g_flatstore_table_alloc_failures.load() == 0 && s.expire_count() == 0 &&
+                        s.find(hash(key), slice(key)) == old,
+                    "atomic failure reached the index and preserved the predecessor");
+            require(s.atomic_admit(slice(key), incoming), "deadline admission retry");
+            require(s.expire_count() == 1, "deadline reserved before pointer exchange");
+            if (limited) {
+                require(!FlatStoreRegressionTest::candidate(s), "persistent predecessor not evictable");
+                require(s.expire_count() == 1, "eviction sampling preserves a reserved deadline");
+            }
+            s.atomic_unadmit(incoming);
+            require(s.expire_count() == 0 && s.find(hash(key), slice(key)) == old,
+                    "abandoned install withdraws the temporary registration");
+            require(s.atomic_admit(slice(key), incoming), "final admission");
+            g.install(s, 0, incoming);
+            g.publish(s);
+            g.finish(s);
+            s.set_cached_now_ms(201);
+            for (unsigned i = 0; i < 32 && s.size(); i++) s.active_expire(1024);
+            require(s.size() == 0 && s.expire_count() == 0, "atomic install reaped while idle");
+        }
+
+        for (bool overlap : {false, true}) {
+            Group g({"rollback-deadline"}), later({"rollback-deadline"});
+            FlatStore s(64);
+            arm(s, armed);
+            s.set_cached_now_ms(100);
+            const auto& key = g.state.keys[0];
+            put(s, key, "old", 200);
+            // Grow the index, then empty it while the sole volatile predecessor is parked.
+            for (unsigned i = 0; i < 11; i++) put(s, "helper-" + std::to_string(i), "v", 200);
+            g.prepare(s);
+            g.install(s, 0, nullptr);
+            g.publish(s);
+            if (overlap) {
+                later.prepare(s);
+                later.install(s, 0, nullptr);
+                later.publish(s);
+                later.aborted.store(true);
+                later.epoch.store(1);
+            }
+            for (unsigned i = 0; i < 11; i++) {
+                const auto helper = "helper-" + std::to_string(i);
+                require(s.erase(hash(helper), slice(helper)), "helper removed");
+            }
+            require(s.size() == 0 && s.expire_count() == 0, "rollback index emptied");
+            g.aborted.store(true);
+            g.epoch.store(1);
+            flatstore_debug_fail_table_allocations(1);
+            require(s.atomic_sweep(UINT64_MAX, UINT64_MAX, 1) == 0,
+                    "rollback defers before an unregistered restoration");
+            require(g_flatstore_table_alloc_failures.load() == 0 && s.size() == 0 &&
+                        s.expire_count() == 0 && s.atomic_pending_entries() == (overlap ? 2u : 1u),
+                    "rollback allocation failed with all records and counts preserved");
+            g.finish(s, true);
+            require(!overlap || later.refs.load() == 0, "overlapping record released");
+            require(s.size() == 1 && s.expire_count() == 1, "rollback restores registered TTL");
+            s.set_cached_now_ms(201);
+            for (unsigned i = 0; i < 32 && s.size(); i++) s.active_expire(1024);
+            require(s.size() == 0, "restored deadline reaped without a lookup");
+        }
+    }
+}
+
 // snapfix2: writes continue between prepare and mark. A live-set-sized destination below the
 // current capacity can become too small even without a FLUSH. Exercise ordinary and atomic
 // admission with read-local both armed and disarmed, then finish the real capture and merge.
@@ -865,13 +978,217 @@ static void flush_prepared_capacity() {
     }
 }
 
+
+// WORD-PUBLISH's direct storage contract. --negative controls are separate builds that
+// remove one mechanism; each named case must then fail an assertion below.
+static void wordpub_counter_lifetime() {
+    FlatStore s;
+    require(s.word_publish_incr() == 0 && s.word_publish_ttl() == 0 &&
+                s.word_publish_unaligned() == 0, "cold counters start zero");
+    const std::string key = "abcdefgh";
+    const auto h = hash(key);
+    auto* o = kvobj_new_int(slice(key), 1, 100000, true);
+    require(o && s.insert(h, o) == FlatStore::InsertResult::Inserted, "counter fixture");
+
+    require(s.try_publish_int(h, o, 2) == FlatStore::OverwriteResult::Updated,
+            "unarmed counter publication");
+    arm(s, true);  // Replaces the pending allocation; lifetime counters must survive it.
+    require(s.word_publish_incr() == 1, "cold counters survive arming");
+    require(s.set_expire(h, slice(key), 200000) == FlatStore::TtlResult::Updated,
+            "armed counter publication");
+    s.clear();
+    require(s.word_publish_incr() == 1 && s.word_publish_ttl() == 1 &&
+                s.word_publish_unaligned() == 0, "cold counters survive clear");
+}
+
+static void wordpub_integer() {
+    for (bool armed : {false, true}) {
+        for (bool ttl : {false, true}) {
+            FlatStore s;
+            arm(s, armed);
+            const std::string key = "abcdefgh";
+            const auto h = hash(key);
+            auto* o = kvobj_new_int(slice(key), 7, ttl ? 100000 : -1, ttl);
+            require(o && word_publish_aligned(o->val_ptr()), "fixture aligned integer");
+            require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "insert integer");
+            const auto bytes_before = s.object_bytes();
+            for (int64_t v : std::array<int64_t, 4>{8, -9, INT64_MAX, INT64_MIN}) {
+                require(s.try_publish_int(h, o, v) == FlatStore::OverwriteResult::Updated,
+                        "eligible integer publishes in place");
+                require(s.find(h, slice(key)) == o && o->int_value() == v,
+                        "integer pointer and value");
+                require(s.deadline(h, o) == (ttl ? 100000 : -1), "integer preserves TTL");
+                require(s.object_bytes() == bytes_before, "integer resident accounting unchanged");
+            }
+            require(s.word_publish_incr() == 4, "integer counter exact");
+            word_publish_suppressed = true;
+            require(s.try_publish_int(h, o, 0) == FlatStore::OverwriteResult::NotPossible,
+                    "claim suppression preserves version path");
+            word_publish_suppressed = false;
+            require(s.atomic_script_pin(h, slice(key)), "pin integer key");
+            require(s.try_publish_int(h, o, 0) == FlatStore::OverwriteResult::NotPossible,
+                    "pending script pin refuses integer update");
+            s.atomic_script_unpin(h, slice(key));
+            Group pending({key});
+            pending.prepare(s);
+            pending.install(s, 0, kvobj_new_int(slice(key), 11, ttl ? 100000 : -1, ttl));
+            pending.publish(s);
+            auto* physical = s.find_resident(h, slice(key));
+            require(s.try_publish_int(h, physical, 12) == FlatStore::OverwriteResult::NotPossible,
+                    "pending atomic entry refuses in-place update");
+            pending.finish(s, true);
+        }
+    }
+}
+static void wordpub_unaligned() {
+    // Cover all residues, both TTL layouts and DB-0 KeyExt.
+    for (size_t length = 1; length <= 264; ++length) {
+        for (bool ttl : {false, true}) {
+            const std::string key_bytes(length, 'x');
+            auto* probe = kvobj_new_int(slice(key_bytes), 7, ttl ? 100000 : -1, ttl);
+            require(probe && probe->int_word_aligned() == word_publish_aligned(probe->val_ptr()),
+                    "early alignment matches decoded address");
+            kvobj_free(probe);
+        }
+    }
+    FlatStore s;
+    arm(s, true);
+    const std::string key = "abc";
+    auto* o = kvobj_new_int(slice(key), 7);
+    require(o && !word_publish_aligned(o->val_ptr()), "fixture unaligned integer");
+    require(s.insert(hash(key), o) == FlatStore::InsertResult::Inserted, "insert unaligned");
+
+    require(s.try_publish_int(hash(key), o, 8) == FlatStore::OverwriteResult::NotPossible,
+            "unaligned integer fallback");
+    require(s.word_publish_unaligned() == 0, "unaligned integer has no counter write");
+    auto* replacement = kvobj_new_int(slice(key), 8);
+    require(replacement != o && s.insert(hash(key), replacement) == FlatStore::InsertResult::Inserted,
+            "replacement fallback keeps old path");
+    require(s.find(hash(key), slice(key)) == replacement && replacement->int_value() == 8,
+            "replacement value");
+}
+static void wordpub_deadline() {
+    for (bool extended : {false, true}) {
+        FlatStore s;
+        arm(s, true);
+        const std::string key(extended ? 256 : 8, 'k');
+        const auto h = hash(key);
+        auto* o = kvobj_new_int(slice(key), 7, 100000);
+        require(o && word_publish_aligned(o->tail() + o->klen_ext_bytes()) == !extended,
+                "fixture deadline alignment");
+        require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "insert deadline");
+
+        require(s.set_expire(h, slice(key), 200000) == FlatStore::TtlResult::Updated,
+                "deadline update");
+        auto* after = s.find(h, slice(key));
+        require((after == o) == !extended, "deadline identity follows alignment");
+        require(after->read_local_expire_at_ms(after->read_local_flags()) == 200000,
+                "deadline acquired value");
+        require(s.word_publish_ttl() == (extended ? 0 : 1), "deadline counter");
+        require(s.word_publish_unaligned() == (extended ? 1 : 0), "deadline fallback counter");
+        require(s.persist(h, slice(key)) == FlatStore::TtlResult::Updated, "persist update");
+        after = s.find(h, slice(key));
+        require(after->read_local_expire_at_ms(after->read_local_flags()) == -1,
+                "persist acquired deadline");
+        require(s.word_publish_ttl() == (extended ? 0 : 2), "persist counter");
+    }
+}
+static void wordpub_pending() {
+    FlatStore s;
+    arm(s, true);
+    const std::string key = "abcdefgh";
+    const auto h = hash(key);
+    auto* o = kvobj_new_int(slice(key), 7, 100000);
+    require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "pending insertion");
+    Group pending({key});
+    pending.prepare(s);
+    pending.install(s, 0, kvobj_new_int(slice(key), 11, 100000));
+    pending.publish(s);
+    auto* physical = s.find_resident(h, slice(key));
+
+    require(s.try_publish_int(h, physical, 12) == FlatStore::OverwriteResult::NotPossible,
+            "pending atomic prevents integer publication");
+    require(s.try_publish_deadline(h, physical, 200000) == FlatStore::TtlResult::NoChange,
+            "pending atomic prevents deadline publication");
+    require(s.word_publish_incr() == 0 && s.word_publish_ttl() == 0,
+            "pending atomic counters stay zero");
+    pending.finish(s, true);
+}
+static void wordpub_snapshot() {
+    for (bool armed : {false, true}) {
+        FlatStore s;
+        arm(s, armed);
+        const std::string key = "abcdefgh";
+        const auto h = hash(key);
+        auto* o = kvobj_new_int(slice(key), 7, 100000);
+        require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "snapshot insertion");
+        require(s.snapshot_prepare(1, 100) == FlatStore::SnapshotWriteResult::Ready &&
+                    s.snapshot_mark(0, 100), "snapshot frozen");
+
+        require(s.try_publish_int(h, o, 8) == FlatStore::OverwriteResult::NotPossible,
+                "snapshot keeps immutable integer preimage");
+        require(s.try_publish_deadline(h, o, 200000) == FlatStore::TtlResult::NoChange,
+                "snapshot keeps immutable deadline preimage");
+        require(o->int_value() == 7 && o->expire_at_ms() == 100000, "snapshot source unchanged");
+        s.snapshot_cancel();
+    }
+}
+static void wordpub_concurrent() {
+    FlatStore s;
+    arm(s, true);
+    const std::string key = "abcdefgh";
+    const auto h = hash(key);
+    constexpr int64_t stride = (int64_t{1} << 32) + 1;
+    constexpr int64_t deadline_a = 0x1111111122222222;
+    constexpr int64_t deadline_b = 0x3333333344444444;
+    auto* o = kvobj_new_int(slice(key), 0, deadline_a);
+    require(o && word_publish_aligned(o->val_ptr()), "concurrent alignment");
+    require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "concurrent insertion");
+    constexpr int64_t count = 100000;
+    std::barrier start(2);
+    std::atomic<bool> finished{false};
+    std::thread reader([&] {
+        const uint8_t flags = o->read_local_flags();
+        start.arrive_and_wait();
+        int64_t previous = 0;
+        do {
+            const int64_t value = o->read_local_int_value(flags);
+            require(value >= previous && value <= count * stride && value % stride == 0, "acquired integer monotonic and written");
+            previous = value;
+            const int64_t deadline = o->read_local_expire_at_ms(flags);
+            require(deadline == deadline_a || deadline == deadline_b, "acquired deadline was written");
+        } while (!finished.load(std::memory_order_acquire));
+        require(o->read_local_int_value(flags) == count * stride, "final integer acquire");
+    });
+
+    start.arrive_and_wait();
+    for (int64_t value = 1; value <= count; ++value) {
+        require(s.try_publish_int(h, o, value * stride) == FlatStore::OverwriteResult::Updated,
+                "concurrent owner publishes");
+        require(s.set_expire(h, slice(key), value & 1 ? deadline_b : deadline_a) ==
+                    FlatStore::TtlResult::Updated, "concurrent owner deadline");
+    }
+    finished.store(true, std::memory_order_release);
+    reader.join();
+    require(s.find(h, slice(key)) == o, "concurrent object identity");
+    require(s.word_publish_incr() == count && s.word_publish_ttl() == count,
+            "concurrent counters");
+}
+
 int main(int argc, char** argv) {
     require(argc == 2, "select one named regression");
     struct Case {
         const char* name;
         void (*run)();
     };
-    const Case cases[] = {{"unlinked", unlinked},
+    const Case cases[] = {{"wordpub-counters", wordpub_counter_lifetime},
+                          {"wordpub-pending", wordpub_pending},
+                          {"wordpub-snapshot", wordpub_snapshot},
+                          {"wordpub-integer", wordpub_integer},
+                          {"wordpub-unaligned", wordpub_unaligned},
+                          {"wordpub-deadline", wordpub_deadline},
+                          {"wordpub-concurrent", wordpub_concurrent},
+                          {"unlinked", unlinked},
                           {"randomkey", randomkey},
                           {"rehash", rehash_capacity},
                           {"rollback", rollback},
@@ -883,6 +1200,8 @@ int main(int argc, char** argv) {
                           {"field-index-failure", field_index_failure},
                           {"hash-bytes", hash_bytes},
                           {"deadline-allocation-failure", deadline_allocation_failure},
+                          {"deadline-insert-failure", deadline_insert_failure},
+                          {"deadline-atomic-failure", deadline_atomic_failure},
                           {"flush-prepared-capacity", flush_prepared_capacity}};
     for (const auto& c : cases)
         if (std::strcmp(argv[1], c.name) == 0) {

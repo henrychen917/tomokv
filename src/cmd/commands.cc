@@ -3,6 +3,7 @@
 // Command ownership stays in t_*.cc. This file knows only how to validate and index rows, so the
 // type lanes and server-compat lane can add commands without a central handler switch.
 #include "command.h"
+#include "script_allow.h"
 #include "acl_categories_generated.h"
 #include "cmdmeta.h"
 #include "server_tail.h"
@@ -189,6 +190,9 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
         for (const CommandTable& family : families)
             for (size_t i = 0; i < family.size; i++) {
                 CommandSpec copy = family.specs[i];
+                copy.script_allowed = script_allowed_at_boot(copy);
+                copy.script_extended = copy.script_allowed &&
+                                       !script_legacy_name_allowed_at_boot(copy.name);
                 if (const auto* metadata = command_metadata_lookup(Slice(copy.name));
                     metadata && command_metadata_is_container(*metadata))
                     copy.flags |= CmdFlags::ClientCommandName;

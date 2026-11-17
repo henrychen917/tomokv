@@ -25,6 +25,8 @@
 #pragma once
 #include <liburing.h>
 #include <poll.h>
+#include <sched.h>
+#include <algorithm>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <cerrno>
@@ -34,6 +36,7 @@
 #include <mutex>
 #include <vector>
 
+#include "uring_boot.h"
 #include "../core/signal_doorbell.h"
 #include "../core/exec1s.h"
 #include "../base/park_net.h"
@@ -102,37 +105,39 @@ public:
             }
             return true;
         }
-        io_uring_params p{};
-        // SINGLE_ISSUER: promises only one thread submits, letting the kernel drop internal locking.
-        // DEFER_TASKRUN: completions are processed when we wait, not via IPI on the submitting cpu.
-        // SUBMIT_ALL: keep submitting after an SQE fails validation instead of stopping at it. We
-        // batch many SQEs per enter by design, so the default behaviour would silently strand every
-        // later SQE in the batch -- including recv re-arms belonging to unrelated connections -- and
-        // present as one connection's fault stalling several others.
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_SUBMIT_ALL;
-        // Fused EX rings skip idle enters. Peer MSG_RING and permanent polls
-        // can enqueue deferred task work without an owned SQE: the kernel flag
-        // is the service request for that incoming work.
-        if (track_owned_) p.flags |= IORING_SETUP_TASKRUN_FLAG;
-        int rc = io_uring_queue_init_params(entries, &r_, &p);
-        if (rc < 0) {
-            // Retry without setup flags for kernels that reject them. If this also fails, init
-            // returns false; a successful retry records that deferred completion mode is absent.
-            std::memset(&p, 0, sizeof(p));
-            rc = io_uring_queue_init_params(entries, &r_, &p);
-            if (rc < 0) {
-                std::fprintf(stderr, "io_uring init failed: %d\n", rc);
-                return false;
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_ring_boot_mutex);
+            auto& slots = g_boot_rings.rings;
+            auto it = std::find_if(slots.begin(), slots.end(), [&](const auto* slot) {
+                return slot->entries == entries && slot->track == track_owned_ &&
+                       (slot->cpu < 0 || slot->cpu == sched_getcpu());
+            });
+            if (it != slots.end()) {
+                BootNativeRing* slot = *it;
+                r_ = slot->ring;
+                // These setup flags use liburing-owned mappings; copying the
+                // descriptor transfers ownership without moving those mappings.
+                deferred_ = slot->deferred;
+                slots.erase(it);
+                delete slot;
+                rc = io_uring_enable_rings(&r_);
+                if (rc < 0) io_uring_queue_exit(&r_);
+            } else {
+                rc = ring_allocate(entries, r_, track_owned_, false, deferred_);
             }
-            deferred_ = false;
+        }
+        if (rc < 0) {
+            std::fprintf(stderr, "io_uring init failed: %d\n", rc);
+            return false;
         }
         inited_ = true;
         if (shutdown_fd_ >= 0) {
             io_uring_sqe* shutdown = io_uring_get_sqe(&r_);
-            if (!shutdown) return false;
+            if (!shutdown) { this->shutdown(); return false; }
             io_uring_prep_poll_add(shutdown, shutdown_fd_, POLLIN);
             shutdown->user_data = ur_tag(UrKind::Shutdown, nullptr);
-            if (io_uring_submit(&r_) < 1) return false;
+            if (io_uring_submit(&r_) < 1) { this->shutdown(); return false; }
         }
         return true;
     }
@@ -192,6 +197,13 @@ public:
         return inited_ &&
                (sq_ready() || owned_completions_ ||
                 (IO_URING_READ_ONCE(*r_.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)));
+    }
+
+    // Memory-only hint for an interruptible owner's quantum. Epoll readiness
+    // cannot be observed here without a syscall; its socket-only case keeps Q.
+    bool long_yield_completion_ready() const {
+        return inited_ && (io_uring_cq_ready(&r_) ||
+            (IO_URING_READ_ONCE(*r_.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)));
     }
 
     bool shutdown_complete() const { return !inited_ && wake_fd_ < 0; }

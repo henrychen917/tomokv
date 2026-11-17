@@ -407,7 +407,7 @@ bool serialize_object(KvObj* object, ObjectImage& image) {
 }
 
 SnapshotHookStatus load_object_image(Slice key, const ObjectImage& image, const TypeLimits& limits,
-                                     KvObj*& object) {
+                                     KvObj*& object, FlatStore& store) {
     object = nullptr;
     const SnapshotTypeHooks& hooks = snapshot_type_hooks(image.type);
     if (!hooks.load) return SnapshotHookStatus::Corrupt;
@@ -423,8 +423,12 @@ SnapshotHookStatus load_object_image(Slice key, const ObjectImage& image, const 
     const bool materialize_slot = image.reserve_ttl_slot && image.expire_at_ms < 0;
     const int64_t construction_deadline =
         materialize_slot ? kReserveSlotDeadline : image.expire_at_ms;
-    const SnapshotHookStatus loaded =
-        hooks.load(key, image.encoding, construction_deadline, payload, limits, object);
+    SnapshotHookStatus loaded;
+    if (store.can_load_fit_string(image.type, image.encoding)) {
+        object = store.make_set_string(key, payload, image.expire_at_ms, image.reserve_ttl_slot);
+        return object ? SnapshotHookStatus::Ok : SnapshotHookStatus::Oom;
+    }
+    loaded = hooks.load(key, image.encoding, construction_deadline, payload, limits, object);
     if (loaded != SnapshotHookStatus::Ok || !object || !materialize_slot) return loaded;
     if (!object->has_ttl_slot()) {
         kvobj_free(object);
@@ -467,7 +471,7 @@ WorkError apply_image(Shard& shard, Slice key, uint64_t hash, const ObjectImage&
     std::optional<MoverMemoryScope> mover_memory;
     if (image.mover_install) mover_memory.emplace(shard.store());
     KvObj* object = nullptr;
-    const SnapshotHookStatus loaded = load_object_image(key, image, shard.type_limits(), object);
+    const SnapshotHookStatus loaded = load_object_image(key, image, shard.type_limits(), object, shard.store());
     if (loaded == SnapshotHookStatus::Oom) return WorkError::Oom;
     if (loaded != SnapshotHookStatus::Ok || !object) return WorkError::Corrupt;
     if (image.preserve_eviction_meta) geo_store_preserve_metadata(shard, key, hash, object);
@@ -555,6 +559,8 @@ WorkError element_work_error(XshardElementResult result) {
 
 struct alignas(64) OwnerRecordRefs {
     // A slot is touched only by its executor: every shard mapped to one owner is serialized there.
+    // A shard transfer first moves its pending records off the slot (atomic_rehome_owner_refs,
+    // every executor quiesced), so a record's new owner never writes its old owner's slot.
     // Cache-line spacing prevents cleanup on distinct owners from bouncing a shared counter line.
     // A pre-counted standalone wave starts nodes at one. That completion sentinel prevents cleanup
     // of an early-aborted entry from taking the count to zero before the owner's last task runs.
@@ -566,29 +572,82 @@ struct alignas(64) OwnerRecordRefs {
 // The read cut lives in the shared SnapshotCut base so a transaction can hold one through the
 // same per-IO-thread floor arithmetic (see xshard.h).  Member names are unchanged, so every
 // state->snapshot / state->snapshot_registered reference below still resolves.
+// Each slot is exclusively written by its shard owner. The dispatcher's map and
+// allocation metadata are immutable after publication, on separate lines.
+struct alignas(64) TxnGroupSlot {
+    uint8_t arrived = 0;
+    TxnPlaceBlocker place_blocker;
+    std::vector<TxnClaim> claims;
+    std::vector<TxnClaim> retire_claims;
+};
+static_assert(alignof(TxnGroupSlot) == 64 && sizeof(TxnGroupSlot) % 64 == 0);
+
+struct TxnGroupSlots {
+    std::array<uint16_t, 256> index{};
+    std::unique_ptr<TxnGroupSlot[]> data;
+    uint32_t count = 0;
+    void init(uint32_t n, const ShardGroup* groups = nullptr, const bool* participating = nullptr) {
+        index.fill(UINT16_MAX);
+        data = std::make_unique<TxnGroupSlot[]>(n);
+        count = n;
+        if (participating) {
+            uint16_t slot = 0;
+            for (uint32_t sid = 0; sid < index.size(); ++sid)
+                if (participating[sid]) index[sid] = slot++;
+        } else {
+            for (uint32_t i = 0; i < n; ++i) index[groups ? groups[i].shard : i] = i;
+        }
+    }
+    TxnGroupSlot& at(uint32_t sid) const {
+        if (sid >= index.size() || index[sid] == UINT16_MAX) std::abort();
+        return data[index[sid]];
+    }
+};
+// Preserve the shard-indexed access surface used by the conflict visitor. It
+// resolves through an immutable compact map, never an owner-written index.
+template <auto Member> struct TxnGroupField {
+    TxnGroupSlots* slots;
+    decltype(auto) operator[](uint32_t sid) const { return slots->at(sid).*Member; }
+};
+
 struct TxnGroupAttempt {
-    std::atomic<TxnPhase> phase{TxnPhase::Placing};
-    uint64_t age_ns = 0;
+    alignas(64) std::atomic<TxnPhase> phase{TxnPhase::Placing};
+    alignas(64) uint64_t age_ns = 0;
     uint32_t age_io = 0;
     uint32_t age_seq = 0;
-    MultiRetryNode retry{nullptr, nullptr, MultiRetryNode::Kind::Group};
     uint32_t attempt = 0;
-    uint64_t retry_after_ns = 0;
-    std::atomic<uint32_t> arrivals{0};
-    std::vector<uint8_t> arrived;
-    uint32_t participants = 0;
-    std::atomic<uint32_t> placements{0};
-    std::vector<std::vector<TxnClaim>> claims;
-    std::vector<std::vector<TxnClaim>> retire_claims;  // exact keys when placement is capped
+    alignas(64) MultiRetryNode retry{nullptr, nullptr, MultiRetryNode::Kind::Group};
+    // The high bit is a front-run close signal, used only once Executing makes the
+    // retry deadline immutable. Monotonic retry deadlines occupy the low 63 bits.
+    static constexpr uint64_t kFrontCancelled = uint64_t{1} << 63;
+    alignas(64) std::atomic<uint64_t> retry_after_ns{0};
+    alignas(64) std::atomic<uint32_t> arrivals{0};
+    alignas(64) std::atomic<uint32_t> placements{0};
+    alignas(64) uint32_t participants = 0;
+    // Declared before slots so bytes also outlive every claim's destructor.
+    std::unique_ptr<char[]> claim_bytes;
+    std::vector<Slice> claim_keys;
+    TxnGroupSlots slots;
+    TxnGroupField<&TxnGroupSlot::arrived> arrived{&slots};
+    TxnGroupField<&TxnGroupSlot::place_blocker> place_blockers{&slots};
+    TxnGroupField<&TxnGroupSlot::claims> claims{&slots};
+    TxnGroupField<&TxnGroupSlot::retire_claims> retire_claims{&slots};
     std::unique_ptr<ShardGroup[]> placement_groups;
-    std::unique_ptr<TxnPlaceBlocker[]> place_blockers;
+    // Activation-owned handoff/config snapshot; never a foreign shard reference.
+    alignas(64) bool script_front_waiting = false;
+    bool script_memory_admitted = false;
+    TypeLimits script_type_limits{};
+    StreamLimits script_stream_limits{};
+    uint32_t script_notify_mask = 0;
+    uint64_t script_lookup_hits = 0, script_lookup_misses = 0;
+    Task script_front_task{};
 };
 
 struct ScatterState : SnapshotCut {
     ~ScatterState() { notify_discard_batch(notify.exchange(nullptr)); }
-    std::atomic<uint32_t> pending{0};
+    alignas(64) std::atomic<uint32_t> pending{0};
     // Pending group entries may retain this state after reply retirement, hence record_refs.
-    std::atomic<uint32_t> record_refs{0};
+    alignas(64) std::atomic<uint32_t> record_refs{0};
     // A watched-key reservation names the group decision too.  It holds this second lifetime pin
     // until its owner shard consumes the published decision, including groups that install no
     // MVCC record (for example a failed conditional write).
@@ -627,6 +686,9 @@ struct ScatterState : SnapshotCut {
     // before publication or after Done; the driving EX writes both inside the state machine.
     bool script_slot_live : 1 = false;
     bool script_escalate_after_unpin : 1 = false;
+    bool script_claim_first : 1 = false;
+    bool script_hint_live : 1 = false;
+    bool script_front_run : 1 = false;
     const void* multi_parent = nullptr;  // WATCH readiness uses the enclosing EXEC's token
     bool barrier = false;
     bool pooled = false;
@@ -697,6 +759,8 @@ struct ScatterState : SnapshotCut {
     uint64_t xread_count = 0;
     uint64_t script_cut = UINT64_MAX;
     uint64_t script_ticket = 0;
+    // IO-prepared advisory identity survives owner execution and escalation to retirement.
+    uint64_t script_hint_identity = 0;
     std::atomic<uint64_t> script_staged_bytes{0};
     // THE OPERATION'S EXPIRY CUT. A cross-shard command pins a commit cut so it cannot straddle a
     // foreign write; without this it could still straddle a DEADLINE, because expiry is time-driven
@@ -814,6 +878,19 @@ template <bool IofusedPrivateQueue>
 void txn_group_redispatch(Server&, ThreadCtx&, Ring&, ScatterArenaPool&, ScatterState&);
 void txn_group_shutdown(ScatterState&, ScatterArenaPool&);
 [[gnu::noinline]] bool cut_window_wait(Server&, ScatterArenaPool&, uint32_t, Client*);
+[[gnu::noinline]] bool script_group_prepare(ScatterState&, Server&, uint32_t, Op&);
+
+// IO-only, fixed storage. Identity collisions affect prediction only.
+bool script_readonly_hint(Server& server, uint32_t io, uint64_t identity) {
+    const auto& hint = server.script_claim_first_lane(io).hints[identity % 64];
+    return hint.valid && hint.identity == identity && !hint.wrote;
+}
+void script_record_hint(Server& server, uint32_t io, const ScatterState& state) {
+    if (!state.script_hint_live ||
+        state.aborted.load(std::memory_order_acquire)) return;
+    auto& hint = server.script_claim_first_lane(io).hints[state.script_hint_identity % 64];
+    hint = {state.script_hint_identity, state.script_has_writes, true};
+}
 [[gnu::noinline]] bool script_window_wait(Server&, uint32_t, Client&);
 [[gnu::noinline]] bool script_window_admissible(Server&, uint32_t, Client*, bool);
 [[gnu::noinline]] bool script_window_admit(ScatterState&);
@@ -828,6 +905,11 @@ void txn_group_shutdown(ScatterState&, ScatterArenaPool&);
                                                    WorkError);
 template <bool IofusedPrivateQueue>
 void script_escalate_redispatch(Server&, ThreadCtx&, Ring&, ScatterArenaPool&, ScatterState&);
+// Drain = true is the snapshot drain's own instantiation (flush.inc), which also submits the IO
+// ring: each keeps a single caller, so the IO pass's copy compiles as when it was the only one.
+template <bool IofusedPrivateQueue, bool Drain = false>
+void script_front_resume(Server&, ThreadCtx&, Ring&, ScatterState&, Op&);
+void multi_enqueue_node(Server&, uint32_t, MultiRetryNode&);
 
 struct XshardCommitBatch {
     ScatterState* head = nullptr;
@@ -1680,8 +1762,61 @@ void free_state_contents(ScatterState& state) {
 
 }  // namespace
 
+bool xshard_weave_unit(const Task& task, const Op& op) {
+    // Task::scatter also carries blocking and control payloads. The issued ROB
+    // marker, not bytes in that opaque payload, establishes its type.
+    if (!task.client || task.op_id == UINT64_MAX || !task.scatter || op.has_blocking_state())
+        return false;
+    return multi_task_tagged(task) || task.scatter->kind == Kind::Script || task.scatter->multi_child;
+}
+
+uint32_t xshard_weave_keys_impl(const Task& task, const Op& op, int32_t shard,
+                           WeaveKey* out, uint32_t cap, bool* keyless) {
+    if (!task.client || task.op_id == UINT64_MAX || !task.scatter || op.has_blocking_state())
+        return 0;
+    if (multi_task_tagged(task)) {
+#ifdef TOMO_UNITWEAVE_DROP
+        return 0;
+#else
+        return multi_weave_keys(task, shard, out, cap, keyless);
+#endif
+    }
+    const auto& state = *task.scatter;
+    const bool unit = state.kind == Kind::Script || state.multi_child;
+    if (keyless && !unit && command_length_class(*op.spec) == CommandLengthClass::Long) return 0;
+#ifdef TOMO_UNITWEAVE_DROP
+    if (unit) return 0;
+#endif
+    if (state.kind == Kind::Script) {
+        // Each queued task holds a pending reference through consumption. The last
+        // completion alone can change phase/groups or restart the attempt. RUN's
+        // workbench is private, so it has no global-store keys to prefetch.
+        if (state.script_claim_first && state.script_phase == ScriptPhase::Apply) {
+            if (keyless) *keyless = true;
+            return 0;
+        }
+        if (state.script_phase != ScriptPhase::Place && state.script_phase != ScriptPhase::Pin &&
+            state.script_phase != ScriptPhase::Validate && state.script_phase != ScriptPhase::Apply) {
+            if (keyless) *keyless = true;
+            return 0;
+        }
+    } else if (state.kind != Kind::Mget && state.kind != Kind::Mset) return 0;
+    uint32_t n = 0;
+    // Ordinary MGET/MSET metadata is immutable for its full lifetime. Script
+    // group/order metadata is immutable for the lifetime of this posted wave.
+    const ShardGroup* group = group_for(*task.scatter, shard);
+    if (!group) return 0;
+    if (!out) return std::min(group->count, cap); // Admission only: no key-slice copies.
+    for (uint32_t i = 0; i < group->count && n < cap; ++i) {
+        const auto& key = state.keys[state.key_order[group->begin + i]];
+        const bool write = !unit && state.kind == Kind::Mset;
+        out[n++] = {key.hash, op.arg(key.arg), write ? op.arg(key.arg + 1).n : 0, write, unit};
+    }
+    return n;
+}
+
 ScatterArenaPool::~ScatterArenaPool() {
-    reap_deferred();
+    reap_deferred(UINT32_MAX);
     while (count_) {
         void* memory = cached_[0];
         cached_[0] = *static_cast<void**>(memory);
@@ -1845,9 +1980,16 @@ template <bool ScriptOnly>
         loading_guard.active = true;
     }
 
+    bool claim_first_enabled = ScriptOnly && !force_atomic && origin_client;
+#ifdef TOMO_CLAIMFIRST_NEGATIVE_CONTROL
+    claim_first_enabled = false;
+#endif
+    ScriptRouteMetadata script_metadata;
+    uint64_t hint_identity = 0;
     uint32_t script_first = 0, script_count = 0;
     if (kind == Kind::Script) {
-        if (!command_validate_script_route(op, script_first, script_count))
+        if (!command_validate_script_route(op, script_first, script_count,
+                                           claim_first_enabled ? &script_metadata : nullptr))
             return ScatterPrepare::Error;
         // Zero/one-key and feature-off activations retain the established local route. The later
         // ScriptRoute pass owns the exact CROSSSLOT refusal when a disabled boot sees >1 owner.
@@ -2187,16 +2329,37 @@ template <bool ScriptOnly>
     // Keeping UINT64_MAX also gives phase two's plain-version preparation the latest base.
     // Doomable groups protect newest-committed reads with owner-local intents.
     const bool latest_msetnx = kind == Kind::Msetnx && !atomic_write;
-    const bool needs_snapshot = kind == Kind::Script || sort_deref_snapshot ||
+    if (claim_first_enabled) {
+        // Only multi-shard candidates reach here. Guaranteed read-only calls neither
+        // consult nor populate the path hint table.
+        claim_first_enabled = (op.spec->flags & CmdFlags::Write) &&
+            script_metadata.can_write;
+#ifdef TOMO_CLAIMFIRST_RO_NEGATIVE_CONTROL
+        claim_first_enabled = true;
+#endif
+        if (claim_first_enabled) {
+            if (function_is_fcall(op)) hint_identity = FlatStore::hash_key(op.arg(1));
+            else if (op.cmd_name().eq_icase("evalsha"))
+                hint_identity = script_hint_identity(op.arg(1));
+            else hint_identity = script_hint_identity(Slice(script_metadata.eval_digest, 16));
+        }
+    }
+#ifdef TOMO_CLAIMFIRST_IDENTITY_NEGATIVE_CONTROL
+        // Falsifier: remove the shared EVAL/EVALSHA identity at dispatch.
+        if (op.cmd_name().eq_icase("evalsha")) hint_identity ^= 1;
+#endif
+    const bool claim_first = claim_first_enabled &&
+        !script_readonly_hint(server, owner_io, hint_identity);
+    const bool needs_snapshot = !claim_first && (kind == Kind::Script || sort_deref_snapshot ||
                                 (!force_atomic && (tracking || read_fanout) &&
                                  (key_count || kind == Kind::Keys || kind == Kind::DbsizeExact) &&
-                                 !(atomic_write && kind == Kind::Mset) && !latest_msetnx);
+                                 !(atomic_write && kind == Kind::Mset) && !latest_msetnx));
     // AT4.12 §3.2: a cross-shard script never refuses. It waits for one of four optimistic slots
     // on its IO (per-IO FIFO, frame left unconsumed) instead of the old BUSY, and jumps over the
     // general 8-cut window (its own slots bound it). The slot is counted in txn_group_prepare,
     // after the last exit that could still refuse it.
     if constexpr (ScriptOnly) {
-        if (!script_window_admissible(server, owner_io, origin_client, force_atomic)) {
+        if (!script_window_admissible(server, owner_io, origin_client, force_atomic || claim_first)) {
             if (routes != route_stack) delete[] routes;
             return ScatterPrepare::Backpressure;
         }
@@ -2204,6 +2367,10 @@ template <bool ScriptOnly>
                (server.multi_retry_lane(owner_io).cut_waiting ||
                 ((atomic_mode & ~Server::kAtomicEnabledBit) && !pool.can_register_snapshot())) &&
                !cut_window_wait(server, pool, owner_io, origin_client)) {
+        if (routes != route_stack) delete[] routes;
+        return ScatterPrepare::Backpressure;
+    }
+    if (claim_first && origin_client->rob().in_flight() != 0) {
         if (routes != route_stack) delete[] routes;
         return ScatterPrepare::Backpressure;
     }
@@ -2415,11 +2582,37 @@ template <bool ScriptOnly>
     // inspect the attempt's ownership bit or pointer here.
     if (__builtin_expect(state->atomic_group && !force_atomic, false) &&
         (((state->atomic_apply || state->kind == Kind::Msetnx) &&
-          !txn_group_prepare(*state, server, owner_io, &pool)) ||
+          !claim_first && !txn_group_prepare(*state, server, owner_io, &pool)) ||
          ((state->atomic_write || state->atomic_direct) && !aof_prepare_scatter_group(*state)))) {
         xshard_abandon_unpublished(state, pool, owner_io);
         set_oom(op);
         return ScatterPrepare::Error;
+    }
+    if (claim_first_enabled) {
+        state->script_hint_identity = hint_identity;
+        state->script_hint_live = true;
+    }
+    if (claim_first) {
+        if (!script_group_prepare(*state, server, owner_io, op)) {
+            xshard_abandon_unpublished(state, pool, owner_io);
+            set_oom(op);
+            return ScatterPrepare::Error;
+        }
+        auto& attempt = *state->group_attempt();
+        attempt.age_ns = now_ns();
+        attempt.age_io = owner_io;
+        attempt.age_seq = ++server.multi_retry_lane(owner_io).age_seq;
+        state->script_cut = UINT64_MAX;
+        state->script_phase = ScriptPhase::Place;
+        state->script_claim_first = true;
+        // Split hands RUN to IO; fused retains an owner RUN task.
+        state->script_front_run = server.thread_mode() == ThreadMode::Split;
+#ifdef TOMO_FRONTLUA_NEGATIVE_CONTROL
+        state->script_front_run = false;
+#endif
+        server.script_claim_first_lane(owner_io).starts.fetch_add(1, std::memory_order_relaxed);
+    } else if (claim_first_enabled) {
+        server.script_claim_first_lane(owner_io).readonly_uses.fetch_add(1, std::memory_order_relaxed);
     }
     dispatch.state = state;
     dispatch.nshards = state->nsub;
@@ -2895,6 +3088,104 @@ void notify_script_expiries(Shard&, Op&, ScatterState&, ShardGroup&);
     return result;
 }
 
+#ifdef TOMO_STORE_REGRESSION_TEST
+void (*script_front_test_run)() = nullptr;
+#endif
+
+[[gnu::noinline]] ScatterTaskResult script_run_body(ScatterState& state, Op& op,
+    const TypeLimits& limits, const StreamLimits& stream_limits, uint32_t notify_mask,
+    Shard* owner) {
+    if (owner) state.server->note_script_run();
+    Shard* work = script_workbench(*state.server, state.script_coordinator_shard,
+                                   limits, stream_limits);
+    work->store().clear();
+    // The private shard is outside owner config publication. Refresh its
+    // observers for every attempt, including escalated and same-owner
+    // multi-shard scripts. The scatter's batch publishes only at commit.
+    work->set_notify_mask(notify_mask);
+    // The workbench is a shard object of its own, so xshard_execute's cut does not reach
+    // it; give it the same instant explicitly.
+    work->pin_now_ms(state.now_cut_ms);
+    for (uint32_t pos = 0; pos < state.key_count; pos++) {
+        const KeyRef& key = state.keys[pos];
+        const WorkError loaded =
+            apply_image<false>(*work, op.arg(key.arg), key.hash, state.images[pos], true);
+        if (loaded != WorkError::None) {
+            state.final_error = loaded;
+            state.aborted.store(true, std::memory_order_release);
+            return ScatterTaskResult::Complete;
+        }
+    }
+    if (work->store().object_bytes() > state.server->script_crossshard_workbench_bytes()) {
+        state.final_error = WorkError::Maxmemory;
+        state.aborted.store(true, std::memory_order_release);
+        return ScatterTaskResult::Complete;
+    }
+    op.clear_reply();
+    const uint64_t workbench_hits = work->stats().hits;
+    const uint64_t workbench_misses = work->stats().misses;
+    {
+        ScriptAccessScope access(op, state.status, state.key_count);
+        struct Admission {
+            bool armed;
+            explicit Admission(const bool* value) : armed(value != nullptr) {
+                if (armed) script_memory_admission(value);
+            }
+            ~Admission() { if (armed) script_memory_admission(nullptr); }
+        } admission(owner ? nullptr : &state.group_attempt()->script_memory_admitted);
+#ifdef TOMO_STORE_REGRESSION_TEST
+        if (script_front_test_run) script_front_test_run();
+#endif
+        if (!owner) state.server->note_script_run();
+        script_run_with_observers(*work, op);
+    }
+    // Front runs return lookup deltas through the activation; the coordinator's owner
+    // folds them when releasing its anchor after the decision. Never touch a foreign shard.
+    if (owner) {
+        owner->stats().hits += work->stats().hits - workbench_hits;
+        owner->stats().misses += work->stats().misses - workbench_misses;
+    } else {
+        state.group_attempt()->script_lookup_hits = work->stats().hits - workbench_hits;
+        state.group_attempt()->script_lookup_misses = work->stats().misses - workbench_misses;
+    }
+    if (work->store().object_bytes() > state.server->script_crossshard_workbench_bytes()) {
+        state.final_error = WorkError::Maxmemory;
+        state.aborted.store(true, std::memory_order_release);
+        return ScatterTaskResult::Complete;
+    }
+    for (uint32_t pos = 0; pos < state.key_count; pos++) {
+        if (!(state.status[pos] & 2u)) continue;
+        const KeyRef& key = state.keys[pos];
+        // Image collection is a physical copy, not another script read.
+        // Preserve an elapsed SET for its real owner to reap and notify.
+        KvObj* value = work->store().find_resident(key.hash, op.arg(key.arg));
+        if (!serialize_object(value, state.apply[pos])) {
+            state.final_error = WorkError::Oom;
+            state.aborted.store(true, std::memory_order_release);
+            break;
+        }
+    }
+    return ScatterTaskResult::Complete;
+}
+
+// Histogram slices must include RUN even though there is no executor RUN task.
+// The existing recorder merges physical-thread slices at IO retirement.
+// Drain: the snapshot drain's own copy (see script_front_resume), never folded with the IO pass's.
+template <bool Drain = false>
+[[gnu::no_icf]] void script_run_front_body(Server& server, ThreadCtx& self, ScatterState& state,
+                                           Op& op) {
+    server.script_claim_first_lane(self.id()).front_runs.fetch_add(1, std::memory_order_relaxed);
+    const auto& attempt = *state.group_attempt();
+    auto run = [&] {
+        script_run_body(state, op, attempt.script_type_limits, attempt.script_stream_limits,
+                        attempt.script_notify_mask, nullptr);
+    };
+    if (server.latency_tracking()) {
+        LatencyTrackingPart latency(self.id(), &op);
+        run();
+    } else run();
+}
+
 ScatterTaskResult execute_script_phase(const Task& task, Shard& shard, Op& op) {
     ScatterState& state = *task.scatter;
     ShardGroup* group = group_for(state, shard.id());
@@ -2955,61 +3246,8 @@ ScatterTaskResult execute_script_phase(const Task& task, Shard& shard, Op& op) {
             return ScatterTaskResult::Complete;
         }
         case ScriptPhase::Run: {
-            state.server->note_script_run();
-            Shard* work = script_workbench(*state.server, state.script_coordinator_shard,
-                                           shard.type_limits(), shard.stream_limits());
-            work->store().clear();
-            // The private shard is outside owner config publication. Refresh its
-            // observers for every attempt, including escalated and same-owner
-            // multi-shard scripts. The scatter's batch publishes only at commit.
-            work->set_notify_mask(shard.notify_mask());
-            // The workbench is a shard object of its own, so xshard_execute's cut does not reach
-            // it; give it the same instant explicitly.
-            work->pin_now_ms(state.now_cut_ms);
-            for (uint32_t pos = 0; pos < state.key_count; pos++) {
-                const KeyRef& key = state.keys[pos];
-                const WorkError loaded =
-                    apply_image<false>(*work, op.arg(key.arg), key.hash, state.images[pos], true);
-                if (loaded != WorkError::None) {
-                    state.final_error = loaded;
-                    state.aborted.store(true, std::memory_order_release);
-                    return ScatterTaskResult::Complete;
-                }
-            }
-            if (work->store().object_bytes() > state.server->script_crossshard_workbench_bytes()) {
-                state.final_error = WorkError::Maxmemory;
-                state.aborted.store(true, std::memory_order_release);
-                return ScatterTaskResult::Complete;
-            }
-            op.clear_reply();
-            const uint64_t workbench_hits = work->stats().hits;
-            const uint64_t workbench_misses = work->stats().misses;
-            {
-                ScriptAccessScope access(op, state.status, state.key_count);
-                script_run_with_observers(*work, op);
-            }
-            // The workbench is intentionally absent from Server::shards(), so forward the nested
-            // command's read-lookup counters to the real coordinator shard before it is reused.
-            shard.stats().hits += work->stats().hits - workbench_hits;
-            shard.stats().misses += work->stats().misses - workbench_misses;
-            if (work->store().object_bytes() > state.server->script_crossshard_workbench_bytes()) {
-                state.final_error = WorkError::Maxmemory;
-                state.aborted.store(true, std::memory_order_release);
-                return ScatterTaskResult::Complete;
-            }
-            for (uint32_t pos = 0; pos < state.key_count; pos++) {
-                if (!(state.status[pos] & 2u)) continue;
-                const KeyRef& key = state.keys[pos];
-                // Image collection is a physical copy, not another script read.
-                // Preserve an elapsed SET for its real owner to reap and notify.
-                KvObj* value = work->store().find_resident(key.hash, op.arg(key.arg));
-                if (!serialize_object(value, state.apply[pos])) {
-                    state.final_error = WorkError::Oom;
-                    state.aborted.store(true, std::memory_order_release);
-                    break;
-                }
-            }
-            return ScatterTaskResult::Complete;
+            return script_run_body(state, op, shard.type_limits(), shard.stream_limits(),
+                                   shard.notify_mask(), &shard);
         }
         case ScriptPhase::Validate:
             state.server->note_script_validate_owner();
@@ -3340,7 +3578,7 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
             }
             if (installed) {
                 shard.store().atomic_finish_group_install(parked_bytes, installed_bytes);
-                shard.store().atomic_publish_group(pending_entry);
+                shard.store().atomic_publish_group(pending_entry, state.kind == Kind::Script || state.multi_child);
                 note_owner_record_install(state, *owner_refs);
             } else {
                 shard.store().atomic_discard_group(pending_entry);
@@ -3850,7 +4088,8 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                         // string source can be cloned directly for the destination and carried as
                         // an unlinked object, while collections retain the generic image path.
                         if (pos != 0) continue;
-                        if (image.type != Type::String) {
+                        if (image.type != Type::String ||
+                            shard.store().embed_budget_percent() != 25) {
                             if (!serialize_object(object, image))
                                 state.status[pos] = static_cast<uint8_t>(WorkError::Oom);
                             continue;
@@ -3865,7 +4104,8 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                                                 image.expire_at_ms, reserve_ttl_slot)
                                 : xshard_make_string(op.arg(destination.arg),
                                                      kvobj_string_value(object, raw),
-                                                     image.expire_at_ms, false, reserve_ttl_slot);
+                                                     image.expire_at_ms, false, reserve_ttl_slot,
+                                                     &shard.store(), destination.shard != uint32_t(shard.id()));
                         if (!clone) {
                             state.status[pos] = static_cast<uint8_t>(WorkError::Oom);
                             continue;
@@ -3946,6 +4186,20 @@ void script_snapshot_done(Server& server, ScatterState& state) {
         server.note_atomic_snapshot_complete(state.owner_io);
 }
 
+// Reuse the attempt's retry word: Executing attempts cannot be wounded or change
+// their deadline. Cancellation is consumed by the driver, so owners retain every
+// claim until Lua has stopped and the normal decision is published.
+void script_front_cancel(ScatterState& state) {
+    if (state.script_front_run)
+        state.group_attempt()->retry_after_ns.fetch_or(TxnGroupAttempt::kFrontCancelled,
+                                                       std::memory_order_release);
+}
+bool script_front_cancelled(const ScatterState& state) {
+    return state.script_front_run &&
+        (state.group_attempt()->retry_after_ns.load(std::memory_order_acquire) &
+         TxnGroupAttempt::kFrontCancelled);
+}
+
 void script_engine_error_reply(Op& op, ScatterState& state, WorkError error) {
     op.clear_reply();
     if (state.script_stage_limit) {
@@ -3993,7 +4247,13 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
         if (!driving) {
             if (state.script_resume_post) {
                 if (!launch(state.script_phase)) return outcome;
-            } else if (state.pending.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            }
+#ifdef TOMO_ONEWAVE_TEST
+            else if (TOMO_ONEWAVE_TEST(9) && state.aborted.load(std::memory_order_acquire)) {
+                return ScatterFinish::Waiting;
+            }
+#endif
+            else if (state.pending.fetch_sub(1, std::memory_order_acq_rel) != 1) {
                 return ScatterFinish::Waiting;
             }
         }
@@ -4006,7 +4266,11 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                 if (!attempt) std::abort();
                 // AT4-WOUND-1 is fixed elsewhere. A script never consumes
                 // a failed placement as an engine result or commits it.
-                if (attempt->phase.load(std::memory_order_acquire) == TxnPhase::Wounded)
+                if (
+#ifdef TOMO_ONEWAVE_TEST
+                    !TOMO_ONEWAVE_TEST(4) &&
+#endif
+                    attempt->phase.load(std::memory_order_acquire) == TxnPhase::Wounded)
                     return script_escalate_handoff(server, self, ring, task, op);
                 WorkError error = WorkError::None;
                 if (script_group_error(state, error) ||
@@ -4015,7 +4279,16 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                                               error == WorkError::None ? WorkError::Oom : error);
                 if (attempt->phase.load(std::memory_order_acquire) != TxnPhase::Executing)
                     std::abort();
-                if (!launch(ScriptPhase::Run)) return outcome;
+                if (state.script_front_run) {
+                    state.script_phase = ScriptPhase::Run;
+                    state.group_attempt()->script_front_task = task;
+                    state.group_attempt()->script_front_waiting = true;
+                    // The retry consumer may retire the state as soon as it is published.
+                    const uint32_t owner_io = state.owner_io;
+                    multi_enqueue_node(server, owner_io, attempt->retry);
+                    server.thread(owner_io).wake_if_parked(ring, self.sig());
+                    return ScatterFinish::Waiting;
+                } else if (!launch(ScriptPhase::Run)) return outcome;
                 driving = true;
                 continue;
             }
@@ -4066,6 +4339,8 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
             }
             case ScriptPhase::Run:
                 if (state.group_attempt()) {
+                    if (script_front_cancelled(state))
+                        return script_group_final(server, self, ring, task, op, WorkError::Oom);
                     if (state.aborted.load(std::memory_order_acquire))
                         return script_group_final(server, self, ring, task, op, state.final_error);
                     // The escalated attempt holds Write claims on every declared key, so its
@@ -4708,6 +4983,13 @@ void xshard_retire(Server& server, ThreadCtx& self, Ring& ring, Client& client, 
                 slot.kind = ValueKind::Nil;
             }
         }
+    }
+    if (state->kind == Kind::Script) {
+        script_record_hint(server, owner_io, *state);
+        const auto epoch = state->epoch.load(std::memory_order_acquire);
+        if (state->script_claim_first && epoch && epoch != kAtomicCancelledEpoch &&
+            !state->aborted.load(std::memory_order_acquire))
+            server.script_claim_first_lane(owner_io).commits.fetch_add(1, std::memory_order_relaxed);
     }
     if (state->atomic_group) {
         if (state->kind == Kind::Msetnx) txn_group_barrier_witness(*state, client);

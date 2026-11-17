@@ -461,7 +461,7 @@ def gen_string(rng):
         elif c == 19: ops.append(["GETDEL", K()])
     # directed adversarial tail (from NOTES-STRING.md)
     ops += [
-        ["SET", "adv", "42"], ["APPEND", "adv", ""], ["OBJECTENCODINGSKIP"],
+        ["SET", "adv", "42"], ["APPEND", "adv", ""], ["OBJECT", "ENCODING", "adv"],
         ["APPEND", "adv", "9"], ["GET", "adv"],
         ["SET", "adv2", "10"], ["SETRANGE", "adv2", "5", "zz"], ["GET", "adv2"],
         ["SETRANGE", "advnew", "3", "abc"], ["GET", "advnew"], ["STRLEN", "advnew"],
@@ -478,7 +478,7 @@ def gen_string(rng):
         ["DECRBY", "of", "-9223372036854775808"],
         ["SET", "of2", "9223372036854775807"], ["INCR", "of2"],
     ]
-    return [o for o in ops if o[0] != "OBJECTENCODINGSKIP"]
+    return ops
 
 rng = random.Random(SEED)
 def gen_set(rng):
@@ -2103,17 +2103,17 @@ def gen_edgeenc(rng):
 
     Value lengths are drawn from a boundary-heavy LADDER rather than uniformly, because the
     interesting lengths in this tree are not spread out -- they are the compact/expanded promotion
-    limits (the same defaults as the pinned oracle), the 192-byte KvObj
-    embed line, the varint width step at 128, and the allocator size classes the embedded capacity
+    limits (the same defaults as the pinned oracle), the 192-byte collection
+    embed cap, the varint width step at 128, and the allocator size classes the embedded capacity
     is cut from. KEY LENGTH is a second ladder: a small collection lives in its key's own
     allocation and its in-place capacity is good_size() slack there, so two keys of different
     lengths holding identical contents leave the tail form at different points.
 
     What is deliberately NOT generated, each with the reason:
-      * OBJECT ENCODING on STRINGS and LISTS. The embstr/raw line is 192 here and 44 in redis, an
-        short strings created by SET can therefore differ, and the list knob is an aggregate byte budget
-        here against an entry count there -- three documented deviations (NOTES-SERVERTAIL.md 5,
-        src/store/typeval.h). OBJECT ENCODING on hash/set/zset IS generated: those align exactly.
+      * Unrestricted OBJECT ENCODING on strings: construction can differ, as measured in
+        docs/configuration.md#object-encoding-and-string-layout. Lists are covered by the
+        directed encodingfix and rel11 batteries, including their shared count/byte limits.
+        OBJECT ENCODING on hash/set/zset IS generated: those align exactly.
       * SORT ... ALPHA. Redis sorts it with strcoll() under the collation locale, so an oracle
         started under en_US.UTF-8 orders "-5" after "42" while this tree uses byte order. That is
         an oracle-environment difference, not a target defect: LC_ALL=C on the oracle makes the
@@ -2270,8 +2270,8 @@ def gen_edgeenc(rng):
             ops += [["SADD", k, "m%d%s" % (i, "s" * 28)], ["SMEMBERS", k]]
         ops += [["SADD", k, "S" * 200], ["SMEMBERS", k], ["OBJECT", "ENCODING", k], ["DEL", k]]
 
-    # the reply-path cutovers: zero-copy borrow (16384) and the multi-key gather slot (1024)
-    for n in (1020, 1023, 1024, 1025, 1030, 16380, 16383, 16384, 16385, 16390):
+    # the reply-path cutovers: zero-copy borrow (default 8192, legacy 16384) and the multi-key gather slot (1024)
+    for n in (1020, 1023, 1024, 1025, 1030, 8191, 8192, 8193, 16380, 16383, 16384, 16385, 16390):
         k = "edge:zc:%d" % n
         body = ("Q" * n)[:n]
         ops += [["SET", k, body], ["GET", k], ["STRLEN", k],
@@ -2342,8 +2342,8 @@ def gen_servertail(rng):
     separately changes both endpoints to the same non-default limits and restores them.
 
     Deliberately EXCLUDED, with reasons:
-      - OBJECT ENCODING on strings of 45..192 bytes. Our embstr/raw boundary is kEmbedThreshold
-        (192); redis's is 44. The names mean the same thing at different sizes.
+      - OBJECT ENCODING on strings above 44 bytes. Our construction policy depends on
+        allocator classes and owner memory pressure; Redis's initial boundary is 44.
       - OBJECT REFCOUNT. Redis reports INT_MAX for its shared small integers; we have no shared
         object table and always report 1.
       - MEMORY USAGE values, and COMMAND INFO flag/acl/key-spec arrays. Normalized in normalize().
@@ -2395,15 +2395,14 @@ def gen_servertail(rng):
     # OBJECT ENCODING across type mutations, restricted to shapes both servers agree on.
     ops.append(["SET", "st:enc:int", "42"])
     ops.append(["SET", "st:enc:short", "a" * 20])
-    ops.append(["SET", "st:enc:long", "a" * 300])
+    ops.append(["SET", "st:enc:long", "a" * 4096])  # beyond the fit cap
     for name in ("st:enc:int", "st:enc:short", "st:enc:long"):
         ops.append(["OBJECT", "ENCODING", name])
-    # APPEND leaves redis in `raw` regardless of the resulting length, because redis over-allocates
-    # an appended string for future growth. We have no such growth reservation, so a 3-byte result
-    # stays embstr. The TYPE is still comparable; the encoding is not, for the same embstr/raw
-    # reason listed in the docstring.
+    # APPEND on an existing integer materializes raw in both servers. CD4.15
+    # separately pins the later TTL-reconstruction difference.
     ops.append(["APPEND", "st:enc:int", "x"])
     ops.append(["TYPE", "st:enc:int"])
+    ops.append(["OBJECT", "ENCODING", "st:enc:int"])
     ops.append(["OBJECT", "ENCODING", "st:enc:absent"])
     ops.append(["OBJECT", "HELP"])
 
@@ -6422,7 +6421,7 @@ def infofields_server_versions(target, oracle):
     required = INFOFIELDS_REQUIRED[b"Server"]
     assert required <= target.keys() and required <= oracle.keys(), "INFO Server field names"
     assert list(target)[:3] == [b"redis_version", b"tomokv_version", b"redis_mode"], "INFO version field order"
-    assert target[b"tomokv_version"] == b"1.0-cpp", target[b"tomokv_version"]
+    assert target[b"tomokv_version"] == b"1.1-cpp", target[b"tomokv_version"]
     assert target[b"redis_version"] == b"7.4.10", target[b"redis_version"]
     assert infofields_version(target[b"redis_version"]) == (7, 4, 10)
     assert infofields_version(oracle[b"redis_version"])[:2] == (7, 4), "requires Redis 7.4 oracle"
@@ -6467,7 +6466,7 @@ def run_infofields_properties(peers):
             assert selected[b"Server"][b"redis_version"] == version, side
             print("  versionstr %s HELLO %d / INFO redis_version=%s" % (side, protocol, version.decode()))
             art = parse_reply(issue(peer, ["LOLWUT"]))
-            footer = (b"TomoKV ver. 1.0-cpp\n" if side == "target"
+            footer = (b"TomoKV ver. 1.1-cpp\n" if side == "target"
                       else b"Redis ver. " + version + b"\n")
             assert isinstance(art, bytes) and art.endswith(footer), (side, "LOLWUT footer", art)
             print("  versionstr %s RESP%d LOLWUT footer=%s" % (side, protocol, footer.decode().strip()))

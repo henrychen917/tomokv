@@ -109,10 +109,16 @@ ExecutorHistograms& store(uint32_t executor) {
     auto& slot = stores.at(executor).value;
     auto* value = slot.load(std::memory_order_acquire);
     if (!value) {
+        // Readers never construct a store. Its executor normally does, but a split front run
+        // records the owner's nested calls (and the activation token) from an IO thread:
+        // publish exactly one store even when both race at first use.
         auto fresh = std::make_unique<ExecutorHistograms>();
-        value = fresh.get();
-        // Only this executor creates its store; readers never construct one.
-        slot.store(fresh.release(), std::memory_order_release);
+        ExecutorHistograms* expected = nullptr;
+        if (slot.compare_exchange_strong(expected, fresh.get(), std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            value = fresh.release();
+        else
+            value = expected;
     }
     return *value;
 }
@@ -140,11 +146,14 @@ Histograms collect() {
     }
     return result;
 }
-void retire_script_children(ExecutorHistograms& local, const Op& op) {
+// Returns whether this store held the parent's activation entry (its token, see
+// latency_tracking_script_begin), recording the nested calls it buffered.
+bool retire_script_children(ExecutorHistograms& local, const Op& op) {
     const auto row = local.script_children.find(&op);
-    if (row == local.script_children.end()) return;
+    if (row == local.script_children.end()) return false;
     for (const auto& [id, ns] : row->second) local.values[id].add((ns / 1000) * 1000);
     local.script_children.erase(row);
+    return true;
 }
 void reply_histogram(Op& op, uint32_t id, const Histogram& histogram) {
     const auto* metadata = command_metadata_at(id);
@@ -276,6 +285,12 @@ void latency_tracking_retire(uint32_t executor, const Op& op) {
     // Disabled command hooks must never walk the physical executor slots.
     if (auto* server = command_server(); !server || !server->latency_tracking()) return;
     const uint64_t cut = disabled_cut_ns.load(std::memory_order_acquire);
+    // A script records its nested calls with itself or not at all, as Redis's serial execution
+    // does. Its activation token exists only if the activation began while this tracker recorded
+    // and no disabling CONFIG cleared it since: a script whose Lua ran before `no` (or while
+    // tracking was off) and whose APPLY retires after `yes` records nothing.
+    const bool script = op.spec && (op.spec->flags & CmdFlags::ScriptRoute);
+    bool token = false;
     uint64_t duration = 0;
     bool found = false;
     // All participants have published completion before ROB retirement. Histogram
@@ -286,7 +301,7 @@ void latency_tracking_retire(uint32_t executor, const Op& op) {
         if (!local) continue;
         std::lock_guard lock(local->mutex);
         if (auto* server = command_server(); server && server->latency_tracking())
-            retire_script_children(*local, op);
+            token |= retire_script_children(*local, op);
         else
             local->script_children.erase(&op);
         const auto row = local->pending.find(&op);
@@ -295,7 +310,7 @@ void latency_tracking_retire(uint32_t executor, const Op& op) {
         found = true;
         local->pending.erase(row);
     }
-    if (found) record_generation(executor, op, duration, cut);
+    if (found && (token || !script)) record_generation(executor, op, duration, cut);
 }
 void latency_tracking_retry(const Op& previous, const Op& next) {
     // Disabling tracking clears all pending slices. The default-off retry path
@@ -339,8 +354,8 @@ void latency_tracking_forget_client(Client& client) {
         if (!local) continue;
         std::lock_guard lock(local->mutex);
         for (uint32_t i = 0; i < kRobWindow; ++i) {
-            local->pending.erase(&client.rob().at(i));
-            local->script_children.erase(&client.rob().at(i));
+            local->pending.erase(client.rob().materialized_at(i));
+            local->script_children.erase(client.rob().materialized_at(i));
         }
     }
 }
@@ -356,7 +371,7 @@ void latency_tracking_discard_pending() {
     }
 }
 
-void latency_tracking_script_begin(const Op& parent) {
+void latency_tracking_script_begin(uint32_t executor, const Op& parent) {
     if (auto* server = command_server(); !server || !server->latency_tracking()) return;
     // OCC certification can replay even disjoint scripts. Only the last
     // activation's nested calls belong to the externally visible execution;
@@ -368,6 +383,14 @@ void latency_tracking_script_begin(const Op& parent) {
         std::lock_guard lock(local->mutex);
         local->script_children.erase(&parent);
     }
+    // The activation's token: an empty nested-call list in the store its nested calls go to.
+    // Only a thread whose recorder is bound records nested calls; CONFIG's off transition
+    // clears tokens with the lists, so a token proves tracking was on from here to retirement.
+    if (executor >= stores.size() || slowlog_recorder == slowlog_record) return;
+    auto& local = store(executor);
+    std::lock_guard lock(local.mutex);
+    if (auto* server = command_server(); !server || !server->latency_tracking()) return;
+    local.script_children.try_emplace(&parent);
 }
 void latency_tracking_script_part(uint32_t executor, const Op& parent, const Op& child,
                                   uint64_t started) {
@@ -494,6 +517,7 @@ template <bool IofusedPrivateQueue, bool ReadLocalNoEvict>
 bool ExLoopT<Fused>::execute_latency(const Task& t) {
     constexpr bool Timed = true;
     constexpr bool LatencyTracking = true;
+    constexpr bool Yielding = false;
 #include "../core/ex_execute.inc"
 }
 template <bool Fused>
@@ -501,7 +525,7 @@ template <bool IofusedPrivateQueue>
 void ExLoopT<Fused>::exec_batch_latency(ExLoopT* loop, const Task* batch, uint32_t n) {
     Server::ClientWorkScope client_work(*loop->srv_, loop->self_->id());
     const SlowlogArm arm = loop->slowlog_arm_;
-    slowlog_note_batch_timed();
+    slowlog_note_batch_timed(loop->self_->id());
     loop->flush_xshard_commits_timed();
     // Only GET can use this lock scope: no scripts, configuration, nested
     // execution, scatter retirement or histogram introspection under the lock.

@@ -1,6 +1,6 @@
 # blockrace finding (a): deterministic two-offer / no-offer completion schedules. Cold blocking
 # witnesses use the production implementation (xshard.cc), without a server. The TOMO_BLOCKING_
-# COMPLETION_UNIT hook they drive compiles out of every production build (calib/binary-neutral.sh).
+# COMPLETION_UNIT hook they drive compiles out of every production build (`git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:calib/binary-neutral.sh`).
 $(BUILD_ROOT)/blockrace-unit: tests/blockrace_unit.cc tests/atomic_survivors_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 

@@ -422,6 +422,7 @@ def geometries(args):
     """Every requested product; --reorder 1 (the fused shadow scheduler) only in 1s."""
     for mode, engine, atomic, read_local, databases, reorder in itertools.product(
             args.modes, args.engines, args.atomics, args.read_locals, args.databases, args.reorders):
+        if mode == '2s' and read_local: continue
         if reorder and mode != '1s':
             continue
         yield mode, engine, atomic, read_local, databases, reorder

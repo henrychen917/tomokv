@@ -19,6 +19,10 @@ PROBE = r'''
 int main(int argc, char** argv) {
     tomo::Config cfg;
     tomo::ConfigParseState state;
+    if (argc == 2 && !std::strcmp(argv[1], "--split-capability")) {
+        std::printf("%d\n", tomo::reorder_for_mode(1, tomo::ThreadMode::Split));
+        return 0;
+    }
     if (argc == 3 && !std::strcmp(argv[1], "--direct")) {
         cfg.reorder = static_cast<uint32_t>(std::strtoull(argv[2], nullptr, 10));
     } else {
@@ -48,7 +52,7 @@ def mutants(source):
                         'accept 0 1s'),
         'reject-one': (replace(source, parse, parse.replace('> 1)', '> 1 || cfg.reorder == 1)')),
                        'accept 1 1s'),
-        'split-priority': (replace(source, selector, 'return requested;'), 'accept 1 2s'),
+        'split-priority': (replace(source, selector, 'return requested;'), 'split capability'),
         'fused-fifo': (replace(source, selector, 'return 0;'), 'accept 1 1s'),
         'no-diagnostic': (replace(source, '--reorder wants 0 or 1', 'invalid reorder', 2),
                           'reject -1 1s'),
@@ -57,12 +61,12 @@ def mutants(source):
 
 
 def cases():
-    result = [('default', [], 0)]
+    result = [('default', [], 0), ('split capability', ['--split-capability'], 0)]
     for mode in ('1s', '2s', 'fused', 'split'):
         for value in ('-1', '2', '-2', 'on', 'off', 'auto', '1x', ''):
             result.append((f'reject {value} {mode}', ['--thread-mode', mode, '--reorder', value], None))
         result.append((f'missing {mode}', ['--thread-mode', mode, '--reorder'], None))
-        for value in (0, 1):
+        for value in ((0, 1) if mode in ('1s', 'fused') else (0,)):
             result.append((f'accept {value} {mode}', ['--thread-mode', mode, '--reorder', str(value)],
                            value if mode in ('1s', 'fused') else 0))
     for value in (2, 4294967295):
@@ -200,7 +204,8 @@ def boot(args):
     for databases in (1, 16):
         for mode in ('1s', '2s'):
             for value in (0, 1):
-                for local in (0, 1):
+                for local in ((0, 1) if mode == '1s' else (0,)):
+                    if mode == '2s' and value: continue
                     label = f'db{databases}-{mode}-r{value}-rl{local}'
                     flags = ['--databases', databases, '--shards', 16, '--thread-mode', mode,
                              '--reorder', value, '--read-local', local,

@@ -165,6 +165,18 @@ struct AtomicPendingState {
     uint64_t cleanup_slow = 0;
     size_t cached_entry_bytes = 0;
     size_t cached_value_bytes = 0;
+    // Conservative cancellation census: script/EXEC entries and transaction intents,
+    // retained through decision until owner unlink. AtomicEntry::range_padding bit 0
+    // records membership; no published object or locked layout grows.
+    uint64_t cancel_targets = 0;
+    uint64_t cancel_walks_skipped = 0;
+    uint64_t cancel_walks_taken = 0;
+    // The census grows this state by exactly one cache line (24 bytes used, 40 reserved). The
+    // read-local extension that follows it (ReadLocalStoreState) is cache-line aligned, so every
+    // one of its fields moves by 64 bytes and keeps v1.0's line sharing; and the owner's
+    // per-key census counters stay off the line that holds probe_sequence, which foreign
+    // readers load. Do not use the reserve without re-deriving those offsets.
+    uint64_t census_reserved[5] = {};
 
     __attribute__((always_inline)) void finish_group_install() {
         // These two bytes are owner-only. Never widen this update over
@@ -178,7 +190,10 @@ struct AtomicPendingState {
     }
 };
 
-static_assert(sizeof(AtomicPendingState) == 1352);
+static_assert(sizeof(AtomicPendingState) == 1416);
+// Ordinary owner writes check these adjacent words before choosing the versioned path.
+static_assert(offsetof(AtomicPendingState, live) == 528);
+static_assert(offsetof(AtomicPendingState, script_intent_count) == 532);
 static_assert(std::endian::native == std::endian::little);
 static_assert(offsetof(AtomicPendingState, group_installing) ==
               offsetof(AtomicPendingState, read_local_extended) + 1);

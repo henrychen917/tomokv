@@ -159,7 +159,9 @@ def main():
         return errors
 
     geometries = [('redis', '2s', 0, 0)] + [
-        ('tomokv', *g) for g in itertools.product(['2s', '1s'], [0, 1], [0, 1])]
+        ('tomokv', mode, rl, atomic)
+        for mode, rl, atomic in itertools.product(['2s', '1s'], [0, 1], [0, 1])
+        if mode == '1s' or rl == 0]
     for server, mode, rl, atomic in geometries:
         if a.case == 'scripts':
             for pusher in ['eval', 'evalsha', 'fcall']:
@@ -167,7 +169,11 @@ def main():
                     run(server, mode, rl, atomic, 'item1_script_push.py',
                         ['--attempts', '3', '--grace', '0.3', '--variant', variant, '--pusher', pusher], script_check)
             if server == 'tomokv' and atomic:
-                for order in ['after', 'race']:
+                # Split 1.1 no longer leaves a natural pending record after the
+                # MSET reply. The existing race leg proves the same script/wake
+                # ordering with a witnessed live record; do not run it twice.
+                orders = ['after', 'race'] if mode == '1s' else ['race']
+                for order in orders:
                     run(server, mode, rl, atomic, 'item1_natural.py',
                         ['--attempts', '128', '--order', order, '--grace', '0.3', '--long-wait', '0.3'], natural_check)
         elif a.case == 'moves':

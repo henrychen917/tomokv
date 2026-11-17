@@ -1,4 +1,5 @@
 #include "info_stats.h"
+#include "info_compat.h"
 #include "scripting.h"
 
 #include "../core/server.h"
@@ -158,6 +159,11 @@ void info_stats_memory_fields(std::string& body, uint64_t allocated, uint64_t re
         if (item.first == "maxmemory") maxmemory = item.second.c_str();
         if (item.first == "maxmemory-policy") policy = item.second.c_str();
     }
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    body += "maxmemory_human:" + info_memory_human(std::strtoull(maxmemory, nullptr, 10)) + "\r\n";
+    if (pages > 0 && page_size > 0)
+        body += "total_system_memory:" + std::to_string(uint64_t(pages) * uint64_t(page_size)) + "\r\n";
     // Compare jemalloc resident/allocated on the same process-wide basis. The
     // dataset-only admission budget is not an allocator fragmentation denominator.
 #if TOMO_SINGLE_DATABASE

@@ -3746,9 +3746,17 @@ bool aof_load_shard(const AofReplayPlan& plan, Server& server, Shard& shard, std
                 return false;
             }
             KvObj* object = nullptr;
-            const SnapshotHookStatus status =
-                snapshot_type_hooks(static_cast<Type>(type))
-                    .load(key, encoding, expire, payload, shard.type_limits(), object);
+            SnapshotHookStatus status;
+#ifndef TOMO_FIXPACK_AOF_CONTROL
+            if (shard.store().can_load_fit_string(static_cast<Type>(type), encoding)) {
+                object = shard.store().make_set_string(key, payload, expire);
+                status = object ? SnapshotHookStatus::Ok : SnapshotHookStatus::Oom;
+            } else
+#endif
+            {
+                status = snapshot_type_hooks(static_cast<Type>(type))
+                             .load(key, encoding, expire, payload, shard.type_limits(), object);
+            }
             if (status != SnapshotHookStatus::Ok || !object) {
                 error = hook_error(status);
                 return false;

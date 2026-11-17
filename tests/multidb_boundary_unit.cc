@@ -54,8 +54,7 @@ struct CoreConcurrencyTest {
         local.self_ = io.self_;
         io.fused_executor_ = &local;
         const auto parse = [&](Client* client) {
-            (void)io.template parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0,
-                                                 !Fused && ReadLocal>(client);
+            (void)io.template parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(client);
         };
         const auto accepted = [&](int fd, bool direct, uint64_t generation) {
             if (direct)
@@ -421,7 +420,6 @@ struct CoreConcurrencyTest {
 int main() {
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(false), "command registry");
     tomo::CoreConcurrencyTest::accept_during_boundary<false, false>();
-    tomo::CoreConcurrencyTest::accept_during_boundary<false, true>();
     tomo::CoreConcurrencyTest::accept_during_boundary<true, false>();
     tomo::CoreConcurrencyTest::accept_during_boundary<true, true>();
     tomo::CoreConcurrencyTest::run<false>();

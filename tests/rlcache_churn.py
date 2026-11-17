@@ -2,7 +2,7 @@
 """ARMED-WRITE BLOCK CACHE churn stressor (src/store/kv_block_cache.h).
 
 Usage: rlcache_churn.py HOST PORT [SECONDS] [WORKERS]
-  boot: --thread-mode 1s|2s --read-local 1 --atomic 1 --enable-debug-command yes
+  boot: --thread-mode 1s --read-local 1 --atomic 1 --enable-debug-command yes
 
 WHAT THIS DRIVES, AND WHY THE DIFFERENTIAL MATRIX DOES NOT. While read-local is armed a published
 object is immutable, so every write BUILDS a fresh object, publishes it, and retires the displaced

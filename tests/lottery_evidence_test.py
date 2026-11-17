@@ -57,6 +57,18 @@ class EvidenceTests(unittest.TestCase):
                 E('exec_decision', 2, 11), E('commit', 0, 11, 1),
                 E('read_begin', 1, 1), E('read_key', 1, 90, 1), E('read_end', 1, 1)]
 
+    def test_separate_intervals_cannot_complete_each_others_witness(self):
+        events = self.fanout()
+        for split in range(1, len(events) - 2):
+            counts = reduce_events(events[:split]) + reduce_events(events[split:])
+            self.assertEqual(counts['W2.fanout'], 0, split)
+        self.assertEqual(reduce_events(events)['W2.fanout'], 1)
+
+    def test_retired_move_cannot_gain_a_later_push(self):
+        events = [E('move_selected', 1, 20, 1), E('read_drop', 1),
+                  E('push_end', 20, 1), E('move_remove', 1)]
+        self.assertEqual(reduce_events(events)['W6.left'], 0)
+
     def test_fanout_straddle_and_wrong_order_controls(self):
         events = self.fanout()
         self.assertEqual(reduce_events(events)['W2.fanout'], 1)
@@ -91,6 +103,8 @@ class EvidenceTests(unittest.TestCase):
         for events in ([group, cut], [group, one, two, cut],
                        [group, one, E('exec_decision', 4, 9), cut]):
             self.assertEqual(reduce_events(events)['W9'], 0)
+        self.assertEqual(reduce_events([E('apply_group', 4, 2, 100), one,
+                                         E('apply_close', 100), cut])['W9'], 0)
 
     def test_move_requires_same_source_same_edge_between_selection_and_removal(self):
         selected = E('move_selected', 1, 50, 1)

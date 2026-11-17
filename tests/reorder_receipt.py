@@ -19,6 +19,8 @@ from r7shadow_pad import twin
 
 
 def controls(binary, output, inventory):
+    if inventory == 'v11':
+        return v11_controls(binary, output)
     # Each later inventory keeps every earlier one's bodies and controls: paper1 = wave15 + delta.
     flipfix7 = inventory in ('flipfix7', 'wave15', 'paper1')
     wave15 = inventory in ('wave15', 'paper1')
@@ -183,6 +185,59 @@ def controls(binary, output, inventory):
     print('PASS missing policy symbol, missing split-local parser, missing fliplisten clone, missing execfair callback, missing notifycompat scan and changed opcode fail strict identity')
 
 
+def v11_controls(binary, output):
+    """Retarget all missing-body/clone controls to every emitted 1.1 body.
+
+    This includes parsers, listener variants, owner turns, capped drains,
+    promotion callbacks, scans and outlined command/execute bodies. The old
+    split-local lifecycle has no emitted body to remove; fused parsers retain
+    the local-read proof. All historical controls above remain selectable.
+    """
+    r7shadow_noop.v11_inventory(binary)
+    post = copy.copy(binary)
+    names = [name for name in binary.groups if audit.category(name)]
+    for name in names:
+        for mutation in ('missing', 'extra'):
+            post.groups = dict(binary.groups)
+            if mutation == 'missing':
+                del post.groups[name]
+            else:
+                post.groups[name] = binary.groups[name] + [binary.groups[name][0]]
+            try:
+                r7shadow_noop.v11_inventory(post)
+            except AssertionError as error:
+                assert 'v11 named inventory differs' in str(error), str(error)
+            else:
+                raise AssertionError(f'{mutation} v11 body control survived: {name}')
+    post.groups = {name: bodies for name, bodies in binary.groups.items() if '::flush_ready<' not in name}
+    try:
+        audit.compare(binary, post, output)
+    except ValueError as error:
+        assert 'missing policy symbol' in str(error), str(error)
+    else:
+        raise AssertionError('missing-policy control survived')
+    # Preserve opcode/operand sensitivity in every compared family, not just SET.
+    for category in sorted({audit.category(name) for name in names}):
+        name = next(name for name in names if audit.category(name) == category)
+        post.groups = dict(binary.groups)
+        post.groups[name] = copy.deepcopy(binary.groups[name])
+        post.groups[name][0]['encodings'][0] += ' ff'
+        rows = audit.compare(binary, post, output)
+        assert any(not row['equal'] and row['name'] == name for row in rows), category
+    post.groups = dict(binary.groups)
+    name = next(name for name in names if '::fused_owner_turn<false>' in name)
+    post.groups[name] = copy.deepcopy(binary.groups[name])
+    post.groups[name][0]['ins'].append('call <tomo::ExLoopT<true>::held_service()>')
+    try:
+        r7shadow_noop.v11_inventory(post)
+    except AssertionError as error:
+        assert 'reorder policy reachable' in str(error), str(error)
+    else:
+        raise AssertionError('ordinary-to-held policy edge control survived')
+    print(f'PASS v11 controls: missing/extra clone for all {len(names)} names; '
+          'missing policy; opcode changes in every family; ordinary-to-held policy edge')
+
+
 def engagement(binary, output):
     output.mkdir(parents=True, exist_ok=True)
     def run(path, expected):
@@ -199,7 +254,7 @@ def engagement(binary, output):
     assert result.returncode == 0, result.stdout + result.stderr
     result = run(pad, 'on')
     assert result.returncode == 1 and 'binary capability differs from expected arm' in result.stderr, result
-    print(f'PASS {binary}: production shadow, FIFO control, disabled capability rejected')
+    print(f'PASS {binary}: production held admission, FIFO control, disabled capability rejected')
 
 
 if __name__ == '__main__':
@@ -207,7 +262,7 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--engagement', action='store_true')
-    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1'), default='paper1')
+    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1', 'v11'), default='v11')
     args = parser.parse_args()
     if args.engagement:
         engagement(args.binary, args.output)
@@ -222,5 +277,5 @@ if __name__ == '__main__':
     negative = args.output / 'negative'
     negative.mkdir(exist_ok=True)
     binary = audit.Binary(args.binary, negative, literal_pools=True)
-    r7shadow_noop.off_roles(binary)
+    r7shadow_noop.off_roles(binary, shared=args.inventory == 'v11')
     controls(binary, negative, args.inventory)

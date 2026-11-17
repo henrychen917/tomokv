@@ -17,4 +17,4 @@ m62 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | 8 | atomic=1 | score=r
 m65 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | 8 | atomic=1 | score=rate | mix=- | smoke=0
 # Preserve the tail instrument: 16 generators; 8:2 GET:BITCOUNT, p8; offered load 716800/s.
 t03 | 2s | rl=0 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
-t04 | 2s | rl=0 | ov=0 | ro=1 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
+t04 | 2s | rl=0 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1

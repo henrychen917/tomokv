@@ -234,6 +234,7 @@ def main():
     failed = []
     for mode, engine, atomic, read_local, databases in itertools.product(
             ('1s', '2s'), ('uring', 'epoll'), (0, 1), (0, 1), (1, 16)):
+        if mode == '2s' and read_local: continue
         label = f'{mode}-{engine}-a{atomic}-r{read_local}-db{databases}'
         print(label, flush=True)
         folder = args.output / label

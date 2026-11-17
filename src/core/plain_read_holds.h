@@ -17,7 +17,13 @@ public:
         return head_ == tail_ ? UINT64_MAX : gens_[head_ & kMask].cut + 1;
     }
 
+    // IO-private diagnostic witness; no cross-thread sampling contract.
+    uint64_t registrations() const { return registrations_; }
+    uint64_t releases() const { return releases_; }
+    uint64_t live_references() const { return registrations_ - releases_; }
+
     uint16_t acquire(uint64_t cut, bool& created) {
+        ++registrations_;
         if (head_ != tail_) {
             Gen& newest = gens_[(tail_ - 1) & kMask];
             if (cut < newest.cut) std::abort();
@@ -37,6 +43,7 @@ public:
 
     void release(uint16_t slot) {
         if (slot >= kSlots || !gens_[slot].refs) std::abort();
+        ++releases_;
         if (--gens_[slot].refs) return;
         while (head_ != tail_ && gens_[head_ & kMask].refs == 0) ++head_;
     }
@@ -48,6 +55,7 @@ private:
     };
     std::array<Gen, kSlots> gens_{};
     uint64_t head_ = 0, tail_ = 0;
+    uint64_t registrations_ = 0, releases_ = 0;
 };
 
 }  // namespace tomo

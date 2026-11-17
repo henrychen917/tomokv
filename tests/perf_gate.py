@@ -26,7 +26,8 @@ from _gate_process import (cpus, cpu_spec, delta, encode, fields, info, install_
 
 
 CELLS = [f'{cmd}-p{pipe}-{mode}-rl{rl}' for cmd, pipe, mode, rl in
-         itertools.product(('GET', 'SET', 'MGET', 'MSET'), (1, 32), ('1s', '2s'), (0, 1))]
+         itertools.product(('GET', 'SET', 'MGET', 'MSET'), (1, 32), ('1s', '2s'), (0, 1))
+         if mode == '1s' or rl == 0]
 SCHEMA = 1
 SATURATION = .98
 GENERATOR_CPU_LIMIT = .90

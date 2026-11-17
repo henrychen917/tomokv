@@ -2,7 +2,7 @@
 // coordinator-only connection/borrow reclamation after every worker joins, including
 // former IO owners. ShutdownOnIssuer calls shutdown_on_issuer; ~IoLoop calls
 // shutdown_clients_after_join. Each runtime's post-join lambda (main.cc, genthread.cc,
-// rl2s.cc, generated reorder.cc) calls shutdown_release_abandoned_script_pins before
+// generated reorder.cc) calls shutdown_release_abandoned_script_pins before
 // stores release atomic records and before IoLoop destruction. Request and role-change
 // paths never enter this file. Kernel cancellation/queue exit fence every buffer freed here.
 #include "io_loop.h"
@@ -65,7 +65,7 @@ void IoLoop::shutdown_clients_after_join() {
     // Rebinding preserves WB accounting and staged output. The
     // transaction arm sees only multi_shutdown_retirable() states (see below).
     // Static: wb_ keeps this pointer after the destructor's last use.
-    static const std::atomic<bool> no_limits{false};
+    static const std::atomic<uint8_t> no_limits{false};
     auto release_joined = [](void* context, int32_t shard, const char* ptr) {
         auto* loop = static_cast<IoLoop*>(context);
         loop->srv_->shard(shard).store().unborrow(ptr);
@@ -133,6 +133,7 @@ void IoLoop::shutdown_clients_after_join() {
     for (Client* c : dead_next_) keep(c);
     for (Client* c : pending_serve_) keep(c);
     for (Client* c : pending_handoffs_) keep(c);
+    for (Client* c : script_busy_client_posts_) keep(c);
     // Closing clients leave clients() before their final recv/send CQE. The WB
     // slot and active set continue owning them until close_client reaches Dead.
     for (uint32_t i = 0; i < self_->wb_slot_words() * 64; ++i) keep(self_->wb_slot_client(i));
@@ -234,6 +235,7 @@ void IoLoop::shutdown_clients_after_join() {
     dead_next_.clear();
     pending_serve_.clear();
     pending_handoffs_.clear();
+    script_busy_client_posts_.clear();
     client_migrations_.clear();
     while (!pending_releases_.empty()) {
         auto r = pending_releases_.front();

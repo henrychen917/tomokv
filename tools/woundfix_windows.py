@@ -26,12 +26,15 @@ def main():
         path.write_text(text.replace(anchor, anchor + addition))
     insert(multi, "std::memory_order_acq_rel)) return false;\n    uint64_t zero = 0;",
            "\n    ::woundfix_pause(1, holder.token);")
-    # The phase hook is before the epoch CAS; the local zero initialization is
-    # intentionally allowed (it publishes nothing). The following hook observes
+    # The phase hook is immediately after the CAS, before diagnostics and the
+    # epoch CAS. The following hook observes
     # the other half of cancellation, between the epoch and aborted stores.
-    insert(group, "if (attempt->phase.compare_exchange_strong(placing, TxnPhase::Wounded, std::memory_order_acq_rel)) { uint64_t zero = 0;",
+    insert(group, "if (attempt->phase.compare_exchange_strong(placing, TxnPhase::Wounded, std::memory_order_acq_rel)) {",
            "\n            ::woundfix_pause(2, &state);")
-    insert(multi, "std::memory_order_acq_rel)) {\n                state.backoff.store(true, std::memory_order_relaxed);",
+    insert(multi, "std::memory_order_acq_rel)) {\n                if (!Arrival && state.shards.size() > 1)\n"
+           "                    state.server->note_exec_onewave(state.server->worker_of_shard(shard.id()),\n"
+           "                                                    Server::ExecOnewaveCounter::BlindRestarts);\n"
+           "                state.backoff.store(true, std::memory_order_relaxed);",
            "\n                ::woundfix_pause(3, &state);")
     # Epoch-to-aborted seams are anchored within their function, not a global
     # substitution over unrelated abort paths.

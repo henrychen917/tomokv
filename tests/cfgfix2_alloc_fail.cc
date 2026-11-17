@@ -3,9 +3,11 @@
 // Test-only LD_PRELOAD object; the production executable is unchanged. It interposes the
 // nothrow operator new that ObjectIdleClock uses and counts only calls whose return address
 // lies in the clock construction functions (CFGFIX2_FAIL_RANGES, load-relative hex ranges).
-// While the marker file CFGFIX2_FAIL_ARM exists, the third such call on the owner pinned to
+// While the marker file CFGFIX2_FAIL_ARM exists, the second such call on the owner pinned to
 // CFGFIX2_FAIL_CPU returns nullptr, after CFGFIX2_FAIL_OWNERS owners (that one included) have
-// each made at least three: the other owners hold partial or complete clocks at that moment.
+// each made at least two: every owner already holds its first shard's clock at that moment.
+// With 16 shards on eight fused owners, evict11's embedded values need exactly two clock
+// allocations per owner. Waiting for a third would never exercise the failure path.
 // A missed window is a failure (exit 92), never a skip. Every clock allocation and its release
 // are appended to CFGFIX2_FAIL_RECEIPT, so the test can prove each one was undone.
 #include <atomic>
@@ -102,11 +104,11 @@ void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     if (!selected(pc)) return std::malloc(size);
     const int cpu = ::sched_getcpu();
     const unsigned call = calls[cpu].fetch_add(1) + 1;
-    if (cpu == target && call == 3 && !fired.exchange(true)) {
+    if (cpu == target && call == 2 && !fired.exchange(true)) {
         unsigned seen = 0;
         for (unsigned attempt = 0; attempt < 5000; ++attempt) {
             seen = 0;
-            for (auto& c : calls) seen += c.load() >= 3;
+            for (auto& c : calls) seen += c.load() >= 2;
             if (seen >= static_cast<unsigned>(owners)) break;
             const timespec delay{0, 1000000};
             ::nanosleep(&delay, nullptr);

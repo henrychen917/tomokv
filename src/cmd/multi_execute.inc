@@ -15,6 +15,14 @@ const bool notify = carrier && (carrier->spec->flags & CmdFlags::NotifySelected)
 NotifyExecutionScope notify_scope(shard, carrier, notify);
 const uintptr_t tagged = reinterpret_cast<uintptr_t>(task.scatter);
 auto& state = *reinterpret_cast<MultiExecState*>(tagged & ~kMultiTaskTag);
+if (!Arrival && state.kind == MultiStateKind::Execute && !state.read_only && state.shards.size() > 1)
+    server.note_exec_onewave(owner_thread_id, Server::ExecOnewaveCounter::Invocations);
+[[maybe_unused]] auto observation = [&] {
+    if constexpr (Diagnostic)
+        return ExecPollObservation(state, shard.id(), owner_thread_id);
+    else
+        return ExecPollOff{};
+}();
 // ONE EXPIRY CUT FOR THE WHOLE TRANSACTION, on every owner and for every fragment including the
 // WATCH phase below -- redis validates watches inside EXEC's own call, under EXEC's snapshot.
 // Without this, two identical reads in one EXEC could disagree about the same key.
@@ -36,11 +44,15 @@ if (__builtin_expect(atomic_tripwire_enabled(), false) && !(noted & 2u)) {
     multi_tripwire_fragment_begin(state, shard);
     noted |= 2u;
 }
-const auto retry = [&] {
+const auto retry = [&](ExecPollWait wait = ExecPollWait::Dependency) {
+    state.owner_retries[state.slot(shard.id())].wait_reason = static_cast<uint8_t>(wait);
+    if constexpr (Diagnostic) observation.record(wait);
     const auto sid = static_cast<uint32_t>(shard.id());
-    const bool arriving =
-        state.kind == MultiStateKind::Execute && !state.read_only && state.shards.size() != 1 &&
-        state.watch_arrived.load(std::memory_order_acquire) != state.shards.size();
+    bool arriving = false;
+    if constexpr (Arrival)
+        arriving = state.kind == MultiStateKind::Execute && !state.read_only &&
+            state.shards.size() != 1 &&
+            state.watch_arrived.load(std::memory_order_acquire) != state.shards.size();
     return state.watch_shard_done[state.slot(sid)] || arriving ||
                    (state.execution_noted[state.slot(sid)] & 16u)
                ? MultiTaskResult::RetrySoon
@@ -49,8 +61,11 @@ const auto retry = [&] {
 MultiWatchMapScope transaction_map(state.database_watch.empty() ? nullptr
                                                                 : state.database_map.get());
 if (!state.watch_phase_done.load(std::memory_order_acquire)) {
-    if (!execute_watch_phase(state, shard, promoter)) return retry();
-    if (!state.watch_phase_done.load(std::memory_order_acquire)) return retry();
+    ExecPollWait diagnostic_wait = ExecPollWait::Dependency;
+    if (!execute_watch_phase<Arrival>(state, shard, promoter, &diagnostic_wait))
+        return retry(diagnostic_wait);
+    if (!state.watch_phase_done.load(std::memory_order_acquire))
+        return retry(ExecPollWait::Placement);
 }
 
 if (state.kind == MultiStateKind::Execute &&
@@ -69,7 +84,7 @@ if (state.kind == MultiStateKind::Execute &&
 // load of a word the task has already touched.
 if (__builtin_expect(state.debug_fanout_deadline != 0, false) &&
     shard.id() != state.debug_fanout_lead && now_ns() < state.debug_fanout_deadline)
-    return retry();
+    return retry(ExecPollWait::Delay);
 
 const uint32_t shard_id = static_cast<uint32_t>(shard.id());
 std::vector<uint32_t>& command_list = state.shard_commands[state.slot(shard_id)];
@@ -99,11 +114,11 @@ while (cursor < command_list.size()) {
         // store below races that rewrite and can execute a partially built SORT gather group.
         if (!multi_xshard_stage_has_group(command, stage, shard.id())) {
             if (command.finished.load(std::memory_order_acquire)) continue;
-            return retry();
+            return retry(ExecPollWait::Stage);
         }
         if (done == stage + 1) {
             if (command.finished.load(std::memory_order_acquire)) continue;
-            return retry();
+            return retry(ExecPollWait::Stage);
         }
         if (!state.decision.aborted.load(std::memory_order_acquire)) {
             ShardGroup& group = *group_for(*command.scatter, shard.id());
@@ -173,6 +188,9 @@ while (cursor < command_list.size()) {
                                               (*command.xshard_stage_groups)[next_stage]);
             command.stage.store(next_stage, std::memory_order_release);
             multi_local_runnable(state, shard.id(), promoter);
+            if (command.participants.size() > 1)
+                multi_ring_participants(state, owner_thread_id, true, MultiWaveBell::General,
+                                        &command.participants);
         } else if (finished == MultiChildFinish::Final) {
             if (notify) notify_xshard_finished(shard, *command.op, *command.scatter);
             if (!kSingleDatabase && command.scatter->kind == Kind::DatabaseInfo &&
@@ -207,12 +225,15 @@ while (cursor < command_list.size()) {
             multi_slowlog_finish(state, command, owner_thread_id);
             command.finished.store(true, std::memory_order_release);
             multi_local_runnable(state, shard.id(), promoter);
+            if (command.participants.size() > 1)
+                multi_ring_participants(state, owner_thread_id, true, MultiWaveBell::General,
+                                        &command.participants);
         }
         continue;
     }
     if (done == stage + 1) {
         if (command.finished.load(std::memory_order_acquire)) continue;
-        return retry();
+        return retry(ExecPollWait::Stage);
     }
     MultiLatencyPart<Tracked> latency_child(
         owner_thread_id, command.kind == MultiCommandKind::IoLocal ? nullptr : command.op.get());
@@ -230,9 +251,11 @@ while (cursor < command_list.size()) {
     if (!executed) return retry();
     done = static_cast<uint8_t>(stage + 1);
     latency_child.finish();
-    if (finish_command(state, command, stage, owner_thread_id))
-        multi_local_runnable(state, shard.id(), promoter);
-    multi_ring_participants(state);
+    const bool advanced = finish_command(state, command, stage, owner_thread_id);
+    if (advanced) multi_local_runnable(state, shard.id(), promoter);
+    multi_ring_participants(state, owner_thread_id,
+                            advanced && command.participants.size() > 1,
+                            MultiWaveBell::General, &command.participants);
 }
 
 uint8_t& joined = state.execution_joined[state.slot(shard_id)];
@@ -313,7 +336,7 @@ if (!joined) {
                 state.decision.epoch.load(std::memory_order_acquire) == kAtomicCancelledEpoch;
             state.finalized.store(true, std::memory_order_release);
             multi_local_runnable(state, shard.id(), promoter);
-            multi_ring_participants(state);
+            multi_ring_participants(state, owner_thread_id);
             // Every owner has joined and the one commit decision is made: nothing this
             // transaction writes can land on a shard after this point, so it can no longer
             // straddle a snapshot cut. Closed here, on an OWNER, not at reply retirement.
@@ -321,10 +344,11 @@ if (!joined) {
         }
     }
 }
-if (!state.finalized.load(std::memory_order_acquire)) return retry();
+if (!state.finalized.load(std::memory_order_acquire)) return retry(ExecPollWait::Decision);
 finalize_reservations(state, shard, promoter);
 complete_multi_owner_record_refs(state, owner_thread_id);
 latency_parent.finish();
+if constexpr (Diagnostic) observation.record(ExecPollWait::Complete);
 if (state.tasks_pending.fetch_sub(1, std::memory_order_acq_rel) != 1)
     return MultiTaskResult::Complete;
 
@@ -340,9 +364,11 @@ if (state.doomed ||
         state.retry_after_ns =
             now_ns() +
             std::min(kTxnRetryBackoffMax, uint64_t{1000} << std::min(state.attempt, uint32_t{10}));
+    // The retry consumer may retire the state as soon as it is published.
+    const uint32_t owner_io = state.owner_io;
     multi_enqueue_retry(state);
     if (Ring* ring = server.thread(owner_thread_id).ring())
-        server.thread(state.owner_io).wake_if_parked(*ring, server.thread(owner_thread_id).sig());
+        server.thread(owner_io).wake_if_parked(*ring, server.thread(owner_thread_id).sig());
     return MultiTaskResult::Complete;
 }
 return MultiTaskResult::Final;

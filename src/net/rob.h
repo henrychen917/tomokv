@@ -249,7 +249,7 @@ public:
         read_local_owner_slots_ &= keep;
         Op* op = slot(index, true);
         op->reset_read_local(route_flags);
-        // The armed read-local parser enables codes, including SplitLocal's Fused=true parse
+        // The armed read-local parser enables codes, on fused batches
         // specialization; its writeback instantiation also enables coded replies.
         op->reply_code_ok_ = 1;
         return op;
@@ -725,9 +725,25 @@ public:
 
     // Resolve a materialized slot by id. Callers must hold the published task/ROB lifetime;
     // indexing alone does not check generations or prevent a stale handle from seeing reuse.
+    // Teardown may inspect every physical slot, including chunks never allocated.
+    Op* materialized_at(uint64_t id) {
+        const uint32_t idx = static_cast<uint32_t>(id) & kMask;
+        Op* chunk = chunks_[idx / kChunkOps];
+        return chunk ? &chunk[idx % kChunkOps] : nullptr;
+    }
     Op& at(uint64_t id) { return *slot(static_cast<uint32_t>(id) & kMask, false); }
     const Op& at(uint64_t id) const { return const_cast<Rob*>(this)->at(id); }
 
+    // Only the IO owner samples at quiescence; runtime dispatch leaves state Free.
+    size_t retained_reply_heap_bytes() const {
+        if (!quiesced()) return 0;
+        size_t bytes = 0;
+        for (auto* chunk : chunks_) if (chunk)
+            for (uint32_t i = 0; i < kChunkOps; ++i)
+                if (chunk[i].state.load(std::memory_order_acquire) == OpState::Free)
+                    bytes += chunk[i].reply.cap() > kInlineReply ? chunk[i].reply.cap() : 0;
+        return bytes;
+    }
     ~Rob() {
         for (uint32_t i = 0; i < kChunks; i++) delete[] chunks_[i];
         delete read_local_state_ptr();

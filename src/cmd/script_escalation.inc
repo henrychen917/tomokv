@@ -92,8 +92,15 @@ Client* cut_window_head(Server& server, MultiRetryLane& lane, ScriptWindow& wind
 
 bool cut_window_wait(Server& server, ScatterArenaPool& pool, uint32_t io, Client* client) {
     auto& lane = server.multi_retry_lane(io);
-    // Internal/forced children never join a connection FIFO.
-    if (!client) return pool.can_register_snapshot() && !lane.cut_waiting;
+    // Internal/forced children never join a connection FIFO, and still wait behind its live
+    // members. They must make the head lookup too: a completed frame's member leaves only
+    // there, and a woken BLMOVE/BRPOPLPUSH continuation (blocking_resume_move, no connection
+    // passed) that only read cut_waiting waited forever behind a stale member when no other
+    // connection on this IO ever looked again (chaos11 B1).
+    if (!client) {
+        if (lane.cut_waiting && lane.cut_window) cut_window_head(server, lane, *lane.cut_window);
+        return pool.can_register_snapshot() && !lane.cut_waiting;
+    }
     try {
         if (!lane.cut_window) lane.cut_window = std::make_shared<ScriptWindow>();
         auto& window = *lane.cut_window;
@@ -199,16 +206,28 @@ void script_window_retire(ScatterState& state) {
     script_window_refresh(*state.server, state.owner_io);
 }
 
-bool script_group_prepare(ScatterState& state, Server& server, uint32_t io) {
+bool script_group_prepare(ScatterState& state, Server& server, uint32_t io, Op& op) {
     try {
         auto attempt = std::make_unique<TxnGroupAttempt>();
         attempt->retry.unit = &state;
         attempt->retry.owner_io = io;
-        attempt->arrived.assign(server.nshards(), 0);
-        attempt->place_blockers = std::make_unique<TxnPlaceBlocker[]>(server.nshards());
-        attempt->claims.resize(server.nshards());
-        attempt->retire_claims.resize(server.nshards());
         attempt->participants = state.nsub;
+        attempt->slots.init(state.nsub, state.groups);
+        { // Script claims borrow from the attempt-owned key arena.
+            size_t bytes = 0;
+            for (uint32_t i = 0; i < state.key_count; ++i) bytes += op.arg(state.keys[i].arg).n;
+            attempt->claim_bytes = std::make_unique<char[]>(bytes ? bytes : 1);
+            attempt->claim_keys.reserve(state.key_count);
+            size_t offset = 0;
+            for (uint32_t i = 0; i < state.key_count; ++i) {
+                const auto key = op.arg(state.keys[i].arg);
+                char* dest = attempt->claim_bytes.get() + offset;
+                std::memcpy(dest, key.p, key.n);
+                attempt->claim_keys.emplace_back(dest, key.n, key.ns);
+                offset += key.n;
+            }
+            server.script_claim_first_lane(io).wave_arenas.fetch_add(1, std::memory_order_relaxed);
+        }
         state.group_attempt_storage = attempt.release();
         state.watch_refs.fetch_or(ScatterState::kGroupAttemptRef, std::memory_order_relaxed);
         return true;
@@ -239,7 +258,7 @@ ScatterFinish script_escalate_handoff(Server& server, ThreadCtx& self, Ring& rin
     if (!state.group_attempt()) {
         // Records are already decided before their state becomes a kind-2 unit.
         // An age of zero is reserved for drawing it at the first IO dispatch.
-        if (!script_group_prepare(state, server, state.owner_io)) {
+        if (!script_group_prepare(state, server, state.owner_io, op)) {
             script_engine_error_reply(op, state, WorkError::Oom);
             return ScatterFinish::Final;
         }
@@ -248,17 +267,24 @@ ScatterFinish script_escalate_handoff(Server& server, ThreadCtx& self, Ring& rin
     state.commit_client = task.client;
     state.commit_op_id = task.op_id;
     state.commit_shard = task.shard;
-    multi_enqueue_node(server, state.owner_io, state.group_attempt()->retry);
-    server.thread(state.owner_io).wake_if_parked(ring, self.sig());
+    // The retry consumer may retire the state as soon as it is published.
+    const uint32_t owner_io = state.owner_io;
+    multi_enqueue_node(server, owner_io, state.group_attempt()->retry);
+    server.thread(owner_io).wake_if_parked(ring, self.sig());
     return ScatterFinish::Waiting;
 }
 
 ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
     auto& attempt = *state.group_attempt();
+    state.server->note_script_onewave(state.server->worker_of_shard(shard.id()),
+                                      Server::ScriptOnewaveCounter::Place);
     auto wounded = [&] {
         if (attempt.phase.load(std::memory_order_acquire) != TxnPhase::Wounded) return false;
         // Complete a cancellation observed before the wounder's epoch store.
         // This script-only guard does not modify the separate woundfix lane.
+#ifdef TOMO_ONEWAVE_TEST
+        if (TOMO_ONEWAVE_TEST(5)) return true;
+#endif
         script_cancel(state);
         return true;
     };
@@ -266,6 +292,11 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
     const auto prepared = txn_group_read_prepare(state, shard, op);
     if (wounded() || prepared == TxnGroupRead::Done) return ScatterTaskResult::Complete;
     if (prepared == TxnGroupRead::Wait) {
+        auto& noted = attempt.arrived[shard.id()];
+        if (noted & 16u)
+            state.server->note_script_onewave(state.server->worker_of_shard(shard.id()),
+                                              Server::ScriptOnewaveCounter::WaitPolls);
+        noted |= 16u;
         if (state.server->debug_script_escalate_force())
             for (const auto& claim : attempt.claims[shard.id()])
                 if (claim.waiter.queue)
@@ -292,6 +323,15 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
         state.script_stage_limit = true;
         group.error = WorkError::Oom;
         state.aborted.store(true, std::memory_order_release);
+    }
+    // Preserve the original ordering: capture this shard's declared values before
+    // admission can evict budget victims; only its owner may perform that check.
+    if (state.script_front_run && shard.id() == state.script_coordinator_shard &&
+        !state.aborted.load(std::memory_order_acquire)) {
+        attempt.script_type_limits = shard.type_limits();
+        attempt.script_stream_limits = shard.stream_limits();
+        attempt.script_notify_mask = shard.notify_mask();
+        attempt.script_memory_admitted = FunctionMemoryScope::admit(shard, op.arg(state.keys[0].arg));
     }
     return ScatterTaskResult::Complete;
 }
@@ -325,6 +365,48 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
         if (server.blocking_waiters()) blocking_atomic_published(server, self, ring, state);
     }
     return ScatterFinish::Final;
+}
+
+// The existing retry inbox exclusively transfers this activation to its IO owner.
+// Queue-full APPLY publication is retried here without executing Lua again.
+template <bool IofusedPrivateQueue, bool Drain>
+void script_front_resume(Server& server, ThreadCtx& self, Ring& ring, ScatterState& state, Op& op) {
+    const Task task = state.group_attempt()->script_front_task;
+    const auto config = server.live_config_snapshot(self.id());
+    const SlowlogArm arm{config.slowlog_log_slower_than, config.latency_monitor_threshold,
+                         config.latency_tracking};
+    const uint64_t started = arm.armed() ? now_ns() : 0;
+    SlowlogTiming timing(started ? &op : nullptr, task.client->id(), self.id(), started,
+                         state.now_cut_ms, arm);
+    if (!state.script_resume_post) {
+        if (task.client->closing() || task.client->dead() || script_front_cancelled(state)) {
+            state.final_error = WorkError::Oom;
+            state.aborted.store(true, std::memory_order_release);
+        } else {
+            script_run_front_body<Drain>(server, self, state, op);
+        }
+        state.pending.store(1, std::memory_order_release);
+    }
+    const auto result = xshard_complete_script_final<IofusedPrivateQueue>(
+        server, self, ring, task, op, state);
+    // A snapshot drain waits on this IO, so its own pass cannot submit the owners' wakes.
+    if constexpr (Drain) ring.submit_and_reap();
+    if (result == ScatterFinish::Retry) {
+        multi_enqueue_node(server, self.id(), state.group_attempt()->retry);
+        return;
+    }
+    state.group_attempt()->script_front_waiting = false;
+    if (result == ScatterFinish::Final) {
+        notify_tracking_commit(op);
+        if (started) slowlog_complete(op);
+        // A Final still in RUN published no APPLY, so this activation logged nothing and its
+        // reply owes no AOF receipt. A receipt deferred on this IO's id would never be finished:
+        // only executor loops finish deferred completions (appendfsync always).
+        if (state.script_phase != ScriptPhase::Run && server.aof().configured() &&
+            server.aof().defer_completion(self.id(), op, task.client))
+            return;
+        op.state.store(OpState::Done, std::memory_order_release);
+    } else if (result != ScatterFinish::Waiting) std::abort();
 }
 
 template <bool IofusedPrivateQueue>
@@ -373,7 +455,7 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
             again();
             return;
         }
-    if (!script_group_prepare(*next, server, self.id())) {
+    if (!script_group_prepare(*next, server, self.id(), op)) {
         xshard_abandon_unpublished(next, pool, self.id());
         script_engine_error_reply(op, previous, WorkError::Oom);
         op.state.store(OpState::Done, std::memory_order_release);
@@ -384,6 +466,10 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     attempt.age_ns = old.age_ns ? old.age_ns : now_ns();
     attempt.age_io = old.age_ns ? old.age_io : self.id();
     attempt.age_seq = old.age_ns ? old.age_seq : ++server.multi_retry_lane(self.id()).age_seq;
+    next->script_claim_first = previous.script_claim_first;
+    next->script_front_run = previous.script_front_run;
+    next->script_hint_identity = previous.script_hint_identity;
+    next->script_hint_live = previous.script_hint_live;
     next->script_cut = UINT64_MAX;
     next->script_phase = ScriptPhase::Place;
     next->admitted = previous.admitted;
@@ -397,7 +483,9 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     script_window_refresh(server, self.id());
     server.atomic_apply_open(self.id(), next->apply_open);
     xshard_destroy(&previous, pool, self.id());
-    for (uint32_t i = 0; i < next->nsub; ++i) {
+    // The last post lets the wave complete and its completer rebuild the groups.
+    const uint32_t nsub = next->nsub;
+    for (uint32_t i = 0; i < nsub; ++i) {
         const int32_t sid = next->groups[i].shard;
         auto& owner = server.thread(server.worker_of_shard(sid));
         if (!scatter_post_task_quiet<IofusedPrivateQueue>(

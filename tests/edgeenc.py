@@ -6,7 +6,7 @@ is a place where two different code paths must agree about the same value:
 
   * compact <-> expanded per collection type   (CompactValue::compact_fits / list_fits,
     src/store/typeval.h; the live reference encoding limits)
-  * the KvObj tail embed line, kEmbedThreshold = kCollectionEmbedMax = 192
+  * the string construction policy (allocator fit), and the independent 192-byte collection cap
     (src/store/kvobj.h) -- for strings it is visible as embstr vs raw, for collections it is the
     EmbeddedCompact-in-the-key-block form whose capacity is good_size() slack and therefore
     depends on the KEY length as well as the value
@@ -16,7 +16,7 @@ is a place where two different code paths must agree about the same value:
 
 EVERY ARM PROVES ITS MECHANISM FIRED, not merely that nothing broke: the promotion arms assert the
 OBJECT ENCODING actually changed at the threshold AND that it had not changed one entry earlier
-(the negative control), the embed arms assert the encoding name flips at exactly 192, the
+(the negative control), the string arms check physical memory against the reported encoding, the
 externalisation arms drive the encoded size past the 192-byte cap so the tail form is provably
 impossible, and the zc arm reads the knob back before and after so the two arms are known to have
 run on different paths.  An arm that cannot show its mechanism says so out loud rather than
@@ -24,7 +24,7 @@ passing quietly.
 
 Deliberate deviations from vanilla redis that this battery encodes rather than fights
 (both documented in-tree, see NOTES-SERVERTAIL.md section 5 and NOTES-HEXPIRE.md):
-  * the initial SET embstr/raw line is 192 here and 44 in redis; mutators materialise raw;
+  * initial SET uses the selected fit policy (legacy mode: 192), rather than redis's 44;
   * a hash carrying field TTLs reports listpack/hashtable, never redis 7.4's listpackex.
 """
 
@@ -274,18 +274,36 @@ c.cmd("DEL", k)
 
 
 # ---------------------------------------------------------------------------------------------
-print("== 3. the 192-byte KvObj embed line (kEmbedThreshold)")
-# For STRINGS the line is directly observable: <=192 lives in the key's own block (embstr),
-# above it the value is a second allocation (raw). NOTES-SERVERTAIL.md section 5.
-EMBED = 192
-for n, expect in ((0, b"embstr"), (1, b"embstr"), (EMBED - 1, b"embstr"), (EMBED, b"embstr"),
-                  (EMBED + 1, b"raw"), (EMBED + 64, b"raw")):
+print("== 3. string physical encoding and the fit boundaries")
+# OBJECT ENCODING describes the allocation. Check it against exact resident bytes,
+# independently of the study mode, key length, or the owner's memory-pressure state.
+def good_size(n):
+    if n == 0:
+        return 0
+    if n <= 8:
+        return 8
+    if n <= 128:
+        return (n + 15) & ~15
+    step = 1 << ((n - 1).bit_length() - 3)
+    return ((n + step - 1) // step) * step
+
+EMBED = 192  # legacy and mandatory-small-value boundary; collections retain this cap
+for n in (0, 1, 191, 192, 193, 200, 232, 233, 256, 257, 512, 1024, 1025):
     k = "embed:%d" % n
     payload = V(n, "e")
     check("SET %d bytes" % n, c.cmd("SET", k, payload), b"OK")
-    check("embed line: %d bytes encodes as %s" % (n, expect.decode()),
-          c.cmd("OBJECT", "ENCODING", k), expect)
-    check("embed line: %d bytes round-trips" % n, c.cmd("GET", k), payload.encode())
+    encoding = c.cmd("OBJECT", "ENCODING", k)
+    check("string encoding has a physical representation", encoding in (b"embstr", b"raw"), True)
+    header = 8 + len(k)
+    footprint = (good_size(header + n) if encoding == b"embstr" else
+                 good_size(header + 8) + good_size(n)) + 12
+    check("encoding agrees with resident allocation at %d bytes" % n,
+          c.cmd("MEMORY", "USAGE", k), footprint)
+    one, two = good_size(header + n), good_size(header + 8) + good_size(n)
+    expected = n <= 192 or (n <= 1024 and one <= two + two // 4)
+    check("allocator fit encoding at %d bytes" % n,
+          encoding, b"embstr" if expected else b"raw")
+    check("embed boundary: %d bytes round-trips" % n, c.cmd("GET", k), payload.encode())
 
 # Redis's dbUnshareStringValue materialises raw storage before APPEND and
 # non-empty SETRANGE, including results below the initial SET embed threshold.

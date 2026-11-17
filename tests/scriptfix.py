@@ -278,7 +278,6 @@ def replies(port, args, check):
         "map": "local t='v'; for d=1,DEPTH do local n={}; for i=1,10 do n['k'..i]=t end; t={map=n} end; return t",
         "set": "local t={set={v=true}}; for d=1,DEPTH do local n={}; for i=1,10 do n[{set=t.set}]=true end; t={set=n} end; return t",
     }
-    bound = Error("ERR Error running script: script reply has too many elements")
     with Conn(port) as c:
         for resp in (2, 3):
             c.cmd("HELLO", resp)
@@ -287,27 +286,17 @@ def replies(port, args, check):
                     source = body.replace("DEPTH", str(depth))
                     got = c.cmd("EVAL", source, 0)
                     label = f"RESP{resp} {kind} depth {depth}"
-                    if depth == 5 and args.engine == "tomo":
-                        # Report the shape/count without dumping a megabyte on failure.
-                        actual = got if isinstance(got, Error) else f"{type(got).__name__}: {scalar_count(got)} scalars"
-                        check.equal(label, actual, bound)
-                    else:
-                        expected = sum(10**i for i in range(1, depth + 1)) + 10**depth if kind == "map" else 10**depth
-                        check.equal(label, scalar_count(got), expected)
+                    expected = sum(10**i for i in range(1, depth + 1)) + 10**depth if kind == "map" else 10**depth
+                    check.equal(label, scalar_count(got), expected)
                     check.equal("PING after conversion", c.cmd("PING"), b"PONG")
             source = bodies["map"].replace("DEPTH", "5")
             code = "#!lua name=cc4reply\nredis.register_function('cc4reply',function() " + source + " end)"
             c.cmd("FUNCTION", "LOAD", "REPLACE", code)
             got = c.cmd("FCALL", "cc4reply", 0)
-            if args.engine == "tomo":
-                actual = got if isinstance(got, Error) else f"{type(got).__name__}: {scalar_count(got)} scalars"
-                check.equal(f"RESP{resp} FCALL map bound", actual, bound)
-            else:
-                check.equal("oracle FCALL map", scalar_count(got), 211110)
+            check.equal("oracle FCALL map", scalar_count(got), 211110)
             check.equal("PING after FCALL conversion", c.cmd("PING"), b"PONG")
-            # Shared-budget boundary, including arrays' existing terminating scan.
-            # 99 repeated aggregates plus a final array charge exactly 100000;
-            # one more scalar must fail. Maps charge both key and value.
+            # Both sides of the former 100000-element budget now succeed.
+            # Maps charge both key and value; arrays include a terminating scan.
             for kind in bodies:
                 width, tail = (498, 1195) if kind == "map" else (997, 1096)
                 for extra in (0, 1):
@@ -317,11 +306,7 @@ def replies(port, args, check):
                               "local r={}; for i=1,99 do r[i]=t end; r[100]=u; return r")
                     got = c.cmd("EVAL", source, 0)
                     label = f"RESP{resp} {kind} budget {100000 + extra}"
-                    if extra and args.engine == "tomo":
-                        actual = got if isinstance(got, Error) else f"{type(got).__name__}: {scalar_count(got)} scalars"
-                        check.equal(label, actual, bound)
-                    else:
-                        check.equal(label, scalar_count(got), 99799 + extra)
+                    check.equal(label, scalar_count(got), 99799 + extra)
                     check.equal("PING after boundary", c.cmd("PING"), b"PONG")
 
 

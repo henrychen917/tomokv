@@ -33,8 +33,7 @@ struct Unit {
         scatter.server = &s;
         scatter.watch_refs.store(ScatterState::kGroupAttemptRef);
         scatter.group_attempt_storage = &group;
-        group.arrived.resize(s.nshards());
-        group.place_blockers = std::make_unique<TxnPlaceBlocker[]>(s.nshards());
+        group.slots.init(s.nshards());
     }
     auto& phase() { return grouped ? group.phase : exec->decision.phase; }
     auto& epoch() { return grouped ? scatter.epoch : exec->decision.epoch; }

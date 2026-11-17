@@ -58,7 +58,7 @@ def reduce_events(events):
     counts = Counter()
     config_ex, config_io, checks = {}, {}, []
     groups, installed, decisions, reads, moves = {}, {}, {}, {}, {}
-    apply = {}
+    apply, apply_flags = {}, {}
     timers, partial, tls_ids, ssl, tls_inputs = {}, {}, {}, {}, set()
     tracking_pending, tracking_checks = set(), []
     tracking_emitted = 0
@@ -150,6 +150,7 @@ def reduce_events(events):
             r['finished_keys'].update(r['keys'].get(e.a, ()))
         elif k == 'read_drop':
             reads.pop(e.id, None)
+            moves.pop(e.id, None)
         elif k == 'flush':
             # FLUSH (stamped before it clears) between fragments of one pinned
             # read: a fragment finished, and another has not begun reading.
@@ -203,6 +204,10 @@ def reduce_events(events):
                     counts['W10'] += 1
         elif k == 'apply_group':
             apply[e.id] = (e.a, set())
+            if e.b:
+                apply_flags[e.b] = e.id
+        elif k == 'apply_close':
+            apply.pop(apply_flags.pop(e.id, None), None)
         elif k == 'apply_key' and e.id in apply:
             apply[e.id][1].add(e.a)
         elif k == 'snapshot_drain' and e.a > 0:

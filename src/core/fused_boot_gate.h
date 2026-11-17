@@ -1,4 +1,4 @@
-// Boot-only rendezvous shared by main.cc, genthread.cc, rl2s.cc and the generated
+// Boot-only rendezvous shared by main.cc, genthread.cc and the generated
 // fused boot in reorder.cc. Main advances Loaded -> Ready -> Running; main or, in
 // split boot, a failing worker may call stop(). Workers report their own slots.
 //

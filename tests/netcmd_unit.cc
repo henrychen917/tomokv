@@ -45,7 +45,7 @@ struct NetcmdRegression {
     // The Ring stays unopened; these cases must never submit or acquire a borrowed value.
     struct Sender {
         Ring ring;
-        std::atomic<bool> limits{false};
+        std::atomic<uint8_t> limits{false};
         uint32_t now_s = 0;
         LoopSignals signals;
         void bind(WbEngine& wb) {
@@ -820,7 +820,7 @@ struct NetcmdRegression {
                   "INFO retained AUTO diagnostics");
         }
         info_server.cfg_.thread_mode = ThreadMode::Split;
-        info_server.cfg_.reorder = 0;  // the cold boot resolution for off/on
+        info_server.cfg_.reorder = 0;  // the only supported split boot value
         Shard split_shard;
         const std::string split_info = execute(split_shard, {"INFO", "SERVER"});
         check(split_info.find("reorder:0\r\nreorder_retired:1\r\n") != std::string::npos &&
@@ -1095,7 +1095,26 @@ struct NetcmdRegression {
             cfg.shards = 16;
             cfg.thread_mode = mode;
             cfg.key_lb = cfg.client_lb = 0;
+            check(cfg.zc_min == 8192, "default zc-min is 8192");
+            if (section == "zc-default-negative") cfg.zc_min = 16384;
             check(server.prepare_boot(cfg) && server.init(cfg), "serverless zero-copy topology");
+            // Use the boot-installed cutover: restoring the old default must fail this test.
+            for (uint32_t length : {8191u, 8192u, 8193u}) {
+                Shard& shard = server.shard(0);
+                const std::string value(length, 'b');
+                check(execute(shard, {"SET", "zc-default", value.c_str()}) == "+OK\r\n",
+                      "seed default zc boundary");
+                Op get;
+                args(get, {"GET", "zc-default"});
+                get.spec->handler(shard, get);
+                check((get.zc_ptr != nullptr) == (length >= 8192),
+                      "boot default copies 8191 and borrows 8192");
+                check(get.zc_len == (length >= 8192 ? length : 0), "default borrow length");
+                if (get.zc_ptr) {
+                    shard.store().unborrow(get.zc_ptr);
+                    get.zc_ptr = nullptr;
+                }
+            }
             std::string keys[2];
             for (unsigned i = 0; (keys[0].empty() || keys[1].empty()) && i < 100000; ++i) {
                 const auto key = "zc:" + std::to_string(i);

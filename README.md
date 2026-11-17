@@ -8,10 +8,12 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.0 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
-[compatibility guide](docs/redis-compatibility.md) for the boundaries.
+[compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.1 release notes](docs/RELEASE-1.1.md) cover behavior changes, upgrade steps,
+fixed defects, and known limitations.
 
 ## Features
 
@@ -22,7 +24,7 @@ configuration directive, or persistence format. See the
 - Pub/sub, keyspace notifications, client tracking, ACLs, and TLS.
 - Logical databases, native snapshots, and append-only persistence.
 - Split (`2s`) and fused (`1s`) thread modes, io_uring or epoll networking,
-  optional local reads, and key/client load balancing.
+  optional fused-mode local reads, and key/client load balancing.
 
 The scope is single node. Cluster management, replication, Sentinel, modules,
 and cross-server migration are absent. Some related command names return a
@@ -68,7 +70,7 @@ separate arguments, such as `--port 7000`.
 | `--ratio 2:2` | Initial IO/executor thread counts in split mode |
 | `--shards 16` | Shard count; `-1` derives it from executor count |
 | `--atomic 1` | Enable grouped MVCC for ordinary multi-shard commands |
-| `--read-local 1` | Enable eligible local GET/MGET execution |
+| `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
 | `--net-io uring` / `epoll` | Network backend |
 | `--bind 127.0.0.1 --port 6379` | TCP listener |
 | `--maxmemory 1gb` | Data budget for eviction; not a process RSS limit |
@@ -76,7 +78,9 @@ separate arguments, such as `--port 7000`.
 
 The process affinity mask must contain enough CPUs for the requested placement.
 Fused mode uses all allowed CPUs unless `--place` selects a subset; at most 128
-threads are supported. Split mode requires both IO and executor roles.
+threads are supported. Split mode requires both IO and executor roles and
+refuses `read-local 1` and `reorder 1`. With no explicit `--net-io`, an
+unavailable io_uring backend falls back to epoll with a warning.
 Snapshots are scheduled by default; `--save ""` disables the periodic schedule.
 TomoKV snapshots and AOF files are not interchangeable with Redis persistence
 files. See [tomokv.conf](tomokv.conf) and the
@@ -104,6 +108,7 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
+- [1.1 release notes](docs/RELEASE-1.1.md) and [chaos correctness tool](docs/chaos.md)
 - [Testing and publication gates](docs/gates.md)
 - [Source directory map](src/README.md)
 

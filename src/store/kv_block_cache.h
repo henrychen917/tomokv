@@ -56,15 +56,113 @@ struct KvBlockCache {
     // to the allocator, including large collection headers or strings with huge keys.
     static constexpr uint32_t kClasses = 48;
 
-    // Per-class admission allows one retire ring's worth of blocks. The total byte ceiling is
-    // ring capacity times the string embed threshold: 4096 * 192 = 768 KiB per owner cache. It is
-    // an aggregate admission bound, not a claim that every eligible block is at most 192 bytes.
-    // The store passes this bound for a nonempty shard, or zero for an empty shard. A tiny keyspace
-    // may retain more cached bytes than its live objects; rejecting put does not trim residents.
-    // Explicit release paths return those blocks to the allocator.
-    static constexpr uint32_t kMaxNodesPerClass = kReadLocalRetireRingCapacity;
-    static constexpr size_t kMaxBytes =
-        static_cast<size_t>(kReadLocalRetireRingCapacity) * kEmbedThreshold;
+    // Two blocks per retired external string. 8 MiB absorbs a full 4096-entry
+    // wave at 1 KiB plus headers, with room for rotation overlap. Larger classes
+    // remain eligible but share this hard owner bound.
+    static constexpr uint32_t kMaxNodesPerClass = 2 * kReadLocalRetireRingCapacity;
+    static constexpr size_t kMaxBytes = 8 * 1024 * 1024;
+    enum Counter { AllocObject, AllocExternal, Takes, Puts, RejectBound, Frees, WriteHints, StringReclaims, KeyHints, Count };
+    std::atomic<uint64_t> counters[Count]{};
+    uint64_t owner_counters[Count]{};
+    void count(Counter c) { ++owner_counters[c]; }
+    void publish_counters() {
+        uint64_t takes = 0;
+        for (uint32_t cls = 0; cls < kClasses; ++cls) takes += class_takes[cls];
+        owner_counters[Takes] = takes;
+        for (unsigned c = 0; c < Count; ++c)
+            counters[c].store(owner_counters[c], std::memory_order_relaxed);
+    }
+    void* allocate(size_t allocation, bool external = false) {
+#ifndef TOMO_RLALLOC_NO_TAKE
+        if (void* block = take(allocation)) return block;
+#endif
+        count(external ? AllocExternal : AllocObject);
+        void* block = alloc_raw(allocation);
+        if (!block) {
+            release_all();
+            count(external ? AllocExternal : AllocObject);
+            block = alloc_raw(allocation);
+        }
+        return block;
+    }
+    void dispose(void* block, size_t allocation) {
+        count(Frees);
+        free_sized(block, allocation);
+    }
+    // Retirement metadata is owner-private, bounded by the retire ring plus the one
+    // producer which can force that ring to drain. No published object is modified.
+    struct StringRetirement {
+        size_t capacity = 0;
+        void* external = nullptr;
+        size_t external_bytes = 0;
+        const char* borrow = nullptr;
+        KvBlockCache* cache = nullptr;
+        uint32_t next = UINT32_MAX;
+    };
+    StringRetirement string_retirements[kReadLocalRetireRingCapacity + 1]{};
+    uint32_t retirement_used = 0, retirement_free = UINT32_MAX;
+    StringRetirement* acquire_retirement() {
+        uint32_t i = retirement_free;
+        if (i != UINT32_MAX) retirement_free = string_retirements[i].next;
+        else {
+            if (retirement_used == kReadLocalRetireRingCapacity + 1) std::abort();
+            i = retirement_used++;
+        }
+        return &string_retirements[i];
+    }
+    void release_retirement(StringRetirement* record) {
+        record->next = retirement_free;
+        retirement_free = static_cast<uint32_t>(record - string_retirements);
+    }
+    // Pop-time lookahead preserves the intrusive list's exact LIFO order. Warm the
+    // next header while the caller initializes the block just taken. No extra probe.
+    void hint_next(FreeBlock* block, size_t allocation) {
+#ifndef TOMO_RLWRITE_NO_BLOCK_HINT
+        if (block) {
+            // Bound very large strings, as the weave does; allocation is the
+            // requested class, so no cold header decode is needed for these hints.
+            for (size_t offset = 0; offset < allocation && offset < 1088; offset += 64)
+                __builtin_prefetch(reinterpret_cast<char*>(block) + offset, 1, 3);
+            count(WriteHints);
+#ifdef TOMO_RLWRITE_BLOCK_WITNESS
+            TOMO_RLWRITE_BLOCK_WITNESS(block);
+#endif
+        }
+#else
+        (void)block;
+        (void)allocation;
+#endif
+    }
+    // Sample owner-private totals and class activity here, never on individual takes.
+    // A class without a successful take for two 1024-pass windows expires.
+    void maintain() {
+        if (++maintenance_passes != 1024) return;
+        maintenance_passes = 0;
+        for (uint32_t cls = 0; cls < kClasses; ++cls) {
+            const bool active = class_takes[cls] != sampled_takes[cls];
+            if (!active && !previous_requested[cls]) release_class(cls);
+            previous_requested[cls] = active;
+            sampled_takes[cls] = class_takes[cls];
+        }
+        publish_counters();
+    }
+    void release_class(uint32_t cls) {
+        size_t remaining = bytes.load(std::memory_order_relaxed);
+        while (FreeBlock* block = heads[cls]) {
+            heads[cls] = block->next;
+#ifdef TOMO_RL_CACHE_DEBUG
+            dbg_leave(block, block->allocation, cls);
+#endif
+            remaining -= block->allocation;
+            dispose(block, block->allocation);
+        }
+        class_nodes[cls] = 0;
+        bytes.store(remaining, std::memory_order_relaxed);
+    }
+    uint32_t maintenance_passes = 0;
+    uint64_t class_takes[kClasses]{};
+    uint64_t sampled_takes[kClasses]{};
+    bool previous_requested[kClasses]{};
 
     static bool eligible(size_t allocation) { return allocation >= sizeof(FreeBlock); }
 
@@ -188,8 +286,10 @@ struct KvBlockCache {
         dbg_leave(block, allocation, cls);
 #endif
         heads[cls] = block->next;
+        hint_next(heads[cls], allocation);
         class_nodes[cls]--;
         bytes.store(cached_bytes - allocation, std::memory_order_relaxed);
+        ++class_takes[cls];
         return block;
     }
 
@@ -198,10 +298,14 @@ struct KvBlockCache {
     bool put(void* memory, size_t allocation, size_t ceiling) {
         if (!eligible(allocation)) return false;
         const uint32_t cls = kv_block_class(allocation);
-        if (cls >= kClasses || class_nodes[cls] == kMaxNodesPerClass) return false;
+        if (cls >= kClasses) return false;
+        if (class_nodes[cls] == kMaxNodesPerClass) { count(RejectBound); return false; }
         const size_t limit = ceiling < kMaxBytes ? ceiling : kMaxBytes;
         const size_t cached_bytes = bytes.load(std::memory_order_relaxed);
-        if (allocation > limit - (cached_bytes < limit ? cached_bytes : limit)) return false;
+        if (allocation > limit - (cached_bytes < limit ? cached_bytes : limit)) {
+            count(RejectBound);
+            return false;
+        }
         // An immediate double-return would splice the list into a self-loop, which take() would
         // notice later when class_nodes reaches zero with a non-null head. Detect that duplicate
         // immediately on reclamation, before writing the intrusive node.
@@ -217,6 +321,7 @@ struct KvBlockCache {
         heads[cls] = block;
         class_nodes[cls]++;
         bytes.store(cached_bytes + allocation, std::memory_order_relaxed);
+        count(Puts);
         return true;
     }
 
@@ -226,17 +331,9 @@ struct KvBlockCache {
         dbg_check_owner("release_all", false);
 #endif
         if (!bytes.load(std::memory_order_relaxed)) return;
-        for (uint32_t cls = 0; cls < kClasses; cls++) {
-            while (FreeBlock* block = heads[cls]) {
-                heads[cls] = block->next;
-#ifdef TOMO_RL_CACHE_DEBUG
-                dbg_leave(block, block->allocation, cls);
-#endif
-                free_sized(block, block->allocation);
-            }
-            class_nodes[cls] = 0;
-        }
+        for (uint32_t cls = 0; cls < kClasses; cls++) release_class(cls);
         bytes.store(0, std::memory_order_relaxed);
+        publish_counters();
     }
 
     FreeBlock* heads[kClasses] = {};

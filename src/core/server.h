@@ -21,12 +21,16 @@
 #include <memory>
 #include <mutex>
 #include "cfgfix.h"
+#include "reorder_learn.h"
+#include "ex_weave_gate.h"
+#include "idle_policy.h"
 #include <new>
 #include <sys/resource.h>
 #include <unordered_map>
 #include <vector>
 #include "shard.h"
 #include "thread.h"
+#include "reorder_held.h"
 #include "flipctl.h"
 #include "signalacct.h"
 #include "weighted_lb.h"
@@ -50,6 +54,18 @@
 #endif
 
 namespace tomo {
+struct alignas(64) WbByteRow {
+    std::atomic<uint64_t> reasons[static_cast<unsigned>(wb_rule::Reason::Count)]{};
+};
+// Single physical worker writes each row; DEBUG readers use relaxed snapshots.
+struct alignas(64) RlDrainCounters {
+    std::atomic<uint64_t> turns{0}, carry{0}, carry_max{0}, pressure_episodes{0};
+    std::atomic<uint64_t> boundaries{0}, boundary_entries{0}, boundary_max{0};
+    std::atomic<uint64_t> parser_drains{0}, parser_entries{0};
+};
+inline constexpr uint32_t kLongYieldRule = 2;
+inline constexpr uint64_t kLongYieldQuantumNs = 50000;
+
 
 // Value-only observation assembled by a connection owner and copied into the
 // Server's mutex-protected signal fold; it borrows no Client pointer.
@@ -137,6 +153,36 @@ struct FlipReport {
     bool moving = false;
 };
 
+struct ScriptTimeState {
+    // One reader cell and one failure counter per worker; slot 128 is the cold
+    // registration/serverless context. No command-path process-wide counter.
+    std::atomic<int64_t> limits[129]{};
+    // 16-ns aligned monotonic start | live(1), written(2), kill(4), function body(8)
+    std::atomic<uint64_t> active[129]{};
+    std::atomic<uint64_t> busy_passes[129]{};
+    std::atomic<uint64_t> busy_replies[129]{};
+    std::atomic<uint64_t> kills[129]{};
+    std::atomic<uint64_t> refused[129]{};
+    std::atomic<uint64_t> shutdown_unwinds[129]{};
+    // FUNCTION STATS running_script: the command of a long FCALL/FCALL_RO, copied by its owner
+    // at its first count hook. Cold on both sides; `start` ties the copy to the activation word.
+    struct RunningCommand {
+        std::mutex mu;
+        uint64_t start = 0;
+        std::vector<std::string> argv;
+    };
+    RunningCommand running[129];
+    // H1 candidate: activations past busy-reply-threshold, process-wide. Low 32 bits count EVAL
+    // bodies, high 32 bits function bodies. Written only when an activation crosses the threshold
+    // and when that activation ends; every IO parse pass reads it (zero while no script is busy).
+    alignas(64) std::atomic<uint64_t> busy_global{0};
+    char busy_global_pad[56] = {};
+};
+
+// SCRIPT KILL kills EVAL bodies, FUNCTION KILL function bodies (Redis scriptKill's is_eval);
+// Any is the kind-blind form kept for serverless fixtures.
+enum class ScriptKillKind : uint8_t { Any, Eval, Function };
+
 // Optional epoch state owned by Server only while read-local is boot-enabled. Workers
 // use seq_cst loads/increments to order retirement stamps and rotation publications.
 // The state is never resized after boot; allocation failure makes init return false.
@@ -223,6 +269,28 @@ public:
     };
     uint64_t client_work_epoch(uint32_t tid) const {
         return client_work_[tid].epoch.load(std::memory_order_acquire);
+    }
+    // One IO writer per slot; INFO aggregates without a process-wide hot counter.
+    void note_close_fence_wait(uint32_t tid) {
+        auto& slot = client_work_[tid];
+        slot.close_waits.store(slot.close_waits.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
+    }
+    void note_close_fence_elapsed(uint32_t tid, uint64_t us) {
+        auto& value = client_work_[tid].close_wait_max_us;
+        if (us > value.load(std::memory_order_relaxed)) value.store(us, std::memory_order_relaxed);
+    }
+    uint64_t close_fence_waits() const {
+        uint64_t total = 0;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            total += client_work_[tid].close_waits.load(std::memory_order_relaxed);
+        return total;
+    }
+    uint64_t close_fence_wait_max_us() const {
+        uint64_t longest = 0;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            longest = std::max(longest, client_work_[tid].close_wait_max_us.load(std::memory_order_relaxed));
+        return longest;
     }
     // Wrap each physical IO/owner pass, including idle callbacks, in a map-reader region.
     // Borrow Server/worker state; safe_point services pending database reclamation before
@@ -353,7 +421,11 @@ public:
             return false;
         }
         cfg_ = cfg;
-        cfg_.reorder = reorder_available() ? reorder_for_mode(cfg_.reorder, cfg_.thread_mode) : 0;
+        script_time_state_ = std::make_unique<ScriptTimeState>();
+        set_script_time_limit(std::strtoll(cfg_process_value(cfg,
+            cfg_process_find(Slice("busy-reply-threshold"))), nullptr, 10));
+        shutdown_timeout_seconds_.store(cfg_shutdown_timeout(cfg), std::memory_order_relaxed);
+        cfg_.reorder = reorder_available() ? cfg_.reorder : 0;
         if (cfg.shards == 0 || cfg.shards > 256) {
             std::fprintf(stderr, "shards must be between 1 and 256\n");
             return false;
@@ -412,6 +484,11 @@ public:
             shards_[i] = std::make_unique<Shard>();
             shards_[i]->init(this, static_cast<int32_t>(i), b0, b1, cfg.zc_min,
                              cfg.encodings.type_limits(), cfg.stream_limits);
+            shards_[i]->store().set_embed_budget(cfg.embed_budget);
+            // Recovery inserts before the first owner pass applies maxmemory: the configured
+            // limit must already choose the string layout (FlatStore::string_should_embed).
+            shards_[i]->store().set_embed_memory_limit(
+                cfg.maxmemory ? std::max<uint64_t>(1, cfg.maxmemory / cfg.shards) : 0);
             if (key_lb_signals_enabled() && !shards_[i]->enable_lb_signals()) {
                 std::fprintf(stderr, "fatal: could not allocate weighted-placement signals\n");
                 return false;
@@ -479,6 +556,11 @@ public:
 #ifdef TOMO_R7_WITNESS
             if (cfg_.reorder) TOMO_R7_ALLOC();
 #endif
+            reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(nthreads);
+            for (unsigned i = 0; i < command_registry_size(); ++i)
+                if (const auto* spec = command_registry_at(i)) reorder_learn_storage_->register_command(*spec);
+            held_owners_.reset(new (std::nothrow) r7::HeldOwner[nthreads]);
+            if (!held_owners_) return false;
             mode_schedule_stats_.reset(new (std::nothrow) ModeScheduleStats[nthreads]);
             if (!mode_schedule_stats_) {
                 std::fprintf(stderr, "fatal: could not allocate schedule witnesses\n");
@@ -553,7 +635,184 @@ public:
         return io_accounting_history_.rows(tid);
     }
     const Config& cfg() const { return cfg_; }
+    // Per-worker configuration cells: CONFIG writes, hooks only read their own cell.
+    void set_script_time_limit(int64_t ms) {
+        for (auto& cell : script_time_state_->limits) cell.store(ms, std::memory_order_relaxed);
+    }
+    int64_t script_time_limit(uint32_t tid) const {
+        return script_time_state_->limits[tid < 128 ? tid : 128].load(std::memory_order_relaxed);
+    }
+    void script_publish(uint32_t tid, uint64_t start, bool written, bool function = false) {
+        script_time_state_->active[tid].store(
+            (start & ~uint64_t(15)) | 1 | (written ? 2 : 0) | (function ? 8 : 0),
+            std::memory_order_release);
+    }
+    const std::atomic<uint64_t>* script_busy_global_word() const {
+        return &script_time_state_->busy_global;
+    }
+    void script_busy_enter(bool function) {
+        script_time_state_->busy_global.fetch_add(function ? uint64_t{1} << 32 : 1,
+                                                  std::memory_order_relaxed);
+    }
+    void script_busy_leave(bool function) {
+        script_time_state_->busy_global.fetch_sub(function ? uint64_t{1} << 32 : 1,
+                                                  std::memory_order_relaxed);
+    }
+    // Cold, owner-only: the long function activation's command for FUNCTION STATS.
+    void script_publish_running(uint32_t tid, uint64_t start, std::vector<std::string>&& argv) {
+        auto& slot = script_time_state_->running[tid < 128 ? tid : 128];
+        std::lock_guard lock(slot.mu);
+        slot.start = start & ~uint64_t(15);
+        slot.argv = std::move(argv);
+    }
+    // FUNCTION STATS (Redis functionStatsCommand): 1 while an EVAL body is past the busy
+    // threshold (BUSY), 2 with the busy function's command and elapsed ms, 0 otherwise.
+    int script_running_command(std::vector<std::string>& argv, uint64_t& duration_ms) const {
+        const auto now = now_ns();
+        int found = 0;
+        for (uint32_t tid = 0; tid < 129; ++tid) {
+            const auto state = script_time_state_->active[tid].load(std::memory_order_acquire);
+            const auto start = state & ~uint64_t(15);
+            const auto limit = script_time_limit(tid);
+            if (!(state & 1) || limit <= 0 || now < start || (now - start) / 1000000 < uint64_t(limit))
+                continue;
+            if (!(state & 8)) return 1;
+            if (found) continue;
+            auto& slot = script_time_state_->running[tid];
+            std::lock_guard lock(slot.mu);
+            if (slot.start != start || slot.argv.size() < 2) continue;
+            argv = slot.argv;
+            duration_ms = (now - start) / 1000000;
+            found = 2;
+        }
+        return found;
+    }
+    bool script_requested(uint32_t tid) const {
+        return script_time_state_->active[tid].load(std::memory_order_acquire) & 4;
+    }
+    bool script_mark_written(uint32_t tid) {
+        // Kill and first write are mutually exclusive linearization points.
+        auto& cell = script_time_state_->active[tid];
+        auto state = cell.load(std::memory_order_acquire);
+        while (!(state & 4)) {
+            if (state & 2) return true;
+            if (cell.compare_exchange_weak(state, state | 2, std::memory_order_acq_rel)) return true;
+        }
+        return false;
+    }
+    bool script_unpublish(uint32_t tid) {
+        return script_time_state_->active[tid].exchange(0, std::memory_order_acq_rel) & 4;
+    }
+    // Cold diagnostic surface, also used by serverless synchronization fixtures.
+    uint32_t script_running_count() const {
+        uint32_t count = 0;
+        for (const auto& cell : script_time_state_->active)
+            count += bool(cell.load(std::memory_order_acquire) & 1);
+        return count;
+    }
+    uint32_t script_busy_count(uint32_t worker = 129) const {
+        uint32_t count = 0;
+        const auto now = now_ns();
+        for (uint32_t tid = 0; tid < 129; ++tid) {
+            if (worker < 129 && worker != tid) continue;
+            const auto state = script_time_state_->active[tid].load(std::memory_order_acquire);
+            const auto limit = script_time_limit(tid);
+            count += (state & 1) && limit > 0 && now >= (state & ~uint64_t(15)) &&
+                (now - (state & ~uint64_t(15))) / 1000000 >= uint64_t(limit);
+        }
+        return count;
+    }
+    // 1: request accepted, -1: every candidate has written, 0: no eligible activation,
+    // 2: only bodies of the other kind are eligible (Redis: BUSY naming the other KILL).
+    // Redis checks SCRIPT_WRITE_DIRTY before the kind, so a written body of either kind refuses.
+    int script_kill(ScriptKillKind kind = ScriptKillKind::Any) {
+        bool accepted = false, written = false, other = false;
+        const uint64_t now = now_ns();
+        for (uint32_t tid = 0; tid < 129; ++tid) {
+            const auto limit = script_time_limit(tid);
+            auto& cell = script_time_state_->active[tid];
+            auto state = cell.load(std::memory_order_acquire);
+            while ((state & 1) && limit > 0 && now >= (state & ~uint64_t(15)) &&
+                   (now - (state & ~uint64_t(15))) / 1000000 >= uint64_t(limit)) {
+                if (kind != ScriptKillKind::Any &&
+                    bool(state & 8) != (kind == ScriptKillKind::Function) && !(state & 2)) {
+                    other = true;
+                    break;
+                }
+                if (state & 2) {
+                    written = true;
+                    script_time_state_->refused[tid].fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                if (state & 4) { accepted = true; break; }
+                if (cell.compare_exchange_weak(state, state | 4, std::memory_order_acq_rel)) {
+                    accepted = true;
+                    break;
+                }
+            }
+        }
+        return accepted ? 1 : written ? -1 : other ? 2 : 0;
+    }
+    void script_busy_pass(uint32_t tid) {
+        script_time_state_->busy_passes[tid].fetch_add(1, std::memory_order_relaxed);
+    }
+    void script_busy_reply(uint32_t tid) {
+        script_time_state_->busy_replies[tid].fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t script_busy_passes() const {
+        uint64_t count = 0;
+        for (const auto& cell : script_time_state_->busy_passes)
+            count += cell.load(std::memory_order_relaxed);
+        return count;
+    }
+    uint64_t script_busy_replies() const {
+        uint64_t count = 0;
+        for (const auto& cell : script_time_state_->busy_replies)
+            count += cell.load(std::memory_order_relaxed);
+        return count;
+    }
+    void script_killed(uint32_t tid) {
+        script_time_state_->kills[tid].fetch_add(1, std::memory_order_relaxed);
+    }
+    void script_shutdown_unwind(uint32_t tid) {
+        script_time_state_->shutdown_unwinds[tid].fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t script_shutdown_unwinds() const {
+        uint64_t count = 0;
+        for (const auto& cell : script_time_state_->shutdown_unwinds)
+            count += cell.load(std::memory_order_relaxed);
+        return count;
+    }
+    uint64_t script_kills() const {
+        uint64_t count = 0;
+        for (const auto& cell : script_time_state_->kills) count += cell.load(std::memory_order_relaxed);
+        return count;
+    }
+    uint64_t script_kill_refused_written() const {
+        uint64_t count = 0;
+        for (const auto& cell : script_time_state_->refused) count += cell.load(std::memory_order_relaxed);
+        return count;
+    }
+    // Boot-owned; absent entirely when --reorder 0 selects ordinary role bodies.
+    r7::ReorderLearn* reorder_learning() const { return reorder_learn_storage_.get(); }
+    std::string reorder_learning_debug(bool table) const {
+        auto* p = reorder_learn_storage_.get();
+        return p ? p->debug(table) : std::string();
+    }
+
     ThreadMode thread_mode() const { return cfg_.thread_mode; }
+    WbByteRow& wb_byte_row(uint32_t tid) { return wb_byte_rows_[tid]; }
+    void wb_byte_stats(std::string& body) const {
+        const char* names[] = {"complete", "half", "units", "large", "single", "deferred", "other", "held"};
+        for (unsigned i = 0; i < static_cast<unsigned>(wb_rule::Reason::Count); ++i) {
+            uint64_t sum = 0;
+            for (uint32_t t = 0; t < nthreads(); ++t)
+                sum += wb_byte_rows_[t].reasons[i].load(std::memory_order_relaxed);
+            body += std::string(i == static_cast<unsigned>(wb_rule::Reason::Deferred)
+                                    ? "wb_visits_" : "wb_served_") +
+                    names[i] + ":" + std::to_string(sum) + "\r\n";
+        }
+    }
     void wb_policy_info(std::string& body) const {
         wb_rule::info(body, cfg_.wb_policy, cfg_.wb_small_pipe, cfg_.wb_complete_visits);
     }
@@ -790,11 +1049,14 @@ public:
         return count;
     }
 
+    r7::HeldOwner* held_owner(uint32_t tid) { return held_owners_ ? &held_owners_[tid] : nullptr; }
+    const r7::HeldOwner* held_owners() const { return held_owners_.get(); }
+
     ModeScheduleStats& mode_schedule_stats(uint32_t tid) { return mode_schedule_stats_[tid]; }
     const ModeScheduleStats* mode_schedule_stats() const { return mode_schedule_stats_.get(); }
 
     static bool read_local_enabled(const Config& cfg) {
-        // Both modes and both schedules consume local captures before publishing QSBR.
+        // Fused schedules consume local captures before publishing QSBR.
         return cfg.read_local != 0;
     }
     bool read_local_enabled() const { return read_local_enabled(cfg_); }
@@ -2064,7 +2326,15 @@ public:
     void set_shutdown_snapshot_active(bool active) {
         shutdown_snapshot_active_.store(active, std::memory_order_release);
     }
-    // Bound coordination, not filesystem IO: a failed/overdue save must leave the server alive.
+    // Optional cooperative final-save budget; omission/zero permits unlimited save time.
+    void set_shutdown_timeout(uint32_t seconds) {
+        shutdown_timeout_seconds_.store(seconds, std::memory_order_relaxed);
+    }
+    uint64_t shutdown_save_deadline(uint64_t now) const {
+        return cfg_shutdown_deadline(now, shutdown_timeout_seconds_.load(std::memory_order_relaxed));
+    }
+    std::atomic<uint64_t> shutdown_unlimited_saves{0};
+    // Separate post-stop supervisor grace, retained for stalled worker detection.
     static constexpr uint64_t kShutdownSaveWaitNs = 10'000'000'000ull;
     // Signal-safe request. The elected IO owns allocation and IO, woken by the signal doorbell.
     // Keeping request and policy in the same byte prevents CONFIG SET save from losing a stop.
@@ -2342,6 +2612,9 @@ public:
 
     void adopt_shard_owner_state(Shard& shard, uint32_t destination) {
         adopt_read_local_retire_sink(shard, destination);
+        // Pending atomic records stop sharing the source executor's per-owner record counter:
+        // their new owner's cleanup must never write it (FlatStore::atomic_rehome_owner_refs).
+        shard.store().atomic_rehome_owner_refs();
         // A destination may already have cached this version while the source's last
         // pass used the previous one. Configure the incoming store at the ownership
         // edge; an unchanged destination version must never leave it on stale limits.
@@ -2419,6 +2692,19 @@ public:
     uint32_t configured_hz() const { return client_hz_.configured.load(std::memory_order_relaxed); }
     using DebugSleepWorker = DebugSleepCoordinator<kMaxThreads, Ring::kWaitTimeoutMs>::Worker;
     auto& debug_sleep_coordinator() { return debug_sleep_; }
+    // Per-physical-thread evidence; no process-wide command-path counter.
+    struct alignas(64) S1aThreadCounters {
+        std::array<std::atomic<uint64_t>, 1> values{};
+    };
+    std::array<S1aThreadCounters, kMaxThreads> s1a_counts_{};
+    void s1a_note(uint32_t tid, unsigned kind) {
+        s1a_counts_[tid].values[kind].fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t s1a_count(unsigned kind) const {
+        uint64_t sum = 0;
+        for (const auto& counts : s1a_counts_) sum += counts.values[kind].load(std::memory_order_relaxed);
+        return sum;
+    }
     void debug_sleep_poll(uint32_t tid) {
         if (__builtin_expect(debug_sleep_.pending(), false)) debug_sleep_.park(tid);
     }
@@ -2462,8 +2748,11 @@ public:
         client_hz_.dynamic.store(dynamic, std::memory_order_relaxed);
     }
     bool client_cron_armed() const { return client_cron_armed_.load(std::memory_order_relaxed); }
-    const std::atomic<bool>* client_obuf_armed_ptr() const { return &client_obuf_armed_; }
+    const std::atomic<uint8_t>* client_obuf_armed_ptr() const { return &client_obuf_armed_; }
     bool client_obuf_armed() const { return client_obuf_armed_.load(std::memory_order_relaxed); }
+    bool client_obuf_class_armed(bool subscriber) const {
+        return client_obuf_armed_.load(std::memory_order_acquire) & (subscriber ? 2 : 1);
+    }
     void set_timeout(uint32_t value) {
         const uint64_t version = begin_live_config_update();
         live_timeout_.store(value, std::memory_order_relaxed);
@@ -2933,12 +3222,32 @@ public:
         txn_counters_[owner].values[static_cast<unsigned>(counter)].fetch_add(
             count, std::memory_order_relaxed);
     }
+    void sample_retention(uint32_t owner, TxnCounter counter, uint64_t bytes) {
+        txn_counters_[owner].values[static_cast<unsigned>(counter)].store(bytes, std::memory_order_relaxed);
+    }
     uint64_t txn_counter(TxnCounter counter) const {
         uint64_t total = 0;
-        for (uint32_t owner = 0; owner < nthreads(); ++owner)
+        const bool retention_gauge = counter == TxnCounter::RetainedExecBytes ||
+                                     counter == TxnCounter::RetainedReplyBytes;
+        for (uint32_t owner = 0; owner < nthreads(); ++owner) {
+            // A split IO->EX flip stops client cron on the former IO owner.
+            // Its last sample must not remain in the process gauge forever.
+            if (retention_gauge && !serves_clients(owner)) continue;
             total += txn_counters_[owner].values[static_cast<unsigned>(counter)].load(
                 std::memory_order_relaxed);
+        }
         return total;
+    }
+    void set_debug_exec_poll(bool value) {
+        for (uint32_t owner = 0; owner < nthreads(); ++owner)
+            exec_poll_counters_[owner].enabled.store(value, std::memory_order_relaxed);
+    }
+    bool debug_exec_poll(uint32_t owner) const {
+        return exec_poll_counters_[owner].enabled.load(std::memory_order_relaxed);
+    }
+    ExecPollCounters& exec_poll_counters(uint32_t owner) { return exec_poll_counters_[owner]; }
+    const ExecPollCounters& exec_poll_counters(uint32_t owner) const {
+        return exec_poll_counters_[owner];
     }
     MultiRetryLane& multi_retry_lane(uint32_t io) { return multi_retry_lanes_[io]; }
     // Worker tid alone owns its completion-notice retry vector. For a full EX-to-IO
@@ -3060,6 +3369,73 @@ public:
     uint64_t script_escalated_commits() const { return script_escalated_commits_.load(); }
     void set_debug_script_apply_defer(uint32_t us) { debug_script_apply_defer_.store(us); }
     uint32_t debug_script_apply_defer() const { return debug_script_apply_defer_.load(); }
+    IdleStats& idle_stats(uint32_t tid) { return idle_stats_[tid]; }
+    void note_unit_history_keys(int owner, uint64_t count) {
+        unit_history_keys_[owner].value.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint64_t unit_history_keys() const {
+        uint64_t total = 0;
+        for (const auto& counter : unit_history_keys_)
+            total += counter.value.load(std::memory_order_relaxed);
+        return total;
+    }
+    uint64_t script_wave_stat(bool arena) const {
+        uint64_t total = 0;
+        for (const auto& lane : script_claim_first_)
+            total += (arena ? lane.wave_arenas : lane.wave_inline_runs).load();
+        return total;
+    }
+    uint64_t script_front_runs() const {
+        uint64_t total = 0;
+        for (const auto& lane : script_claim_first_) total += lane.front_runs.load();
+        return total;
+    }
+    // Each IO owns its hints; each running thread owns its front-run counter writes.
+    // INFO only reads the per-thread atomics.
+    struct alignas(64) ScriptClaimFirstLane {
+        struct Hint { uint64_t identity = 0; bool wrote = true; bool valid = false; };
+        std::array<Hint, 64> hints{};  // fixed storage, accessed only by this IO
+        std::atomic<uint64_t> starts{0}, commits{0}, readonly_uses{0}, front_runs{0};
+        std::atomic<uint64_t> wave_inline_runs{0}, wave_arenas{0};
+    };
+    ScriptClaimFirstLane& script_claim_first_lane(uint32_t io) { return script_claim_first_[io]; }
+    uint64_t script_claim_first_stat(unsigned which) const {
+        uint64_t total = 0;
+        for (const auto& lane : script_claim_first_)
+            total += (which == 0 ? lane.starts : which == 1 ? lane.commits : lane.readonly_uses)
+                         .load(std::memory_order_relaxed);
+        return total;
+    }
+    enum class ExecOnewaveCounter : unsigned { Invocations, BlindRestarts, Wounds, Count };
+    struct alignas(64) ExecOnewaveLane {
+        std::atomic<uint64_t> counters[static_cast<unsigned>(ExecOnewaveCounter::Count)]{};
+    };
+    void note_exec_onewave(uint32_t tid, ExecOnewaveCounter counter) {
+        auto& value = exec_onewave_[tid].counters[static_cast<unsigned>(counter)];
+        value.store(value.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    uint64_t exec_onewave_stat(ExecOnewaveCounter counter) const {
+        // Reuse the existing wound accounting: split keeps the candidate hot path.
+        // This field now includes all EXEC victims, including read-only units.
+        if (counter == ExecOnewaveCounter::Wounds) return txn_counter(TxnCounter::Wounds);
+        uint64_t total = 0;
+        for (const auto& lane : exec_onewave_)
+            total += lane.counters[static_cast<unsigned>(counter)].load(std::memory_order_relaxed);
+        return total;
+    }
+    enum class ScriptOnewaveCounter : unsigned { Place, ArrivalParks, WaitPolls, BlindRestarts, Wounds, Count };
+    struct alignas(64) ScriptOnewaveLane {
+        std::atomic<uint64_t> counters[static_cast<unsigned>(ScriptOnewaveCounter::Count)]{};
+    };
+    void note_script_onewave(uint32_t tid, ScriptOnewaveCounter counter) {
+        script_onewave_[tid].counters[static_cast<unsigned>(counter)].fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t script_onewave_stat(ScriptOnewaveCounter counter) const {
+        uint64_t total = 0;
+        for (const auto& lane : script_onewave_)
+            total += lane.counters[static_cast<unsigned>(counter)].load(std::memory_order_relaxed);
+        return total;
+    }
     void set_debug_script_escalate_force(bool force) { debug_script_escalate_force_.store(force); }
     bool debug_script_escalate_force() const { return debug_script_escalate_force_.load(); }
     void note_script_abort_oom() {
@@ -3193,6 +3569,11 @@ public:
     // is xshard_prepare()'s already-cold direct-RENAME arm, so the disabled cost is nothing on any
     // other command. It widens -- deterministically -- the window in which a younger whole-owner
     // walker could overtake an older same-connection group on the destination shard.
+    // DEBUG RL-DRAIN: cumulative per-worker scheduling observations.
+    RlDrainCounters& rl_drain_counters(uint32_t tid) { return rl_drain_counters_[tid]; }
+    const RlDrainCounters& rl_drain_counters(uint32_t tid) const {
+        return rl_drain_counters_[tid];
+    }
     // TEST HOOK: effective local-read LANE CAPACITY for admission. 0 means
     // derive, which is kInboxSlots and is what production always runs. A non-zero value only makes
     // the armed parser stop admitting sooner; the physical ring keeps its kInboxSlots entries and
@@ -3233,6 +3614,55 @@ public:
     }
     void set_debug_atomic_commit_hold(bool held) {
         debug_atomic_commit_hold_.store(held, std::memory_order_relaxed);
+    }
+    struct alignas(64) ExWeaveStats {
+        ExWeaveGate gate; // Written only by this worker; never read by INFO.
+        alignas(64) std::atomic<uint64_t> feedback[7]{};
+        void publish_gate() {
+            const uint64_t v[] = {gate.mode, gate.switches[1], gate.switches[0],
+                                  gate.probes, gate.cost[0], gate.cost[1], gate.outliers};
+            for (unsigned i = 0; i < 7; ++i) feedback[i].store(v[i], std::memory_order_relaxed);
+        }
+        alignas(64) std::atomic<uint64_t> counts[12]{}; // objects, value lines, batches, tag misses, write lines
+    };
+    ExWeaveStats& ex_weave_stats(uint32_t worker) { return ex_weave_stats_[worker]; }
+    uint64_t ex_weave_total(unsigned index) const {
+        uint64_t total = 0;
+        for (const auto& stat : ex_weave_stats_)
+            total += stat.counts[index].load(std::memory_order_relaxed);
+        return total;
+    }
+    struct alignas(64) SplitDrainStats {
+        // Single owner writes; INFO reads. No atomic RMW on the command path.
+        std::atomic<uint64_t> bounded{0}, max_tasks{0};
+        uint64_t pass_tasks = 0; // Owner-only scratch, never read by INFO.
+    };
+    SplitDrainStats& split_drain_stats(uint32_t worker) { return split_drain_stats_[worker]; }
+    struct alignas(64) ScanSpreadStats {
+        uint64_t sequence = 0; // Only this IFID producer advances it.
+        std::atomic<uint64_t> walks{0}, spread{0}, split_drains{0};
+        std::atomic<uint64_t> starts[256]{};
+    };
+    ScanSpreadStats& scan_spread_stats(uint32_t worker) { return scan_spread_stats_[worker]; }
+    struct alignas(64) LongYieldStats {
+        std::atomic<uint64_t> commands{0}, slices{0}, resumptions{0}, pins{0}, bounded{0};
+    };
+    LongYieldStats& long_yield_stats(uint32_t worker) { return long_yield_stats_[worker]; }
+    LongYieldStats& long_yield_scan_stats(uint32_t worker) { return long_yield_scan_stats_[worker]; }
+    struct alignas(64) LongYieldServiceStats {
+        std::atomic<uint64_t> slices{0}, timed{0}, drained{0}, max_ns{0};
+        std::atomic<uint64_t> rule_slices[3]{};
+    };
+    LongYieldServiceStats& long_yield_service_stats(uint32_t worker) { return long_yield_service_stats_[worker]; }
+    struct alignas(64) ExChainStats {
+        std::atomic<uint64_t> batches{0}, tasks{0};
+    };
+    ExChainStats& ex_chain_stats(uint32_t worker) { return ex_chain_stats_[worker]; }
+    uint64_t ex_chain_total(bool tasks) const {
+        uint64_t total = 0;
+        for (const auto& stat : ex_chain_stats_)
+            total += (tasks ? stat.tasks : stat.batches).load(std::memory_order_relaxed);
+        return total;
     }
     // TEST HOOK (DEBUG ATOMIC-FANOUT-DEFER). Microseconds every fragment of a cross-shard READ
     // except the one on its lead shard is PARKED -- re-queued, not spun -- after the command is
@@ -3395,7 +3825,8 @@ public:
     bool live_config_snapshot_if_changed(uint32_t reader_tid, uint64_t known_version,
                                          LiveConfigSnapshot& snapshot) const {
         if (live_config_version_.load(std::memory_order_acquire) == known_version) return false;
-        snapshot = live_config_snapshot(reader_tid);
+        const auto& values = live_config_mailboxes_[reader_tid].read(live_config_version_);
+        snapshot = values.live;
         return snapshot.version != known_version;
     }
     void tracking_config_applied(uint32_t owner, uint64_t version) {
@@ -3419,6 +3850,11 @@ public:
             live_maxmemory_policy_.store(static_cast<uint8_t>(policy), std::memory_order_relaxed);
         if (set_samples) live_maxmemory_samples_.store(samples, std::memory_order_relaxed);
         end_live_config_update(write_version);
+    }
+    // A gate only: whether maxmemory is configured at all. Readers that need the limit and
+    // policy together take the committed mailbox copy (live_config_snapshot).
+    bool maxmemory_configured() const {
+        return live_maxmemory_.load(std::memory_order_acquire) != 0;
     }
     void set_notify_events(uint32_t value) {
         const uint64_t write_version = begin_live_config_update();
@@ -3677,7 +4113,7 @@ private:
                             live_obuf_normal_soft_.load(std::memory_order_relaxed) != 0;
         const bool pubsub = live_obuf_pubsub_hard_.load(std::memory_order_relaxed) != 0 ||
                             live_obuf_pubsub_soft_.load(std::memory_order_relaxed) != 0;
-        client_obuf_armed_.store(normal || pubsub, std::memory_order_release);
+        client_obuf_armed_.store(uint8_t(normal) | (uint8_t(pubsub) << 1), std::memory_order_release);
         // Buffer reclamation is unconditional, even when timeout and output limits are off.
         client_cron_armed_.store(true, std::memory_order_release);
     }
@@ -3736,6 +4172,7 @@ private:
         live_config_version_.store(write_version + 1, std::memory_order_release);
     }
 
+    std::atomic<uint32_t> shutdown_timeout_seconds_{0};
     Config cfg_;
     Topology topo_;
     Placement placement_;
@@ -3874,7 +4311,7 @@ private:
     std::atomic<uint32_t> live_timeout_{0};
     std::atomic<uint32_t> live_tcp_keepalive_{300};
     std::atomic<bool> client_cron_armed_{true};
-    std::atomic<bool> client_obuf_armed_{true};
+    std::atomic<uint8_t> client_obuf_armed_{2};
     std::atomic<uint64_t> live_obuf_normal_hard_{0};
     std::atomic<uint64_t> live_obuf_normal_soft_{0};
     std::atomic<uint32_t> live_obuf_normal_seconds_{0};
@@ -3914,11 +4351,20 @@ private:
     AtomicApplySlot atomic_apply_slots_[kMaxThreads] = {};
     std::atomic<uint64_t> atomic_window_stalls_{0};
     std::atomic<uint32_t> debug_atomic_direct_defer_{0};
+    WbByteRow wb_byte_rows_[kMaxThreads];
+    RlDrainCounters rl_drain_counters_[kMaxThreads];
     std::atomic<uint32_t> debug_read_local_lane_cap_{0};  // 0 = derive (kInboxSlots)
     std::atomic<uint32_t> debug_hop_delay_{0};
     std::atomic<bool> debug_atomic_commit_hold_{false};
     std::atomic<uint32_t> debug_atomic_read_delay_{0};
     std::atomic<uint32_t> debug_atomic_fanout_defer_{0};
+    ExWeaveStats ex_weave_stats_[kMaxThreads];
+    ExChainStats ex_chain_stats_[kMaxThreads];
+    SplitDrainStats split_drain_stats_[kMaxThreads];
+    ScanSpreadStats scan_spread_stats_[kMaxThreads];
+    LongYieldStats long_yield_stats_[kMaxThreads];
+    LongYieldStats long_yield_scan_stats_[kMaxThreads];
+    LongYieldServiceStats long_yield_service_stats_[kMaxThreads];
     std::atomic<uint32_t> debug_script_stage_defer_{0};
     std::atomic<uint32_t> debug_barrier_hold_{0};
     std::atomic<bool> debug_blocking_timeout_reap_{false};
@@ -4022,6 +4468,8 @@ private:
     // its own cache line and lives as long as Server.
     struct alignas(64) ClientWorkEpoch {
         std::atomic<uint64_t> epoch{0};
+        std::atomic<uint64_t> close_waits{0};
+        std::atomic<uint64_t> close_wait_max_us{0};
     };
     ClientWorkEpoch client_work_[kMaxThreads];
     // Fixed storage per physical worker plus one transfer consumer, allocated before workers start.
@@ -4059,6 +4507,7 @@ private:
     // Transaction-only counters occupy the cold tail. Each slot has one physical
     // owner writer; INFO reads them with relaxed loads.
     TxnOwnerCounters txn_counters_[kMaxThreads];
+    ExecPollCounters exec_poll_counters_[kMaxThreads];
     MultiRetryLane multi_retry_lanes_[kMaxThreads];
     std::atomic<uint32_t> debug_txn_place_defer_{0};
     // Cold client-cron policy occupies the tail, outside owner/publication fields.
@@ -4071,7 +4520,17 @@ private:
     std::atomic<uint64_t> script_escalated_commits_{0};
     std::atomic<uint64_t> script_waiters_peak_{0};
     std::atomic<uint32_t> debug_script_apply_defer_{0};
+    // One cache line per physical worker, owned for this Server's lifetime.
+    std::unique_ptr<IdleStats[]> idle_stats_{new IdleStats[kMaxThreads]};
+    std::array<ScriptClaimFirstLane, kMaxThreads> script_claim_first_;
     std::atomic<bool> debug_script_escalate_force_{false};
+    std::array<ScriptOnewaveLane, kMaxThreads> script_onewave_;
+    std::array<ExecOnewaveLane, kMaxThreads> exec_onewave_;
+    std::unique_ptr<r7::ReorderLearn> reorder_learn_storage_;
+
+    // Each executor writes only its own cache line; DEBUG aggregates cold reads.
+    struct alignas(64) UnitHistoryCounter { std::atomic<uint64_t> value{0}; };
+    UnitHistoryCounter unit_history_keys_[kMaxThreads];
     std::atomic<uint64_t> debug_script_stage_watch_{0};
     std::atomic<uint64_t> debug_script_stage_watch_tasks_{0};
 
@@ -4091,6 +4550,10 @@ private:
     // Completion-notice retry vectors stay in the cold tail with one physical owner each.
     std::vector<Client*> notify_retries_[kMaxThreads];
     std::atomic<uint64_t> atomic_cut_window_refusals_{0};
+    // Armed inbox extension; cold tail preserves every existing member offset.
+    std::unique_ptr<r7::HeldOwner[]> held_owners_;
+    // Last on purpose: appended so that no existing member of Server changes its offset.
+    std::unique_ptr<ScriptTimeState> script_time_state_;
 };
 
 }  // namespace tomo

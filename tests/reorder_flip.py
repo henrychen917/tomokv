@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--port", type=int, default=10750)
     parser.add_argument("--repetitions", type=int, default=6)
     parser.add_argument("--observe", action="store_true")
-    parser.add_argument("--reorder", choices=("0", "1"))
+    parser.add_argument("--reorder", choices=("0",))
     parser.add_argument("--bare-boot", action="store_true",
                         help="send no readiness requests; verify INFO settings after the driver")
     parser.add_argument("--sample-driver", action="store_true", help=argparse.SUPPRESS)

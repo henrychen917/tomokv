@@ -49,11 +49,17 @@ static void exits() {
     op.zc_shard = Op::kScatterStateMarker;
     require(!wb_rule::defer(c, 1), "MGET scatter exits under half rule");
     op.zc_ptr = nullptr;
-    std::string bytes(kWbufInline - 1, 'x');
+    Client units(-1);
+    fill(units, 32, 8);
+    std::string small(64, 'u');
+    for (unsigned i = 0; i < 8; ++i)
+        units.rob().at(i).reply.append(small.data(), small.size());
+    require(!wb_rule::defer(units, 1), "512 bytes open half pipe");
+    std::string bytes(wb_rule::kWbLargeBytes - 1, 'x');
     op.reply.append(bytes.data(), bytes.size());
-    require(wb_rule::defer(c, 1), "511 bytes do not open half pipe");
+    require(wb_rule::defer(c, 1), "below large escape does not open half pipe");
     op.reply.append("x", 1);
-    require(!wb_rule::defer(c, 1), "512 bytes open half pipe");
+    require(!wb_rule::defer(c, 1), "16384 bytes open half pipe");
 }
 static void grammar() {
     require(Config{}.wb_policy == 1 && sizeof(Config) == 624, "default and footprint");

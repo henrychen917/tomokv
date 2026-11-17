@@ -28,6 +28,11 @@ struct Settings {
     uint8_t small_pipe = kSmallPipe;
     uint8_t complete_visits = kCompleteVisits;
 };
+// Preserve the measured eight-small-reply admission point at larger value sizes.
+inline constexpr size_t kWbReplyUnit = 71;
+// Independent early-service escape, including borrowed output; not a buffer limit.
+inline constexpr size_t kWbLargeBytes = 16384;
+enum class Reason : uint8_t { Complete, Half, Units, Large, Single, Deferred, Other, Held, Count };
 // Split IO uses two learned completion intervals as its busy grace window. This is a
 // dimensionless policy constant; there is no runtime knob or fixed machine-time bound.
 inline constexpr uint64_t kIdleMultiplier = 2;
@@ -61,7 +66,7 @@ struct IdleWindow {
 // Dimensionless fraction of the in-flight ROB required as a contiguous Done prefix when the
 // complete-prefix rule does not apply: immediately above small_pipe, or after complete_visits
 // counted deferrals for small pipelines. complete_visits == 0 keeps the complete-prefix rule
-// for small pipelines without counting. Reaching kWbufInline staged/reply bytes also permits
+// for small pipelines without counting. Reaching kWbufInline capped reply units or kWbLargeBytes raw bytes also permits
 // service. Settings default to kSmallPipe and kCompleteVisits.
 inline constexpr std::ratio<1, 2> kPolicyFraction{};
 
@@ -133,18 +138,23 @@ inline size_t reply_bytes(const Operation& op) {
 }
 
 template <class Connection>
-inline bool defer(Connection& c, const Settings& cfg) {
+inline bool defer(Connection& c, const Settings& cfg, Reason* reason = nullptr) {
+    auto verdict = [reason](Reason why, bool hold = false) {
+        if (reason) *reason = why;
+        return hold;
+    };
     int policy = cfg.policy;
-    if (policy == 0) return false;  // LATENCY: every ready head on every captured pass
+    if (policy == 0) return verdict(Reason::Other);  // LATENCY: every ready head on every captured pass
     auto& rob = c.rob();
     const unsigned n = rob.in_flight();
-    if (n <= 1) return false;  // staged-only, pubsub, and p1 use ordinary serve
+    if (n <= 1) return verdict(Reason::Single);  // staged-only, pubsub, and p1 use ordinary serve
     size_t bytes = staged_bytes(c);
 #ifdef TOMO_EXEC1S_WB
     // Already staged bytes may belong to an earlier ordinary command.
-    if (!bytes && multi_wb_prefix_hold(c)) return true;
+    if (!bytes && multi_wb_prefix_hold(c)) return verdict(Reason::Deferred, true);
 #endif
-    if (bytes >= kWbufInline) return false;
+    if (bytes >= kWbufInline) return verdict(Reason::Units);
+    size_t units = bytes;
     const auto head = rob.flush_id();
     const unsigned small_pipe = cfg.small_pipe, complete_visits = cfg.complete_visits;
     // Keep this per-visit predicate off the encoder's register set. A live
@@ -166,16 +176,19 @@ inline bool defer(Connection& c, const Settings& cfg) {
         if (op.state.load(std::memory_order_acquire) != OpState::Done) break;
         // Reply assembly remains in writeback, in ROB order.
         // A Done scatter's byte size is unknown here; do not traverse its sub-ops.
-        if (op.zc_ptr && op.zc_shard == Op::kScatterStateMarker) return false;
-        bytes += reply_bytes(op);
-        if (bytes >= kWbufInline) return false;
+        if (op.zc_ptr && op.zc_shard == Op::kScatterStateMarker) return verdict(Reason::Other);
+        const size_t raw = reply_bytes(op);
+        units += std::min(raw, kWbReplyUnit);
+        bytes += raw;
+        if (units >= kWbufInline) return verdict(Reason::Units);
+        if (bytes >= kWbLargeBytes) return verdict(Reason::Large);
         ++prefix;
     }
-    if (prefix >= threshold) return false;
+    if (prefix >= threshold) return verdict(threshold == n ? Reason::Complete : Reason::Half);
     // One byte update per deferred visit, never per operation. The predicate
     // caps the count at D: half-rule and unbounded deferrals add zero, never wrap.
     c.wb_deferrals() += complete;
-    return true;
+    return verdict(Reason::Deferred, true);
 }
 template <class Connection>
 inline bool defer(Connection& c, int policy = 1, unsigned small_pipe = kSmallPipe,
@@ -186,6 +199,7 @@ inline bool defer(Connection& c, int policy = 1, unsigned small_pipe = kSmallPip
 }
 // Both modes use the same acquire walk and FIFO lifetime rule. Coded preserves
 // the caller's encoder capability; it is not a policy selector.
+struct HeldPhase2;  // Generated armed envelope; ordinary Phase2 remains unchanged.
 struct Phase2 {
     // Contract: The owning IoLoop calls serve from its FIFO or generated R7 sweep in
     // split/fused mode. Capture the current ready-list size as the visit budget. defer acquires
@@ -206,7 +220,12 @@ struct Phase2 {
             loop.pending_serve_.pop_front();
             ++visits;
             const uint8_t previous_deferrals = c->wb_deferrals();
-            if (!c->dead() && defer(*c, loop.wb_config_)) {
+            Reason reason = Reason::Other;
+            const bool held = !c->dead() && defer(*c, loop.wb_config_, &reason);
+            if (!c->dead()) {
+                if constexpr (requires { loop.wb_note_reason(reason); }) loop.wb_note_reason(reason);
+            }
+            if (held) {
                 // Only advancing the bounded completion counter requires an
                 // immediate next visit. Split IO supplies its learned grace.
                 work += c->wb_deferrals() != previous_deferrals;

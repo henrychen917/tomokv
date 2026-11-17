@@ -10,12 +10,19 @@ namespace {
 // A bug counter, not an activity counter: every caller is a writer and must pass the newest
 // cut. Healthy calls perform no RMW and allocate nothing; DEBUG reads the process-wide total.
 std::atomic<uint64_t> g_plain_stale_cuts{0};
+// Owner-private evidence; read on the same executor through the diagnostic API.
+thread_local uint64_t t_script_unit_prepares = 0;
 
 // Only an explicit conflict with an already-installed script image reaches this
 // arbitration. A writer that wins aborts the undecided activation; a script that
 // wins has published its ticket, so the writer's newest-version clone sees it.
 // Reads continue to resolve immutable predecessors without any retry or wait.
 void cancel_applied_scripts(FlatStore& store, uint64_t hash, Slice key, const ScatterState* self) {
+#ifndef TOMO_ATOMHOT_ALWAYS_WALK
+    if (!store.atomic_cancel_walk_needed(self != nullptr)) return;
+#else
+    store.atomic_cancel_walk_needed(self != nullptr);
+#endif
     store.atomic_visit_key_groups(hash, key, [&](auto& record) {
         if constexpr (std::is_same_v<std::remove_reference_t<decltype(record)>, AtomicEntry>)
             multi_cancel_record(record, self);
@@ -56,7 +63,7 @@ WorkError begin_plain_version(Server& server, Shard& shard, Slice key, uint64_t 
             store.atomic_clear_read_epoch();
             return WorkError::Oom;
         }
-        const SnapshotHookStatus loaded = load_object_image(key, image, shard.type_limits(), clone);
+        const SnapshotHookStatus loaded = load_object_image(key, image, shard.type_limits(), clone, shard.store());
         if (loaded != SnapshotHookStatus::Ok || !clone) {
             store.atomic_clear_read_epoch();
             return loaded == SnapshotHookStatus::Oom ? WorkError::Oom : WorkError::Corrupt;
@@ -121,6 +128,18 @@ ScatterTaskResult execute_atomic_direct_rename(const Task& task, Shard& shard, O
     destination.present = true;
     destination.type = static_cast<Type>(source->type);
     destination.expire_at_ms = source->expire_at_ms();
+    // Nondefault budgets require destination-owner construction, including its pressure state.
+    if (destination.type == Type::String && shard.store().embed_budget_percent() != 25 &&
+        destination_key.shard != uint32_t(shard.id())) {
+        if (!serialize_object(source, destination)) {
+            group.error = WorkError::Oom;
+            state.aborted.store(true, std::memory_order_release);
+            state.direct_ready.store(2, std::memory_order_release);
+            return ScatterTaskResult::Complete;
+        }
+        state.direct_ready.store(1, std::memory_order_release);
+        return execute_atomic_apply(task, shard, op, owner_thread_id);
+    }
     KvObj* clone = nullptr;
     if (destination.type == Type::String) {
         KvObjRawReadBuffer raw;
@@ -128,13 +147,14 @@ ScatterTaskResult execute_atomic_direct_rename(const Task& task, Shard& shard, O
                                                  destination.expire_at_ms, source->has_ttl_slot())
                                  : xshard_make_string(
                                        op.arg(destination_key.arg), kvobj_string_value(source, raw),
-                                       destination.expire_at_ms, false, source->has_ttl_slot());
+                                       destination.expire_at_ms, false, source->has_ttl_slot(),
+                                       &shard.store(), destination_key.shard != uint32_t(shard.id()));
     } else {
         if (!serialize_object(source, destination)) {
             group.error = WorkError::Oom;
         } else {
             const SnapshotHookStatus loaded = load_object_image(
-                op.arg(destination_key.arg), destination, shard.type_limits(), clone);
+                op.arg(destination_key.arg), destination, shard.type_limits(), clone, shard.store());
             if (loaded != SnapshotHookStatus::Ok || !clone)
                 group.error =
                     loaded == SnapshotHookStatus::Oom ? WorkError::Oom : WorkError::Corrupt;
@@ -263,7 +283,7 @@ ScatterTaskResult execute_atomic_apply(const Task& task, Shard& shard, Op& op,
         KvObj* value = nullptr;
         if (image.present) {
             const SnapshotHookStatus loaded =
-                load_object_image(key_slice, image, shard.type_limits(), value);
+                load_object_image(key_slice, image, shard.type_limits(), value, shard.store());
             if (loaded != SnapshotHookStatus::Ok || !value) {
                 group.error =
                     loaded == SnapshotHookStatus::Oom ? WorkError::Oom : WorkError::Corrupt;
@@ -273,7 +293,7 @@ ScatterTaskResult execute_atomic_apply(const Task& task, Shard& shard, Op& op,
         } else {
             // A tombstone has no installed value from which the pending entry can borrow key
             // identity. Keep a tiny arena-owned anchor alive until the record itself retires.
-            value = xshard_make_string(key_slice, Slice{});
+            value = xshard_make_string(key_slice, Slice{}, -1, false, false, &shard.store());
             if (!value) {
                 group.error = WorkError::Oom;
                 state.aborted.store(true, std::memory_order_release);
@@ -365,7 +385,14 @@ ScatterTaskResult execute_atomic_apply(const Task& task, Shard& shard, Op& op,
         }
     }
     store.atomic_finish_group_install(parked_bytes, installed_bytes);
-    store.atomic_publish_group(pending_entry);
+    // A claim unit cannot be cancelled by a scatter writer. Plain writers
+    // retain the separate blind-record census and their claim gate.
+    bool cancel_target = (state.kind == Kind::Script && !state.group_attempt()) || state.multi_child;
+#ifdef TOMO_ONEWAVE_TEST
+    if (TOMO_ONEWAVE_TEST(10)) cancel_target = false;
+    if (TOMO_ONEWAVE_TEST(11)) cancel_target = state.kind == Kind::Script || state.multi_child;
+#endif
+    store.atomic_publish_group(pending_entry, cancel_target);
     note_owner_record_install(state, *owner_refs);
     return ScatterTaskResult::Complete;
 }
@@ -467,10 +494,16 @@ void ScatterArenaPool::publish_snapshot_floor(Server& server, uint32_t owner_io)
 uint64_t ScatterArenaPool::plain_hold_begin(Server& server, PlainReadHold& hold, uint64_t cut,
                                            uint16_t next_id, uint8_t& bucket, uint32_t owner_io) {
     cut = std::max(cut, confirmed_snapshot_cut_);
+#ifndef TOMO_TORNREG_PER_READ
     if (hold.b_slot != PlainReadHold::kNone) {
         bucket = 2;
         return cut;
     }
+#else
+    // Allocate before publishing a cut. The negative control aborts on OOM;
+    // it is an instruction/count control, never a supported production mode.
+    per_read_holds_.reserve(per_read_holds_.size() + 1);
+#endif
     bool created = false;
     const uint16_t slot = holds_.acquire(cut, created);
     if (created) {
@@ -483,6 +516,12 @@ uint64_t ScatterArenaPool::plain_hold_begin(Server& server, PlainReadHold& hold,
             publish_snapshot_floor(server, owner_io);
         }
     }
+#ifdef TOMO_TORNREG_PER_READ
+    per_read_holds_.push_back({&hold, slot, static_cast<uint16_t>(next_id + 1)});
+    hold.a_slot = slot;
+    hold.a_end = static_cast<uint16_t>(next_id + 1);
+    bucket = 1;
+#else
     if (!hold.live()) {
         hold.a_slot = slot;
         hold.a_end = next_id;
@@ -492,11 +531,28 @@ uint64_t ScatterArenaPool::plain_hold_begin(Server& server, PlainReadHold& hold,
         hold.b_end = next_id;
         bucket = 2;
     }
+#endif
     return cut;
 }
 
 void ScatterArenaPool::plain_hold_retire(Server& server, PlainReadHold& hold, uint64_t flush,
                                         bool quiesced, uint32_t owner_io) {
+#ifdef TOMO_TORNREG_PER_READ
+    hold.a_slot = PlainReadHold::kNone;
+    for (size_t i = 0; i < per_read_holds_.size();) {
+        const auto ref = per_read_holds_[i];
+        if (ref.connection != &hold) { ++i; continue; }
+        if (quiesced || static_cast<int16_t>(ref.end - uint16_t(flush)) <= 0) {
+            holds_.release(ref.slot);
+            per_read_holds_.erase(per_read_holds_.begin() + i);
+        } else {
+            hold.a_slot = ref.slot;
+            ++i;
+        }
+    }
+    publish_snapshot_floor(server, owner_io);
+    return;
+#endif
     const uint16_t frontier = static_cast<uint16_t>(flush);
     const auto done = [&](uint16_t end) {
         return quiesced || static_cast<int16_t>(end - frontier) <= 0;
@@ -515,6 +571,10 @@ void ScatterArenaPool::plain_hold_retire(Server& server, PlainReadHold& hold, ui
 
 void ScatterArenaPool::plain_hold_discard(Server& server, PlainReadHold& hold, uint32_t owner_io) {
     if (!hold.live()) return;
+#ifdef TOMO_TORNREG_PER_READ
+    plain_hold_retire(server, hold, 0, true, owner_io);
+    return;
+#endif
     holds_.release(hold.a_slot);
     if (hold.b_slot != PlainReadHold::kNone) holds_.release(hold.b_slot);
     hold.a_slot = hold.b_slot = PlainReadHold::kNone;
@@ -634,28 +694,50 @@ bool ScatterArenaPool::can_register_snapshot(uint32_t limit) const {
 void ScatterArenaPool::defer_destroy(ScatterState* state) {
     try {
         deferred_destroy_.push_back(state);
+        if (state->server) {
+            auto& stats = state->server->thread(state->owner_io).atomic_admission_state();
+            stats.deferred_waiting_hwm = std::max<uint64_t>(stats.deferred_waiting_hwm,
+                                                          deferred_destroy_.size());
+        }
     } catch (const std::bad_alloc&) {
         // The state must remain address-stable while pending entries name its epoch. Losing this
         // bookkeeping leaks one arena at OOM but never turns a retained pointer into a UAF.
     }
 }
 
-uint32_t ScatterArenaPool::reap_deferred() {
+uint32_t ScatterArenaPool::reap_deferred(uint32_t budget) {
     uint32_t reaped = 0;
-    for (size_t i = 0; i < deferred_destroy_.size();) {
+    deferred_last_examined_ = 0;
+    const size_t limit = std::min<size_t>(budget, deferred_destroy_.size());
+    while (deferred_last_examined_ < limit && !deferred_destroy_.empty()) {
+        if (deferred_cursor_ >= deferred_destroy_.size()) deferred_cursor_ = 0;
+        const size_t i = deferred_cursor_;
+        ++deferred_last_examined_;
         ScatterState* state = deferred_destroy_[i];
+        if (state->server) {
+            auto& stats = state->server->thread(state->owner_io).atomic_admission_state();
+            ++stats.deferred_examined;
+            if (budget == kReapBudget)
+                stats.deferred_examined_max = std::max<uint64_t>(stats.deferred_examined_max,
+                                                                 deferred_last_examined_);
+        }
+#ifndef TOMO_ATOMHOT_EARLY_DESTROY
         if ((state->record_refs.load(std::memory_order_acquire) != 0 ||
              state->watch_refs.load(std::memory_order_acquire) != 0) &&
             !txn_group_release(*state)) {
-            i++;
+            ++deferred_cursor_;
             continue;
         }
+#endif
         const bool pooled = state->pooled;
         free_state_key_anchors(*state);
         state->~ScatterState();
         release(state, pooled);
         deferred_destroy_[i] = deferred_destroy_.back();
         deferred_destroy_.pop_back();
+        // Advance even on removal: a stream of ready tail insertions must not
+        // keep the cursor pinned while older blocked states go unexamined.
+        ++deferred_cursor_;
         reaped++;
     }
     return reaped;
@@ -1081,6 +1163,34 @@ bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_
                                           origin_conn_id);
             return true;
         }
+        uint64_t extra_history_keys = 0;
+        { // Complete history for every declared key in a recorded unit.
+            // Read-only forms and no-writes metadata must not create history.
+            if ((op.spec->flags & CmdFlags::ScriptRoute) &&
+                !(function_is_fcall(op) ? function_metadata_write(op) : script_metadata_write(op))) {
+                store.atomic_set_read_context(plain_read_cut(server, op, cleanup_cutoff),
+                                              origin_conn_id);
+                return true;
+            }
+            // Only a nonempty existing version set triggers expansion. Enumerate again
+            // here so an entirely in-place unit retains the existing discovery cost.
+            const bool complete = for_each_touched_key(op, [&](uint64_t hash, Slice key) {
+                if (allocation_failed) return;
+                for (const RecordedKey& prior : recorded)
+                    if (prior.hash == hash && prior.key == key) return;
+                try {
+                    recorded.push_back({hash, key});
+                    ++extra_history_keys;
+                } catch (const std::bad_alloc&) {
+                    allocation_failed = true;
+                }
+            });
+            if (!complete) return false;
+            if (allocation_failed) {
+                set_oom(op);
+                return false;
+            }
+        }
         const uint64_t snapshot = UINT64_MAX;
 
         struct PreparedLocal {
@@ -1109,7 +1219,7 @@ bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_
                     break;
                 }
                 const SnapshotHookStatus loaded =
-                    load_object_image(item.key, image, shard.type_limits(), next.clone);
+                    load_object_image(item.key, image, shard.type_limits(), next.clone, shard.store());
                 if (loaded != SnapshotHookStatus::Ok || !next.clone) {
                     failure =
                         loaded == SnapshotHookStatus::Oom ? WorkError::Oom : WorkError::Corrupt;
@@ -1155,9 +1265,15 @@ bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_
         // The ticket is drawn once, before any physical install. No other task can enter this shard
         // until the handler finishes, so a snapshot that observes the ticket can only execute after
         // every key is installed; an older one resolves every recorded predecessor at the same cut.
+        // Scripts (including FCALL) prepare their closed declared set here, before Lua.
+        // Nested handlers must keep this view: drawing tickets inside Lua would split a cut.
+        if (op.spec->flags & CmdFlags::ScriptRoute) ++t_script_unit_prepares;
         const uint64_t ticket = server.atomic_commit();
         for (PreparedLocal& item : prepared)
             store.atomic_install_plain(item.key.hash, item.key.key, item.entry, item.clone, ticket);
+        if (extra_history_keys) {
+            server.note_unit_history_keys(server.worker_of_shard(shard.id()), extra_history_keys);
+        }
         return true;
     }
     // Two fixes meet here and both are needed: the routed key (MEMORY/OBJECT do not route by
@@ -1194,6 +1310,8 @@ void xshard_plain_finish(Shard& shard, PlainForeignReadScope& foreign_scope) {
     }
     foreign_scope.active = false;
 }
+
+uint64_t xshard_script_unit_prepares() { return t_script_unit_prepares; }
 
 uint64_t xshard_plain_stale_cuts() { return g_plain_stale_cuts.load(std::memory_order_relaxed); }
 

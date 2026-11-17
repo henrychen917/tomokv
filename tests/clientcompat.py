@@ -452,6 +452,8 @@ def main():
         legs = [('redis', 'oracle', 16, 1, 0)] if oracle else itertools.product(
             ('1s', '2s'), ('uring', 'epoll'), (1, 16), (0, 1), (0, 1))
         for mode, engine, db, atomic, local in legs:
+            if mode == '2s' and local:
+                continue
             label = f'{mode}-{engine}-db{db}-a{atomic}-r{local}'
             extra = ['--enable-debug-command', 'yes']
             if not oracle:

@@ -3,6 +3,7 @@
 // Handlers execute only on the shard owner and emit RESP through Op::Sink. Connection-local server
 // commands live in t_server.cc.
 #include "command.h"
+#include "long_yield.h"
 #include "hll.h"
 #include "xshard.h"
 #include "notify.h"
@@ -331,11 +332,14 @@ XshardStringStoreResult xshard_store_string_notify(Shard& shard, Slice key, uint
 
 #ifndef TOMO_STRING_NOTIFY_TU
 KvObj* xshard_make_string(Slice key, Slice value, int64_t expire_at_ms, bool integer_encode,
-                          bool reserve_ttl_slot) {
+                          bool reserve_ttl_slot, FlatStore* store, bool free_only) {
     int64_t integer = 0;
     if (integer_encode && parse_i64(value, integer))
         return kvobj_new_int(key, integer, expire_at_ms, reserve_ttl_slot);
-    return kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
+    if (store && free_only)
+        return store->make_fit_string(key, value, expire_at_ms, reserve_ttl_slot, false, true);
+    return store ? store->make_set_string(key, value, expire_at_ms, reserve_ttl_slot)
+                 : kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
 }
 
 KvObj* xshard_make_atomic_string(Shard& shard, Slice key, Slice value, int64_t expire_at_ms,
@@ -349,7 +353,7 @@ KvObj* xshard_make_atomic_string(Shard& shard, Slice key, Slice value, int64_t e
         return kvobj_init_int(memory, key, integer, expire_at_ms, reserve_ttl_slot);
     }
     if (value.n > kEmbedThreshold)
-        return kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
+        return shard.store().make_fit_string(key, value, expire_at_ms, reserve_ttl_slot, true);
     const size_t allocation =
         good_size(kvobj_alloc_size(key.identity(), value.n, has_ttl_slot, Enc::Raw));
     void* memory = shard.store().atomic_acquire_value_block(allocation);
@@ -499,10 +503,10 @@ bool parse_set_options(Shard& sh, Op& op, SetOptions& options) {
 template <bool kNotify>
 void cmd_set(Shard& sh, Op& op) {
     // Preserve the allocation-free raw fast path while still applying Redis integer encoding.
-    if (op.argc() == 3) {
+    if (op.argc() == 3) [[likely]] {
         const StoreResult result =
             store_string_for<kNotify>(sh, op.key(), op.hash, op.arg(2), -1, true, false);
-        if (result != StoreResult::Stored) {
+        if (result != StoreResult::Stored) [[unlikely]] {
             reply_store_error(op, result);
             return;
         }
@@ -531,7 +535,7 @@ void cmd_set(Shard& sh, Op& op) {
     // here; the later lazy/active expiry owns expired and its accounting.
     const StoreResult result =
         store_string_for<kNotify>(sh, op.key(), op.hash, op.arg(2), expire, true, reserve_ttl_slot);
-    if (result != StoreResult::Stored) {
+    if (result != StoreResult::Stored) [[unlikely]] {
         reply_store_error(op, result, options.get);
         return;
     }
@@ -550,9 +554,9 @@ void cmd_set(Shard& sh, Op& op) {
 #ifndef TOMO_STRING_NOTIFY_TU
 template <>
 void cmd_set<false>(Shard& sh, Op& op) {
-    if (op.argc() == 3) {
+    if (op.argc() == 3) [[likely]] {
         const StoreResult result = store_string(sh, op.key(), op.hash, op.arg(2), -1, true, false);
-        if (result != StoreResult::Stored) {
+        if (result != StoreResult::Stored) [[unlikely]] {
             reply_store_error(op, result);
             return;
         }
@@ -583,7 +587,7 @@ void cmd_set<false>(Shard& sh, Op& op) {
     }
     const StoreResult result =
         store_string(sh, op.key(), op.hash, op.arg(2), expire, true, reserve_ttl_slot);
-    if (result != StoreResult::Stored) {
+    if (result != StoreResult::Stored) [[unlikely]] {
         reply_store_error(op, result, options.get);
         return;
     }
@@ -840,6 +844,20 @@ void cmd_setrange(Shard& sh, Op& op) {
     KvObjRawReadBuffer raw;
     const Slice old = o ? string_bytes(o, integer, raw) : Slice("", 0);
     const uint32_t new_length = static_cast<uint32_t>(std::max<uint64_t>(old.n, write_end));
+    if (o) {
+        const auto inplace = sh.store().try_external_patch(
+            op.hash, op.key(), op.arg(3), static_cast<uint32_t>(offset), new_length, true);
+        if (inplace == FlatStore::OverwriteResult::Updated) {
+            if constexpr (kNotify)
+                notify_record(sh, op, NOTIFY_STRING, NotifyEventId::Setrange, op.key());
+            reply_int(op.sink(), new_length);
+            return;
+        }
+        if (inplace == FlatStore::OverwriteResult::MaxmemoryOom) {
+            reply_store_error(op, StoreResult::MaxmemoryOom);
+            return;
+        }
+    }
     char* changed = static_cast<char*>(std::malloc(new_length));
     if (!changed) {
         reply_err(op.sink(), "ERR out of memory");
@@ -974,6 +992,13 @@ bool parse_bitmap_unit(Op& op, Slice unit, bool& bits) {
     return true;
 }
 
+[[gnu::cold]] [[gnu::noinline]] void start_bitcount_yield(Shard& sh, Op& op, Slice value, KvObj* o,
+                          bool ranged, int64_t start, int64_t end, bool bit_unit) {
+    long_yield_hook.start(long_yield_hook.context, sh, op, value.p, value.n,
+                          ranged ? start : 0, ranged ? end : int64_t(value.n) - 1,
+                          bit_unit, o->is_int());
+}
+
 template <bool kNotify>
 void cmd_bitcount(Shard& sh, Op& op) {
     int64_t start = 0, end = 0;
@@ -1000,6 +1025,12 @@ void cmd_bitcount(Shard& sh, Op& op) {
     char integer[24];
     KvObjRawReadBuffer raw;
     const Slice value = string_bytes(o, integer, raw);
+    // One predicted branch when off; the study-only hook normalizes the range and
+    // borrows stable string storage before returning ownership to the executor.
+    if (__builtin_expect(long_yield_hook.op == &op, false)) {
+        start_bitcount_yield(sh, op, value, o, ranged, start, end, bit_unit);
+        return;
+    }
     if (!ranged) {
         reply_int(op.sink(), static_cast<long long>(bitmap_popcount(
                                  reinterpret_cast<const uint8_t*>(value.p), value.n)));
@@ -1219,8 +1250,16 @@ void incr_decr(Shard& sh, Op& op, int64_t increment) {
         reply_err(op.sink(), "ERR increment or decrement would overflow");
         return;
     }
-    const StoreResult result =
-        store_integer_for<kNotify>(sh, op.key(), op.hash, value, expire, o && o->has_ttl_slot());
+    FlatStore::OverwriteResult published = FlatStore::OverwriteResult::NotPossible;
+    if (o && (!sh.store().read_local_enabled() || o->int_word_aligned()) &&
+        !sh.word_publish_has_claims())
+        published = sh.store().try_publish_int(op.hash, o, value);
+    const StoreResult result = published == FlatStore::OverwriteResult::Updated
+                                   ? StoreResult::Stored
+                               : published == FlatStore::OverwriteResult::MaxmemoryOom
+                                   ? StoreResult::MaxmemoryOom
+                                   : store_integer_for<kNotify>(sh, op.key(), op.hash, value, expire,
+                                                               o && o->has_ttl_slot());
     if (result != StoreResult::Stored) {
         reply_store_error(op, result);
         return;
@@ -1646,7 +1685,7 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"BITFIELD", 2, -1, CmdFlags::Write | CmdFlags::DenyOom, cmd_bitfield, 1, 1, 1,
      cmd_bitfield_notify},
     {"BITFIELD_RO", 2, -1, CmdFlags::Readonly, cmd_bitfield_ro, 1, 1, 1, cmd_bitfield_ro_notify},
-    {"BITCOUNT", 2, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_bitcount, 1, 1, 1)},
+    {"BITCOUNT", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible, TOMO_HANDLER_PAIR(cmd_bitcount, 1, 1, 1)},
     {"BITPOS", 3, 6, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_bitpos, 1, 1, 1)},
     {"BITOP", 4, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard, cmd_xshard_only, 2,
      -1, 1},

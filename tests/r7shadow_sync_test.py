@@ -12,6 +12,70 @@ def main():
     rendered = sync.base.rename('void f() { // f()\n const char* s = "f()"; }', {'f': 'r7_f'})
     assert '// r7_f()' in rendered, 'generated function reference lost its shadow name'
     assert '"f()"' in rendered, 'renaming a comment must not edit a literal'
+    bodies, _ = sync.envelopes()
+    boot = str(cpp.function(bodies, 'run_fused_server_reordered'))
+    # stall11 (AUD-D D-S1-1): the armed progress hook holds AND services held reads.
+    assert '->r7_fused_progress_pass()' in boot, 'armed progress must service held reads'
+    assert '->r7_fused_baseline_pass()' not in boot, 'a pass without the held service never admits'
+    assert '->fused_baseline_pass()' not in boot, 'armed progress must use held admission'
+    parser = str(cpp.function(bodies, 'r7_parse_and_dispatch'))
+    publication = parser.index('Task t{c, rob.dispatch_id(), -1, nullptr};')
+    assert parser.index('r7::parser_stamp(t, *spec, *op, *learning);', publication) < parser.index('rob.publish();', publication)
+    assert parser.index('if (!posted && !post_task_quiet(worker, t))', publication) < parser.index('c->reorder_mark_long(t.op_id);', publication)
+    assert 'HeldPhase2::serve<HasTls, kEp, IoLoop, Fused>' in str(cpp.function(bodies, 'r7_flush_ready'))
+    ordinary = cpp.read(sync.ROOT / 'src/core/io_loop.h')
+    assert 'reorder_long_slots' not in ordinary and 'reorder_mark_long' not in ordinary
+    beat = 'if (fused_executor_) fused_executor_->r7_learning_beat(pass_ns);'
+    assert beat in bodies, 'unbound executor must not receive a learning beat'
+    assert 'if (fused_executor_) fused_executor_->long_yield_begin_rotation();' in bodies
+    assert bodies.count('if (fused_executor_ && owner_bell->runnable.load(std::memory_order_relaxed))') == 2
+    assert 'if (fused_executor_) did += fused_executor_->r7_learning_owner_service(' in bodies
+    assert bodies.count('(!fused_executor_ || !fused_executor_->long_yield_park_pending())') == 2
+    assert 'if (fused_executor_) fused_executor_->long_yield_rotation(true);' in bodies
+    # Removing the fix must be rejected as a stale generated envelope.
+    with tempfile.TemporaryDirectory() as temp:
+        copied = Path(temp) / 'reorder.cc'
+        original = (sync.ROOT / 'src/core/reorder.cc').read_text()
+        assert beat in original
+        # Each ownerless counter guard is required by the generated runtime.
+        for counter, statement in (
+            ('OrderedAdmissions', 'held->counts[r7::OrderedAdmissions] += n;'),
+            ('UnsampledBatches', '++held->counts[r7::UnsampledBatches];'),
+            ('ProgressPasses', '++held->counts[r7::ProgressPasses];'),
+        ):
+            import re
+            pattern = r'if \(auto\* held = srv_->held_owner\(self_->id\(\)\)\)\s*' + re.escape(statement)
+            mutant, count = re.subn(pattern,
+                statement.replace('held->', 'srv_->held_owner(self_->id())->'), original)
+            assert count == 1, counter
+            copied.write_text(mutant)
+            try:
+                sync.base.update(copied, bodies, False)
+            except ValueError as error:
+                assert 'stale R7 envelope' in str(error)
+            else:
+                raise AssertionError(f'{counter} null-owner guard deletion passed')
+        copied.write_text(original.replace(beat, 'fused_executor_->r7_learning_beat(pass_ns);', 1))
+        try:
+            sync.base.update(copied, bodies, False)
+        except ValueError as error:
+            assert 'stale R7 envelope' in str(error)
+        else:
+            raise AssertionError('null-executor guard deletion control passed')
+    barrier_source = (sync.ROOT / 'src/core/reorder.cc').read_text()
+    assert sync.held_reorderbarrier(barrier_source) == barrier_source
+    begin = barrier_source.index('template <bool Fused>\ntemplate <bool IofusedPrivateQueue>\nvoid ExLoopT<Fused>::held_admit_special')
+    end = barrier_source.index('template <bool Fused>\ntemplate <bool IofusedPrivateQueue>\nvoid ExLoopT<Fused>::held_batch', begin)
+    removed = (barrier_source[:begin] + barrier_source[end:]).replace(
+        '            held_admit_special<IofusedPrivateQueue>(task);\n            ordinary(&task, 1);',
+        '            held_admit_all<IofusedPrivateQueue>(r7::BarrierAdmissions);\n            ordinary(&task, 1);', 1)
+    assert sync.held_reorderbarrier(removed) == barrier_source, 'connection barrier deletion must regenerate'
+    deep_source = (sync.ROOT / 'src/core/reorder.cc').read_text()
+    assert sync.held_reorderdeep(deep_source) == deep_source
+    ramp_begin = deep_source.index('    unsigned multiplier = held.deep_multiplier(now);')
+    ramp_end = deep_source.index('#ifdef TOMO_HELD_UNIT\n    if (held_test_control_ == 9', ramp_begin)
+    deleted = deep_source[:ramp_begin] + "    unsigned multiplier = deep ? std::min(held.size / r7::kHeldDeep, 4u) : 1;\n" + deep_source[ramp_end:]
+    assert sync.held_reorderdeep(deleted) == deep_source, 'deleted time ramp must regenerate'
     root = sync.ROOT
     with tempfile.TemporaryDirectory() as temp:
         target = Path(temp)

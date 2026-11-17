@@ -369,8 +369,8 @@ python3 tests/gate_history.py prepare --history "$ROW_HISTORY" "${HISTORY_ARGS[@
 # flipfix5: job_flipfix5_units (two serverless rows) and job_flipfix5 (one live row), all three
 # collected before the quick exit: DQ=+3, DF=+3. Maintainer updates 946/963 -> 949/966 and adds
 # the three labels to the label fixture.
-EXPECT_QUICK=1332
-EXPECT_FULL=1349                 # ABBA reports only; self-test remains counted.
+EXPECT_QUICK=1310
+EXPECT_FULL=1327                 # ABBA reports only; self-test remains counted.
 # txnfix/txnfix2: four txniso, four txn_nx, two txngroup rows before the quick exit:
 # DQ=10, DF=10; maintainer update required: 625+10=635 quick, 642+10=652 full.
 # txnorder: four rows before the quick exit, DQ=4, DF=4; cumulative +14/+14.
@@ -1014,6 +1014,7 @@ job_label(){
       IFS=- read -r kind section mode atomic <<< "$1"
       [ "$mode" != armed ] || mode=fused+armed
       echo "eviction $section battery ($mode, atomic $atomic)";;
+    evictcap-*) evictcap_label "${1#evictcap-}";;
     feature-cell-*) echo "feature ${1#feature-cell-}";;
     *) echo "correctness family $1";;
   esac
@@ -1022,6 +1023,7 @@ job_body(){
   local name=$1 label; label=$(job_label "$name")
   case "$name" in
     netfix2-*) job_netfix2 "$name";;
+    exit11-*) job_exit11 "$name";;
     iowake-*) job_iowake "${name#iowake-}";;
     cmdfix2-*) job_cmdfix2 "${name#cmdfix2-}";;
     txnfix4-*) job_txnfix4 "${name#txnfix4-}";;
@@ -1037,6 +1039,12 @@ job_body(){
     rootcore-misconf) job_rootcore "misconf known difference MISCONF-NEVER-CLEARS";;
     rootcore-*) job_rootcore "${name#rootcore-}";;
     wave14_order) job_wave14_order;;
+    stall11_progress) job_stall11_progress;;
+    stall11_reap) job_stall11_reap;;
+    stall11_ttlindex) job_stall11_ttlindex;;
+    stall11_wake_events) job_stall11_wake_events;;
+    stall11_shutdown) job_stall11_shutdown;;
+    stall11_wake_order) job_stall11_wake_order;;
     wave14_epoll_eof) job_wave14_epoll_eof;;
     wave14_eof_data) job_wave14_eof_data;;
     rootcompat) job_rootcompat all;;
@@ -1063,6 +1071,7 @@ job_body(){
     txnorder_wake) job_txnorder_wake;;
     at412-*) job_at412 "${name#at412-}";;
     txnorder-*) job_txnorder "$name";;
+    onewave11-*) job_onewave11 "$name";;
     debug-*) job_debug "$name";;
     fused-*) job_fused "$name";;
     netio-*) job_netio "${name##*-}";;
@@ -1096,6 +1105,7 @@ job_body(){
       py tests/evict_battery.py "$PORT" "$section" >"$TMPDIR/battery.log" 2>&1 \
           && ok "$label" || bad "$label" "see $TMPDIR/battery.log"
       stop;;
+    evictcap-*) job_evictcap "${name#evictcap-}";;
     flipctl)
       boot "$CANDIDATE_BINARY" --ratio 6:2 --atomic 0 --enable-debug-command yes --flip-auto 1 \
           || bad 'flipctl boot'
@@ -1193,7 +1203,7 @@ plan_jobs(){
   JOB_NAMES=(release asan core_tsan_build waits_tsan_build racefix_tsan_build tailgen_build pubtrackfix maxmemrace storefix5)
   JOB_NAMES+=(s1pair)
   JOB_NAMES+=(txnfix4-oom txnfix4-watch txnfix4-crash txnfix4-hash txnfix4-placement)
-  for TR_SHAPE in 2s-0 2s-1 1s-0 1s-1; do for TR_ENGINE in uring epoll; do
+  for TR_SHAPE in 2s-0 1s-0 1s-1; do for TR_ENGINE in uring epoll; do
     for TR_ATOMIC in 0 1; do
       JOB_NAMES+=("tornread-$TR_SHAPE-$TR_ENGINE-$TR_ATOMIC")
       JOB_NAMES+=("tornhold-$TR_SHAPE-$TR_ENGINE-$TR_ATOMIC")
@@ -1230,9 +1240,12 @@ plan_jobs(){
   for section in lruclock lfu; do
     for atomic in 0 1; do for mode in split armed; do JOB_NAMES+=("evict-$section-$mode-$atomic"); done; done
   done
+  JOB_NAMES+=(evictcap-split evictcap-fused evictcap-armed evictcap-fused64 evictcap-paths evictcap-bootload evictcap-enable)
   JOB_NAMES+=(flushfix3 flushfix3_units flushfix2 flushfix2_units flipctl witness_contracts reorder_bounds rob_portable slotless wb_mixed inline_quoted)
   JOB_NAMES+=(atomfix6_units)
+  JOB_NAMES+=(frontrun11_f1 frontrun11_f2 frontrun11_a4)
   for mode in 1s 2s; do for FR in 0 1; do for section in 1 16; do
+    [ "$mode" != 2s ] || [ "$FR" = 0 ] || continue
     JOB_NAMES+=("atomfix6-live-$mode-$FR-$section")
   done; done; done
   for mode in 2s 1s; do for section in uring epoll; do JOB_NAMES+=("atomwake-live-$mode-$section"); done; done
@@ -1250,7 +1263,9 @@ plan_jobs(){
   done; done
   for atomic in 0 1; do JOB_NAMES+=("feature-split-$atomic" "feature-armed-$atomic"); done
   for mode in 1s 2s; do
-    for FR in 0 1; do for atomic in 0 1; do JOB_NAMES+=("multidb-$mode-$FR-$atomic"); done; done
+    for FR in 0 1; do for atomic in 0 1; do
+      [ "$mode" != 2s ] || [ "$FR" = 0 ] || continue
+      JOB_NAMES+=("multidb-$mode-$FR-$atomic"); done; done
   done
   JOB_NAMES+=(wave15_stream wave15_flip_eof wave15_rebind wave15_idle wave15_errorstats wave15_aof_participants wave15_aof_large blockfix4 blockfix2 blockrace blockfix_structure blockfix_registry blockfix_mkstream persistfix2_lastsave persistfix2_shutdown persistfix2_commands persistfix2_errors aof-epoll aof-uring snapshot-epoll snapshot-uring snapfix_shutdown snapfix_bgsave_script snapfix_bgsave_exec snapfix2_tables debug-0 debug-1
               iofix-deferred iofix-hz iofix-sleep iofix-signal wb_policy netio-1s netio-2s perfio_stream lb-stationary-1s lb-stationary-2s
@@ -1260,20 +1275,37 @@ plan_jobs(){
               efficiency dump_restore persistfmt persistfmt_aof_error auth authfix latencyfix_grammar latencyfix_shape latencyfix_off wave8b_off serverfix_lines serverfix_scalar serverfix_config serverfix_hello serverfix_waitaof serverfix_hll serverfix_slowlog serverfix_acllog notify notifycompat tracking_redirect trackorder notify_order notify_aof trackfix_accounting trackfix_order flip fliplisten flip_saturated flipfix5 flipfix6 flipfix7_output flipfix7_blocked flipfix7_tls atomic_floor
               aof_frame aoforder tls ntfix_input fused-0 fused-1 txn_group_fused txn_group_split
               execfair exec1s txnorder_fifo txnorder_fifo_live txnorder_chain txnorder_index txnorder_wound txnorder2 txnorder_wake txnorder-fused-0 txnorder-fused-1 txnorder-split-0 txnorder-split-1)
+  for mode in fused split; do for atomic in 0 1; do JOB_NAMES+=("onewave11-$mode-$atomic"); done; done
   for section in tls aof bgsave loadaof; do JOB_NAMES+=("iowake-$section"); done
   [ "$TIER" != full ] || JOB_NAMES+=(asan_batteries replyoff zc rlcache globcase)
+  for mode in 1s 2s; do for db in 1 16; do JOB_NAMES+=("exit11-$mode-$db"); done; done
   for FM in 1s 2s; do
     for FR in 0 1; do for FC in 0 1; do for FQ in 0 1; do for FF in 0 1; do
+      [ "$FM" != 2s ] || { [ "$FR" = 0 ] && [ "$FQ" = 0 ]; } || continue
       JOB_NAMES+=("feature-cell-$FM-$FR-$FC-$FQ-$FF")
     done; done; done; done
   done
   JOB_NAMES+=(infofix_latency infofix_compat-missing infofix_compat-docs infofix_compat-loadaof)
   JOB_NAMES+=(rootcompat)
+  JOB_NAMES+=(block11_units)  # block11: chaos11 B1 resumed-move cut FIFO (unit, ASAN+TSAN)
+  JOB_NAMES+=(block11_snapshot_units)  # block11: chaos11 B2 snapshot-backlog order (unit, ASAN+TSAN)
+  JOB_NAMES+=(snapstall11_units)  # snapstall11: chaos11 N3 snapshot/atomic-group cycle (unit, ASAN+TSAN)
+  JOB_NAMES+=(snapstall11_drain_units)  # snapstall11: bounded snapshot cut drain (unit, ASAN+TSAN)
+  JOB_NAMES+=(collapse11_units)  # collapse11: MVCC cleanup by two owners after a shard transfer (unit, ASAN+TSAN)
+  JOB_NAMES+=(hot8hang11_units)  # hot8hang11: same-connection MSET cycle after a boundary service (unit, ASAN+TSAN)
   JOB_NAMES+=(rlfix5-monotonic rlfix5-yes-no rlfix5-no-yes)
   # One complete-gate worker retains all nine rows. Named partial jobs keep the
   # directed interface without adding nine shells to the serial scheduler.
   if [ "${GATE_PARTIAL:-0}" = 1 ]; then
     JOB_NAMES+=(wave14_order wave14_epoll_eof wave14_eof_data eoffix_aof wave15_survey_harness)
+    # stall11 rows: partial-only until the maintainer adds them to the inventory and EXPECT_*.
+    JOB_NAMES+=(stall11_progress stall11_reap stall11_ttlindex stall11_wake_events stall11_shutdown
+                stall11_wake_order)
+    JOB_NAMES+=(hang11_loadtimeout hang11_setgrowth hang11_killkind hang11_shutdown hang11_multibusy)
+    JOB_NAMES+=(hang11_busyall hang11_keysgrowth)
+    JOB_NAMES+=(h3fix11_oommulti h3fix11_latency)  # h3fix11: partial-only until the maintainer adds the rows
+    JOB_NAMES+=(snapstall12_units snapstall12_live)  # snapstall12: partial-only until the maintainer adds the rows
+    JOB_NAMES+=(chaos11_smoke)  # Packaging smoke only; complete inventories are unchanged.
     for mode in 1s 2s; do for resp_engine in epoll uring; do
       for FR in 0 1; do
         [ "$mode" != 2s ] || [ "$FR" = 0 ] || continue
@@ -1521,7 +1553,7 @@ fi
 pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $ASAN "$PWD/build/gate-cache/obj-asan" \
     "-std=c++20 -O1 -g -fsanitize=address -march=native -pthread -I." \
     "-luring -pthread -lssl -lcrypto" \
-    src/main.cc src/net/tls.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-asan-build.txt \
+    src/main.cc src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-asan-build.txt \
     && ok "ASAN build" || bad "ASAN build" "see $TMPDIR/gate-asan-build.txt"
 }
 
@@ -1539,7 +1571,7 @@ job_atomfix6_units(){
   pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/atomfix6.mk \
       -j"$BUILD_JOBS" build/atomfix6-park-asan >>"$TMPDIR/build.log" 2>&1 || park_sanitized=0
   local sources=()
-  for source in src/net/tls.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
+  for source in src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
     [ "$source" = src/core/version.cc ] || sources+=("$source")
   done
   pausable taskset -c "$BUILD_CORES" tests/parbuild.sh build/atomfix6-park-tsan \
@@ -1961,7 +1993,7 @@ fi
 flipfix7_live(){
 local cases=$1 title=$2 databases read_local good=1
 row_begin "$title"
-for databases in 1 16; do for read_local in 0 1; do
+for databases in 1 16; do for read_local in 0; do
   py tests/flipfix7.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
     --arm post --cases "$cases" --databases "$databases" --read-local "$read_local" \
     --output "$TMPDIR/flipfix7-d$databases-r$read_local" \
@@ -2070,6 +2102,14 @@ job_climonfix(){
              >"$TMPDIR/shutdown-client-negative.log" 2>&1; test "$?" = 1; } \
       && grep -q 'FAIL shutdown: post-join cleanup releases dead FIFO and admitted receive pins' \
              "$TMPDIR/shutdown-client-negative.log" \
+      && { taskset -c "$CORES" ./build/shutdown-unit --cap-default \
+             >"$TMPDIR/shutdown-default-negative.log" 2>&1; test "$?" = 1; } \
+      && grep -q 'FAIL shutdown: default shutdown keeps retrying beyond ten seconds' \
+             "$TMPDIR/shutdown-default-negative.log" \
+      && { taskset -c "$CORES" ./build/shutdown-unit --uncap-explicit \
+             >"$TMPDIR/shutdown-explicit-negative.log" 2>&1; test "$?" = 1; } \
+      && grep -q 'FAIL shutdown: busy shutdown retry is bounded' \
+             "$TMPDIR/shutdown-explicit-negative.log" \
       && ok "shutdown policy + signal handoff serverless" \
       || bad "shutdown policy + signal handoff serverless" "see $TMPDIR/shutdown-unit.log"
   local mode stop_case label
@@ -2203,7 +2243,7 @@ job_exbatch_live(){
     label="exbatch publication and WATCH lifecycle ($mode)"
     row_begin "$label"
     launch_fn=boot; [ "$mode" != 1s ] || launch_fn=boot_fused
-    if "$launch_fn" "$CANDIDATE_BINARY" --atomic 1 --read-local 1 --databases 4 \
+    if "$launch_fn" "$CANDIDATE_BINARY" --atomic 1 --read-local "$([ "$mode" = 1s ] && echo 1 || echo 0)" --databases 4 \
         --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes \
         --save '' --appendonly no && \
         py tests/exbatch.py 127.0.0.1 "$PORT" >"$TMPDIR/exbatch-$mode.log" 2>&1; then
@@ -2391,6 +2431,181 @@ job_stallfix_units(){
   fi
 }
 
+# block11 (TomoKV 1.1 stabilization, chaos11 class B1): a woken BLMOVE whose continuation the IO
+# prepares without a connection must not wait forever behind a stale plain-cut FIFO member.
+# One serverless row: the native ASAN/UBSAN selection and its TSAN twin, each in 1 and 16
+# databases. EXPECT_QUICK/FULL remain maintainer-owned.
+job_block11_units(){
+  local label="woken BLMOVE continuation vs stale read-cut FIFO member (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit block11 >"$TMPDIR/block11.log" 2>&1 && \
+      [ "$(grep -c '^ARMED block11 resume-cut-fifo db' "$TMPDIR/block11.log")" = 2 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency block11 (state assertions fired)' block11 && \
+      [ "$(grep -c '^ARMED block11 resume-cut-fifo db' \
+          "$TMPDIR/tsan-core-concurrency-tsan-block11.log")" = 2 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/block11.log and $TMPDIR/tsan-core-concurrency-tsan-block11.log"
+  fi
+}
+
+# block11 (chaos11 class B2): during a background snapshot capture a connection's later EXEC or
+# cross-shard part must not run around its earlier write held in the shard's snapshot backlog.
+# One serverless row: SET->MGET, SET->MSET->GET, SET->EXEC and MSET,SET->EXEC, each in 1/16
+# databases and atomic 0/1, native ASAN/UBSAN and TSAN. EXPECT_QUICK/FULL remain maintainer-owned.
+job_block11_snapshot_units(){
+  local label="snapshot backlog keeps a connection's program order (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit block11-snapshot \
+          >"$TMPDIR/block11-snapshot.log" 2>&1 && \
+      [ "$(grep -c '^ARMED block11 snapshot-order ' "$TMPDIR/block11-snapshot.log")" = 16 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency block11-snapshot (state assertions fired)' block11-snapshot && \
+      [ "$(grep -c '^ARMED block11 snapshot-order ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-block11-snapshot.log")" = 16 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/block11-snapshot.log and $TMPDIR/tsan-core-concurrency-tsan-block11-snapshot.log"
+  fi
+}
+
+# snapstall11 (chaos11 class N3): during a background snapshot a connection's younger atomic MSET
+# must not install before its older write held for a pre-image; otherwise the older write parks
+# behind the younger group, the group's other part is never polled, the group never decides and the
+# next save's cut drain wedges its IO thread. One serverless row: 2s and 1s fixtures, 1 and 16
+# databases, native ASAN/UBSAN and TSAN. EXPECT_QUICK/FULL remain maintainer-owned.
+job_snapstall11_units(){
+  local label="background snapshot vs same-connection atomic MSET cycle (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit snapstall11 \
+          >"$TMPDIR/snapstall11.log" 2>&1 && \
+      [ "$(grep -c '^ARMED snapstall11 cycle ' "$TMPDIR/snapstall11.log")" = 4 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency snapstall11 (state assertions fired)' snapstall11 && \
+      [ "$(grep -c '^ARMED snapstall11 cycle ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-snapstall11.log")" = 4 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/snapstall11.log and $TMPDIR/tsan-core-concurrency-tsan-snapstall11.log"
+  fi
+}
+
+# snapstall11: a save that is not a shutdown save gives up its cut when an admitted atomic group
+# makes no progress for Server::kShutdownSaveWaitNs, instead of waiting on its IO thread forever.
+# One serverless row (about 10 s per fixture): 2s and 1s, native ASAN/UBSAN and TSAN.
+job_snapstall11_drain_units(){
+  local label="snapshot cut drain gives up on a group that cannot close (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit snapstall11-drain \
+          >"$TMPDIR/snapstall11-drain.log" 2>&1 && \
+      [ "$(grep -c '^ARMED snapstall11 drain-bound ' "$TMPDIR/snapstall11-drain.log")" = 2 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency snapstall11-drain (state assertions fired)' snapstall11-drain && \
+      [ "$(grep -c '^ARMED snapstall11 drain-bound ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-snapstall11-drain.log")" = 2 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/snapstall11-drain.log and $TMPDIR/tsan-core-concurrency-tsan-snapstall11-drain.log"
+  fi
+}
+
+# snapstall12 (int4v O8, chaos11): an admitted EXEC that publication refused (this IO's read-cut
+# window or an owner inbox full) waits unpublished, its frame held back while a snapshot barrier is
+# armed. Its apply window used to open at admission, so a save's cut drain waited for it forever
+# (with snapstall11's bound: -ERR after 10 s). One serverless row: 2s and 1s fixtures, 1 and 16
+# databases, atomic 0 and 1, native ASAN/UBSAN and TSAN. Partial-only; EXPECT_QUICK/FULL are
+# maintainer-owned.
+job_snapstall12_units(){
+  local label="background save beside an admitted unpublished EXEC (unit, ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit snapstall12 \
+          >"$TMPDIR/snapstall12.log" 2>&1 && \
+      [ "$(grep -c '^ARMED snapstall12 pending-exec ' "$TMPDIR/snapstall12.log")" = 8 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency snapstall12 (state assertions fired)' snapstall12 && \
+      [ "$(grep -c '^ARMED snapstall12 pending-exec ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-snapstall12.log")" = 8 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/snapstall12.log and $TMPDIR/tsan-core-concurrency-tsan-snapstall12.log"
+  fi
+}
+
+# snapstall12: the same cycle end to end on the candidate binary, one row per mode, four legs each
+# (atomic 0/1 x databases 1/16, BGSAVE/BGREWRITEAOF/SAVE). Partial-only; each row owns its boots on
+# PORT, so no preboot may stay up.
+job_snapstall12_live(){
+  stop
+  local mode label
+  for mode in 1s 2s; do
+    label="snapstall12 save beside an admitted unpublished EXEC ($mode)"
+    row_begin "$label"
+    py tests/snapstall12.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+        --ratio "$GATE_RATIO" --mode "$mode" --output "$TMPDIR/$mode" \
+        >"$TMPDIR/$mode.log" 2>&1 \
+        && ok "$label" || bad "$label" "see $TMPDIR/$mode.log and $TMPDIR/$mode/result.json"
+  done
+}
+
+# collapse11: an LB or FLIP transfer moves one of an atomic group's shards, with its pending
+# record, to another executor. That executor's cleanup must not write the old owner's per-owner
+# record counter while the old owner cleans the same group's record on a shard it kept (TSAN data
+# race on the counter and the arena's lifetime; a lost decrement leaves the arena referenced
+# forever). One serverless row: 2s and 1s fixtures, 1 and 16 databases, native ASAN/UBSAN and TSAN.
+# EXPECT_QUICK/FULL remain maintainer-owned.
+job_collapse11_units(){
+  local label="MVCC cleanup by two owners after a shard transfer (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit collapse11 \
+          >"$TMPDIR/collapse11.log" 2>&1 && \
+      [ "$(grep -c '^ARMED collapse11 shard-move ' "$TMPDIR/collapse11.log")" = 4 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency collapse11 (state assertions fired)' collapse11 && \
+      [ "$(grep -c '^ARMED collapse11 shard-move ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-collapse11.log")" = 4 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/collapse11.log and $TMPDIR/tsan-core-concurrency-tsan-collapse11.log"
+  fi
+}
+
+# hot8hang11: a boundary service (service_txn_boundary) runs a connection's parked bare MSET parts
+# in FIFO order, which is not program order once an older part re-parks; the younger group installs
+# ahead of the older one on a shared key and the two then wait for each other's undecided record
+# forever (pipelined MULTI/MSET/EXEC beside bare atomic MSET; v1.0 and 1.1). One serverless row: 2s
+# and 1s fixtures, 1 and 16 databases, native ASAN/UBSAN and TSAN. EXPECT_QUICK/FULL remain
+# maintainer-owned.
+job_hot8hang11_units(){
+  local label="same-connection MSET cycle after a transaction boundary service (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit hot8hang11 \
+          >"$TMPDIR/hot8hang11.log" 2>&1 && \
+      [ "$(grep -c '^ARMED hot8hang11 cycle ' "$TMPDIR/hot8hang11.log")" = 4 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency hot8hang11 (state assertions fired)' hot8hang11 && \
+      [ "$(grep -c '^ARMED hot8hang11 cycle ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-hot8hang11.log")" = 4 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/hot8hang11.log and $TMPDIR/tsan-core-concurrency-tsan-hot8hang11.log"
+  fi
+}
+
 job_core_units(){
 # SURVIVING core concurrency regressions. Seven rows, all ABOVE the quick-tier exit.
 # Each selection asserts its hazardous state; ASAN/UBSAN and bounded interleaving hooks
@@ -2421,7 +2636,7 @@ for core_row in watch lifetime drain route snapshot config notify; do
 done
 # Two topology witnesses, collected with core_units BEFORE the quick-tier exit.
 # Each mode runs its own forced-window, retry-restored and missing-window controls.
-for mode in 1s 2s; do
+for mode in 1s; do
   row_begin "read-local topology demotion ($mode)"
   if unit_ready rltopo-unit && \
       ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -2471,6 +2686,9 @@ job_reorder_sync(){
       && py tests/r7shadow_sync_test.py >>"$TMPDIR/sync.log" 2>&1 \
       && py tests/source_tokens_test.py >>"$TMPDIR/sync.log" 2>&1 \
       && py tests/lottery_build_test.py >>"$TMPDIR/sync.log" 2>&1 \
+      && py tests/lottery_windows_test.py >>"$TMPDIR/sync.log" 2>&1 \
+      && py tests/lottery_evidence_test.py >>"$TMPDIR/sync.log" 2>&1 \
+      && py tests/lottery_runner_test.py >>"$TMPDIR/sync.log" 2>&1 \
       && ok "$label" || bad "$label" "see $TMPDIR/sync.log"
 }
 job_reorder_engagement(){
@@ -2948,7 +3166,7 @@ if [ "$compatible" = 1 ] && [ -x "$oracle_bin" ]; then
 fi
 if [ "$oracle_ready" = 1 ]; then
 for atomic in 0 1; do for mode in 1s 2s; do
-for read_local in 0 1; do for reorder in 0 1; do
+for read_local in $([ "$mode" = 1s ] && echo "0 1" || echo 0); do for reorder in $([ "$mode" = 1s ] && echo "0 1" || echo 0); do
 for databases in 1 16; do
   booted=0
   if [ "$mode" = 1s ]; then
@@ -3108,6 +3326,7 @@ unit_ready rehash-waits-unit \
 job_readonly(){
 for WAIT_MODE in split fused; do
   for WAIT_LOCAL in 0 1; do
+    [ "$WAIT_MODE" != split ] || [ "$WAIT_LOCAL" = 0 ] || continue
     row_begin "read-only resize $WAIT_MODE read-local=$WAIT_LOCAL"
     WAIT_BOOTED=0
     if [ "$WAIT_MODE" = split ]; then
@@ -3223,7 +3442,7 @@ job_tornread(){
     label="tornread $shape ($mode read-local $read_local $engine atomic $atomic)"
     row_begin "$label" "requested_reorder=${GATE_TORNREAD_REORDER:-0} effective_reorder=$effective_reorder"
     if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" \
-        --reorder "${GATE_TORNREAD_REORDER:-0}" \
+        --reorder "$effective_reorder" \
         --read-local "$read_local" --key-lb 0 --client-lb 0 --flip-auto 0 \
         --enable-debug-command yes &&
       py tests/tornread.py --port "$PORT" --label "$1-$shape" --seconds 15 \
@@ -3251,7 +3470,7 @@ job_tornhold(){
     row_begin "$label" "requested_reorder=${GATE_TORNREAD_REORDER:-0} effective_reorder=$effective_reorder"
     control=(); [ "$shape" != getmget-seq ] || control=(--getmget-sequential)
     if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" \
-        --reorder "${GATE_TORNREAD_REORDER:-0}" \
+        --reorder "$effective_reorder" \
         --read-local "$read_local" --key-lb 0 --client-lb 0 --flip-auto 0 \
         --enable-debug-command yes &&
       py tests/tornread.py --port "$PORT" --label "$1-$shape" --seconds 15 \
@@ -3426,16 +3645,21 @@ job_rlfix5(){
   local oracle_port=$((PORT+1)) oracle_ready=0 oracle_dir
   local oracle_bin=${GATE_DIFFER_ORACLE_BIN:-$REDIS74_ROOT/src/redis-server}
   py tests/rlfix5_gate_test.py >"$TMPDIR/fixture-controls.log" 2>&1 || controls=0
-  unit_root=${GATE_RLFIX5_UNITS:-$PWD/build/rlfix5/counts/scopes/post}
+  local proof_root="$RUN_DIR/rlfix5"
+  local proof_make=("RLFIX5_BUILD_DIR=$proof_root/counts"
+                    "RLFIX5_REPORT_DIR=$proof_root/reports"
+                    "RLFIX5_STAMP=$proof_root/scopes.stamp")
+  unit_root=${GATE_RLFIX5_UNITS:-$proof_root/counts/scopes/post}
   if [ -z "${GATE_RLFIX5_UNITS:-}" ]; then
     if make -q all && cmp -s "$CANDIDATE_BINARY" build/tomokv; then
       # The three rlfix5 families share this target and its probe outputs. Concurrent slots
       # once ran the recipe together: one strip read a probe another's linker was rewriting
       # (landing gate-run.0IGVkV). The first holder builds; the others then find it fresh.
-      if ! pausable flock "$PWD/build/rlfix5-scopes.lock" \
-          taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" -f Makefile -f tools/rlfix5.mk build/rlfix5-scopes \
-          >"$TMPDIR/build.log" 2>&1 ||
-          ! make -f Makefile -f tools/rlfix5.mk -q build/rlfix5-scopes; then
+      mkdir -p "$proof_root"
+      if ! pausable flock "$proof_root/scopes.lock" \
+          taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" -f Makefile -f tools/rlfix5.mk \
+          "${proof_make[@]}" "$proof_root/scopes.stamp" >"$TMPDIR/build.log" 2>&1 ||
+          ! make -f Makefile -f tools/rlfix5.mk -q "${proof_make[@]}" "$proof_root/scopes.stamp"; then
         unit_root="$TMPDIR/missing"
       fi
     else
@@ -3443,7 +3667,7 @@ job_rlfix5(){
       unit_root="$TMPDIR/missing"
     fi
   fi
-  for mode in 1s 2s; do
+  for mode in 1s; do
     label="rlfix5 $case ($mode)"; passed=$controls; row_begin "$label"
     guard_port "$oracle_port"
     oracle_dir=$(mktemp -d "$TMPDIR/oracle.XXXXXX")
@@ -3504,6 +3728,7 @@ job_rlfix3_info(){
   for mode in 1s 2s; do
     launch_fn=boot; [ "$mode" != 1s ] || launch_fn=boot_fused
     for engine in epoll uring; do for lane in 0 1; do
+      [ "$mode" != 2s ] || [ "$lane" = 0 ] || continue
       label="INFO selective collection ($mode, $engine, read-local $lane)"
       row_begin "$label"
       if [ "$built" = 1 ] && "$launch_fn" "$CANDIDATE_BINARY" \
@@ -3530,6 +3755,7 @@ job_rlfix3_zc(){
   for mode in 1s 2s; do
     launch_fn=boot; [ "$mode" != 1s ] || launch_fn=boot_fused
     for engine in epoll uring; do for lane in 0 1; do
+      [ "$mode" != 2s ] || [ "$lane" = 0 ] || continue
       label="read-local borrow capability ($mode, $engine, read-local $lane)"
       row_begin "$label"
       if [ "$lifetime_rc" = 0 ] && "$launch_fn" "$CANDIDATE_BINARY" \
@@ -3585,22 +3811,7 @@ py tests/rlfix.py 127.0.0.1 "$PORT" --case delete >$TMPDIR/gate-rlfix-del-1s.txt
     && ok "read-local one-key delete battery (1s)" \
     || bad "read-local one-key delete battery (1s)" "see $TMPDIR/gate-rlfix-del-1s.txt"
 stop
-row_begin "read-local MGET fence battery (2s)"
-if boot "$CANDIDATE_BINARY" --atomic 1 --read-local 1 --enable-debug-command yes && \
-    py tests/read_local_lane.py 127.0.0.1 "$PORT" --mget-fence \
-        >$TMPDIR/gate-rlfence-2s.txt 2>&1; then
-    ok "read-local MGET fence battery (2s)"
-else
-    bad "read-local MGET fence battery (2s)" "see $TMPDIR/gate-rlfence-2s.txt and $SRVLOG"
-fi
-row_begin "read-local GET miss battery (2s)"
-py tests/rlfix.py 127.0.0.1 "$PORT" --case miss >$TMPDIR/gate-rlfix-miss-2s.txt 2>&1 \
-    && ok "read-local GET miss battery (2s)" \
-    || bad "read-local GET miss battery (2s)" "see $TMPDIR/gate-rlfix-miss-2s.txt"
-row_begin "read-local one-key delete battery (2s)"
-py tests/rlfix.py 127.0.0.1 "$PORT" --case delete >$TMPDIR/gate-rlfix-del-2s.txt 2>&1 \
-    && ok "read-local one-key delete battery (2s)" \
-    || bad "read-local one-key delete battery (2s)" "see $TMPDIR/gate-rlfix-del-2s.txt"
+
 stop
 }
 
@@ -3750,7 +3961,7 @@ job_bugs5(){
     esac
     row_begin "$label"
     failed=0
-    for mode in 1s 2s; do for engine in uring epoll; do for atomic in 0 1; do
+    for mode in 1s; do for engine in uring epoll; do for atomic in 0 1; do
       boot_fn=boot
       [ "$mode" != 1s ] || boot_fn=boot_fused
       if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" \
@@ -3842,11 +4053,15 @@ local AT=${1##*-} mode=2s
   # data -- atomic_predecessor_reads must stay 0 (the resolver never answered from a parked
   # predecessor) and atomic_gauge_underflows must stay 0 (the store returned exactly the version
   # bytes it charged) -- and a build that cannot report either counter FAILS rather than passing.
-  # xscript needs the armed boot for the same reason plus one of its own: SCRIPT-STAGE-DEFER parks
-  # every cross-owner gather except the coordinator's AFTER the reservation sub-wave has armed each
-  # declared key and the cut is chosen, which is the only way to land a plain write inside that
-  # window on demand. Its counters (script_keys_armed / script_write_tickets_forced /
-  # script_group_occ_retries) are what make the reservation falsifiable rather than merely present.
+  # xscript needs the armed boot for the same reason plus one of its own. In 1.1 a writing
+  # multi-shard script claims its keys first: SCRIPT-APPLY-DEFER holds it claimed and run but not
+  # applied, which lands a plain write on its claims on demand (atomic_txn_writer_marks, claim
+  # intents). The optimistic reservation (SCRIPT-STAGE-DEFER, script_keys_armed /
+  # script_write_tickets_forced / script_group_occ_retries) now belongs to a script running on a
+  # warm read-only hint; xscript seeds that hint itself and races it there.
+  # xscript_claimfirst (claim11b) is the claim-first lane's own directed battery, in the same two
+  # boots right after xscript: two more rows before the quick exit, DQ=+2, DF=+2 (labels
+  # "xscript_claimfirst battery (atomic 0|1)" after "xscript battery (atomic 0|1)").
   # multirace is the withdrawn-candidate half of multires and needs the same armed boot: DEBUG
   # SHARD is what proves the aborting MSETNX's blocker really lives on an owner other than its
   # victims', without which the install-then-veto race cannot occur and every round would pass for
@@ -3854,7 +4069,7 @@ local AT=${1##*-} mode=2s
   # print PASS on a run where no transaction fragment ever met an undecided same-connection unit,
   # and its committed-MSETNX control asserts read-your-own-writes still crosses the two units --
   # a "fix" that merely hid the group's candidate would fail there.
-  for t in lbsignals slowlog atomfix scriptatomic execatomic execiso execfix multires multirace session_monotonic xacct xmove xscript txn_nx txniso; do
+  for t in lbsignals slowlog atomfix scriptatomic execatomic execiso execfix multires multirace session_monotonic xacct xmove xscript xscript_claimfirst txn_nx txniso; do
     FEATURE_ARGS=()
     { [ "$t" = xmove ] || [ "$t" = xacct ]; } && [ "${GATE_PROOF_NO_RATES:-0}" != 1 ] && FEATURE_ARGS+=(--release-build)
     row_begin "$t battery (atomic $AT)"
@@ -3930,6 +4145,24 @@ job_txnorder(){
       && py tests/txnorder.py 127.0.0.1 "$PORT" --mode "$mode" --only d >>"$log" 2>&1 || passed=0
   stop
   [ "$passed" = 1 ] && ok "$label" || bad "$label" "see $log"
+}
+
+# onewave11 (AUD-A A1): directed liveness of one-wave claim placement beside the EXEC dispatch
+# park and the refused-writer inbox gate. One row per thread mode and atomic setting, collected
+# after the txnorder rows, before the quick exit: DQ=+4, DF=+4 (EXPECT and label fixture are
+# maintainer-owned).
+job_onewave11(){
+  local prefix mode_label atomic boot_fn=boot label log
+  IFS=- read -r prefix mode_label atomic <<< "$1"
+  label="onewave11 one-wave liveness ($mode_label, atomic $atomic)"
+  log="$TMPDIR/onewave11-$mode_label-$atomic.txt"
+  [ "$mode_label" != fused ] || boot_fn=boot_fused
+  row_begin "$label"
+  "$boot_fn" "$CANDIDATE_BINARY" --atomic "$atomic" --enable-debug-command yes \
+      --key-lb 0 --client-lb 0 --flip-auto 0 \
+      && py tests/onewave11.py 127.0.0.1 "$PORT" >"$log" 2>&1 \
+      && ok "$label" || bad "$label" "see $log"
+  stop
 }
 
 # A' schedules, WATCH defects, RENAME join and busy-owner wake: seventeen rows before quick exit.
@@ -4542,7 +4775,7 @@ acl_battery_legs(){
     boot_fn=boot
     [ "$mode" != 1s ] || boot_fn=boot_fused
     if "$boot_fn" "$CANDIDATE_BINARY" --aclfile "$acl_file" --atomic "$atomic" \
-        --net-io "$engine" --read-local 1 &&
+        --net-io "$engine" --read-local "$([ "$mode" = 1s ] && echo 1 || echo 0)" &&
        py tests/acl.py 127.0.0.1 "$PORT" "$acl_file" \
          >"$TMPDIR/acl-$atomic-$mode-$engine.log" 2>&1; then :
     else failed=1; fi
@@ -4627,6 +4860,24 @@ job_persistfix2_errors(){
   row_begin "persistfix2 AOF write-error refusal and read availability"
   persistfix2_case errors && ok "persistfix2 AOF write-error refusal and read availability" \
       || bad "persistfix2 AOF write-error refusal and read availability" "see $TMPDIR/errors-*.log"
+}
+
+# exit11: shutdown keeps every worker's thread-local storage until no worker can store into it
+# (the EXEC retry lane signal). One row per thread mode and databases image; each row boots the
+# candidate itself for four SIGTERM cycles on the slot's server CPUs and proves its window opened.
+# Collected after snapfix_shutdown, before the quick exit: DQ=+4, DF=+4 (EXPECT and the label
+# fixture are maintainer-owned). 1.1 a8d5b95df6: (1s, databases 1) FAIL (SIGSEGV), others ok.
+job_exit11(){
+  local prefix mode db label log ratio=()
+  IFS=- read -r prefix mode db <<< "$1"
+  label="exit11 shutdown keeps worker TLS until every worker stops ($mode, databases $db)"
+  log="$TMPDIR/exit11-$mode-$db.txt"
+  [ "$mode" != 2s ] || ratio=(--ratio "$GATE_RATIO")
+  row_begin "$label"
+  py tests/exit11_shutdown.py "$CANDIDATE_BINARY" --cpus "$CORES" --port "$PORT" \
+      --mode "$mode" --databases "$db" --cycles 4 "${ratio[@]}" >"$log" 2>&1 \
+      && grep -q '^EXIT11-SHUTDOWN PASS' "$log" \
+      && ok "$label" || bad "$label" "see $log"
 }
 
 job_snapshot(){
@@ -4914,6 +5165,28 @@ job_snapfix2_tables(){
   local label='snapfix2 repeated BGSAVE bounds RSS (both modes, both engines, atomic 0/1)'
   row_begin "$label"
   snapfix_case bgsave-loop "$label"
+}
+# frontrun11: the split-mode front RUN hand-off (claim-first Lua RUN on the admitting IO thread).
+frontrun11_case(){
+  py tests/frontrun11.py --case "$1" --binary "$CANDIDATE_BINARY" \
+      --oracle "$REDIS74_ROOT/src/redis-server" --cores "$CORES" --port "$PORT" \
+      --output "$TMPDIR/frontrun11-$1" >"$TMPDIR/frontrun11-$1.log" 2>&1 \
+      && ok "$2" || bad "$2" "see $TMPDIR/frontrun11-$1.log"
+}
+job_frontrun11_f1(){
+  local label='frontrun11 F1 every snapshot start on the IO owing a front RUN returns (both modes, engines, atomic 0/1)'
+  row_begin "$label"
+  frontrun11_case f1 "$label"
+}
+job_frontrun11_f2(){
+  local label='frontrun11 F2 SIGTERM with a queued front RUN exits cleanly (both modes, engines, atomic 0/1)'
+  row_begin "$label"
+  frontrun11_case f2 "$label"
+}
+job_frontrun11_a4(){
+  local label='frontrun11 A4 appendfsync always front RUN without a write replies (both modes, engines, atomic 0/1)'
+  row_begin "$label"
+  frontrun11_case a4 "$label"
 }
 
 job_datafix2_notouch(){
@@ -5237,6 +5510,7 @@ fi
 if [ "$oracle_ready" = 1 ]; then
   for atomic in 0 1; do for mode in 1s 2s; do for engine in epoll uring; do
     local reads="0 1"
+    [ "$mode" = 1s ] || reads=0
     for read_local in $reads; do
       booted=0
       export TOMO_TRACKFIX_SCHEDULE_DIR="$TMPDIR/schedule-$mode-$engine-a$atomic-rl$read_local"
@@ -5304,6 +5578,7 @@ fi
 if [ "$oracle_ready" = 1 ]; then
   for atomic in 0 1; do for mode in 1s 2s; do for engine in epoll uring; do
     local reads="0 1"
+    [ "$mode" = 1s ] || reads=0
     for read_local in $reads; do
       booted=0
       local options=(--atomic "$atomic" --net-io "$engine" --read-local "$read_local"
@@ -6346,7 +6621,8 @@ tlsboot no --tls-protocols "TLSv1.2 TLSv1.3" --tls-ciphers ECDHE-RSA-AES256-SHA3
     || bad "TLS coexistence purpose boot"
 row_begin "TLS pipeline/torn-record/coexistence battery"
 py tests/tls.py 127.0.0.1 "$TLS_PORT" "$TLS_DIR" no --plain-port "$PORT" --full \
-    --expect-ktls no >$TMPDIR/gate-tls-full.txt 2>&1 \
+    --expect-ktls no --oracle "$REDIS74_TLS_ROOT/src/redis-server" \
+    --oracle-port "$((PORT+2))" --oracle-cores "$CORES" >$TMPDIR/gate-tls-full.txt 2>&1 \
     && ok "TLS pipeline/torn-record/coexistence battery" \
     || bad "TLS correctness battery" "see $TMPDIR/gate-tls-full.txt"
 stop
@@ -6491,6 +6767,22 @@ job_witness_contracts(){
       || bad "witness falsification contracts (testmap + placement)" "see $TMPDIR/*_test.log"
 }
 
+job_chaos11_smoke(){
+  local label='chaos tool smoke (fused, atomic 1, databases 16, 120s, no faults)'
+  row_begin "$label"
+  if boot_fused "$CANDIDATE_BINARY" --atomic 1 --databases 16 --save '' \
+      --enable-debug-command yes && \
+      py tests/chaos11.py --host 127.0.0.1 --port "$PORT" --scenario all \
+          --seconds 120 --seed 11011 --workers 4 --conns-per-worker 4 \
+          --keys 256 --databases 16 --reply-timeout 20 --out "$TMPDIR/chaos" \
+          >"$TMPDIR/chaos.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/chaos.log and chaos/summary.json"
+  fi
+  stop
+}
+
 job_abba_selftest(){
 # The ABBA tier's own decision logic, saturation rules and rejection paths, exercised serverless so
 # a broken comparator is caught on any machine and before any measurement is trusted.
@@ -6544,6 +6836,51 @@ job_scriptfix4(){
   done; done
 }
 
+# hang11: busy-script liveness against Redis 7.4.10, one row per case and mode. Named partial
+# jobs only (GATE_ONLY_JOBS): no landing rows, EXPECT_QUICK/EXPECT_FULL stay maintainer-owned.
+# Each row owns its boots on PORT (candidate) and PORT+1 (oracle); never leave the preboot up.
+hang11_case(){
+  stop
+  local case=$1 mode label
+  for mode in 1s 2s; do
+    label="hang11 $case ($mode)"
+    row_begin "$label"
+    py tests/hang11_busy.py --case "$case" --binary "$CANDIDATE_BINARY" \
+        --oracle "$REDIS74_ROOT/src/redis-server" --mode "$mode" --cores "$CORES" \
+        --oracle-cores "$LOAD_CORES" --ratio "$GATE_RATIO" \
+        --net-io "${GATE_PROOF_NET_IO:-${GATE_NET_IO:-uring}}" --port "$PORT" \
+        --output "$TMPDIR/$case-$mode" >"$TMPDIR/$case-$mode.log" 2>&1 \
+        && ok "$label" || bad "$label" "see $TMPDIR/$case-$mode.log"
+  done
+}
+job_hang11_loadtimeout(){ hang11_case loadtimeout; }
+job_hang11_setgrowth(){ hang11_case setgrowth; }
+job_hang11_killkind(){ hang11_case killkind; }
+job_hang11_shutdown(){ hang11_case shutdown; }
+job_hang11_multibusy(){ hang11_case multibusy; }
+job_hang11_busyall(){ hang11_case busyall; }
+job_hang11_keysgrowth(){ hang11_case keysgrowth; }
+
+# h3fix11: differences from Redis 7.4.10 left open by hang11/claim11a, one row per case and mode.
+# Named partial jobs only (GATE_ONLY_JOBS); EXPECT_QUICK/EXPECT_FULL stay maintainer-owned.
+# Each row owns its boots on PORT (candidate) and PORT+1 (oracle); never leave the preboot up.
+h3fix11_case(){
+  stop
+  local case=$1 mode label
+  for mode in 1s 2s; do
+    label="h3fix11 $case ($mode)"
+    row_begin "$label"
+    py tests/h3fix11.py --case "$case" --binary "$CANDIDATE_BINARY" \
+        --oracle "$REDIS74_ROOT/src/redis-server" --mode "$mode" --cores "$CORES" \
+        --oracle-cores "$LOAD_CORES" --ratio "$GATE_RATIO" \
+        --net-io "${GATE_PROOF_NET_IO:-${GATE_NET_IO:-uring}}" --port "$PORT" \
+        --output "$TMPDIR/$case-$mode" >"$TMPDIR/$case-$mode.log" 2>&1 \
+        && ok "$label" || bad "$label" "see $TMPDIR/$case-$mode.log"
+  done
+}
+job_h3fix11_oommulti(){ h3fix11_case oommulti; }
+job_h3fix11_latency(){ h3fix11_case latency; }
+
 job_wave14_functions(){
   local label="wave14 function snapshot and journal history" scheduled="${WAVE14_CAPTURE_BINARY:-}"
   local select=()
@@ -6576,6 +6913,93 @@ job_wave14_order(){
     ok "wave14 script EXEC wake publication order"
   else
     bad "wave14 script EXEC wake publication order" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S1 (AUD-D D-S1-1): with --reorder 1, held long reads on the SAVE thread's owner are
+# admitted while SAVE waits for an AOF rewrite (fused 1s, uring and epoll). Partial-only row.
+job_stall11_progress(){
+  local label='stall11 held reads progress during SAVE behind an AOF rewrite (1s reorder 1)'
+  row_begin "$label"
+  if py tests/stall11_progress.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S5: an idle server reaps 100,000 keys of one deadline within 1.5 s with no command
+# (split and fused). Partial-only row.
+job_stall11_reap(){
+  local label='stall11 idle server reaps an expired burst within 1.5 s (2s and 1s)'
+  row_begin "$label"
+  if py tests/stall11_reap.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --ratio "$GATE_RATIO" --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S4 (AUD-C C3): a deadline whose expire-index registration fails to allocate (DEBUG
+# TABLE-ALLOC-FAIL) fails cleanly or is reaped; 1s read-local 1, 1s read-local 0, 2s. Partial-only.
+job_stall11_ttlindex(){
+  local label='stall11 failed expire-index registration fails cleanly or is reaped (1s rl1, 1s, 2s)'
+  row_begin "$label"
+  df -BG --output=avail / >"$TMPDIR/disk-before-build.txt"
+  if [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 25 ]; then
+    bad "$label" "less than 25G free before the deadline unit build"
+    return
+  fi
+  if taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/store-regression >"$TMPDIR/unit-build.log" 2>&1 &&
+      taskset -c "$CORES" build/store-regression deadline-insert-failure >"$TMPDIR/unit-insert.log" 2>&1 &&
+      taskset -c "$CORES" build/store-regression deadline-atomic-failure >"$TMPDIR/unit-atomic.log" 2>&1 &&
+      py tests/stall11_ttlindex.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --ratio "$GATE_RATIO" --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S6: the woken BLPOP's lpop/del keyspace events are published for every wake shape
+# (plain, EVAL, MULTI/EXEC, multi-key EXEC/EVAL across shards and owners); 2s and 1s.
+# Presence only; the order is recorded for the owner. Partial-only row.
+job_stall11_wake_events(){
+  local label='stall11 woken BLPOP keyspace events are published for every wake shape (2s, 1s)'
+  row_begin "$label"
+  if py tests/stall11_wake_events.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --ratio "$GATE_RATIO" --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S2 CANDIDATE (owner decision, AUD-E E-02): with shutdown-timeout 0 a shutdown wait that
+# makes no progress for 10 s fails, so a busy owner cannot hold SHUTDOWN forever (2s). Partial-only.
+job_stall11_shutdown(){
+  local label='stall11 candidate: SHUTDOWN behind a busy owner fails after 10 s without progress (2s)'
+  row_begin "$label"
+  if py tests/stall11_shutdown.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --ratio "$GATE_RATIO" --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
+  fi
+}
+
+# stall11 S3 CANDIDATE (owner decision, Redis TCL R2): blocked clients woken by one EXEC on one
+# shard are served in the order the keys were made ready (2s and 1s). Partial-only row.
+job_stall11_wake_order(){
+  local label='stall11 candidate: same-shard EXEC wakes blocked clients in Redis order (2s, 1s)'
+  row_begin "$label"
+  if py tests/stall11_wake_order.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      --ratio "$GATE_RATIO" --output "$TMPDIR/proof" >"$TMPDIR/proof.log" 2>&1; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/proof.log"
   fi
 }
 
@@ -6642,7 +7066,7 @@ job_multifix(){
       SLOWLOG-EXEC-BODY-NOT-LOGGED PAUSE-IN-MULTI PAUSE-EXEC-NOT-HELD; do
     label="multifix $root ($mode $engine)"
     row_begin "$label"; passed=1
-    for atomic in 0 1; do for read_local in 0 1; do for databases in 1 16; do
+    for atomic in 0 1; do for read_local in $([ "$mode" = 1s ] && echo "0 1" || echo 0); do for databases in 1 16; do
       if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" \
           --read-local "$read_local" --databases "$databases" --save '' --enable-debug-command yes; then
         py tests/multifix.py 127.0.0.1 "$PORT" --case "$root" \
@@ -6692,7 +7116,7 @@ job_storefix5(){
     row_begin "$label"; failed=0
     boot_fn=boot; [ "$mode" != 1s ] || boot_fn=boot_fused
     for engine in uring epoll; do for atomic in 0 1; do
-      for read_local in 0 1; do for databases in 1 16; do
+      for read_local in $([ "$mode" = 1s ] && echo "0 1" || echo 0); do for databases in 1 16; do
         if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" \
             --read-local "$read_local" --databases "$databases" --save '' \
             --enable-debug-command yes; then
@@ -6705,6 +7129,28 @@ job_storefix5(){
     done; done
     [ "$failed" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/$mode-*.log"
   done
+}
+
+# evict11: what a store under maxmemory and an allkeys policy keeps (tests/evict_capacity.py).
+# Every cell is a fresh boot on this slot's cores and port, both atomic modes, 16 shards; the
+# thresholds come from v1.0. Seven rows before the quick-tier exit: DQ=+7, DF=+7.
+evictcap_label(){
+  case "$1" in
+    split|fused|armed) echo "eviction capacity battery (${1/armed/fused+armed}, both atomic modes)";;
+    fused64) echo 'eviction capacity battery (fused, 64 shards)';;
+    paths) echo 'eviction string layout under maxmemory (every construction path)';;
+    bootload) echo 'eviction restart with maxmemory: keys, layout, capacity (AOF, snapshot)';;
+    enable) echo 'eviction CONFIG SET maxmemory on a populated server: keys and writes';;
+  esac
+}
+job_evictcap(){
+  local part=$1 label section=capacity modes=$1
+  label=$(evictcap_label "$part")
+  case "$part" in paths|bootload|enable) section=$part; modes='split fused armed';; esac
+  row_begin "$label"
+  py tests/evict_capacity.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --ratio "$GATE_RATIO" --section "$section" --modes $modes --output "$TMPDIR/$part" \
+      >"$TMPDIR/$part.log" 2>&1 && ok "$label" || bad "$label" "see $TMPDIR/$part.log"
 }
 
 # infofix: each directed row owns both modes/engines and both database runtimes.
@@ -6776,7 +7222,7 @@ job_climonfix4(){
       CLIENT-LIST-CMD-NAME; do
     label="climonfix4 $root ($mode $engine)"
     row_begin "$label"; passed=1
-    for databases in 1 16; do for atomic in 0 1; do for read_local in 0 1; do
+    for databases in 1 16; do for atomic in 0 1; do for read_local in $([ "$mode" = 1s ] && echo "0 1" || echo 0); do
       if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --databases "$databases" \
           --atomic "$atomic" --read-local "$read_local" --save ''; then
         py tests/climonfix4.py --host 127.0.0.1 --port "$PORT" --case "$root" \
@@ -6943,7 +7389,7 @@ row_begin "read-local ownership-invariant build"
 pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $RLDBG "$PWD/build/gate-cache/obj-rlcachedbg" \
     "-std=c++20 -O2 -g -march=native -pthread -DTOMO_JEMALLOC -DTOMO_RL_CACHE_DEBUG -I." \
     "-ljemalloc -luring -pthread -lssl -lcrypto -lm" \
-    src/main.cc src/net/tls.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-rlcachedbg-build.txt \
+    src/main.cc src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-rlcachedbg-build.txt \
     && ok "read-local ownership-invariant build" \
     || bad "read-local ownership-invariant build" "see $TMPDIR/gate-rlcachedbg-build.txt"
 }
@@ -7014,7 +7460,7 @@ job_core_tsan_build(){
   # Match the core unit's Makefile dependencies: reorder's fused boot selector
   # references run_fused_server in genthread.cc even in this serverless binary.
   local source sources=()
-  for source in src/net/tls.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
+  for source in src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
     # Match Makefile's SERVER_ONLY_SRC exclusion; this binary has its own main.
     [ "$source" = src/core/version.cc ] || sources+=("$source")
   done
@@ -7212,6 +7658,11 @@ job_dependencies(){
     release|asan|rldbg|core_tsan_build|waits_tsan_build|racefix_tsan_build|tailgen_build|config_unit|filter_unit|ring_unit|storage_units|acl_metadata|cmd_metadata|abba_selftest|reorder_sync|witness_contracts) ;;
     flip_unit) echo production_units;; # ctlfix-unit links the shared release objects
     stallfix_units|core_units|flipfix_units|flipfix5_units|flipfix6_units|flipfix7_units|atomfix6_units) echo 'production_units core_tsan_build';;
+    block11_units|block11_snapshot_units) echo 'production_units core_tsan_build';;
+    snapstall11_units|snapstall11_drain_units) echo 'production_units core_tsan_build';;
+    snapstall12_units) echo 'production_units core_tsan_build';;
+    collapse11_units) echo 'production_units core_tsan_build';;
+    hot8hang11_units) echo 'production_units core_tsan_build';;
     racefix_counters) echo racefix_tsan_build;;
     racefix_climon) echo production_units;;
     compat2) echo 'release production_units redis_tcl';;
@@ -7293,6 +7744,7 @@ collect_job config_unit
 collect_job source_identity
 collect_job atomfix6_units
 for atomfix6_mode in 1s 2s; do for atomfix6_rl in 0 1; do for atomfix6_db in 1 16; do
+  [ "$atomfix6_mode" != 2s ] || [ "$atomfix6_rl" = 0 ] || continue
   collect_job "atomfix6-live-$atomfix6_mode-$atomfix6_rl-$atomfix6_db"
 done; done; done
 # mset8fix: five rows before the quick-tier exit (DQ=+5, DF=+5); EXPECT stays maintainer-owned.
@@ -7359,6 +7811,20 @@ collect_job atomfix5_watch
 collect_job atomfix5_accounting
 collect_job stallfix_cuts
 collect_job stallfix_units
+# block11: its two serverless rows are in JOB_NAMES for every tier; a complete run started them
+# but collected neither. Collected here, before the quick exit: DQ=+2, DF=+2 (int4v inventory).
+collect_job block11_units
+collect_job block11_snapshot_units
+# snapstall11: its two serverless rows are in JOB_NAMES for every tier (next to block11's); a
+# complete run started them but collected neither. Collected here, before the quick exit:
+# DQ=+2, DF=+2 (int6v inventory).
+collect_job snapstall11_units
+collect_job snapstall11_drain_units
+# collapse11 and hot8hang11: one serverless row each, in JOB_NAMES for every tier (next to
+# snapstall11's); a complete run started both but collected neither (block11's defect a third
+# time). Collected here, before the quick exit: DQ=+2, DF=+2 (int9v inventory).
+collect_job collapse11_units
+collect_job hot8hang11_units
 collect_job core_units
 # flipfix: two serverless sanitizer rows before the quick exit (+2 quick / +2 full).
 collect_job flipfix_units
@@ -7453,7 +7919,7 @@ collect_job release_batteries
 
 # Sixteen boots, two rows each, collected BEFORE the quick exit: DQ=DF=+32.
 # EXPECT and the label fixture remain maintainer-owned.
-for TR_SHAPE in 2s-0 2s-1 1s-0 1s-1; do for TR_ENGINE in uring epoll; do
+for TR_SHAPE in 2s-0 1s-0 1s-1; do for TR_ENGINE in uring epoll; do
   for TR_ATOMIC in 0 1; do
     collect_job "tornread-$TR_SHAPE-$TR_ENGINE-$TR_ATOMIC"
     collect_job "tornhold-$TR_SHAPE-$TR_ENGINE-$TR_ATOMIC"
@@ -7528,6 +7994,9 @@ for AT in 0 1; do
     collect_job "evict-$EVSEC-armed-$AT"
   done
 done
+# evict11: capacity under maxmemory and the string layout it needs, seven rows (DQ=+7, DF=+7;
+# EXPECT and the label fixture stay with the maintainer).
+for EVCAP in split fused armed fused64 paths bootload enable; do collect_job "evictcap-$EVCAP"; done
 
 collect_job bplus
 collect_job rlfix3_zc
@@ -7570,6 +8039,7 @@ collect_job txnorder_wound
 collect_job txnorder2
 collect_job txnorder_wake
 for TM in fused split; do for AT in 0 1; do collect_job "txnorder-$TM-$AT"; done; done
+for TM in fused split; do for AT in 0 1; do collect_job "onewave11-$TM-$AT"; done; done
 
 collect_job script_bounds
 collect_job scriptfix
@@ -7614,10 +8084,15 @@ collect_job wave15_errorstats
 collect_job wave15_aof_participants
 collect_job wave15_aof_large
 collect_job snapfix_shutdown
+for TM in 1s 2s; do for DB in 1 16; do collect_job "exit11-$TM-$DB"; done; done
 collect_job snapfix_bgsave_script
 collect_job snapfix_bgsave_exec
 # snapfix2: one independent RSS row before the quick exit, DQ=+1 / DF=+1.
 collect_job snapfix2_tables
+# frontrun11: three rows before the quick exit, DQ=+3 / DF=+3; EXPECT stays maintainer-owned.
+collect_job frontrun11_f1
+collect_job frontrun11_f2
+collect_job frontrun11_a4
 
 collect_job notify
 # pubtrackfix: DQ=DF=+4 here, before quick exit; EXPECT remains owner-owned.
@@ -7663,9 +8138,9 @@ collect_job tls
 # DQ=+4, DF=+4. EXPECT_QUICK/EXPECT_FULL remain maintainer-owned.
 for IOWAKE_CASE in tls aof bgsave loadaof; do collect_job "iowake-$IOWAKE_CASE"; done
 
-# ---- A. mandatory feature matrix (35 rows, BEFORE the quick-tier exit) -----------------------
+# ---- A. mandatory feature matrix (23 rows, BEFORE the quick-tier exit) -----------------------
 # No inherited feature defaults: feature_gate.py sets --thread-mode {1s,2s}, --read-local {0,1},
-# --client-lb {0,1}, --reorder {0,1}, --flip-auto {0,1} in the full 32-way product, and explicitly
+# --client-lb {0,1}, --reorder {0,1}, --flip-auto {0,1} in the supported 20-cell product, and explicitly
 # sets both values of --atomic, --key-lb, --client-lb across it. The last three rows exercise
 # --shards {-1,1,16,256}, --ratio, --place, --shard-home (including empty owners), and --no-pin.
 # The eight fused + flip-auto=1 cells must refuse the exact documented unsupported combination;
@@ -7674,6 +8149,7 @@ for IOWAKE_CASE in tls aof bgsave loadaof; do collect_job "iowake-$IOWAKE_CASE";
 # inventory assertion refuses a missing value/product entry. See docs/gates.md.
 for FM in 1s 2s; do
   for FR in 0 1; do for FC in 0 1; do for FQ in 0 1; do for FF in 0 1; do
+    [ "$FM" != 2s ] || { [ "$FR" = 0 ] && [ "$FQ" = 0 ]; } || continue
     FEATURE_CELL=$FM-$FR-$FC-$FQ-$FF
     collect_job "feature-cell-$FEATURE_CELL"
   done; done; done; done
@@ -7688,6 +8164,7 @@ collect_job abba_selftest
 # joins the two existing full-tier matrix rows and does not add public ledger rows.
 for MD_MODE in 1s 2s; do
   for MD_RL in 0 1; do for MD_AT in 0 1; do
+    [ "$MD_MODE" != 2s ] || [ "$MD_RL" = 0 ] || continue
     collect_job "multidb-$MD_MODE-$MD_RL-$MD_AT"
   done; done
 done

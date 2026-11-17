@@ -5,6 +5,7 @@
 // translation unit is cold by construction and nothing in it may appear on the GET/SET path.
 #pragma once
 #include <cstdint>
+#include <atomic>
 #include "../base/slice.h"
 
 namespace tomo {
@@ -25,6 +26,11 @@ bool server_tail_wait_ready(const Op& op, Client* client);
 // CONFIG subcommands owned by this file. Each returns false when `op` names a subcommand it does
 // not handle, leaving the caller's own dispatch (GET/SET) and error reply untouched.
 bool server_tail_config_subcommand(Op& op);
+// Cold rewrite diagnostic, published for INFO server.
+inline std::atomic<uint64_t> rewrite_normalized_values{0};
+inline uint64_t config_rewrite_normalized_values() {
+    return rewrite_normalized_values.load(std::memory_order_relaxed);
+}
 
 // COMMAND subcommands owned by this file: LIST / GETKEYS / GETKEYSANDFLAGS / HELP.
 bool server_tail_command_subcommand(Op& op);

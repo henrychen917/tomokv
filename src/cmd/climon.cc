@@ -7,6 +7,7 @@
 
 #include "../core/io_loop.h"
 #include "cmdmeta.h"
+#include "debug.h"
 #include "client_pause.h"
 #include "scripting.h"
 
@@ -1408,7 +1409,7 @@ void IoLoop::climon_handle_client_request(PubSubEvent& event) {
                 victim->mark_closing();
                 mark_active(victim);
             } else {
-                close_client(victim);
+                force_close_client(victim);
             }
         }
     }

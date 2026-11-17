@@ -28,10 +28,6 @@ bool txn_group_prepare(ScatterState& state, Server& server, uint32_t io, Scatter
         auto attempt = std::make_unique<TxnGroupAttempt>();
         attempt->retry.unit = &state;
         attempt->retry.owner_io = io;
-        attempt->arrived.assign(server.nshards(), 0);
-        attempt->place_blockers = std::make_unique<TxnPlaceBlocker[]>(server.nshards());
-        attempt->claims.resize(server.nshards());
-        attempt->retire_claims.resize(server.nshards());
         attempt->age_ns = now_ns();
         attempt->age_io = io;
         attempt->age_seq = ++server.multi_retry_lane(io).age_seq;
@@ -44,6 +40,9 @@ bool txn_group_prepare(ScatterState& state, Server& server, uint32_t io, Scatter
         if (state.kind == Kind::Sort && state.sort_options.deref)
             std::fill_n(participant, server.nshards(), true);
         const auto count = std::count(participant, participant + server.nshards(), true);
+        // Allocate before rebinding state.groups to attempt-owned storage. An
+        // OOM must not leave the caller pointing at a destroyed placement array.
+        attempt->slots.init(count, nullptr, participant);
         if (count > state.group_cap) {
             attempt->placement_groups = std::make_unique<ShardGroup[]>(server.nshards());
             std::copy_n(state.groups, state.nsub, attempt->placement_groups.get());
@@ -94,7 +93,8 @@ bool txn_group_release(ScatterState& state) {
     return true;
 }
 
-// Build physical-key claims on their owner before its arrival is counted.
+// Build physical-key claims on their owner. Scripts proceed directly to placement;
+// other dependency-bearing groups retain the arrival barrier.
 // Dynamic SORT requests are covered by whole-shard read holds from phase one.
 bool txn_group_arrive(ScatterState& state, Shard& shard, Op& op) {
     auto* attempt = state.group_attempt();
@@ -113,12 +113,20 @@ bool txn_group_arrive(ScatterState& state, Shard& shard, Op& op) {
                 const auto mode = (store && i != 0) || (state.kind == Kind::Copy && i == 0)
                                       ? TxnClaimMode::Read
                                       : TxnClaimMode::Write;
-                txn_add_claim(claims, op.arg(key.arg), mode);
+                const bool arena = state.kind == Kind::Script;
+                txn_add_claim(claims, arena ? attempt->claim_keys[i] : op.arg(key.arg), mode,
+                              false, arena);
             }
             if (state.kind == Kind::Flush) txn_add_claim(claims, {}, TxnClaimMode::Write, true);
             if (state.kind == Kind::Sort && state.sort_options.deref)
                 txn_add_claim(claims, {}, TxnClaimMode::Read, true);
-            if (claims.size() > kTxnClaimsPerShard) attempt->retire_claims[shard.id()] = claims;
+            if (claims.size() > kTxnClaimsPerShard) {
+                if (state.kind == Kind::Script) {
+                    auto& exact = attempt->retire_claims[shard.id()];
+                    for (const auto& claim : claims)
+                        txn_add_claim(exact, claim.key.slice(), claim.mode, claim.key.empty(), true);
+                } else attempt->retire_claims[shard.id()] = claims;
+            }
             txn_cap_claims(claims);
             noted |= 8u;
         } catch (const std::bad_alloc&) {
@@ -127,12 +135,21 @@ bool txn_group_arrive(ScatterState& state, Shard& shard, Op& op) {
             return true;
         }
     }
+#ifndef TOMO_ONEWAVE_RESTORE_BARRIER
+    if (state.kind == Kind::Script) return true;
+#endif
     if (!(noted & 1u)) {
         if (txn_blind_scan(shard, claims, &state) != TxnBlind::Clear) return false;
         noted |= 1u;
         attempt->arrivals.fetch_add(1, std::memory_order_acq_rel);
     }
-    return attempt->arrivals.load(std::memory_order_acquire) == attempt->participants;
+    const bool ready = attempt->arrivals.load(std::memory_order_acquire) == attempt->participants;
+#ifdef TOMO_ONEWAVE_RESTORE_BARRIER
+    if (!ready && state.kind == Kind::Script)
+        state.server->note_script_onewave(state.server->worker_of_shard(shard.id()),
+                                          Server::ScriptOnewaveCounter::ArrivalParks);
+#endif
+    return ready;
 }
 
 bool /* TOMO_TOOL_BIND txn_group_ready */ txn_group_ready(ScatterState& state, Shard& shard,
@@ -145,12 +162,21 @@ bool /* TOMO_TOOL_BIND txn_group_ready */ txn_group_ready(ScatterState& state, S
     if (!txn_group_arrive(state, shard, op)) return false;
     if (state.aborted.load(std::memory_order_acquire)) return false;
     auto& claims = attempt->claims[shard.id()];
-    const auto blind = txn_blind_scan(shard, claims, &state);
+    auto blind = txn_blind_scan(shard, claims, &state);
+#ifdef TOMO_ONEWAVE_TEST
+    if (TOMO_ONEWAVE_TEST(3) && blind == TxnBlind::Completing) blind = TxnBlind::Clear;
+#endif
     if (blind == TxnBlind::Completing) return false;
     if (blind == TxnBlind::Crossing) {
+#ifdef TOMO_ONEWAVE_TEST
+        if (TOMO_ONEWAVE_TEST(2)) return false;
+#endif
         TxnPhase placing = TxnPhase::Placing;
         if (attempt->phase.compare_exchange_strong(placing, TxnPhase::Wounded,
                                                    std::memory_order_acq_rel)) {
+            if (state.kind == Kind::Script)
+                state.server->note_script_onewave(state.server->worker_of_shard(shard.id()),
+                                                  Server::ScriptOnewaveCounter::BlindRestarts);
             uint64_t zero = 0;
             state.epoch.compare_exchange_strong(zero, kAtomicCancelledEpoch,
                                                 std::memory_order_acq_rel);
@@ -202,6 +228,9 @@ bool /* TOMO_TOOL_BIND txn_group_ready */ txn_group_ready(ScatterState& state, S
         }
     }
     noted |= 4u;  // plain writers cannot pass a shard that has started its read phase
+#ifdef TOMO_ONEWAVE_TEST
+    if (TOMO_ONEWAVE_TEST(6)) noted &= ~4u;
+#endif
     return true;
 }
 
@@ -308,8 +337,10 @@ ScatterFinish txn_group_retry(Server& server, ThreadCtx& self, Ring& ring, const
     state.commit_client = task.client;
     state.commit_op_id = task.op_id;
     state.commit_shard = task.shard;
-    multi_enqueue_node(server, state.owner_io, state.group_attempt()->retry);
-    server.thread(state.owner_io).wake_if_parked(ring, self.sig());
+    // The retry consumer may retire the state as soon as it is published.
+    const uint32_t owner_io = state.owner_io;
+    multi_enqueue_node(server, owner_io, state.group_attempt()->retry);
+    server.thread(owner_io).wake_if_parked(ring, self.sig());
     return ScatterFinish::Waiting;
 }
 
@@ -538,7 +569,9 @@ void txn_group_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterAr
     server.atomic_apply_open(self.id(), next->apply_open);
     xshard_destroy(&previous, pool, self.id());
     server.note_txn(self.id(), TxnCounter::GroupRetries);
-    for (uint32_t i = 0; i < next->nsub; ++i) {
+    // The last post lets the wave complete and its completer rebuild the groups.
+    const uint32_t nsub = next->nsub;
+    for (uint32_t i = 0; i < nsub; ++i) {
         const int32_t sid = next->groups[i].shard;
         auto& owner = server.thread(server.worker_of_shard(sid));
         if (!scatter_post_task_quiet<IofusedPrivateQueue>(
@@ -555,9 +588,14 @@ void txn_group_shutdown(ScatterState& state, ScatterArenaPool& pool) {
     state.aborted.store(true, std::memory_order_relaxed);
     aof_abort_scatter_group(state);
     for (uint32_t sid = 0; sid < server.nshards(); ++sid)
-        server.shard(sid).watch_finish_unit(state.group_attempt()->claims[sid], &state);
-    Client& client = *state.commit_client;
-    Op& op = client.rob().at(state.commit_op_id);
+        if (state.group_attempt()->slots.index[sid] != UINT16_MAX)
+            server.shard(sid).watch_finish_unit(state.group_attempt()->claims[sid], &state);
+    // A split front-RUN continuation names its command through the front task, as the IO's
+    // ordinary pass reads it; commit_client is set only by the retry and hand-off paths.
+    const auto& attempt = *state.group_attempt();
+    const bool front = attempt.script_front_waiting;
+    Client& client = *(front ? attempt.script_front_task.client : state.commit_client);
+    Op& op = client.rob().at(front ? attempt.script_front_task.op_id : state.commit_op_id);
     if (state.blocking_origin) blocking_scatter_retire(server, client, state);
     client.atomic_group_finished();
     op.detach_scatter_state();
@@ -577,6 +615,12 @@ void atomic_free_unit_intent(UnitRef* allocation) {
         const auto& intent = *reinterpret_cast<const AtomicScriptIntent*>(&unit + 1);
         const uint32_t shard =
             intent.kind == 2 ? intent.hash : state.server->router().shard_of(intent.hash);
+        if (state.script_front_run && static_cast<int32_t>(shard) == state.script_coordinator_shard) {
+            auto& stats = state.server->shard(shard).stats();
+            stats.hits += state.group_attempt()->script_lookup_hits;
+            stats.misses += state.group_attempt()->script_lookup_misses;
+            state.group_attempt()->script_lookup_hits = state.group_attempt()->script_lookup_misses = 0;
+        }
         state.server->shard(shard).watch_finish_unit(state.group_attempt()->claims[shard], &state);
         state.server->shard(shard).watch_finish_unit(state.group_attempt()->retire_claims[shard],
                                                      &state);

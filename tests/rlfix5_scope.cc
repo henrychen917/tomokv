@@ -14,9 +14,8 @@ using namespace tomo;
 #define PARSER(name, args)                                                                \
     extern "C" int name(void*, Client*) asm("_ZN" NSM "6IoLoop18parse_and_dispatchI" args \
                                             "EEENS0_14DispatchResultEPNS_6ClientE")
-PARSER(parse_fused, "Lb0ELj32ELb0");
-PARSER(parse_split, "Lb0ELj0ELb0");
-PARSER(parse_local_split, "Lb0ELj32ELb1");
+PARSER(parse_fused, "Lb0ELj32");
+PARSER(parse_split, "Lb0ELj0");
 extern "C" void exec_split(void*, const Task*, unsigned) asm(
     "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void exec_fused(void*, const Task*, unsigned) asm(
@@ -51,6 +50,7 @@ struct CoreConcurrencyTest {
         std::vector<std::unique_ptr<Client>> clients;
         Fixture(bool one_, bool local_, bool tracking)
             : one(one_), local(local_), reader(one ? 7 : 0), owner(one ? 0 : 6) {
+            need(one || !local); // split-local execution was removed in 1.1
             cpu_set_t allowed;
             CPU_ZERO(&allowed);
             need(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
@@ -168,8 +168,6 @@ struct CoreConcurrencyTest {
         void parse(Client& c) {
             if (one)
                 parse_fused(&io, &c);
-            else if (local)
-                parse_local_split(&io, &c);
             else
                 parse_split(&io, &c);
         }

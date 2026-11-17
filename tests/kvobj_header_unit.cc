@@ -35,8 +35,8 @@ static void release(KvObj* object) {
     // External collection fixtures below borrow a dummy payload. Avoid the type
     // destructor; only the external STRING fixture owns an allocation here.
     if (object->type == uint8_t(Type::String) && object->encoding() == Enc::Extern)
-        free_sized(object->external_ptr(), good_size(object->vlen));
-    free_sized(object, kvobj_capacity(object));
+        tomo::free_sized(object->external_ptr(), good_size(object->vlen));
+    tomo::free_sized(object, kvobj_capacity(object));
 }
 
 int main(int argc, char** argv) {
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
                     ++checked;
                 }
                 if (wants("string")) {
-                    const std::string value(kEmbedThreshold + 1, 'v');
+                    const std::string value(kEmbedCap + 1, 'v');
                     auto* o = kvobj_new_string(key, Slice(value), deadline, reserved);
                     compare("string", o, key, Type::String, Enc::Extern, value.size(), ttl,
                             KvObjFlags::OwnsExtern, deadline);

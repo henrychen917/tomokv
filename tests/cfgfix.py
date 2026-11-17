@@ -90,9 +90,10 @@ def supervisor_trial(a, mode, engine):
     # protocol on private filesystem and abstract sockets, including their
     # different sockaddr lengths. No host supervisor is contacted.
     messages = {}
-    variants = [('base', ()), ('armed', ('--read-local', '1'))]
+    variants = [('base', ())]
     if mode == '1s':
-        variants += [('reorder', ('--reorder', '1')),
+        variants += [('armed', ('--read-local', '1')),
+                     ('reorder', ('--reorder', '1')),
                      ('armed-reorder', ('--read-local', '1', '--reorder', '1'))]
     for abstract, (variant, extra) in itertools.product((False, True), variants):
         short = Path('build/cfgfix') / f'notify-{os.getpid()}-{mode}-{engine}.sock'

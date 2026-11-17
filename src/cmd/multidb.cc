@@ -1,4 +1,5 @@
 #include "multidb.h"
+#include "scripting.h"
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -74,7 +75,17 @@ struct DatabaseMap::State {
     }
 };
 
-DatabaseMap::DatabaseMap() noexcept = default;
+DatabaseMap::DatabaseMap() noexcept {
+    // DB0 has no namespace grace. Its State holds only the worker exit count that
+    // join_workers waits for (count stays 0: no participant, no eventfd).
+    if constexpr (kSingleDatabase) {
+        state_.reset(new (std::nothrow) State);
+        if (!state_) {
+            std::fprintf(stderr, "fatal: could not allocate the database worker exit count\n");
+            std::abort();
+        }
+    }
+}
 // Caller has stopped/joined all readers, including cold readers. No early free
 // is attempted for participants that stopped without acknowledging the last swap.
 DatabaseMap::~DatabaseMap() = default;
@@ -306,6 +317,7 @@ void DatabaseMap::monitor(Server& server) {
 }
 
 void DatabaseMap::worker_entered(uint32_t tid) {
+    script_bind_worker(tid);
     if constexpr (kSingleDatabase) return;
     if (!state_) return;
     state_->participants[tid].native_tid.store(::gettid(), std::memory_order_relaxed);
@@ -316,7 +328,17 @@ void DatabaseMap::worker_entered(uint32_t tid) {
 }
 
 void DatabaseMap::worker_exited(uint32_t tid) {
-    if constexpr (kSingleDatabase) return;
+    script_bind_worker(128);
+    if constexpr (kSingleDatabase) {
+        if (!state_) return;
+        auto& s = *state_;
+        {
+            std::lock_guard lock(s.wait_mutex);
+            s.exited.fetch_add(1, std::memory_order_release);
+        }
+        s.changed.notify_all();
+        return;
+    }
     if (!state_) return;
     auto& s = *state_;
     // The lifetime guard surrounds the WHOLE worker lambda, including boot,
@@ -328,7 +350,21 @@ void DatabaseMap::worker_exited(uint32_t tid) {
 }
 
 void DatabaseMap::join_workers(Server& server, std::vector<std::thread>& workers) {
-    if constexpr (!kSingleDatabase) {
+    if constexpr (kSingleDatabase) {
+        // Join none before every worker has passed its exit mark, as the multi-database image
+        // below does. A worker's thread_local storage lies in its stack mapping, which join hands
+        // to glibc's stack cache (unmapped beyond 40 MiB), and workers hold each other's TLS
+        // addresses: the retry lane signal (multi_bind_retry_lane) is stored through by any
+        // worker that completes a unit of that IO's connection. One still running a long
+        // command at stop does so after the others have exited. Unbounded, like join itself.
+        if (state_) {
+            auto& s = *state_;
+            std::unique_lock lock(s.wait_mutex);
+            s.changed.wait(lock, [&] {
+                return s.exited.load(std::memory_order_acquire) >= workers.size();
+            });
+        }
+    } else {
         if (state_) {
             auto& s = *state_;
             uint64_t stop_since = 0;

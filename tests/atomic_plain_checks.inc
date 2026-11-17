@@ -112,8 +112,10 @@ void plain_scatter_check(Server& server, const std::string& verb) {
 }
 
 void plain_blocking_check(Server& server) {
-    for (const auto kind : {BlockingKind::Blpop, BlockingKind::Brpop, BlockingKind::Blmpop,
-                            BlockingKind::Bzpopmin, BlockingKind::Bzpopmax, BlockingKind::Bzmpop}) {
+    for (const auto& [kind, command] :
+         {std::pair{BlockingKind::Blpop, "BLPOP"}, {BlockingKind::Brpop, "BRPOP"},
+          {BlockingKind::Blmpop, "BLMPOP"}, {BlockingKind::Bzpopmin, "BZPOPMIN"},
+          {BlockingKind::Bzpopmax, "BZPOPMAX"}, {BlockingKind::Bzmpop, "BZMPOP"}}) {
         const auto key = key_on(server, 0, ("wake-" + std::to_string(int(kind))).c_str());
         auto& shard = server.shard(0);
         auto& store = shard.store();
@@ -133,6 +135,10 @@ void plain_blocking_check(Server& server) {
         client.set_id(999);
         Op* op = client.rob().acquire();
         require(op, "blocking reply slot acquired");
+        // Live waiters retain the parsed command's spec through dispatch and every wake.
+        // Deferred notification setup uses it even when notifications are disabled.
+        op->spec = command_lookup(slice(command));
+        require(op->spec, "blocking command spec found");
         BlockingState state;
         state.server = &server;
         state.client = &client;

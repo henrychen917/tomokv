@@ -7,6 +7,7 @@ import hashlib
 import os
 import socket
 import sys
+import time
 
 
 HOST, PORT = sys.argv[1], int(sys.argv[2])
@@ -113,9 +114,23 @@ try:
     note("two declared KEYS are accepted",
          declared_pair == [anchor.encode(), candidate.encode()], repr(declared_pair))
 
-    runaway = error_of(c, "EVAL", "while true do end", 0)
-    note("instruction hook aborts runaway script with BUSY", runaway.startswith("BUSY "), runaway)
-    note("server remains responsive after hook abort", c.cmd("PING") == b"PONG")
+    old_limit = c.cmd("CONFIG", "GET", "lua-time-limit")[1]
+    c.cmd("CONFIG", "SET", "lua-time-limit", 50)
+    c.sock.sendall(frame("EVAL", "while true do end", 0))
+    time.sleep(.1)
+    killer = Resp()
+    try:
+        assert killer.cmd("SCRIPT", "KILL") == b"OK"
+        try:
+            c.read()
+            runaway = ""
+        except RespError as exc:
+            runaway = str(exc)
+    finally:
+        killer.close()
+        c.cmd("CONFIG", "SET", "lua-time-limit", old_limit)
+    note("SCRIPT KILL stops a read-only runaway", runaway.startswith("ERR Script killed"), runaway)
+    note("server remains responsive after kill", c.cmd("PING") == b"PONG")
 
     c.cmd("SET", keys[0], "not-a-list")
     propagated = error_of(c, "EVAL", "return redis.call('LPUSH',KEYS[1],'x')", 1, keys[0])
@@ -141,10 +156,10 @@ try:
 
         c.cmd("SET", keys[4], "before")
         killed = error_of(c, "EVAL",
-                          "redis.call('SET',KEYS[1],'after'); while true do end", 1, keys[4])
+                          "redis.call('SET',KEYS[1],'after'); local n=0; for i=1,1000000 do n=n+i end; error('long-body')", 1, keys[4])
         killed_value = c.cmd("GET", keys[4])
-        note("atomic %s retains effects of a killed script" % mode,
-             killed.startswith("BUSY ") and killed_value == b"after",
+        note("atomic %s retains effects after a long script raises" % mode,
+             "long-body" in killed and killed_value == b"after",
              "%r %r" % (killed, killed_value))
 
     c.cmd("SCRIPT", "FLUSH")

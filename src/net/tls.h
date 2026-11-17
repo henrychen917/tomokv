@@ -83,6 +83,9 @@ public:
     bool ktls() const { return state_ == State::Ktls; }
     bool was_ktls() const { return ktls_engaged_; }
     bool fd_handshake() const { return fd_handshake_; }
+    // IO-owner sidecar: terminal input must drain before transport teardown.
+    bool input_ended = false;
+
     bool failed() const { return state_ == State::Failed; }
     bool shutdown_started() const { return shutdown_started_; }
 

@@ -9,6 +9,7 @@ Run against a purpose-booted server:
 """
 
 import argparse
+from pathlib import Path
 import os
 import socket
 import ssl
@@ -346,14 +347,74 @@ def abrupt_midstream(host, tls_port, cert_dir, client_kind):
     print("  ok   abrupt disconnects during 1MiB input and output", flush=True)
 
 
-def full_battery(host, tls_port, plain_port, cert_dir, mode, expect_ktls):
+def config_names(reply):
+    if not isinstance(reply, list) or not reply or len(reply) % 2:
+        raise AssertionError("malformed CONFIG GET tls-* reply: %r" % (reply,))
+    names = reply[::2]
+    if len(set(names)) != len(names):
+        raise AssertionError("duplicate TLS config name: %r" % (names,))
+    return sorted(names)
+
+
+def check_config_names(reply, expected):
+    actual = config_names(reply)
+    if actual != expected:
+        raise AssertionError("TLS config names differ from Redis 7.4.10: missing=%r extra=%r" %
+                             (sorted(set(expected) - set(actual)), sorted(set(actual) - set(expected))))
+
+
+def oracle_config_names(binary, port, cores, directory):
+    from _lib import wait_ready
+    from gate_quiet import occupied_ports
+    if occupied_ports((port,)):
+        raise AssertionError("TLS oracle port is occupied: %s" % port)
+    directory = Path(directory).resolve()
+    log = directory / 'config-oracle.log'
+    with log.open('w') as output:
+        proc = subprocess.Popen(['taskset', '-c', cores, str(Path(binary).resolve()),
+                                 '--bind', '127.0.0.1', '--port', str(port), '--save', '',
+                                 '--appendonly', 'no', '--dir', str(directory)],
+                                stdout=output, stderr=subprocess.STDOUT,
+                                env=dict(os.environ, LC_ALL='C'))
+        try:
+            # Redis has a different ready banner. PING and INFO process_id
+            # still bind this connection to our live child before any probe.
+            c = wait_ready('127.0.0.1', port, process=proc)
+            try:
+                assert b'redis_version:7.4.10\r\n' in c.must('INFO', 'server'), 'wrong TLS oracle version'
+                names = config_names(c.must('CONFIG', 'GET', 'tls-*'))
+                (directory / 'config-oracle-names.txt').write_text(
+                    '\n'.join(name.decode() for name in names) + '\n')
+                return names
+            finally:
+                c.close()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise AssertionError('TLS config oracle did not stop')
+            assert proc.returncode == 0, ('TLS config oracle exit', proc.returncode, log)
+
+
+def full_battery(host, tls_port, plain_port, cert_dir, mode, expect_ktls, oracle_names):
     client_kind = "good" if mode == "yes" else "none"
     admin = Conn(host, tls_port, context(cert_dir, client_kind), timeout=60)
     suppressed_before_get = int(parse_stats(admin).get("tls_zc_suppressed", "0"))
 
     config_reply = admin.command("CONFIG", "GET", "tls-*")
-    if not isinstance(config_reply, list) or len(config_reply) != 20:
-        raise AssertionError("CONFIG GET tls-* omitted a TLS knob: %r" % (config_reply,))
+    check_config_names(config_reply, oracle_names)
+    mutant = config_reply.copy()
+    mutant[0] = b'tls-missing-control'
+    try:
+        check_config_names(mutant, oracle_names)
+    except AssertionError:
+        print('  ok   same-count wrong-name TLS inventory control rejected', flush=True)
+    else:
+        raise AssertionError('TLS inventory negative control survived')
     config_values = dict(zip(config_reply[0::2], config_reply[1::2]))
     if (config_values.get(b"tls-port") != str(tls_port).encode() or
             config_values.get(b"tls-auth-clients") != mode.encode() or
@@ -362,7 +423,7 @@ def full_battery(host, tls_port, plain_port, cert_dir, mode, expect_ktls):
     immutable = admin.command("CONFIG", "SET", "tls-port", str(tls_port))
     if not isinstance(immutable, RuntimeError) or "immutable" not in str(immutable):
         raise AssertionError("CONFIG SET changed a boot-only TLS knob")
-    print("  ok   all TLS knobs are visible and boot-only", flush=True)
+    print("  ok   TLS names match Redis; listener/auth values and boot-only tls-port preserved", flush=True)
 
     handshake_matrix(host, tls_port, cert_dir, client_kind, admin, expect_ktls)
 
@@ -525,6 +586,10 @@ def main():
     parser.add_argument("--close-after-reply", action="store_true")
     parser.add_argument("--expect-ktls", choices=("yes", "no"), default="yes")
     parser.add_argument("--generate", metavar="DIR")
+    parser.add_argument("--oracle", default=os.path.join(
+        os.environ.get('REDIS74_TLS_ROOT', '/home/user/Projects/redis74-tls'), 'src/redis-server'))
+    parser.add_argument("--oracle-port", type=int, default=os.environ.get('GATE_SPARE_PORT'))
+    parser.add_argument("--oracle-cores", default=os.environ.get('GATE_CORES'))
     args = parser.parse_args()
     if args.generate:
         generate(args.generate)
@@ -538,8 +603,11 @@ def main():
     if args.full:
         if not args.plain_port:
             parser.error("--full requires --plain-port")
+        if not args.oracle_port or not args.oracle_cores:
+            parser.error("--full requires --oracle-port and --oracle-cores (or gate slot environment)")
+        names = oracle_config_names(args.oracle, args.oracle_port, args.oracle_cores, args.cert_dir)
         full_battery(args.host, args.tls_port, args.plain_port, args.cert_dir, args.mode,
-                     args.expect_ktls == "yes")
+                     args.expect_ktls == "yes", names)
     print("TLS PASS (%s)" % args.mode)
 
 

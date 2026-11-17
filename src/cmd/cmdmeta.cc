@@ -328,6 +328,22 @@ bool command_metadata_write(Op& op) {
     return metadata && (metadata->flags & mask);
 }
 
+bool command_metadata_deny_oom(Op& op) {
+    // Redis evalGetCommandFlags/fcallGetCommandFlags: declared flags replace the command's own.
+    if (op.spec && (op.spec->flags & CmdFlags::ScriptRoute))
+        return function_is_fcall(op) ? function_metadata_deny_oom(op)
+                                     : script_metadata_deny_oom(op);
+    static constexpr uint64_t mask = [] {
+        for (size_t i = 0; i < std::size(kGeneratedCommandFlagNames); ++i)
+            if (std::string_view(kGeneratedCommandFlagNames[i]) == "denyoom")
+                return uint64_t{1} << i;
+        return uint64_t{0};
+    }();
+    static_assert(mask, "generated COMMAND metadata must contain denyoom");
+    const auto* metadata = command_metadata_resolve(op, 0);
+    return metadata && (metadata->flags & mask);
+}
+
 bool command_metadata_no_multi(Op& op) {
     static constexpr uint64_t mask = [] {
         for (size_t i = 0; i < std::size(kGeneratedCommandFlagNames); ++i) {

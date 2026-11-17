@@ -68,6 +68,7 @@ def legs(args):
         for mode, engine, atomic, read_local, reorder, policy, submit in itertools.product(
                 args.modes, args.engines, args.atomics, args.read_locals, args.reorders,
                 args.policies, args.submits):
+            if mode == '2s' and int(read_local): continue
             if reorder != '0' and mode != '1s':
                 continue  # the shadow scheduler is fused-only
             out.append(dict(server='tomokv', mode=mode, engine=engine, atomic=atomic,

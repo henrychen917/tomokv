@@ -144,15 +144,53 @@ def wait_for(client, counter, target, seconds=20.0):
 
 
 def settle(client, seconds=10.0):
-    """Wait until no reservation is outstanding, then return the live count."""
+    """Wait until no reservation is outstanding, then return the live count.
+
+    1.1: an optimistic activation reserves keys (script_intents_live); a claim-first activation
+    claims them (atomic_txn_intents_live, reclaimed lazily by the owner). Both must reach zero.
+    A missing gauge is returned as -1, never as zero."""
     deadline = time.time() + seconds
     live = None
     while time.time() < deadline:
-        live = stats(client).get("script_intents_live", -1)
+        current = stats(client)
+        gauges = [current.get(name) for name in ("script_intents_live", "atomic_txn_intents_live")]
+        live = -1 if None in gauges else sum(gauges)
         if live == 0:
             return 0
         time.sleep(0.005)
     return live
+
+
+def delta(after, before, name):
+    return after.get(name, 0) - before.get(name, 0)
+
+
+# 1.1 dispatch: a writing multi-shard script claims its keys first; the optimistic protocol
+# (PIN/READ/RUN/VALIDATE/APPLY, the reservation sub-wave, OCC retries, escalation) is chosen only
+# for a script whose identity carries a READ-ONLY hint on the connection's IO thread. A hint is
+# learned when a run of that script retires without writing, and corrected by the first run that
+# writes. seed_readonly_hint() runs the non-writing form on the SAME connection so that its next
+# writing call takes the optimistic path; the caller proves it with script_readonly_hint_uses.
+def seed_readonly_hint(client, source, keys, *argv):
+    return client.cmd("EVAL", source, str(len(keys)), *keys, *argv)
+
+
+# A retirement that did not write -- including one that raised an error -- teaches a read-only
+# hint for that script identity on its IO thread, so the next run of the same source would take
+# the optimistic path. Exit paths that must claim first therefore run a source that is new to the
+# server on every battery run (a trailing Lua comment changes the identity, not the program).
+RUN_NONCE = "%d" % time.time_ns()
+
+
+def cold(source):
+    return source + " -- xscript " + RUN_NONCE
+
+
+# The counterexample's script, made conditional so it can be seeded: ARGV[1] == 'w' writes.
+HINTED_CUT = ("local a = redis.call('GET', KEYS[1]) "
+              "local b = redis.call('GET', KEYS[2]) "
+              "if ARGV[1] == 'w' then redis.call('SET', KEYS[1], a .. '/' .. b) end "
+              "return {a, b}")
 
 
 # THE COUNTEREXAMPLE FROM AMENDMENT 1, AS A DIRECTED TEST.
@@ -170,46 +208,50 @@ def settle(client, seconds=10.0):
 #   * the pair the activation observed is a CUT, never one key from before and one from after;
 #   * script_write_tickets_forced rose  -- the write was actually forced through MVCC;
 #   * script_group_occ_retries rose     -- validation actually detected it.
+#
+# 1.1 (claim11b, decision b): a writing two-owner script claims its keys first, so a plain write
+# can no longer land between its reservation and its gather -- it waits for the claim instead
+# (tests/xscript_claimfirst.py proves that, next to this battery). The reservation sub-wave and
+# its read-set validation still exist on the optimistic path, which 1.1 takes for a script that
+# carries a warm read-only hint. The counterexample therefore runs on that form: the runner seeds
+# the hint with the non-writing call, and every check additionally requires the writing call to
+# have been dispatched from the hint (script_readonly_hint_uses +1, script_claim_first_starts +0).
 def reservation_counterexample():
     admin, runner, writer = Resp(), Resp(), Resp()
     try:
         distinct, _ = geometry(admin)
         coordinator, other = distinct[0], distinct[1]
-        source = ("local a = redis.call('GET', KEYS[1]) "
-                  "local b = redis.call('GET', KEYS[2]) "
-                  "redis.call('SET', KEYS[1], a .. '/' .. b) "
-                  "return {a, b}")
+        source = HINTED_CUT
+        optimistic = ("script_readonly_hint_uses", "script_claim_first_starts")
 
         # ZERO CONTROL. Same script, same keys, no racing write and no park: the detectors below
         # must all report nothing, or they are not detectors.
         admin.cmd("MSET", coordinator, "pre", other, "pre")
+        seeded = seed_readonly_hint(runner, source, (coordinator, other), "r")
         before = stats(admin)
-        quiet = runner.cmd("EVAL", source, "2", coordinator, other)
+        quiet = runner.cmd("EVAL", source, "2", coordinator, other, "w")
         after = stats(admin)
+        dispatch = [delta(after, before, name) for name in optimistic]
+        live = settle(admin)
         note("zero control: uncontended activation reserves both keys and retries nothing",
-             quiet == [b"pre", b"pre"] and
-             after.get("script_keys_armed", 0) - before.get("script_keys_armed", 0) == 2 and
-             after.get("script_write_tickets_forced", 0) ==
-             before.get("script_write_tickets_forced", 0) and
-             after.get("script_group_occ_retries", 0) ==
-             before.get("script_group_occ_retries", 0) and
-             settle(admin) == 0,
-             "reply=%r armed=+%d forced=+%d retries=+%d live=%d" % (
-                 quiet,
-                 after.get("script_keys_armed", 0) - before.get("script_keys_armed", 0),
-                 after.get("script_write_tickets_forced", 0) -
-                 before.get("script_write_tickets_forced", 0),
-                 after.get("script_group_occ_retries", 0) -
-                 before.get("script_group_occ_retries", 0),
-                 settle(admin)))
+             seeded == [b"pre", b"pre"] and quiet == [b"pre", b"pre"] and dispatch == [1, 0] and
+             delta(after, before, "script_keys_armed") == 2 and
+             delta(after, before, "script_write_tickets_forced") == 0 and
+             delta(after, before, "script_group_occ_retries") == 0 and live == 0,
+             "seed=%r reply=%r hinted/claim-first=%r armed=+%d forced=+%d retries=+%d live=%d" % (
+                 seeded, quiet, dispatch, delta(after, before, "script_keys_armed"),
+                 delta(after, before, "script_write_tickets_forced"),
+                 delta(after, before, "script_group_occ_retries"), live))
 
         admin.cmd("MSET", coordinator, "pre", other, "pre")
+        # The zero control's write corrected the hint to "writing": seed it again.
+        seeded = seed_readonly_hint(runner, source, (coordinator, other), "r")
         armed = admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "400000") == b"OK"
         before = stats(admin)
         observed = []
 
         def activation():
-            observed.append(runner.cmd("EVAL", source, "2", coordinator, other))
+            observed.append(runner.cmd("EVAL", source, "2", coordinator, other, "w"))
 
         thread = threading.Thread(target=activation)
         thread.start()
@@ -224,11 +266,13 @@ def reservation_counterexample():
         after = stats(admin)
         reply = observed[0] if observed else None
         final = admin.cmd("MGET", coordinator, other)
+        dispatch = [delta(after, before, name) for name in optimistic]
 
         note("counterexample harness ran (park armed, racing writes accepted)",
-             armed and not alive and raced == [b"OK", b"OK"] and
-             gathered >= before.get("script_stage_owner_tasks", 0) + 1,
-             "armed=%r alive=%r raced=%r gathered=%d" % (armed, alive, raced, gathered))
+             seeded == [b"pre", b"pre"] and armed and not alive and raced == [b"OK", b"OK"] and
+             gathered >= before.get("script_stage_owner_tasks", 0) + 1 and dispatch == [1, 0],
+             "seed=%r armed=%r alive=%r raced=%r gathered=%d hinted/claim-first=%r" % (
+                 seeded, armed, alive, raced, gathered, dispatch))
         note("plain write into the reservation window is forced through MVCC",
              after.get("script_write_tickets_forced", 0) -
              before.get("script_write_tickets_forced", 0) >= 1,
@@ -245,9 +289,10 @@ def reservation_counterexample():
         note("the racing writes survive and the activation composes on top of them",
              final == [b"post/post", b"post"] or final == [b"pre/pre", b"post"],
              repr(final))
-        note("every reservation was released", settle(admin) == 0,
-             "armed=%d released=%d" % (after.get("script_keys_armed", 0),
-                                       after.get("script_keys_released", 0)))
+        live = settle(admin)
+        note("every reservation was released", live == 0,
+             "live=%d armed=%d released=%d" % (live, after.get("script_keys_armed", 0),
+                                               after.get("script_keys_released", 0)))
     finally:
         admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "0")
         admin.close()
@@ -258,81 +303,125 @@ def reservation_counterexample():
 # An armed key whose activation died would arm every later write to it forever. Each arm below is
 # a different way to die; all of them must land back on zero outstanding reservations, and the
 # proof that the check is not vacuous is the counter rising in the first place.
+#
+# 1.1 (claim11b, decision a): every exit below is a writing or never-hinted multi-shard script, so
+# it CLAIMS its keys first: script_claim_first_starts +1 and one claim anchor per participant shard
+# (atomic_txn_intents +2 for this two-owner pair). A claim whose activation died would make every
+# later write to its key wait forever, so each exit must return both live gauges (claims and
+# optimistic reservations) to zero. The drop is held with SCRIPT-APPLY-DEFER: claimed, run, not
+# applied -- the claim-first counterpart of the old gather park.
+def held_activation(client, before, seconds=5.0):
+    """Poll until one claim-first activation is claimed and run but has not retired."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        now = stats(client)
+        if (delta(now, before, "script_run_attempts") >= 1 and
+                now.get("atomic_txn_intents_live", 0) > 0 and now.get("atomic_inflight", 0) > 0 and
+                delta(now, before, "script_claim_first_commits") == 0):
+            return True, now
+        time.sleep(0.002)
+    return False, stats(client)
+
+
 def reservation_release_paths():
     admin = Resp()
     try:
         distinct, _ = geometry(admin)
         pair = distinct[:2]
         checks = []
+        claimed = ("script_claim_first_starts", "atomic_txn_intents")
 
-        def arm(label, fired, armed_before, want_armed):
-            checks.append((label, fired, settle(admin),
-                           stats(admin).get("script_keys_armed", 0) - armed_before,
-                           want_armed))
+        def arm(label, fired, before, want):
+            live = settle(admin)
+            after = stats(admin)
+            checks.append((label, fired, live, [delta(after, before, name) for name in claimed],
+                           want))
 
         admin.cmd("MSET", pair[0], "a", pair[1], "b")
+
         before = stats(admin)
-
-        mark = stats(admin).get("script_keys_armed", 0)
         failed = admin.cmd(
-            "EVAL", "redis.call('SET',KEYS[1],'kept'); error('boom')", "2", *pair)
+            "EVAL", cold("redis.call('SET',KEYS[1],'kept'); error('boom')"), "2", *pair)
         arm("script raised a runtime error",
-            isinstance(failed, RespError) and "boom" in failed.message, mark, 2)
+            isinstance(failed, RespError) and "boom" in failed.message, before, [1, 2])
 
-        mark = stats(admin).get("script_keys_armed", 0)
-        runaway = admin.cmd(
-            "EVAL", "redis.call('GET',KEYS[1]); while true do end", "2", *pair)
-        arm("script hit the instruction limit",
-            isinstance(runaway, RespError) and runaway.message.startswith("BUSY "), mark, 2)
+        before = stats(admin)
+        runner = Resp()
+        result = []
+        old_limit = admin.cmd("CONFIG", "GET", "busy-reply-threshold")[1]
+        assert admin.cmd("CONFIG", "SET", "busy-reply-threshold", "50") == b"OK"
+        job = threading.Thread(target=lambda: result.append(runner.cmd(
+            "EVAL", cold("redis.call('GET',KEYS[1]); while true do end"), "2", *pair)))
+        job.start()
+        time.sleep(.1)
+        assert admin.cmd("SCRIPT", "KILL") == b"OK"
+        job.join(10)
+        assert not job.is_alive()
+        runner.close()
+        assert admin.cmd("CONFIG", "SET", "busy-reply-threshold", old_limit) == b"OK"
+        runaway = result[0]
+        arm("script killed explicitly",
+            isinstance(runaway, RespError) and "Script killed by user" in runaway.message,
+            before, [1, 2])
 
-        mark = stats(admin).get("script_keys_armed", 0)
+        before = stats(admin)
         undeclared = admin.cmd(
-            "EVAL", "return redis.call('GET','xscript:release:undeclared')", "2", *pair)
+            "EVAL", cold("return redis.call('GET','xscript:release:undeclared')"), "2", *pair)
         arm("script touched an undeclared key",
             isinstance(undeclared, RespError) and "undeclared key" in undeclared.message,
-            mark, 2)
+            before, [1, 2])
 
         # A source that will not compile is refused at route time, before the group is admitted, so
         # it must reserve NOTHING. Stated as an exact expectation rather than a loose floor: an arm
         # that quietly stopped reserving is the failure this whole function exists to catch.
-        mark = stats(admin).get("script_keys_armed", 0)
+        before = stats(admin)
         compile_error = admin.cmd("EVAL", "this is not lua", "2", *pair)
         arm("script failed to compile (refused before dispatch)",
-            isinstance(compile_error, RespError), mark, 0)
+            isinstance(compile_error, RespError), before, [0, 0])
 
-        # CONNECTION DROP. The park holds the activation open across the abort so the socket really
-        # closes while declared keys are reserved on their owners.
-        admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "400000")
+        # CONNECTION DROP. The hold keeps the activation claimed and run but not applied, so the
+        # socket really closes while its declared keys are claimed on their owners.
+        admin.cmd("MSET", pair[0], "a", pair[1], "b")
+        before = stats(admin)
+        held = admin.cmd("DEBUG", "SCRIPT-APPLY-DEFER", "400000") == b"OK"
         dropper = Resp()
-        mark = stats(admin).get("script_keys_armed", 0)
-        stage_before = stats(admin).get("script_stage_owner_tasks", 0)
-        dropper.sock.sendall(frame("EVAL", "return redis.call('GET',KEYS[2])", "2", *pair))
-        wait_for(admin, "script_stage_owner_tasks", stage_before + 1)
+        dropper.sock.sendall(frame(
+            "EVAL", "redis.call('SET',KEYS[1],'gone'); redis.call('SET',KEYS[2],'gone'); return 1",
+            "2", *pair))
+        in_flight, _ = held_activation(admin, before)
         dropper.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                 struct.pack("ii", 1, 0))
         dropper.close()
-        admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "0")
-        arm("client vanished mid-activation", True, mark, 2)
+        admin.cmd("DEBUG", "SCRIPT-APPLY-DEFER", "0")
+        arm("client vanished mid-activation", held and in_flight, before, [1, 2])
+        dropped = admin.cmd("MGET", *pair)
 
         after = stats(admin)
-        for label, fired, live, armed, want in checks:
+        for label, fired, live, got, want in checks:
             note("reservation released after: %s" % label,
-                 fired and live == 0 and armed == want,
-                 "fired=%r live=%r armed=+%d (want +%d)" % (fired, live, armed, want))
+                 fired and live == 0 and got == want,
+                 "fired=%r live=%r claim-first/claims=+%r (want +%r)" % (fired, live, got, want))
+        # The activation had already run: like Redis it applies in full, never half.
+        note("an activation whose client vanished applies all or nothing",
+             dropped in ([b"gone", b"gone"], [b"a", b"b"]), repr(dropped))
+        live = settle(admin)
         note("armed == released across every exit path",
-             after.get("script_keys_armed", 0) == after.get("script_keys_released", 0),
-             "armed=%d released=%d" % (after.get("script_keys_armed", 0),
-                                       after.get("script_keys_released", 0)))
-        # A reserved key that was never released would keep forcing every later write through MVCC.
-        forced_before = stats(admin).get("script_write_tickets_forced", 0)
+             live == 0 and after.get("script_keys_armed", 0) == after.get("script_keys_released", 0),
+             "live=%d armed=%d released=%d" % (live, after.get("script_keys_armed", 0),
+                                               after.get("script_keys_released", 0)))
+        # A claimed (or reserved) key that was never released would keep making every later write
+        # wait for it (or force it through MVCC).
+        before = stats(admin)
         for index in range(20):
             admin.cmd("SET", pair[index % 2], "after-%d" % index)
+        after = stats(admin)
         note("a released key stops arming later plain writes",
-             stats(admin).get("script_write_tickets_forced", 0) == forced_before,
-             "forced=+%d" % (stats(admin).get("script_write_tickets_forced", 0) -
-                             forced_before))
+             delta(after, before, "atomic_txn_writer_marks") == 0 and
+             delta(after, before, "script_write_tickets_forced") == 0,
+             "writer_marks=+%d forced=+%d" % (delta(after, before, "atomic_txn_writer_marks"),
+                                             delta(after, before, "script_write_tickets_forced")))
     finally:
-        admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "0")
+        admin.cmd("DEBUG", "SCRIPT-APPLY-DEFER", "0")
         admin.close()
 
 
@@ -459,14 +548,44 @@ def core_semantics():
                  reply == [value.encode() for value in values] and observed == reply,
                  "owners=%r" % [admin.cmd("DEBUG", "SHARD", key) for key in keys])
         phase_after = stats(admin)
-        required = ("script_stage_owner_tasks", "script_run_attempts",
-                    "script_validate_owner_tasks", "script_apply_owner_tasks",
+        # 1.1 (claim11b, decision a): these three writing scripts claim first, so their waves are
+        # PLACE(+READ), RUN and one APPLY; a VALIDATE wave would mean an optimistic run (the claims
+        # make validation unnecessary). Exactly three claim-first starts and commits, one Lua run
+        # each, and no VALIDATE owner task.
+        required = ("script_stage_owner_tasks", "script_onewave_place_invocations",
+                    "script_run_attempts", "script_apply_owner_tasks",
                     "script_crossshard_activations", "script_group_commits",
-                    "script_staged_bytes_total")
-        deltas = {name: phase_after.get(name, 0) - phase_before.get(name, 0)
-                  for name in required}
+                    "script_staged_bytes_total", "script_claim_first_starts",
+                    "script_claim_first_commits")
+        deltas = {name: delta(phase_after, phase_before, name)
+                  for name in required + ("script_validate_owner_tasks",)}
         note("STAGE/RUN/VALIDATE/APPLY counters all fired",
-             all(value > 0 for value in deltas.values()), repr(deltas))
+             all(deltas[name] > 0 for name in required) and
+             deltas["script_claim_first_starts"] == deltas["script_claim_first_commits"] == 3 and
+             deltas["script_run_attempts"] == 3 and deltas["script_validate_owner_tasks"] == 0,
+             "claim-first PLACE/RUN/APPLY, no VALIDATE: %r" % deltas)
+        # Decision b: the optimistic STAGE/RUN/VALIDATE/APPLY waves still exist for a writing call
+        # dispatched from a warm read-only hint (seeded on this connection with the 'r' form).
+        hinted = ("local r={} for i=1,#KEYS do if ARGV[1]=='w' then "
+                  "redis.call('SET',KEYS[i],'hinted:'..i) end r[i]=redis.call('GET',KEYS[i]) "
+                  "end return r")
+        keys = distinct[:4]
+        seeded = admin.cmd("EVAL", hinted, str(len(keys)), *keys, "r")
+        hint_before = stats(admin)
+        written = admin.cmd("EVAL", hinted, str(len(keys)), *keys, "w")
+        hint_after = stats(admin)
+        optimistic = ("script_readonly_hint_uses", "script_stage_owner_tasks",
+                      "script_run_attempts", "script_validate_owner_tasks",
+                      "script_apply_owner_tasks", "script_keys_armed")
+        hint_deltas = {name: delta(hint_after, hint_before, name)
+                       for name in optimistic + ("script_claim_first_starts",)}
+        note("hinted optimistic writer still fires STAGE/RUN/VALIDATE/APPLY",
+             seeded == [("value:8:%d" % i).encode() for i in range(len(keys))] and
+             written == [("hinted:%d" % (i + 1)).encode() for i in range(len(keys))] and
+             all(hint_deltas[name] > 0 for name in optimistic) and
+             hint_deltas["script_readonly_hint_uses"] == 1 and
+             hint_deltas["script_claim_first_starts"] == 0,
+             "seed=%r reply=%r deltas=%r" % (seeded, written, hint_deltas))
 
         ryow = admin.cmd(
             "EVAL",
@@ -576,16 +695,28 @@ def contention_and_deadlock():
     # coordinator gather proves the cut is pinned; the reverse script then commits while all
     # its other gathers remain parked. Exact stage/run counters on BOTH sides of that commit
     # reject an expired window. With no concurrent certifier, its restart must be validation.
+    #
+    # 1.1 (claim11b, decision b): an OCC restart exists only on the optimistic path, so the parked
+    # runner is a conditional writer dispatched from a warm read-only hint it seeded itself
+    # (script_readonly_hint_uses +1). The reverse rival is the unconditional writer: it claims
+    # first (script_claim_first_starts +1), so this also proves an optimistic validation detects a
+    # claim-first commit that landed inside its pinned cut.
+    hinted = "if ARGV[1]=='w' then for i=1,#KEYS do redis.call('INCR',KEYS[i]) end end return 1"
     admin.cmd("DEL", *keys)
     admin.cmd("MSET", *sum(([key, "0"] for key in keys), []))
     runner, rival = Resp(), Resp()
     observed, directed_errors = [], []
     thread = None
     retry_delta = 0
+    dispatch = None
     directed_ok = False
     try:
+        seeded = seed_readonly_hint(runner, hinted, keys, "r")
+        if seeded != 1:
+            raise AssertionError("hint seed failed: %r" % (seeded,))
         before = stats(admin)
-        required = ("script_stage_owner_tasks", "script_run_attempts", "script_group_occ_retries")
+        required = ("script_stage_owner_tasks", "script_run_attempts", "script_group_occ_retries",
+                    "script_readonly_hint_uses", "script_claim_first_starts")
         if any(name not in before for name in required):
             raise AssertionError("missing directed collision counters")
         if admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "1000000") != b"OK":
@@ -593,7 +724,7 @@ def contention_and_deadlock():
 
         def parked_script():
             try:
-                observed.append(runner.cmd("EVAL", source, str(len(keys)), *keys))
+                observed.append(runner.cmd("EVAL", hinted, str(len(keys)), *keys, "w"))
             except Exception as exc:
                 directed_errors.append(str(exc))
 
@@ -605,7 +736,12 @@ def contention_and_deadlock():
         if (gathered != before["script_stage_owner_tasks"] + 1 or
                 staged["script_stage_owner_tasks"] != gathered or
                 staged["script_run_attempts"] != before["script_run_attempts"]):
-            raise AssertionError("first script did not remain in its stage window")
+            raise AssertionError("first script did not remain in its stage window: "
+                                 "stage=+%d run=+%d hinted=+%d" % (
+                                     staged["script_stage_owner_tasks"] -
+                                     before["script_stage_owner_tasks"],
+                                     staged["script_run_attempts"] - before["script_run_attempts"],
+                                     delta(staged, before, "script_readonly_hint_uses")))
         # Disarming affects future activations; the first one's captured deadline stays live.
         admin.cmd("DEBUG", "SCRIPT-STAGE-DEFER", "0")
         raced = rival.cmd("EVAL", source, str(len(keys)), *reversed(keys))
@@ -614,12 +750,24 @@ def contention_and_deadlock():
                 committed["script_stage_owner_tasks"] != gathered + len(keys) or
                 committed["script_run_attempts"] != before["script_run_attempts"] + 1 or
                 committed["script_group_occ_retries"] != before["script_group_occ_retries"]):
-            raise AssertionError("opposite-order commit missed the held stage: reply=%r" % raced)
+            raise AssertionError("opposite-order commit missed the held stage: reply=%r "
+                                 "stage=+%d run=+%d retries=+%d" % (
+                                     raced, committed["script_stage_owner_tasks"] - gathered,
+                                     committed["script_run_attempts"] - before["script_run_attempts"],
+                                     committed["script_group_occ_retries"] -
+                                     before["script_group_occ_retries"]))
         thread.join(20)
         after = stats(admin)
         retry_delta = after["script_group_occ_retries"] - before["script_group_occ_retries"]
+        dispatch = [delta(after, before, "script_readonly_hint_uses"),
+                    delta(after, before, "script_claim_first_starts")]
+        final = admin.cmd("MGET", *keys)
+        live = settle(admin)
         directed_ok = (not thread.is_alive() and not directed_errors and observed == [1] and
-                       admin.cmd("MGET", *keys) == [b"2"] * len(keys) and settle(admin) == 0)
+                       final == [b"2"] * len(keys) and live == 0 and dispatch == [1, 1])
+        if not directed_ok:
+            directed_errors.append("observed=%r final=%r live=%r hinted/claim-first=%r" % (
+                observed, final, live, dispatch))
     except Exception as exc:
         directed_errors.append(str(exc))
     finally:
@@ -630,7 +778,7 @@ def contention_and_deadlock():
             runner.close()
         rival.close()
     note("contention detector forced at least one OCC restart", directed_ok and retry_delta >= 1,
-         "retries=+%d errors=%r" % (retry_delta, directed_errors))
+         "retries=+%d hinted/claim-first=%r errors=%r" % (retry_delta, dispatch, directed_errors))
 
     # Scheduling is unconstrained here. This loop proves liveness and exact increments only;
     # the directed schedule above owns the non-vacuous existence proof of an OCC restart.

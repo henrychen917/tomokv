@@ -32,7 +32,62 @@ bool IoLoop::receive_eof_pending(const Client* client) const {
            (client->rpos() < client->rlen() || !client->flip_drain_idle());
 }
 
+// Cold close guard shared by transport failures and the EOF timer. This state belongs
+// exclusively to the connection IO owner; it changes no shard or published object.
+bool IoLoop::receive_tls_draining(Client* client) {
+    TlsConn* tls = tls_slot_conn(client);
+    if (!tls || !tls->input_ended || !receive_eof_pending(client) || client->closing()) return false;
+    if (client->blocked()) {
+        bool control_pending = false;
+        for (const auto& timer : deferred_timers_)
+            if (timer.client == client && (timer.kind == DeferredTimerKind::DebugSleepOk ||
+                                          timer.kind == DeferredTimerKind::TrackingOn)) {
+                control_pending = true;
+                break;
+            }
+        if (!control_pending) return false;
+    }
+    if (!client->rob().quiesced()) return true;
+    Op probe;
+    probe.reset();
+    uint32_t position = client->rpos();
+    const char* error = nullptr;
+    ParseResult result;
+    bool skipped_empty = false;
+    do {
+        result = resp_parse_limited(client->rbuf(), client->rlen(), position, probe, &error,
+                                    1024 * 1024, proto_max_bulk_len_);
+        skipped_empty |= result == ParseResult::Empty;
+    } while (result == ParseResult::Empty && position < client->rlen());
+    if (skipped_empty && result == ParseResult::Ok)
+        srv_->note_txn(self_->id(), TxnCounter::TlsEmptyDrainGuards);
+    return result == ParseResult::Ok;
+}
+
+void IoLoop::receive_tls_end(Client* client) {
+    TlsConn* tls = tls_slot_conn(client);
+    if (!tls || client->closing() || client->dead()) return;
+    if (!tls->input_ended) {
+        tls->input_ended = true;
+        self_->sig().tls_input_drains++;
+    }
+    receive_fin(client, true);
+}
+
 void IoLoop::receive_fin(Client* client, bool input_ended) {
+    if (__builtin_expect(script_busy_active_, false)) {
+        if (client == script_busy_client_) return;
+        for (auto& event : script_busy_ends_) {
+            if (event.first != client) continue;
+            event.second |= input_ended;
+            client->set_recv_armed(true);
+            return;
+        }
+        script_busy_ends_.emplace_back(client, input_ended);
+        client->set_recv_armed(true);
+        mark_active(client);
+        return;
+    }
     if (client->dead() || client->closing()) return;
     // From its drain acknowledgement the IO's FLIP pin holds closes. A close before ownership
     // commit refuses FLIP. FIN needs the same refusal: held output cannot finish serving and
@@ -135,9 +190,15 @@ bool IoLoop::receive_eof_pass(size_t index, uint64_t now_ms) {
     // not a blocked list/stream wait. EOF cannot cancel their buffered suffix.
     if (control_pending) timer.deadline_ms = now_ms + kEofStallMs;
     const bool stalled = now_ms >= timer.deadline_ms && output != 0;
+    // Failed TLS output may stall while accepted frames still await a ROB slot.
+    // The output grace period must never cancel that admission or outstanding execution.
+    if (receive_tls_draining(client)) {
+        mark_active(client);
+        return false;
+    }
     if (client->closing() || (client->blocked() && !control_pending) || drained || stalled) {
         receive_eof_forget(client);
-        close_client(client);
+        close_client(client, drained && tls_slot_conn(client));
         if (epoll_) (void)wb_.take_send_failure();
         return true;
     }

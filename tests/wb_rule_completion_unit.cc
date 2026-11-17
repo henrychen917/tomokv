@@ -93,11 +93,11 @@ static void exits() {
             fill(c, n, 1);
             count(c, waits);
             auto& op = c.rob().at(c.rob().flush_id());
-            op.reply.append(std::string(511, 'x').data(), 511);
-            require(wb_rule::defer(c) == (threshold(n, waits) > 1), "511 bytes obey count");
+            op.reply.append(std::string(wb_rule::kWbLargeBytes - 1, 'x').data(), wb_rule::kWbLargeBytes - 1);
+            require(wb_rule::defer(c) == (threshold(n, waits) > 1), "below large escape obeys count");
             count(c, waits);
             op.reply.append("x", 1);
-            require(!wb_rule::defer(c), "512 Done bytes exit");
+            require(!wb_rule::defer(c), "16384 Done bytes exit");
             op.reply.clear();
             op.zc_ptr = reinterpret_cast<const char*>(1);
             op.zc_shard = Op::kScatterStateMarker;

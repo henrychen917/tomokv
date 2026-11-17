@@ -24,7 +24,7 @@ def main():
         lottery_build.ROOT = root
         try:
             changes, _ = lottery_build.prepare(root / 'build/positive')
-            assert len(changes) == 62, 'lottery insertion inventory changed'
+            assert len(changes) == 64, 'lottery insertion inventory changed'
             path = root / 'src/cmd/scatter_engine.inc'
             original = path.read_text()
             anchor = '/* TOMO_TOOL_ANCHOR lottery-read-fragment */'
@@ -37,7 +37,7 @@ def main():
                     assert 'anchor' in str(error).lower(), error
                 else:
                     raise AssertionError('broken lottery source anchor passed')
-            print('PASS lottery: 62 insertion sites; missing and duplicate seam rejected')
+            print('PASS lottery: 64 insertion sites; missing and duplicate seam rejected')
         finally:
             lottery_build.ROOT = saved
 

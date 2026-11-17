@@ -326,8 +326,8 @@ def populate():
     # multi-frame value larger than the 64 KiB AOF staging chunk.
     expect(("SET", "s:int", "12345"), b"+OK\r\n")
     expect(("SET", "s:raw", "hello world"), b"+OK\r\n")
-    expect(("SET", "s:embed192", b"e" * 192), b"+OK\r\n")
-    expect(("SET", "s:extern193", b"E" * 193), b"+OK\r\n")
+    expect(("SET", "s:embed256", b"e" * 256), b"+OK\r\n")
+    expect(("SET", "s:extern1025", b"E" * 1025), b"+OK\r\n")
     expect(("SET", "s:i64min", "-9223372036854775808"), b"+OK\r\n")
     expect(("SET", "s:i64max", "9223372036854775807"), b"+OK\r\n")
     expect(("SET", "s:binary", b"\x00\x01bin\xff\x00"), b"+OK\r\n")
@@ -380,8 +380,8 @@ def populate():
 PROBES = [
     ("DBSIZE",),
     ("TYPE", "s:int"), ("GET", "s:int"), ("OBJECT", "ENCODING", "s:int"),
-    ("GET", "s:raw"), ("GET", "s:embed192"), ("GET", "s:extern193"),
-    ("OBJECT", "ENCODING", "s:embed192"), ("OBJECT", "ENCODING", "s:extern193"),
+    ("GET", "s:raw"), ("GET", "s:embed256"), ("GET", "s:extern1025"),
+    ("OBJECT", "ENCODING", "s:embed256"), ("OBJECT", "ENCODING", "s:extern1025"),
     ("GET", "s:i64min"), ("GET", "s:i64max"),
     ("OBJECT", "ENCODING", "s:i64min"), ("OBJECT", "ENCODING", "s:i64max"),
     ("GET", "s:binary"), ("GET", "s:large"), ("STRLEN", "s:large"),

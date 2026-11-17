@@ -1505,22 +1505,22 @@ AclDeniedReason acl_check_queued(uint32_t user_index, const CommandSpec& spec,
 }
 
 AclDeniedReason acl_check_multi(uint32_t user_index, const CommandSpec& spec,
-                                const std::vector<std::string>& argv,
+                                const Op& op,
                                 std::unique_ptr<AclPerm>& permissions, uint32_t* denied_arg) {
-    const auto arg = [&](uint32_t i) { return Slice(argv[i]); };
+    const auto arg = [&](uint32_t i) { return op.arg(i); };
     AclDeniedReason denied = AclDeniedReason::None;
     if (!permissions)
-        denied = acl_check_queued(user_index, spec, argv, denied_arg);
+        denied = acl_check_permission(user_index, spec, op.argc(), arg, denied_arg);
     else if (!(spec.flags & CmdFlags::AclExempt)) {
         bool granted = false;
         uint32_t first = UINT32_MAX;
         AclDeniedReason argument_denied = AclDeniedReason::Key;
         const auto check = [&](const AclSelector& selector) {
-            if (!acl_command_allowed(selector, spec, argv.size() > 1 ? arg(1) : Slice{}))
+            if (!acl_command_allowed(selector, spec, op.argc() > 1 ? arg(1) : Slice{}))
                 return false;
             granted = true;
             uint32_t candidate = UINT32_MAX;
-            const auto reason = acl_check_arguments(selector, spec, argv.size(), arg, &candidate);
+            const auto reason = acl_check_arguments(selector, spec, op.argc(), arg, &candidate);
             if (reason == AclDeniedReason::None) return true;
             if (first == UINT32_MAX || reason > argument_denied) {
                 first = candidate;
@@ -1535,15 +1535,17 @@ AclDeniedReason acl_check_multi(uint32_t user_index, const CommandSpec& spec,
             if (denied_arg) *denied_arg = first;
         }
     }
-    if (denied != AclDeniedReason::None || argv.size() < 3 || !arg(0).eq_icase("acl") ||
+    if (denied != AclDeniedReason::None || op.argc() < 3 || !arg(0).eq_icase("acl") ||
         !arg(1).eq_icase("setuser"))
         return denied;
     std::lock_guard<std::mutex> lock(g_acl_mu);
     AclUser* user = acl_slot(user_index);
-    if (!user || argv[2] != user->name) return denied;
+    if (!user || op.arg(2).sv() != user->name) return denied;
     AclUserImage image = acl_image(*user);
     if (permissions) image.perm = *permissions;
     std::string error;
+    std::vector<std::string> argv;
+    for (uint32_t i = 0; i < op.argc(); ++i) argv.emplace_back(op.arg(i).p, op.arg(i).n);
     if (acl_apply_rules(image, argv, 3, error))
         permissions = std::make_unique<AclPerm>(std::move(image.perm));
     return denied;

@@ -1,5 +1,5 @@
 // Included inside CoreConcurrencyTest. Real parser/executor and INFO handlers; no listener,
-// worker, socket traffic or measurement. Mutation recipes live in tools/archive/tools/lanefull_controls.py.
+// worker, socket traffic or measurement. Mutation recipes live in `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tools/lanefull_controls.py`.
 inline static uint64_t lane_owner_publications = 0;
 static void lane_published(const Task&) { ++lane_owner_publications; }
 
@@ -48,10 +48,8 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
         f.io.mark_active(&clients[i]);
     }
     const auto parse = [&](Client& c) {
-        if constexpr (Fused)
-            return f.io.template parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c);
-        else
-            return f.io.template parse_and_dispatch<false, 0, true>(&c);
+        static_assert(Fused);
+        return f.io.template parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c);
     };
     const std::string verb = mget ? "MGET" : "GET";
     const auto frame = [&](const std::string& name) {
@@ -61,7 +59,7 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
     const std::string wires[] = {frame(key), frame(key2)};
     const std::string expected[] = {(mget ? "*1\r\n" : "") + std::string("$10\r\nlane-value\r\n"),
                                     (mget ? "*1\r\n" : "") + std::string("$11\r\nother-value\r\n")};
-    uint64_t full[3]{}, quota[3]{};
+    uint64_t full[3]{}, quota[3]{}, pressure[3]{};
     for (unsigned phase = 0; phase < 3; ++phase) {
         // Drive the actual DEBUG knob and its production rotation adoption, including reset.
         // Access policy belongs to live DEBUG; the fixture uses the setter that handler calls.
@@ -69,6 +67,7 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
         reader.template fused_pass_impl<kGenthreadExBatchOps, false>();
         auto& stats = reader.self_->read_local_stats();
         const auto before = stats;
+        const auto parser_before = f.server.rl_drain_counters(f.io_id).parser_drains.load();
         for (unsigned i = 0; i < count; ++i) {
             for (unsigned j = 0; j < depth; ++j) {
                 const auto& wire = wires[j % 2];
@@ -125,10 +124,22 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
                 "lanefull: exact local MGET completions");
         full[phase] = stats.defer_lane_full - before.defer_lane_full;
         quota[phase] = stats.defer_quota - before.defer_quota;
+        // Watermark service is now capacity pressure too: it runs before the next
+        // connection batch. GET batches still exceed the cap; MGET's one-command
+        // fence limits it to one lane entry per connection before the watermark.
+        pressure[phase] = full[phase] +
+            f.server.rl_drain_counters(f.io_id).parser_drains.load() - parser_before;
     }
-    require(full[1] > full[0], "lanefull: capped pressure must exceed uncapped pressure");
+    std::fprintf(stderr, "lanefull pressure db=%u mget=%u full=%llu/%llu/%llu pressure=%llu/%llu/%llu quota=%llu\n",
+                databases, mget, (unsigned long long)full[0], (unsigned long long)full[1],
+                (unsigned long long)full[2], (unsigned long long)pressure[0],
+                (unsigned long long)pressure[1], (unsigned long long)pressure[2],
+                (unsigned long long)quota[1]);
+    require(pressure[1] > pressure[0], "lanefull: capped pressure must exceed uncapped pressure");
+    require(mget ? full[1] == 0 && pressure[1] > 0 : full[1] > 0,
+            "lanefull: GET reaches lane-full; fenced MGET reaches watermark service");
     require(mget || quota[1] > 0, "lanefull: fair-share quota window did not open");
-    require(full[2] == full[0] && quota[2] == quota[0],
+    require(full[2] == full[0] && quota[2] == quota[0] && pressure[2] == pressure[0],
             "lanefull: cap reset must restore derived-lane admission");
     lane.deferred.drain_shutdown();
     for (uint32_t sid = 0; sid < f.server.nshards(); ++sid)
@@ -299,7 +310,6 @@ static void lanefull_all() {
         if (kSingleDatabase && databases != 1) continue;
         for (bool mget : {false, true}) {
             lanefull_dispatch<true>(databases, mget);
-            lanefull_dispatch<false>(databases, mget);
         }
     }
     lanefull_info_all();

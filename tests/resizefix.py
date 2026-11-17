@@ -188,7 +188,7 @@ def main():
             rc = execute(['taskset', '-c', '24-31', str(binary.parent / 'rehash-waits-unit'),
                           'retirement'], output / ('retirement-%d.log' % repetition), 60)
             results.append(dict(row='retirement', repetition=repetition, rc=rc))
-        for mode, local in [('split', 0), ('split', 1), ('fused', 0), ('fused', 1)]:
+        for mode, local in [('split', 0), ('fused', 0), ('fused', 1)]:
             tag = '%s-%d-%d' % (mode, local, repetition)
             port = 8540 + (0 if mode == 'split' else 2) + local
             with socket.socket() as guard:

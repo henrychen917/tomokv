@@ -9,7 +9,7 @@ static void shutdown_clients(bool epoll, bool fused, bool without_cleanup = fals
     io.epoll_ = epoll;
     io.initialized_ = true;
     g_ring_epoll_mode = epoll;
-    const std::atomic<bool> limits{false};
+    const std::atomic<uint8_t> limits{false};
     io.wb_.bind(
         &io.ring_, nullptr, [](void*, int32_t, const char*) { std::abort(); }, nullptr,
         [](void*, Client&, Op&) { std::abort(); }, &limits, nullptr,

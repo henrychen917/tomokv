@@ -224,7 +224,7 @@ static void saturated_ranges() {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(AtomicEntry) == 144 && sizeof(AtomicPendingState) == 1352);
+    static_assert(sizeof(AtomicEntry) == 144 && sizeof(AtomicPendingState) == 1416);
     try {
         if (argc == 2)
             work_case(std::stoul(argv[1]));

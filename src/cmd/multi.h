@@ -14,7 +14,21 @@
 #include <vector>
 #include <memory>
 
+// onewave11 candidate (a): a mutating multi-shard EXEC again counts the arrival of every
+// participant before it places any claim, in both thread modes (execonewave r3 had removed the
+// barrier in fused mode only). TOMO_EXECONEWAVE_FUSED_ONEWAVE rebuilds the 1.1 fused placement.
+#if !defined(TOMO_EXECONEWAVE_FUSED_ONEWAVE) && !defined(TOMO_EXECONEWAVE_RESTORE_ARRIVAL)
+#define TOMO_EXECONEWAVE_RESTORE_ARRIVAL 1
+#endif
+
 namespace tomo {
+
+// True only in a build whose fused EXEC places in each participant's first invocation.
+#ifdef TOMO_EXECONEWAVE_RESTORE_ARRIVAL
+inline constexpr bool kExecFusedOnewave = false;
+#else
+inline constexpr bool kExecFusedOnewave = true;
+#endif
 
 class Client;
 class IoLoop;
@@ -36,9 +50,12 @@ void multi_tracking_children(MultiExecState&, void*,
                              void (*)(void*, Op&, bool prebuilt, bool io_local, bool acl,
                                       bool& io_effect_done, uint32_t order));
 struct MultiSession;
+size_t multi_recycled_bytes(const MultiSession*);
 struct Task;
 struct MultiOwnerRetryNode;
 MultiOwnerRetryNode& multi_owner_retry_node(const Task& task);
+bool multi_exec_wait_ready(const Task&, uint32_t owner, bool event = false);
+void multi_exec_poll_dispatch_wait(const Task&, uint32_t owner);
 struct AofOwnerContext;
 struct AtomicEntry;
 struct AtomicScriptIntent;
@@ -50,8 +67,9 @@ inline constexpr uint32_t kTxnClaimsPerShard = 256;
 enum class TxnClaimMode : uint8_t { Read, Write };
 enum class TxnPhase : uint8_t { Placing, Executing, Wounded };
 struct TxnClaim {
-    // Physical namespace byte followed by key bytes. Empty means the whole shard.
-    std::string key;
+    // Namespace and immutable key bytes; empty() identifies the whole shard.
+    // EXEC borrows its retained generation; independent groups own a fallback.
+    TxnKeyName key;
     uint64_t hash = 0;
     TxnClaimMode mode = TxnClaimMode::Read;
     mutable TxnWaiter waiter;  // stable once the attempt is published; also caches the queue
@@ -121,7 +139,39 @@ enum class TxnCounter : uint8_t {
     FifoWaits,
     FifoPasses,
     WriterPromotions,
+    SetupArenaReuses,
+    SetupStateReuses,
+    SetupKeyProbes,
+    DeferredTasks,
+    DeferredPolls,
+    ExecWaveBells,
+    ExecWaveBellSkips,
+    ExecWaveBlindSets,
+    ExecWaveSlots,
+    RetainedExecBytes,
+    RetainedReplyBytes,
+    RetentionExecReleases,
+    RetentionReplyReleases,
+    // Cold connection lifecycle evidence in the existing per-owner diagnostics storage.
+    TlsShutdownDrains,
+    TlsForcedCloses,
+    TlsEmptyDrainGuards,
     Count
+};
+// Cold DEBUG EXEC-POLL classification. Only a shard's current owner records its
+// observations; atomics permit the diagnostic command to read them concurrently.
+// Counters distinguish progress-before-wait from a pure no-progress re-execution.
+enum class ExecPollWait : uint8_t {
+    Arrival, Placement, OlderUnit, Watch, Stage, Decision, Delay, Dependency, Complete, Count
+};
+inline constexpr const char* exec_poll_wait_names[] = {
+    "arrival", "placement", "older_unit", "watch", "stage", "decision", "delay",
+    "dependency", "complete"
+};
+struct alignas(64) ExecPollCounters {
+    std::atomic<uint64_t> wait_skips{0}, wait_releases{0}, wait_backstops{0};
+    std::atomic<bool> enabled{false};  // diagnostic selector is per owner, never a shared hot word
+    std::atomic<uint64_t> values[2][2][static_cast<unsigned>(ExecPollWait::Count)]{};
 };
 // DEBUG-only witness arming; no per-operation state on ordinary commands.
 void txn_barrier_witness(bool armed);
@@ -159,7 +209,8 @@ struct MultiDecision {
     std::atomic<uint64_t> epoch{0};
     std::atomic<bool> aborted{false};
     std::atomic<TxnPhase> phase{TxnPhase::Placing};
-    uint64_t age_ns = 0;
+    // Immutable admission identity is not on the owners' decision line.
+    alignas(64) uint64_t age_ns = 0;
     uint32_t age_io = 0;
     uint32_t age_seq = 0;
     MultiExecState* owner = nullptr;
@@ -172,6 +223,8 @@ enum class MultiIoAction : uint8_t {
     LocalDone,
     Dispatch,
     Backpressure,
+    // Answered locally as a Redis rejectCommand (counted as a rejected call, not a call).
+    LocalRejected,
 };
 
 enum class MultiTaskResult : uint8_t {
@@ -198,6 +251,12 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
 bool multi_pause_writes(const Client& client);
 bool multi_queueing(const Client& client);
 void multi_mark_queue_error(Client& client);
+// Busy-period transaction handling (script_busy_parse). Done: the reply is published. Pass: not a
+// transaction matter (the caller runs its local handler or answers BUSY). Busy: answer BUSY.
+// allow_busy marks Redis ALLOW_BUSY commands the caller can run locally; busy_reason is the BUSY
+// text an EXEC abort names.
+enum class MultiBusy : uint8_t { Done, Pass, Busy };
+MultiBusy multi_busy_local(Server&, Client&, Op&, uint32_t, bool allow_busy, const char* busy_reason);
 
 // The IO loop deliberately contains only predicted-cold calls into these entries.  Keeping the
 // transaction dispatch and lifetime machinery in multi.inc preserves the layout of the ordinary
@@ -222,7 +281,11 @@ void multi_internal_dispatch_started(MultiExecState* state);
 void multi_abandon_unpublished(MultiExecState* state);
 
 // Low-bit tagging reuses Task::scatter without changing the 32-byte queue item.
+struct WeaveKey;
+uint32_t multi_weave_keys(const Task&, int32_t, WeaveKey*, uint32_t, bool* = nullptr);
 bool multi_task_tagged(const Task& task);
+// Cold armed scheduler query; prepared command metadata is immutable while posted.
+bool multi_task_connection_barrier(const Task& task);
 bool multi_task_markless(const Task& task);
 bool multi_task_continuation(const Task& task);
 bool txn_task_markless(const Task& task);
@@ -240,6 +303,14 @@ bool multi_task_owns_epoch(const Task& task, const void* group_epoch);
 uint64_t multi_exec_order_late();
 Task multi_make_task(Client* client, uint64_t op_id, int32_t shard, MultiExecState* state);
 MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shard,
+                                   uint32_t owner_thread_id, uint32_t owner_domain,
+                                   AofOwnerContext* aof_context,
+                                   const MultiRetryPromoter* promoter = nullptr);
+MultiTaskResult multi_execute_task_split(Server& server, const Task& task, Shard& shard,
+                                   uint32_t owner_thread_id, uint32_t owner_domain,
+                                   AofOwnerContext* aof_context,
+                                   const MultiRetryPromoter* promoter = nullptr);
+MultiTaskResult multi_execute_task_fused(Server& server, const Task& task, Shard& shard,
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
                                    const MultiRetryPromoter* promoter = nullptr);

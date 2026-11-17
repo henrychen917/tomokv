@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <new>
 #include <memory>
 #include <string>
@@ -42,6 +43,7 @@
 #include "../net/wb.h"
 #include "../net/tls.h"
 #include "../cmd/command.h"
+#include "../cmd/scripting.h"
 #include "../cmd/debug_sleep.h"
 #include "../cmd/slowlog.h"
 #include "../cmd/blocking.h"
@@ -76,6 +78,7 @@ class /* TOMO_TOOL_BIND IoLoop */ IoLoop {
     friend bool fliplisten_reserve(Server&, std::string&);
     friend struct CoreConcurrencyTest;
     friend struct LbPlannerTest;
+    friend struct ScriptBusyTest;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
     inline static void (*test_after_lb_observe_)(IoLoop&) = nullptr;
     // Fixture observes successful ordinary-owner dispatch, after publication and before retirement.
@@ -86,11 +89,12 @@ class /* TOMO_TOOL_BIND IoLoop */ IoLoop {
     inline static bool test_live_epoch_ack_test_ = false;
 #endif
     friend struct wb_rule::Phase2;
+    friend struct wb_rule::HeldPhase2;
 
 public:
     WbEngine& engine() { return wb_; }
     uint32_t reap_atomic_deferred() {
-        return scatter_pool_.reap_deferred() + multi_owner_reap_entry(*this);
+        return scatter_pool_.reap_deferred(UINT32_MAX) + multi_owner_reap_entry(*this);
     }
 
     // Boot-only initialization: borrow srv/self/TLS context, take the supplied Unix listener,
@@ -108,6 +112,7 @@ public:
               bool dormant = false) {
         srv_ = srv;
         self_ = self;
+        script_busy_global_ = srv_->script_busy_global_word();
         (void)addr;
         configured_port_ = port;
         tls_context_ = tls_context;
@@ -365,6 +370,10 @@ public:
             error = "connection is not live on the source IO thread";
             return false;
         }
+        if (script_busy_pending(client)) {
+            error = "connection has deferred script-busy transport events";
+            return false;
+        }
         uint32_t directory_owner = UINT32_MAX;
         if (!command_client_directory_find(client->id(), directory_owner) ||
             directory_owner != self_->id()) {
@@ -535,8 +544,6 @@ public:
     }
 
     void run_fused();
-    void run_split_read_local();
-    void run_split_read_local_baseline();
 
 private:
     friend struct NetcmdRegression;
@@ -558,6 +565,23 @@ private:
         Error,
         Closed,
     };
+
+    // Cold owner-managed re-entry state; IoLoop has no locked layout. These vectors
+    // retain readiness/EOF events without running control or teardown in a Lua hook.
+    uint64_t script_busy_generation_ = 0;
+    std::unordered_map<Client*, uint64_t> script_busy_first_;
+    bool script_busy_active_ = false;
+    // H1 candidate: the Server's process-wide busy word (a static zero until init binds it, so
+    // serverless fixtures that never call init read "no script busy").
+    inline static const std::atomic<uint64_t> kNoScriptBusy{0};
+    const std::atomic<uint64_t>* script_busy_global_ = &kNoScriptBusy;
+    Client* script_busy_client_ = nullptr;
+    bool script_busy_function_ = false;
+    std::vector<epoll_event> script_busy_epoll_;
+    std::vector<std::pair<Client*, bool>> script_busy_ends_;
+    std::vector<std::pair<Client*, bool>> script_busy_closes_;
+    std::deque<Client*> script_busy_client_posts_;
+#include "script_busy.inc"
 
     // Source-IO transfer record. Borrows client until the owner edge; owns rollback fd,
     // catalog/routing allocations, and destination registration until commit or cancellation
@@ -598,22 +622,28 @@ private:
 
     // Run an IO tenure on self_'s physical worker until stop or a role change. HasUnix/HasTls
     // select listener support; kEp selects socket readiness; Fused permits local owner work;
-    // SplitLocal uses the fused read-local plumbing without a fused owner turn (requires Fused).
     // Requires initialized transport and the matching fused executor when that path is enabled.
     // Owns client queues during the tenure. Publish read-local epochs before foreign probes and
     // park the publication before waiting; arm_blocked plus inbound rechecks prevents lost wakes.
     // Queue/SQE pressure is retried on later passes; idle waits are bounded. Exit parks read-local
     // state and drains deferred closes, while the shutdown guards own final issuer/join teardown.
     /* TOMO_TOOL_FUNCTION run_loop */
-    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false, bool SplitLocal = false>
+    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND run_loop */ run_loop() {
+        struct BusyBinding {
+            BusyBinding(IoLoop* loop) {
+                script_bind_busy_pass(loop, [](void* raw, Op* op, bool function, uint64_t generation) {
+                    static_cast<IoLoop*>(raw)->script_busy_connections<kEp>(op, function, generation);
+                });
+            }
+            ~BusyBinding() { script_bind_busy_pass(nullptr, nullptr); }
+        } busy_binding(this);
         // Phase 1: bind tenure state, read-local publication, and listener receives.
-        static_assert(!SplitLocal || Fused);
         LoopSignals& sig = self_->sig();
         IoTenure tenure(sig);
-        Ring::RegisteredFd registered_io(Fused && !SplitLocal ? &ring_ : nullptr);
+        Ring::RegisteredFd registered_io(Fused ? &ring_ : nullptr);
         Ring::RegisteredFd registered_ex(
-            Fused && !SplitLocal && fused_executor_ ? &fused_executor_->ring() : nullptr);
+            Fused && fused_executor_ ? &fused_executor_->ring() : nullptr);
         // Thread identity is fixed for this run. Hoist hint addressing out of
         // both boundaries rather than rediscovering it through the executor.
         const auto* const owner_bell = &fused_owner_bells[self_->id()];
@@ -621,7 +651,6 @@ private:
         Server::DebugSleepWorker sleep_worker(srv_->debug_sleep_coordinator(), self_->id());
         if constexpr (Fused) {
             if (srv_->read_local_enabled()) {
-                // A split EX tenure is permanently parked: it never probes the local lane.
                 // Resume BEFORE sampling the epoch, as at the network-wait boundary.
                 if (ThreadCtx::read_local_publication_parked(self_->read_local_publication()))
                     self_->resume_read_local_tick();
@@ -669,6 +698,7 @@ private:
             }
             client_cron_was_armed_ = client_cron_armed;
             sig.iterations++;
+            if constexpr (Fused) fused_executor_->long_yield_begin_rotation();
             reap_dead();  // free clients dead for a full iteration -- see close_client
             scatter_pool_.reap_deferred();
 
@@ -722,7 +752,7 @@ private:
                 did += drain_client_transfers<kEp>();
                 did += scatter_pool_.refresh_snapshot_floor(*srv_, self_->id());
                 if constexpr (HasUnix) did += flush_handoffs();
-                if constexpr (Fused && !SplitLocal) {
+                if constexpr (Fused) {
                     if (owner_bell->runnable.load(std::memory_order_relaxed))
                         did += fused_executor_->fused_owner_turn();
                 }
@@ -742,7 +772,7 @@ private:
                 if constexpr (Fused) {
                     if (__builtin_expect(!routing_forward_.empty(), false))
                         client_routing_cleanup_pass();
-                    did += flush_ready<HasTls, kEp, true, HasUnix, false, SplitLocal>();
+                    did += flush_ready<HasTls, kEp, true, HasUnix, false>();
                 } else {
                     wb_completions = collect_retire_work<HasUnix, kEp>();
                     did += wb_completions;
@@ -750,7 +780,16 @@ private:
                         client_routing_cleanup_pass();
                     did += flush_ready<HasTls, kEp>();
                 }
-                if constexpr (Fused && !SplitLocal) {
+                if constexpr (Fused)
+                    did += fused_executor_->long_yield_owner_service([](void* context) {
+                        auto& loop = *static_cast<IoLoop*>(context);
+                        return loop.self_->long_yield_inbound_ready(true) || loop.ring_.long_yield_completion_ready();
+                    }, this, &ring_
+#ifdef TOMO_SIGNALACCT_WITNESS
+                    , [](void* witness) { static_cast<IoTenure<>*>(witness)->did_submit(); }, &tenure
+#endif
+                    );
+                if constexpr (Fused) {
                     if (owner_bell->runnable.load(std::memory_order_relaxed))
                         did += fused_executor_->fused_owner_turn();
                 }
@@ -802,11 +841,12 @@ private:
             // Mask-independent sweep before parking. The mask is a hint for the hot path; it must
             // not be the only thing that can find queued work, or one lost bit wedges a connection
             // forever. Runs only when this thread has already concluded it has nothing to do.
+            IdleStats::note(srv_->idle_stats(self_->id()).empty_passes);
             uint32_t sweep_work = 0;
             // The sweep's resume visits recompute this: true iff a connection still holds a
             // frame the global atomic window refused (script_window_resume).
             self_->atomic_admission_state().credit_wait = false;
-            sweep_work = sweep<HasUnix, HasTls, kEp, Fused, SplitLocal>();
+            sweep_work = sweep<HasUnix, HasTls, kEp, Fused>();
             if (sweep_work) {
                 {
                     ring_.submit_and_reap();
@@ -855,10 +895,12 @@ private:
                 // shutdown depend on a connection arriving.
                 if constexpr (Fused) {
                     if (!credit_room && !blocking_owed && !retry_ready &&
-                        !self_->any_fused_inbound()) {
+                        !self_->any_fused_inbound() &&
+                        !fused_executor_->long_yield_park_pending()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         epoll_pass<HasUnix, HasTls, Fused>(wait_ms);
                         database_work.resume();
@@ -867,6 +909,7 @@ private:
 #ifdef TOMO_SIGNALACCT_WITNESS
                     tenure.park();
 #endif
+                    IdleStats::note(srv_->idle_stats(self_->id()).parks);
                     database_work.park();
                     epoll_pass<HasUnix, HasTls, false>(wait_ms);
                     database_work.resume();
@@ -874,10 +917,12 @@ private:
             } else {
                 if constexpr (Fused) {
                     if (!credit_room && !blocking_owed && !retry_ready &&
-                        !self_->any_fused_inbound()) {
+                        !self_->any_fused_inbound() &&
+                        !fused_executor_->long_yield_park_pending()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         ring_.submit_and_wait(1, wait_ms);
                         database_work.resume();
@@ -888,6 +933,7 @@ private:
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
+                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
                         database_work.park();
                         ring_.submit_and_wait(1, wait_ms);
                         database_work.resume();
@@ -906,6 +952,9 @@ private:
                 }
             }
             self_->clear_blocked();
+        }
+        if constexpr (Fused) {
+            if (fused_executor_) fused_executor_->long_yield_rotation(true);
         }
         // Phase 7: end the tenure, park read-local state, and finish deferred reclamation.
         const auto io_tenure = tenure.finish(self_->role() != Role::Ifid,
@@ -1007,6 +1056,8 @@ private:
 
     template <bool kEp>
     void arm_recv(Client* c) {
+        if (__builtin_expect(script_busy_active_, false) &&
+            (!script_busy_eligible(c) || c->rob().full())) return;
         if (c->recv_armed() || c->closing() || find_client_migration(c)) return;
         if constexpr (kEp) {
             epoll_recv(c);
@@ -1061,10 +1112,8 @@ private:
                 continue;  // filled the offer: there may be more behind it
             }
             if (n == 0) {
-                if (c->is_tls())
-                    epoll_request_close(c);
-                else
-                    receive_fin(c, true);
+                if (c->is_tls()) receive_tls_end(c);
+                else receive_fin(c, true);
                 return;
             }
             if (errno == EINTR) continue;
@@ -1072,7 +1121,8 @@ private:
                 c->set_recv_armed(true);
                 return;
             }
-            epoll_request_close(c);
+            if (c->is_tls() && errno == EIO) receive_tls_end(c);
+            else epoll_request_close(c);
             return;
         }
     }
@@ -1080,9 +1130,12 @@ private:
     /* TOMO_TOOL_FUNCTION arm_tls_recv */
     template <bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND arm_tls_recv */ arm_tls_recv(Client* c) {
+        ScriptBusyTransportGuard busy_failure{*this, c};
+        if (__builtin_expect(script_busy_active_, false) &&
+            (!script_busy_eligible(c) || c->rob().full())) return;
         if (c->recv_armed() || c->closing()) return;
         TlsConn* tls = tls_engine(c);
-        if (!tls || !tls->memory_bio()) return;
+        if (!tls || tls->input_ended || !tls->memory_bio()) return;
         // Any engine output is submitted before another socket read. This is the memory-BIO
         // flush-before-read rule that prevents WANT_READ from hiding a required write.
         if (tls->output_pending()) {
@@ -1106,7 +1159,8 @@ private:
             }
             tls->abandon_input();
             if (n == 0) {
-                epoll_request_close(c);
+                if (!tls->handshaking()) receive_tls_end(c);
+                else epoll_request_close(c);
                 return;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -1184,12 +1238,14 @@ private:
     /* TOMO_TOOL_FUNCTION epoll_pass */
     template <bool HasUnix, bool HasTls, bool Fused = false>
     uint32_t /* TOMO_TOOL_BIND epoll_pass */ epoll_pass(int timeout_ms) {
-        const int n = ep_.wait(timeout_ms);
-        if (n <= 0) return 0;
+        std::vector<epoll_event> deferred;
+        deferred.swap(script_busy_epoll_);
+        const int n = ep_.wait(deferred.empty() ? timeout_ms : 0);
+        if (n <= 0 && deferred.empty()) return 0;
         self_->sig().epoll_events += static_cast<uint64_t>(n);
         uint32_t work = 0;
-        for (int i = 0; i < n; i++) {
-            const epoll_event& ev = ep_.event(i);
+        for (size_t i = 0; i < size_t(n) + deferred.size(); i++) {
+            const epoll_event& ev = i < deferred.size() ? deferred[i] : ep_.event(i - deferred.size());
             switch (ur_kind(ev.data.u64)) {
                 case UrKind::Accept:
                     work += epoll_accept<true, Fused>(UrKind::Accept);
@@ -1228,7 +1284,7 @@ private:
                     // EPOLLERR/EPOLLHUP are folded into the read side on purpose: the recv that
                     // follows returns 0 or the real errno, and close_client is then reached through
                     // the one path that already knows how to tear a connection down.
-                    if ((ev.events & EPOLLRDHUP) && !c->is_tls()) receive_fin(c, false);
+                    if ((ev.events & EPOLLRDHUP) && (!c->is_tls() || !tls_engine(c))) receive_fin(c, false);
                     if (ev.events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
                         c->set_recv_armed(false);
                     if (ev.events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) enqueue_serve(c);
@@ -1462,6 +1518,8 @@ private:
     /* TOMO_TOOL_FUNCTION on_accept */
     template <bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND on_accept */ on_accept(io_uring_cqe* cqe, UrKind kind) {
+        io_uring_cqe saved = *cqe;
+        cqe = &saved;
         const uint64_t generation = reinterpret_cast<uintptr_t>(ur_ptr<void>(cqe->user_data));
         if (generation != accept_generation_ || self_->role() != Role::Ifid) {
             fliplisten_stale(cqe, kind);
@@ -1513,6 +1571,7 @@ private:
             }
             taken++;
             admit_fd<kEp, Fused>(fd, kind);
+            if (__builtin_expect(script_busy_active_, false) && taken >= kRobWindow) return taken;
         }
     }
 
@@ -2015,6 +2074,8 @@ private:
     bool closing_client_ready(Client* client);
 
     bool flip_io_drained() const {
+        if (!script_busy_ends_.empty() || !script_busy_epoll_.empty() ||
+            !script_busy_closes_.empty() || !script_busy_client_posts_.empty()) return false;
         if (!pending_serve_.empty() || !pending_releases_.empty() || !pending_handoffs_.empty() ||
             !flip_timers_drained() || !client_migrations_.empty() || !epoll_closes_.empty() ||
             !dead_next_.empty() || !dead_ready_.empty() || !multi_deferred_.empty() ||
@@ -2843,7 +2904,7 @@ private:
             } else {
                 // Rollback normally re-arms reception. EOF already released the
                 // original kernel pin; hold admission across that rollback.
-                const bool eof = res == 0 && !c->is_tls() && !c->closing();
+                const bool eof = res == 0 && !c->closing();
                 if (eof) c->set_recv_armed(true);
                 cancel_client_transfer<kEp>(c);
                 if (eof)
@@ -2869,7 +2930,9 @@ private:
             connreset::note(*c, self_->id(), res == 0 ? "recv_eof" : "recv_error",
                             std::source_location::current(), res);
 #endif
-            if (res == 0 && !c->is_tls() && !c->closing())
+            if (!c->closing() && c->is_tls() && (res == 0 || res == -EIO))
+                receive_tls_end(c);
+            else if (res == 0 && !c->closing())
                 receive_fin(c, true);
             else
                 close_client(c);
@@ -2903,13 +2966,15 @@ private:
     // recv_armed() set: poll arming and epoll's owed-edge flag pin no BIO frontier.
     // Borrow the TLS slot, flush output before further reads,
     // and grow receive storage only at ROB quiescence. WANT_READ/WRITE arms retry readiness;
-    // EOF/errors initiate close (possibly draining alerts). True means the TLS engine has
+    // Terminal input enters the EOF admission drain before teardown. True means the TLS engine has
     // not failed or is waiting, not that application work necessarily progressed.
     /* TOMO_TOOL_FUNCTION drive_tls */
     template <bool kEp, bool Fused = false>
     bool /* TOMO_TOOL_BIND drive_tls */ drive_tls(Client* c) {
+        ScriptBusyTransportGuard busy_failure{*this, c};
         TlsConn* tls = tls_slot_conn(c);
         if (!tls) return false;
+        if (tls->input_ended) return true;
         if (tls->ktls()) return true;
 
         if (tls->handshaking() && tls->fd_handshake()) {
@@ -3014,19 +3079,9 @@ private:
                     arm_tls_socket_poll<kEp>(c, result.op);
                 else
                     (void)wb_.pump_tls<kEp, false>(*c, *tls);
-            } else if (result.op == TlsOp::GracefulEof) {
-                (void)tls->shutdown();
-                (void)wb_.pump_tls<kEp, false>(*c, *tls);
-                close_client(c, tls->output_pending() || c->send_inflight());
-                return false;
             } else {
-                if (!tls->last_error().empty())
-                    std::fprintf(stderr, "TLS client %llu: %s\n",
-                                 static_cast<unsigned long long>(c->id()),
-                                 tls->last_error().c_str());
-                (void)wb_.pump_tls<kEp, false>(*c, *tls);
-                close_client(c, tls->output_pending() || c->send_inflight());
-                return false;
+                // Do not send close_notify before accepted application work has drained.
+                receive_tls_end(c);
             }
             break;
         }
@@ -3072,7 +3127,10 @@ private:
         }
         if (res <= 0) {
             tls->abandon_input();
-            close_client(c);
+            if (res == 0 && !tls->handshaking())
+                receive_tls_end(c);
+            else
+                close_client(c);
             return;
         }
         if (!tls->commit_input(static_cast<size_t>(res))) {
@@ -3635,30 +3693,60 @@ private:
         return true;
     }
 
+    [[gnu::cold]] [[gnu::noinline]] bool prepare_long_yield_diagnostic(Op* op) {
+        if ((op->argc() == 2 || op->argc() == 3) &&
+            op->arg(1).eq_icase("long-yield-diagnostics")) {
+            uint64_t diagnostic_shard = 0;
+            if (op->argc() == 2 || (command_parse_scan_cursor(op->arg(2), diagnostic_shard) &&
+                                   diagnostic_shard < srv_->nshards())) {
+                // Owner-private TLS must be read on the chosen shard's owner,
+                // including in split placement; DEBUG is otherwise IO-local.
+                op->hash = 0;
+                op->shard = static_cast<int32_t>(diagnostic_shard);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <class Take>
+    [[gnu::cold]] [[gnu::noinline]] void script_busy_replay_client_post(Take& take) {
+        Client* c = script_busy_client_posts_.front();
+        script_busy_client_posts_.pop_front();
+        take(c);
+    }
+
     // ---- parse -> route -> publish -----------------------------------------------------------------
     // Parse buffered frames on the connection's IO owner. Requires stable receive storage and
     // a matching fused executor for local-read paths; NoBorrow selects handlers safe for TLS.
-    // BatchOps bounds a fused pass; zero uses ROB capacity as the bound. SplitLocal shares the
-    // local-read protocol. Stamp one read cut/map before routing, publish ROB entries before
+    // BatchOps bounds a fused pass; zero uses ROB capacity as the bound. Stamp one read cut/map before routing, publish ROB entries before
     // release-posting tasks, and advance input only once a reply or task is committed (empty
     // inline frames excepted). Full queues, barriers, or admission limits leave input for retry.
     // NeedInput means no complete frame was consumed this pass; an incomplete tail after
     // progress returns Progress. Protocol/size errors close or stage a closing reply. Completion is ordered by
     // the ROB, and touched owners receive their folded notifications before this pass returns.
     /* TOMO_TOOL_FUNCTION parse_and_dispatch */
-    template <bool NoBorrow, uint32_t BatchOps = 0, bool SplitLocal = false>
+    template <bool NoBorrow, uint32_t BatchOps = 0>
     DispatchResult /* TOMO_TOOL_BIND parse_and_dispatch */ parse_and_dispatch(Client* c) {
+        // H1 candidate: while any thread's script is past busy-reply-threshold every thread
+        // answers through the restricted busy parser (BUSY / allow-busy commands only).
+        if (__builtin_expect(script_busy_active_, false) ||
+            __builtin_expect(script_busy_global_->load(std::memory_order_relaxed) != 0, false))
+            return script_busy_parse(c);
         // Phase 1: snapshot connection limits, controller gates, and the pass read cut.
         // Split readers and fused batches need the same ROB hazards, MGET fence,
         // admission, and demotion protocol as the baseline fused reader.
-        static constexpr bool Fused = SplitLocal || (BatchOps == kGenthreadIfidBatchOps);
+        static constexpr bool Fused = (BatchOps == kGenthreadIfidBatchOps);
         [[maybe_unused]] const bool read_local_enabled =
             Fused && __builtin_expect(read_local_bookkeeping_, false);
         Client& conn = *c;
         if (__builtin_expect(query_buffer_exceeded(conn), false)) {
-            close_client(c);  // Redis query-buffer overflow closes without a protocol reply.
+            force_close_client(c);  // Redis query-buffer overflow closes without a protocol reply.
             return DispatchResult::Error;
         }
+        if constexpr (Fused)
+            if (read_local_enabled && !fused_executor_->read_local_parse_slice())
+                return DispatchResult::Progress;
         Rob<kRobWindow>& rob = c->rob();
         LoopSignals& sig = self_->sig();
         const uint32_t pass_rpos = conn.rpos();
@@ -3738,6 +3826,7 @@ private:
             if constexpr (Fused)
                 if (read_local_enabled && rob.local_mget_fence_pending()) break;
             Op* op;
+            bool immediate_stream = false;
             if constexpr (Fused) {
                 op = read_local_enabled ? rob.acquire_read_local(conn.op_route_flags())
                                         : rob.acquire<true>(conn.op_route_flags());
@@ -3746,10 +3835,15 @@ private:
             } else {
                 op = rob.acquire<false>(conn.op_route_flags());  // 2s keeps the byte path
             }
-            if (!op) break;  // window full: backpressure; let replies drain first
+            if (!op) [[unlikely]] break;  // window full: backpressure; let replies drain first
             using DemotionPlan =
                 std::conditional_t<Fused, ReadLocalDemotionPlan, EmptyReadLocalDemotionPlan>;
-            [[maybe_unused]] DemotionPlan read_local_demotion;
+            [[maybe_unused]] std::optional<DemotionPlan> read_local_demotion;
+            if constexpr (Fused)
+                if (read_local_enabled) {
+                    read_local_demotion.emplace();
+                    ++read_local_plan_constructions_;
+                }
             [[maybe_unused]] bool read_local_owner_conflict = false;
             [[maybe_unused]] ReadLocalFallbackReason read_local_owner_conflict_reason =
                 ReadLocalFallbackReason::None;
@@ -3794,11 +3888,11 @@ private:
             }
             security_check |= acl_active;
 
-            if (pr == ParseResult::Empty) {
+            if (pr == ParseResult::Empty) [[unlikely]] {
                 conn.advance_parse(pos - conn.rpos());
                 continue;
             }
-            if (pr == ParseResult::Incomplete) {
+            if (pr == ParseResult::Incomplete) [[unlikely]] {
                 if (pos < pass_rlen && pass_rbuf[pos] == '*') conn.suspend_multibulk();
                 if (pass_rlen == UINT32_MAX) {
                     finish_locally(c, *op, "ERR command exceeds receive buffer limit");
@@ -3812,7 +3906,7 @@ private:
                 if (conn.rpos() == pass_rpos) result = DispatchResult::NeedInput;
                 break;
             }
-            if (pr == ParseResult::Error) {
+            if (pr == ParseResult::Error) [[unlikely]] {
                 if (op->reply.size())
                     finish_prebuilt(c, *op);
                 else {
@@ -3832,7 +3926,7 @@ private:
 
             // Phase 3: validate command grammar, choose handlers, and stamp the database map.
             const CommandSpec* spec = command_lookup(op->cmd_name());
-            if (!spec) {
+            if (!spec) [[unlikely]] {
                 conn.advance_parse(consumed);
                 // Redis names the command and echoes the first arguments; client libraries and
                 // humans both read this line to tell a typo from an unsupported command. The
@@ -3945,8 +4039,8 @@ private:
             // Phase 4: plan local-read admission/demotion before any stateful command hooks.
 #include "read_local_parse.inc"
             if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion.active() &&
-                    read_local_demotion.partial()) {
+                if (read_local_enabled && read_local_demotion->active() &&
+                    read_local_demotion->partial()) {
                     if (__builtin_expect(flip_pause_this_pass, false) &&
                         !(spec->flags & CmdFlags::FlipAsync) &&
                         !(!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))) {
@@ -3957,7 +4051,7 @@ private:
                     // still unconsumed, the FLIP fence above admitted publication, and it has not
                     // crossed MONITOR/tracking or ACL, so it can be reparsed after the bounded wave
                     // without replaying stateful hooks.
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                     break;
                 }
             }
@@ -3991,10 +4085,10 @@ private:
                 // Tasks. Non-point routes may touch any key, so move every unresolved local read
                 // before any of their lowering paths can publish.
                 if (read_local_enabled && read_local_commit_before_lowering) {
-                    if (read_local_demotion.active() && !read_local_write_hazard) {
+                    if (read_local_demotion->active() && !read_local_write_hazard) {
                         rob.extend_current_read_local_owner();
                     }
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                 }
             }
             if (__builtin_expect((spec->flags & CmdFlags::Transaction) != 0, false) ||
@@ -4132,6 +4226,7 @@ private:
                 // DEBUG SLEEP orders behind older replies, then retains its ROB slot while
                 // every worker rendezvouses and pauses. Other DEBUG forms use their own handler path.
                 if (__builtin_expect((spec->flags & CmdFlags::DebugSleep) != 0, false)) {
+                    if (prepare_long_yield_diagnostic(op)) goto ordinary_shard_ready;
                     if (op->argc() == 2 && op->arg(1).eq_icase("rehash-state")) {
                         // This diagnostic reads mutable table counters. ConfigRoute normally
                         // executes on the connection's IO thread, even though it passes shard 0
@@ -4294,8 +4389,25 @@ private:
             // it. They need no cut anyway -- a blocking command is a whole-connection barrier
             // (it waits to be ROB head and stops the parse pass), so nothing younger on this
             // connection is even prepared until it has finished.
-            if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite | CmdFlags::Blocking))) {
-                if (__builtin_expect(!pass_hold, false) && rob.in_flight() != 0) {
+            // The one exception is XREAD's immediate form (the form that cannot park): it
+            // answers in this pass like any read, so it joins the ordinary read cut/hold.
+            immediate_stream = (spec->flags & CmdFlags::Blocking) &&
+                (spec->flags & CmdFlags::StreamRoute) && !blocking_wants_dispatch(*op);
+#ifdef TOMO_TORNREG_OFF
+            // Keep independent scatter/script and local-read cuts and holds intact.
+            if (read_local_eligible ||
+                (spec->flags & (CmdFlags::AllShards | CmdFlags::MultiShard |
+                                CmdFlags::ConfigRoute | CmdFlags::ScriptRoute)))
+#endif
+            if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
+                (__builtin_expect(!(spec->flags & CmdFlags::Blocking) || immediate_stream, true))) {
+                if (__builtin_expect(
+#ifdef TOMO_TORNREG_PER_READ
+                        true,
+#else
+                        !pass_hold,
+#endif
+                        false) && rob.in_flight() != 0) [[unlikely]] {
                     auto& hold = rob.plain_hold();
                     pass_read_cut = scatter_pool_.plain_hold_begin(
                         *srv_, hold, pass_read_cut, static_cast<uint16_t>(rob.dispatch_id()),
@@ -4304,12 +4416,12 @@ private:
                     pass_hold = true;
                 }
                 op->set_read_cut(pass_read_cut);
+                if (immediate_stream) srv_->s1a_note(self_id, 0);
             }
 
-            if (spec->flags & CmdFlags::Blocking) {
-                // XREAD is registered as blocking so the ordinary GET/SET branch remains
-                // byte-for-byte the established hot gate. Its immediate form skips this lowering.
-                if ((spec->flags & CmdFlags::StreamRoute) && !blocking_wants_dispatch(*op))
+            if (spec->flags & CmdFlags::Blocking) [[unlikely]] {
+                // Only forms that may park need blocking lowering and its connection barrier.
+                if (immediate_stream)
                     goto nonblocking_dispatch;
                 // A blocking command is a connection barrier, including against older frames.
                 // Waiting to issue it until the ROB head preserves same-connection program order
@@ -4395,7 +4507,7 @@ private:
                 const ScatterPrepare scatter_prepared = xshard_prepare(
                     *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
-                if (scatter_prepared == ScatterPrepare::Error) {
+                if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);
                     finish_prebuilt(c, *op);
                     if constexpr (Fused)
@@ -4405,13 +4517,13 @@ private:
                                                                     true);
                     continue;
                 }
-                if (scatter_prepared == ScatterPrepare::Backpressure) {
+                if (scatter_prepared == ScatterPrepare::Backpressure) [[unlikely]] {
                     // Leave this frame unconsumed and retry it when a window slot retires. TCP framing
                     // naturally keeps younger frames behind it; no ROB-quiescence barrier is needed.
                     c->set_atomic_backpressure(true);
                     break;
                 }
-                if (scatter_prepared == ScatterPrepare::Ready) {
+                if (scatter_prepared == ScatterPrepare::Ready) [[likely]] {
                     // scatter_dispatch.barrier covers second-wave scatters and all-shard commands.
                     // Second-wave owner tasks originate on an EX producer channel
                     // (publish_phase2 destination installs, LMPOP/ZMPOP
@@ -4424,7 +4536,7 @@ private:
                     // waiting, and arm the barrier against younger frames after publication. Plain
                     // single-wave scatters such as MGET, MSET/DEL groups and direct RENAME post every
                     // task from this IO and do not need this barrier.
-                    if (scatter_dispatch.barrier && rob.in_flight() != 0) {
+                    if (scatter_dispatch.barrier && rob.in_flight() != 0) [[unlikely]] {
                         xshard_abandon_unpublished(scatter_dispatch.state, scatter_pool_, self_id);
                         break;
                     }
@@ -4506,7 +4618,7 @@ private:
             // The ordinary key position is registry metadata. Container children and the other
             // special routes refine it in the CursorShard hook below.
             if (spec->flags & CmdFlags::CursorShard) {
-                if (!command_prepare_scan_route(*srv_, *op)) {
+                if (!command_prepare_scan_route(*srv_, *op, self_->id(), c->id())) {
                     conn.advance_parse(consumed);
                     finish_prebuilt(c, *op);
                     continue;
@@ -4537,10 +4649,10 @@ private:
                     // prepare() reserved the selected reads and this operation before any stateful
                     // parser hook. Publish the reads first; the retained current credit makes the
                     // ordinary owner append below infallible and preserves SPSC FIFO.
-                    if (read_local_demotion.active() && !read_local_write_hazard) {
+                    if (read_local_demotion->active() && !read_local_write_hazard) {
                         rob.extend_current_read_local_owner();
                     }
-                    read_local_demotion.commit_reads();
+                    read_local_demotion->commit_reads();
                 }
                 // The shared classifier sets this exactly for armed GET/MGET. No intervening
                 // path changes spec; reuse that result instead of testing its flags again.
@@ -4588,9 +4700,10 @@ private:
             // Phase 7: publish an ordinary owner task, rolling back a refused queue push.
             const uint32_t worker_id = srv_->worker_of_shard(op->shard);
             ThreadCtx& worker = srv_->thread(worker_id);
-            if constexpr (Fused && !SplitLocal) {
+            if constexpr (Fused) {
                 if (spec->id == g_hot_command_specs.set->id && op->arg(2).n > kEmbedThreshold &&
-                    worker_id != self_id && srv_->thread_mode() == ThreadMode::Fused)
+                    worker_id != self_id &&
+                    !read_local_enabled)
                     l4prebuild_prepare_set(*op);
             }
 
@@ -4614,14 +4727,14 @@ private:
             rob.publish();
             bool posted = false;
             if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion.current_reserved()) {
-                    read_local_demotion.post_current(t, worker_id);
+                if (read_local_enabled && read_local_demotion->current_reserved()) {
+                    read_local_demotion->post_current(t, worker_id);
                     posted = true;
                 }
             }
             if (!posted && !post_task_quiet(worker, t)) {
                 rob.unpublish();  // a refused push must leave NO trace -- including in the ROB
-                if constexpr (Fused && !SplitLocal) l4prebuild_discard_set(*op);
+                if constexpr (Fused) l4prebuild_discard_set(*op);
                 // A refused push leaves both the ROB publication frontier and parse cursor untouched.
                 // Consuming bytes without queuing an operation would lose its reply. Leave this frame
                 // for a later parse pass after the owner inbox has room.
@@ -4768,6 +4881,10 @@ private:
     // NOT pre-mark the client closing: close_client's first block (deferred-WAIT cancel, blocking
     // cancel, TLS shutdown, ::shutdown of the socket) is guarded by !closing() and would be skipped.
     void epoll_request_close(Client* c) {
+        if (__builtin_expect(script_busy_active_, false)) {
+            close_client(c);
+            return;
+        }
         if (c->dead()) return;
         for (Client* queued : epoll_closes_)
             if (queued == c) return;
@@ -4796,14 +4913,14 @@ private:
     // Inbound from workers: "ops are Done" -- the claimed-post fallback for a conn with no
     // ready-mask slot. Either way the answer is the same: put the client back in the active set.
     /* TOMO_TOOL_FUNCTION sweep */
-    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false, bool SplitLocal = false>
+    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
     uint32_t /* TOMO_TOOL_BIND sweep */ sweep() {
         uint32_t work = 0;
         if constexpr (HasUnix) work += flush_handoffs();
         if constexpr (Fused) {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
                     flush_borrow_releases() +
-                    flush_ready<HasTls, kEp, true, HasUnix, true, SplitLocal>();
+                    flush_ready<HasTls, kEp, true, HasUnix, true>();
         } else {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
                     flush_borrow_releases() + collect_retire_work<HasUnix, kEp>(true) +
@@ -4852,7 +4969,13 @@ private:
             enqueue_serve(c);  // a posted client is a serve request
             mark_active(c);
         };
+        uint32_t busy_posts = 0;
+        while (!script_busy_client_posts_.empty()) {
+            script_busy_replay_client_post(take);
+            ++busy_posts;
+        }
         uint32_t n = unmasked ? self_->drain_clients_unmasked(take) : self_->drain_clients(take);
+        n += busy_posts;
         // Workers mark completed-work bursts in the ready mask. Map each slot to its client,
         // enqueue serving, and mark it active. Read-side activity alone need not poll an
         // executor-written completion line on every pass.
@@ -4880,13 +5003,14 @@ private:
     // matching transport/role flags and stable client lifetimes; callbacks may mutate active_,
     // so traverse it by index. Respect receive/BIO pins before buffer reuse and observe ROB
     // completion before retirement. A fused executor pass follows parsing (owner work in 1s,
-    // local reads only in SplitLocal); pub/sub fanout precedes
+    // local reads); pub/sub fanout precedes
     // serving. Full ROBs, SQE shortage, and close fences retain retry reachability; AOF send
     // gating returns accumulated work without sending until the durability target is ready.
     /* TOMO_TOOL_FUNCTION flush_ready */
     template <bool HasTls, bool kEp, bool Fused = false, bool HasUnix = false,
-              bool SweepPass = false, bool SplitLocal = false>
+              bool SweepPass = false>
     uint32_t /* TOMO_TOOL_BIND flush_ready */ flush_ready() {
+        script_busy_replay_ends();
         uint32_t work = 0;
         backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
         if (backstop_pass_) flush_tick_ = 0;
@@ -5003,26 +5127,26 @@ private:
                     if constexpr (HasTls) {
                         if (c->is_tls())
                             dispatch_result = parse_and_dispatch < true,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                         else
                             dispatch_result = parse_and_dispatch < false,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     } else {
                         dispatch_result = parse_and_dispatch < false,
-                        Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                        Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     }
                     if (conn.rpos() != rpos_before) work++;
                 } else {
                     if constexpr (HasTls) {
                         if (c->is_tls())
                             dispatch_result = parse_and_dispatch < true,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                         else
                             dispatch_result = parse_and_dispatch < false,
-                            Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     } else {
                         dispatch_result = parse_and_dispatch < false,
-                        Fused ? kGenthreadIfidBatchOps : 0, SplitLocal > (c);
+                        Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     }
                     if (__builtin_expect(dispatch_result != DispatchResult::NeedInput, true))
                         work++;
@@ -5068,14 +5192,17 @@ private:
                 // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
                 // so two closing IOs could each prevent the other's captured epoch from ending.
                 if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
+                    note_close_fence_wait(c);
                     idx++;
                 } else {
                     c->set_in_active(false);
                     active_.erase_at(idx);
                     close_client(c);
                 }
-            } else
+            } else {
+                if (c->closing() && !tls_output) note_close_fence_wait(c);
                 idx++;
+            }
         }
         // Phase 2: process deferred closes outside the active-set traversal.
         // The epoll engine's deferred closes. A synchronous recv/send discovers a dead peer several
@@ -5092,7 +5219,7 @@ private:
         }
 
         // Phase 3: run one fused executor pass and collect its completions: the owner batch
-        // in 1s, or split_read_local_pass with no owner work in SplitLocal.
+        // in 1s.
         // The fused loop rotates whole streams: finish the bounded IFID phase above, execute one
         // batch, collect its local self-lane completions, then enter the write-back phase.
         if constexpr (Fused) {
@@ -5197,6 +5324,8 @@ private:
     // ReceiveEof holds recv_armed as an admission fence, with no kernel buffer pin.
     // For these two kinds op_id/slow_started_ns snapshot flush_id/output bytes.
     void receive_fin(Client* client, bool input_ended);
+    void receive_tls_end(Client* client);
+    bool receive_tls_draining(Client* client);
     bool receive_eof_pending(const Client* client) const;
     bool receive_eof_blocks_flip(const Client* client) const;
     void receive_eof_forget(Client* client);
@@ -5366,7 +5495,7 @@ private:
 
     bool client_obuf_check(Client* c, bool async) {
         if (c->closing() || c->dead()) return false;
-        if (!srv_->client_obuf_armed()) {
+        if (!srv_->client_obuf_class_armed(c->subscriber_mode())) {
             c->stop_obuf_tracking();
             return false;
         }
@@ -5400,7 +5529,7 @@ private:
         else
             std::fprintf(stderr, "Client id=%llu closed for overcoming of output buffer limits.\n",
                          static_cast<unsigned long long>(c->id()));
-        close_client(c);
+        force_close_client(c);
         return true;
     }
 
@@ -5421,6 +5550,15 @@ private:
     unsigned idle_timeout_ms() const {
         const uint64_t now_ms = now_ns() / 1000000ull;
         uint64_t deadline = now_ms + kParkNetMs;  // park_net.h: the missed-wake safety net
+#ifndef TOMO_CLOSEFENCE_NEGATIVE
+        // Epoch progress has no completion/wakeup producer. A fence-only close is deliberately
+        // not sweep work (spinning here can pin a peer's epoch). Bound its next audit instead.
+        for (const Client* client : active_.v)
+            if (client->closing()) {
+                deadline = std::min(deadline, now_ms + 1);
+                break;
+            }
+#endif
         // The cron beat is a second rescue of a missed wake; the diagnostic build drops it too.
         if (!kParkNetStretched && client_cron_was_armed_)
             deadline = std::min(deadline, client_cron_beat_ms_);
@@ -5439,6 +5577,22 @@ private:
 
     uint32_t client_cron_pass(uint32_t hz) {
         auto& clients = self_->clients();
+        // Once per second, on the existing cron wakeup, without touching the
+        // command path or reading a live executor's reply heap.
+        static thread_local uint64_t retention_sample_second = UINT64_MAX;
+        if (retention_sample_second != cached_now_s_) {
+            retention_sample_second = cached_now_s_;
+            uint64_t exec_bytes = 0, reply_bytes = 0;
+            for (const Client* c : clients) {
+                if (find_client_migration(const_cast<Client*>(c))) continue;
+                exec_bytes += multi_recycled_bytes(c->multi_session());
+                reply_bytes += c->retained_reply_heap_bytes();
+            }
+            srv_->sample_retention(self_->id(), TxnCounter::RetainedExecBytes, exec_bytes);
+            srv_->sample_retention(self_->id(), TxnCounter::RetainedReplyBytes, reply_bytes);
+            srv_->sample_retention(self_->id(), TxnCounter::RetentionExecReleases, exec_retention_releases);
+            srv_->sample_retention(self_->id(), TxnCounter::RetentionReplyReleases, reply_retention_releases);
+        }
         const size_t initial = clients.size();
         if (!initial) {
             idle_buffers_.purge_reclaimed(cached_now_ms_);
@@ -5458,7 +5612,7 @@ private:
             bool closed = false;
             if (timeout && !c->blocked() && !c->subscriber_mode() && !c->closing() &&
                 cached_now_s_ - c->last_interaction_s() > timeout) {
-                close_client(c);
+                force_close_client(c);
                 closed = true;
             } else if (client_obuf_check(c, false)) {
                 closed = true;
@@ -5552,6 +5706,29 @@ private:
         notify_config_version_ = snapshot.version;
     }
 
+    [[gnu::cold]] [[gnu::noinline]] void script_busy_defer_close(Client* c, bool drain_tls_output) {
+        if (c != script_busy_client_ && !c->dead()) {
+            (void)wb_.take_send_failure();
+            for (auto& pending : script_busy_closes_) {
+                if (pending.first != c) continue;
+                pending.second |= drain_tls_output;
+                return;
+            }
+            // Do not mark_closing here: the first ordinary close must still
+            // cancel blocking/timers, shut down TLS and break kernel pins.
+            script_busy_closes_.emplace_back(c, drain_tls_output);
+            mark_active(c);
+        }
+    }
+
+    // Policy/administrative closes override terminal-input admission. Transport failures
+    // still preserve accepted commands through close_client's drain guard.
+    [[gnu::cold]] [[gnu::noinline]] void force_close_client(Client* c) {
+        if (receive_tls_draining(c)) srv_->note_txn(self_->id(), TxnCounter::TlsForcedCloses);
+        receive_eof_forget(c);
+        close_client(c);
+    }
+
     // Close on the connection's IO owner; c must remain allocated and cannot be migrated
     // concurrently. Cancel timers/blocking state and stop transport input, but retain TLS
     // output when requested. Pub/sub, ROB/kernel, and acquired executor-scope fences must
@@ -5564,9 +5741,18 @@ private:
                       std::source_location site = std::source_location::current()
 #endif
     ) {
+        if (__builtin_expect(script_busy_active_, false)) {
+            script_busy_defer_close(c, drain_tls_output);
+            return;
+        }
         // Closing is idempotent: receive and send failures may both request it. A dead client
         // is already on the deferred-free list; inserting it twice would cause a double delete.
         if (c->dead()) return;
+        // Failed output cannot revoke commands accepted before terminal TLS input.
+        if (receive_tls_draining(c)) {
+            mark_active(c);
+            return;
+        }
         receive_eof_forget(c);
         command_client_closing(c);
         climon_unpark_paused(c);
@@ -5585,7 +5771,7 @@ private:
                 (void)slot_tls->shutdown();
             }
             TlsConn* tls = tls_engine(c);
-            if (tls && tls->memory_userspace() && !tls->shutdown_started()) {
+            if (tls && tls->userspace() && !tls->shutdown_started()) {
                 (void)tls->shutdown();
                 (void)wb_.pump_tls_any(*c, *tls);
             }
@@ -5601,6 +5787,8 @@ private:
             // holds a buffer pointer (recv_armed / send_inflight), and those only clear when their
             // CQEs come back -- which a half-open peer might never trigger on its own.
             const bool pending_tls_output = tls && (tls->output_pending() || c->send_inflight());
+            if (drain_tls_output && pending_tls_output && tls->input_ended)
+                srv_->note_txn(self_->id(), TxnCounter::TlsShutdownDrains);
             if (!(drain_tls_output && pending_tls_output)) ::shutdown(c->fd(), SHUT_RDWR);
         }
         multi_close_entry(*this, *c);
@@ -5614,6 +5802,7 @@ private:
         // this ROB. Anything else is a use-after-free under pipelining. (The retryable wait paths,
         // with their mark_active leak guard, are below.)
         if (!pubsub_disconnect_ready(c)) {
+            note_close_fence_wait(c);
             mark_active(c);
             return;
         }
@@ -5625,10 +5814,12 @@ private:
         // client back on the retry path. Only a quiesced, claim-free client may release
         // its slot and die; returning without that retry would retain the whole allocation.
         if (!c->safe_to_release() || !client_executor_quiesced(c) || !c->safe_to_release()) {
+            note_close_fence_wait(c);
             mark_active(c);
             return;
         }
         if (c->rob().plain_hold().live()) std::abort();
+        finish_close_fence_wait(c);
         client_work_fences_.erase(c);
         climon_untrack_client(c);
         command_client_disconnected(c);
@@ -5654,6 +5845,26 @@ private:
         // free it at the top of the one after; the drain lambda skips dead clients.
         c->mark_dead();
         dead_next_.push_back(c);
+    }
+
+    // IO-owned timestamps live in the existing lifetime-fence sidecar. Telemetry allocation
+    // failure cannot waive a lifetime check or disable the independently bounded park.
+    [[gnu::cold]] [[gnu::noinline]] void note_close_fence_wait(Client* client) {
+        try {
+            auto& fence = client_work_fences_[client];
+            const uint64_t now = now_ns();
+            if (!fence.close_started_ns) {
+                fence.close_started_ns = now;
+                srv_->note_close_fence_wait(self_->id());
+            }
+            srv_->note_close_fence_elapsed(self_->id(), (now - fence.close_started_ns) / 1000);
+        } catch (const std::bad_alloc&) {}
+    }
+    [[gnu::cold]] [[gnu::noinline]] void finish_close_fence_wait(Client* client) {
+        auto it = client_work_fences_.find(client);
+        if (it != client_work_fences_.end() && it->second.close_started_ns)
+            srv_->note_close_fence_elapsed(self_->id(),
+                (now_ns() - it->second.close_started_ns) / 1000);
     }
 
     // Called only after the connection is ROB-quiescent and no longer dispatching. The
@@ -5711,6 +5922,11 @@ private:
         dead_next_.clear();
     }
 
+    void wb_note_reason(wb_rule::Reason reason) {
+        // This IO thread is the row's only writer: a plain load and store, not a locked add.
+        auto& counter = srv_->wb_byte_row(self_->id()).reasons[static_cast<unsigned>(reason)];
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
     void cache_writeback_config() {
         wb_config_ = {static_cast<uint8_t>(srv_->cfg().wb_policy),
                       static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
@@ -5722,7 +5938,8 @@ private:
     // Acquired completion precedes epoch capture. Odd captured scopes must end before
     // migration/free; dispatch identifies when to recapture. Holds no executor ownership.
     struct ClientWorkFence {
-        uint64_t dispatch = 0;
+        uint64_t dispatch = UINT64_MAX;
+        uint64_t close_started_ns = 0;
         uint64_t epochs[kMaxThreads] = {};
     };
     ThreadCtx* self_ = nullptr;
@@ -5860,6 +6077,7 @@ private:
     uint64_t proto_max_bulk_len_ = 512ull * 1024 * 1024;
     // Boot-latched read-local enable for the fused parser (all frames), plus the slow-log arm
     // for connection-local commands. Cold-tail placement preserves earlier member offsets.
+    uint64_t read_local_plan_constructions_ = 0;  // owner-local debug witness, no off-path writes
     bool read_local_bookkeeping_ = false;  // boot-latched; runtime timing never disables ordering
     bool slowlog_armed_ = false;
     SlowlogArm slowlog_arm_{};
@@ -5926,12 +6144,12 @@ public:
     class r7_ReadLocalDemotionPlan;
     // clang-format off
 // BEGIN R7 GENERATED ENVELOPES
-    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false, bool SplitLocal = false>
+    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
         void  r7_run_loop();
-    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false, bool SplitLocal = false>
+    template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
         uint32_t  r7_sweep();
     template <bool HasTls, bool kEp, bool Fused = false, bool HasUnix = false,
-                  bool SweepPass = false, bool SplitLocal = false>
+                  bool SweepPass = false>
         uint32_t  r7_flush_ready();
     template <bool kEp, bool Fused = false>
         void  r7_admit_fd(int fd, UrKind kind);
@@ -5960,7 +6178,7 @@ public:
     template <bool kEp, bool Fused = false>
         void  r7_on_tls_socket_poll(Client* c, int res,
                                                                         TlsOp wanted);
-    template <bool NoBorrow, uint32_t BatchOps = 0, bool SplitLocal = false>
+    template <bool NoBorrow, uint32_t BatchOps = 0>
         DispatchResult  r7_parse_and_dispatch(Client* c);
     bool  r7_fused_demote_local_read_batch(
             Client* client, const uint64_t* probed, const ReadLocalFallbackReason* fallbacks,
@@ -5976,6 +6194,8 @@ public:
     void fliplisten_stale(io_uring_cqe*, UrKind);
     void fliplisten_cqe(io_uring_cqe*);
     uint32_t fliplisten_epoll(uint64_t);
+    bool script_busy_listener_epoll(uint64_t);
+    bool script_busy_listener_cqe(io_uring_cqe*);
     void fliplisten_quiesce();
     bool fliplisten_quiet() const;
     bool fliplisten_plan();
@@ -6001,5 +6221,13 @@ public:
     uint64_t flip_skip_epoch_ = UINT64_MAX;
     uint32_t flip_skipped_local_ = 0;
 };
+// The restricted Lua pass has its own template emission site. Keeping its
+// transport/serve instantiations out of main and genthread prevents this cold
+// call graph from competing with ordinary dispatch for their inline budgets.
+// Deletion-control fixtures rename this member and must instantiate that copy.
+#ifndef SCRIPTBUSY_CONTROL_HEADER
+extern template void IoLoop::script_busy_connections<false>(Op*, bool, uint64_t);
+extern template void IoLoop::script_busy_connections<true>(Op*, bool, uint64_t);
+#endif
 
 }  // namespace tomo

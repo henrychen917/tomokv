@@ -134,7 +134,7 @@ def build(arm_root):
     s = replace(s, '    bool activate() {',
                 '    bool activate() {\n        boot_activation(srv_->shutting_down());', 1)
     path.write_text(s)
-    changed = ['src/main.cc', 'src/core/genthread.cc', 'src/core/rl2s.cc', 'src/core/reorder.cc']
+    changed = ['src/main.cc', 'src/core/genthread.cc', 'src/core/reorder.cc']
     for name in changed:
         path = source / name
         s = path.read_text()

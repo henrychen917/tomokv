@@ -42,9 +42,14 @@ legacy:
 }
 
 // State is defined beside the two cold FlatStore clear paths so their resets
-// need no new call edge in command or AOF translation units. Keep the state
-// layout unchanged.
-static_assert(sizeof(StoreSizeState) == 24);
+// need no new call edge in command or AOF translation units. The valcost counter
+// extends this owner-managed sidecar's first line; the publication counters occupy a
+// separate trailing cache line in this cold block. The containing FlatStore layout
+// stays fixed.
+static_assert(offsetof(StoreSizeState, external_inplace) == 8);
+static_assert(offsetof(StoreSizeState, word_publish_incr) == 64);
+static_assert(alignof(StoreSizeState) == 64);
+static_assert(sizeof(StoreSizeState) == 192);
 
 StoreSizeState* FlatStore::storesize_state() const {
     StoreSizeState* state;
