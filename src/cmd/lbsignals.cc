@@ -40,6 +40,7 @@ LbSnapshot lbsignals_capture(Server& srv) {
         const bool serves_clients = srv.serves_clients(role);
         const bool owns_shards = srv.owns_shards(role);
         r.clients = serves_clients ? t.client_count() : 0;
+        r.accept_inflight = serves_clients ? srv.accept_inflight(tid) : 0;
         snap.client_threads += serves_clients;
         r.iterations = rd(s.iterations);
         r.ops = rd(s.ops);
@@ -160,13 +161,14 @@ void lbsignals_format(const LbSnapshot& snap, std::string& out) {
                    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                    " %" PRIu64 " %.3f %" PRIu64 " %" PRIu64 " %.3f %" PRIu64 " %" PRIu64
                    " masked_lane_high_water %u masked_lane_full_events %" PRIu64
-                   " masked_arena_occupancy_at_lane_full %.6f\n",
+                   " masked_arena_occupancy_at_lane_full %.6f",
                    r.tid, role, r.domain, r.clients, r.iterations, r.ops, r.busy_ns, r.idle_ns,
                    r.cpu_ns, r.depth_sum, r.depth_samples, r.full_events, r.wakes_sent,
                    r.wakes_recv, r.spins, r.queue_delay_samples, r.queue_delay_ewma_us,
                    r.oldest_age_us, r.oldest_age_samples, r.oldest_age_ewma_us, r.oldest_age_min_us,
                    r.oldest_age_max_us, r.masked_lane_high_water, r.masked_lane_full_events,
                    r.masked_arena_occupancy_at_lane_full());
+        appendf_lb(out, " accept_inflight=%u\n", r.accept_inflight);
     }
     for (const auto& r : snap.shards)
         appendf_lb(out, "shard %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %" PRIu64 "\n",

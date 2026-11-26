@@ -124,7 +124,7 @@ if MODE == "atomic_groups":
     need(atomic in ([b"atomic", b"0"], [b"atomic", b"1"]), "purpose boot exposes atomic knob")
     if WRITE == "exec":
         need(atomic == [b"atomic", b"0"],
-             "EXEC arm runs at the DEFAULT atomic 0 (EXEC force-admits a group anyway)")
+             "EXEC arm runs at atomic 0 (EXEC force-admits a group anyway)")
     else:
         need(atomic == [b"atomic", b"1"], "MSET arm runs at atomic 1")
     cmd("FLUSHALL")

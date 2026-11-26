@@ -504,6 +504,13 @@ public:
         // remasked at quiesced role changes; client/release/transfer arrays keep uniform
         // per-thread lanes, so conversion does not rewire the mesh.
         const uint32_t nthreads = placement_.total_threads();
+        if (cfg.accept_balance) {
+            accept_inflight_.reset(new (std::nothrow) std::atomic<uint32_t>[nthreads]{});
+            if (!accept_inflight_) {
+                std::fprintf(stderr, "fatal: could not allocate accept reservations\n");
+                return false;
+            }
+        }
         if constexpr (!kSingleDatabase) {
             if (!databases_.bind_workers(nthreads, this)) {
                 std::fprintf(stderr, "fatal: could not allocate database grace participants\n");
@@ -1453,8 +1460,20 @@ public:
         if (flip_stage() == FlipStage::Idle) std::abort();
         flip_active_transfers_.fetch_add(1, std::memory_order_relaxed);
     }
-    // The FLIP coordinator builds client assignments after acquiring every IoDrain ack.
-    // IO client vectors must remain frozen and close-pinned until plan publication;
+    // Called after acquiring every IoDrain ack: no acceptor can create another
+    // reservation, but a handoff posted after its target's ack may still be landing.
+    // Acquire each landing release before the coordinator reads private client vectors.
+    // The disabled knob has no array and needs neither a scan nor an allocation.
+    bool flip_accept_handoffs_drained() const {
+        if (!accept_inflight_) return true;
+        uint64_t pending = 0;
+        for (uint32_t tid : placement_.ifid_threads()) pending += accept_inflight(tid);
+        return pending == 0;
+    }
+
+    // The FLIP coordinator builds client assignments after acquiring every IoDrain ack
+    // and observing zero outstanding accept reservations. IO client vectors then remain
+    // frozen and close-pinned until plan publication;
     // coordinator_client is borrowed and, if present, stays on its source. This writes
     // Server plan vectors/quotas for a later release stage, without moving clients.
     // Returns false with error on conservation, capacity, partition or allocation failure;
@@ -1475,11 +1494,12 @@ public:
             return false;
         }
         const uint32_t total = static_cast<uint32_t>(total64);
-        // Every IO releases its IoDrain ack only after closes, LB moves and UNIX
-        // hand-offs settle; the coordinator acquires all acks before reading the private
-        // vectors. After ack, flip_close_pin_ stops closes before remove_client, accepted
-        // fds are retained, and no transfer is posted. The next vector write follows
-        // this plan's IoPrepare publication.
+        // Every IO releases its IoDrain ack after its own accepts, closes, pending
+        // handoffs and ordered LB/UNIX moves settle. With accept balancing, another
+        // IO may have posted to an already-acked target. The coordinator acquires all
+        // acks and waits for those reservations to land before reading these vectors.
+        // flip_close_pin_ holds closes before remove_client and new accepted fds are
+        // retained. The next vector write follows this plan's IoPrepare publication.
         flip_dropped_client_transfers_.store(0, std::memory_order_relaxed);
         try {
             for (uint32_t tid = 0; tid < nthreads(); tid++) {
@@ -2664,6 +2684,19 @@ public:
     void set_maxclients(uint32_t value) {
         live_maxclients_.store(value, std::memory_order_relaxed);
     }
+    uint32_t accept_inflight(uint32_t target) const {
+        return accept_inflight_ ? accept_inflight_[target].load(std::memory_order_acquire) : 0;
+    }
+    bool accept_inflight_cas(uint32_t target, uint32_t& expected, uint32_t desired) {
+        return accept_inflight_[target].compare_exchange_strong(
+            expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+    void accept_handoff_landed(uint32_t target) {
+        if (accept_inflight_ &&
+            accept_inflight_[target].fetch_sub(1, std::memory_order_release) == 0)
+            std::abort();
+    }
+
     uint64_t live_clients() const { return live_clients_.load(std::memory_order_relaxed); }
     void client_accepted() { live_clients_.fetch_add(1, std::memory_order_relaxed); }
     // Accept admission (Redis: listLength(server.clients) >= maxclients refuses). Every IO
@@ -4554,6 +4587,8 @@ private:
     std::unique_ptr<r7::HeldOwner[]> held_owners_;
     // Last on purpose: appended so that no existing member of Server changes its offset.
     std::unique_ptr<ScriptTimeState> script_time_state_;
+    // Boot-only, absent at zero. Append to preserve all existing member offsets.
+    std::unique_ptr<std::atomic<uint32_t>[]> accept_inflight_;
 };
 
 }  // namespace tomo

@@ -49,7 +49,8 @@ void /* TOMO_TOOL_BIND pin_fused_thread */ pin_fused_thread(int cpu) {
 void IoLoop::/* TOMO_TOOL_BIND run_fused */ run_fused() {
     if (!fused_executor_) std::abort();
     const bool has_unix =
-        unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket);
+        unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket) ||
+            srv_->cfg().accept_balance != 0;
     auto run = [&] {
         if (epoll_) {
             if (tls_context_) {

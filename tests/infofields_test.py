@@ -69,14 +69,16 @@ class InfoFieldsControls(unittest.TestCase):
         oracle = {name: b"0" for name in differ.INFOFIELDS_REQUIRED[b"Server"]}
         oracle[b"redis_version"] = b"7.4.10"
         oracle[b"redis_mode"] = b"standalone"
-        target = {b"redis_version": b"7.4.10", b"tomokv_version": b"1.1-cpp", b"redis_mode": b"standalone", **oracle}
+        target = {b"redis_version": b"7.4.10", b"tomokv_version": b"1.1.2-cpp", b"redis_mode": b"standalone", **oracle}
         self.assertEqual(differ.infofields_server_versions(target, oracle), (b"7.4.10", b"7.4.10"))
-        for bad in (b"0.1-cpp", b"1.0-cpp", b"1.1-cpp", b"7.4", b"7.4.10-cpp", b"7.4.10\r\n", b"7.4.x"):
+        for bad in (b"0.1-cpp", b"1.0-cpp", b"1.1-cpp", b"1.1.1-cpp", b"1.1.2-cpp", b"7.4", b"7.4.10-cpp", b"7.4.10\r\n", b"7.4.x"):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 differ.infofields_version(bad)
         for field, bad in ((b"redis_version", b"7.4.9"), (b"redis_version", b"8.0.0"),
                            (b"redis_version", b"07.4.10"), (b"tomokv_version", b"7.4.10"),
-                           (b"tomokv_version", b"1.0-cpp")):
+                           (b"tomokv_version", b"1.0-cpp"),
+                           (b"tomokv_version", b"1.1-cpp"),
+                           (b"tomokv_version", b"1.1.1-cpp")):
             with self.subTest(field=field, bad=bad), self.assertRaises(AssertionError):
                 differ.infofields_server_versions({**target, field: bad}, oracle)
         for name in differ.INFOFIELDS_REQUIRED[b"Server"]:
@@ -88,7 +90,7 @@ class InfoFieldsControls(unittest.TestCase):
         with self.assertRaises(AssertionError):
             differ.infofields_server_versions(target, {**oracle, b"redis_version": b"8.0.0"})
         with self.assertRaises(AssertionError):
-            differ.infofields_server_versions(target, {**oracle, b"tomokv_version": b"1.1-cpp"})
+            differ.infofields_server_versions(target, {**oracle, b"tomokv_version": b"1.1.2-cpp"})
         self.assertEqual(differ.infofields_server_versions(target, {**oracle, b"redis_version": b"7.4.9"})[1], b"7.4.9")
 
     def test_hello_version_controls(self):
@@ -102,7 +104,7 @@ class InfoFieldsControls(unittest.TestCase):
             return (b"*14\r\n" if protocol == 2 else b"%7\r\n") + b"".join(map(wire, pairs))
         for protocol in (2, 3):
             differ.infofields_hello_version(frame(protocol), protocol, b"7.4.10")
-            for bad in (frame(protocol, b"0.1-cpp"), frame(protocol, b"1.0-cpp"), frame(protocol, b"1.1-cpp"),
+            for bad in (frame(protocol, b"0.1-cpp"), frame(protocol, b"1.0-cpp"), frame(protocol, b"1.1-cpp"), frame(protocol, b"1.1.1-cpp"), frame(protocol, b"1.1.2-cpp"),
                         frame(protocol, b"7.4.9"),
                         frame(protocol, reported_protocol=5), frame(5 - protocol)):
                 with self.subTest(protocol=protocol, bad=bad), self.assertRaises(AssertionError):

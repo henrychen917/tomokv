@@ -188,6 +188,8 @@ static_assert(offsetof(ReadLocalStats, mget_fallback_typed) == 256);
 static_assert(offsetof(ReadLocalStats, mget_fallback_expired) == 264);
 static_assert(offsetof(ReadLocalStats, mget_fallback_seq_churn) == 272);
 static_assert(offsetof(ReadLocalStats, mget_fallback_generation) == 280);
+static_assert(offsetof(ReadLocalStats, order_fence_opens) == 288);
+static_assert(offsetof(ReadLocalStats, fallback_order_fence) == 144);
 static_assert(offsetof(ReadLocalStats, arm.arms) == 296);
 static_assert(offsetof(ReadLocalStats, arm.sidecars) == 304);
 static_assert(offsetof(ReadLocalStats, arm.write_ring_records) == 312);
@@ -235,6 +237,8 @@ inline static constexpr LaneCounter lane_counters[] = {
     {"read_local_arms", 296, false, false},
     {"read_local_write_ring_sidecars", 304, false, false},
     {"read_local_write_ring_records", 312, false, false},
+    {"read_local_fallback_order_fence", 144, true, false},  // rlorder: in the aggregate
+    {"read_local_order_fence_opens", 288, false, false},    // rlorder
 };
 static void lanefull_info(uint32_t databases, bool legacy_schema = false) {
     Fixture<true> f(false, 8, 16, databases, 6, true);

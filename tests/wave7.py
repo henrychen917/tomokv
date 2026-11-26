@@ -81,6 +81,7 @@ def prebuilt_watch_effects(admin, target):
         key, sibling, owner, shard = "wave7:prebuilt:key", "wave7:prebuilt:sibling", None, None
     writers = []
     writer_ios = []
+    misses = []
     for attempt in range(128):
         # Conn's bulk reader requires a buffered file for multi-packet values.
         candidate = Conn(admin.host, admin.port)
@@ -91,7 +92,9 @@ def prebuilt_watch_effects(admin, target):
             writer_ios.append(io)
             if len(writers) == 2: break
         else:
-            candidate.close()
+            # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+            misses.append(candidate)
+    for miss in misses: miss.close()
     assert len(writers) == 2, "two distinct remote prebuilt SET writers never armed"
     old_mask = admin.must("CONFIG", "GET", "notify-keyspace-events")[1]
     outcomes = {}

@@ -68,12 +68,13 @@ try:
         conn.must("CONFIG", "SET", query_name, values[query_name.encode()])
     for name, expected in (("thread-mode", mode), ("net-io", engine), ("read-local", "0"),
                            ("atomic", atomic), ("key-lb", "1"), ("client-lb", "1"),
+                           ("accept-balance", "1"),
                            ("flip-auto", "0"), ("reorder", "0"),
                            ("wb-policy", "1"), ("wb-small-pipe", "16"),
                            ("wb-complete-visits", "3"), ("key-lb-damping", "-1")):
         if values.get(name.encode()) != expected.encode():
             raise AssertionError("CONFIG %s differs: %r" % (name, values.get(name.encode())))
-    for name in ("read-local", "key-lb", "client-lb", "key-lb-damping", "flip-auto", "net-io", "reorder", "wb-policy",
+    for name in ("read-local", "key-lb", "client-lb", "accept-balance", "key-lb-damping", "flip-auto", "net-io", "reorder", "wb-policy",
                  "wb-small-pipe", "wb-complete-visits",
                  "hll-sparse-max-bytes", "unixsocketperm", "unixsocket",
                  "daemonize", "logfile", "syslog-enabled", "syslog-ident", "syslog-facility", "pidfile", "supervised"):

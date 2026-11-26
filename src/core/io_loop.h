@@ -119,6 +119,7 @@ public:
         unix_listen_fd_ = unix_listen_fd;
         epoll_ = srv_->cfg().net_io == NetIoEngine::Epoll;
         cache_writeback_config();
+        accept_balance_ = srv_->cfg().accept_balance;
         age_sample_rate_cached_ = srv_->effective_age_sample_rate();
         age_signals_armed_ = age_sample_rate_cached_ != 0;
         client_lb_signal_armed_ = srv_->client_lb_signals_enabled();
@@ -502,7 +503,8 @@ public:
     // from the per-batch notify_armed_ cache.
     void run_split() {
         const bool has_unix =
-            unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket);
+            unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket) ||
+            srv_->cfg().accept_balance != 0;
         if (epoll_) {
             if (tls_context_) {
                 if (has_unix)
@@ -1660,7 +1662,14 @@ private:
         c->set_authenticated(!srv_->requirepass_enabled());
         c->set_acl_user_idx(kAclDefaultUser);
         c->set_id(srv_->next_client_id().fetch_add(1, std::memory_order_relaxed));
-        if (unix_socket) {
+        if (__builtin_expect(accept_balance_ != 0, false) && !tls_socket) {
+            const uint32_t target = accept_balance_target();
+            c->set_ifid_thread(target);
+            if (target == self_->id())
+                adopt_client<kEp, Fused>(c, unix_socket);
+            else if (!srv_->thread(target).post_client(self_->id(), c, ring_, self_->sig()))
+                pending_handoffs_.push_back(c);
+        } else if (unix_socket) {
             const auto& ios = srv_->placement().ifid_threads();
             const uint32_t target = ios[unix_rr_++ % ios.size()];
             c->set_ifid_thread(target);
@@ -1672,6 +1681,50 @@ private:
             c->set_ifid_thread(self_->id());
             adopt_client<kEp, Fused>(c, false, tls_socket);
         }
+    }
+
+    // Accept-only approximate loads, not an instantaneous snapshot of two atomics.
+    // Read reservations first: observing a release also observes the preceding adopted
+    // count. A concurrent adoption can temporarily count twice, never needs a reader retry.
+    // CAS prevents publishing against the same observed reservation word; four failed
+    // attempts fall back locally. This is not a hard bound on simultaneous accept skew.
+    [[gnu::cold, gnu::noinline]] uint32_t accept_balance_target() {
+        const uint32_t own = self_->id();
+        const auto& ios = srv_->placement().ifid_threads();
+        for (unsigned attempt = 0; attempt < 4; ++attempt) {
+            const uint32_t own_pending = srv_->accept_inflight(own);
+            const uint64_t own_load = uint64_t(own_pending) + self_->client_count();
+            uint32_t best = own, seen = own_pending;
+            uint64_t best_load = own_load;
+            const uint32_t start = accept_scan_++ % ios.size();
+            for (uint32_t i = 0; i < ios.size(); ++i) {
+                const uint32_t tid = ios[(start + i) % ios.size()];
+                const uint32_t pending = srv_->accept_inflight(tid);
+                const uint64_t load = uint64_t(pending) + srv_->thread(tid).client_count();
+                if (load < best_load) {
+                    best = tid;
+                    best_load = load;
+                    seen = pending;
+                }
+            }
+            if (best == own || own_load < best_load + accept_balance_) return own;
+            if (srv_->accept_inflight_cas(best, seen, seen + 1)) return best;
+        }
+        return own;
+    }
+
+    // Only fresh inbox entries own an accept reservation; completions/null hints do not.
+    // Retain it through adoption, including epoll failure/close and immediate receive EOF.
+    // No interval before add_client or before failure disposal loses the connection count.
+    template <bool kEp>
+    [[gnu::cold, gnu::noinline]] void adopt_accept_handoff(Client* c) {
+        const uint32_t target = c->ifid_thread();
+        sockaddr_storage address{};
+        socklen_t length = sizeof(address);
+        const bool unix_socket = ::getsockname(c->fd(), reinterpret_cast<sockaddr*>(&address),
+                                               &length) == 0 && address.ss_family == AF_UNIX;
+        adopt_client<kEp>(c, unix_socket);
+        srv_->accept_handoff_landed(target);
     }
 
     std::string socket_address(int fd, bool unix_socket, bool remote) const {
@@ -2143,10 +2196,10 @@ private:
         }
     }
 
-    // IoDrain ordering. The plan reads every IO's client vector once all acknowledged,
-    // so nothing may still be on its way into one: an LB connection move admitted before the FLIP
-    // is posted before LB leaves ClientMoving, and the UNIX owner's pending hand-offs are posted
-    // before it acknowledges. Acknowledging after both makes this IO's drain see them.
+    // IoDrain orders LB moves and the knob-off UNIX producer: the move is posted
+    // before LB leaves ClientMoving, and the UNIX owner posts before acknowledging.
+    // Accept balancing has multiple producers, so this ordering alone cannot drain
+    // their late handoffs. After all acks the coordinator also waits for reservations.
     bool flip_io_drain_ordered() const {
         if (srv_->lb_stage() == LbStage::ClientMoving) return false;
         const uint32_t unix_owner = srv_->unix_owner_tid();
@@ -2565,9 +2618,10 @@ private:
             fliplisten_quiesce();
             if (!flip_session_drain_refused() && !flip_immovable_refused() && accepts_quiesced() &&
                 flip_io_drained() && flip_io_drain_ordered() && flip_output_hold()) {
-                // From this acknowledgement the plan reads this IO's client vector: hold every
-                // close before it leaves ThreadCtx::clients until the FLIP retires (a converting
-                // IO releases the pin once its ClientPrepare is decided).
+                // Hold every close before it leaves ThreadCtx::clients until the FLIP retires.
+                // Late accept handoffs may still append here; the coordinator waits for their
+                // reservations before planning. A converting IO releases the pin once its
+                // ClientPrepare is decided.
                 flip_close_pin_ = true;
                 srv_->flip_ack(self_->id(), stage);
             }
@@ -2707,7 +2761,8 @@ private:
 
         switch (stage) {
             case FlipStage::IoDrain:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage)) {
+                if (srv_->flip_all_role_acked(Role::Ifid, stage) &&
+                    srv_->flip_accept_handoffs_drained()) {
                     if (!srv_->flip_build_client_plan(flip_client_, failure))
                         flip_enter_rollback(failure);
                     else if (!fliplisten_plan())
@@ -3156,6 +3211,15 @@ private:
         op.zc_shard = -1;
     }
 
+    // rlorder telemetry: a parse-time order-fenced read opens a fence unless the connection's
+    // previous op was itself fenced at parse time on this IO (INFO read_local_order_fence_opens).
+    void note_order_fence_parse(const Client* client, uint64_t op_id) {
+        if (order_fence_last_client_ != client || order_fence_last_id_ + 1 != op_id)
+            self_->read_local_stats().order_fence_opens++;
+        order_fence_last_client_ = client;
+        order_fence_last_id_ = op_id;
+    }
+
     // Attribute demoted reads to explicit live-write conflict (InflightWrite) or to the
     // arming fence (ArmTransient), which can recur after sidecar allocation failure.
     // Writes published before the first local read
@@ -3218,7 +3282,7 @@ private:
                      const uint64_t* fallback_ids = nullptr,
                      const ReadLocalFallbackReason* fallback_reasons = nullptr,
                      uint32_t fallback_count = 0, const Op* intersect_command = nullptr,
-                     bool intersect_filter_miss = false) {
+                     bool intersect_filter_miss = false, bool order_all_pending = false) {
             // Phase 1: validate the request and refine precise write hazards before early exits.
             if (loop_ || !client) std::abort();
             if (reason == ReadLocalFallbackReason::None) std::abort();
@@ -3247,10 +3311,14 @@ private:
                 }
             }
             const bool reserve_current = reserve_current_without_reads && reserve_shard >= 0;
+            // rlorder: the caller routes its current read to the owner, so every still-pending
+            // lane read of the connection must go first, whatever its keys.
+            const bool order_all = order_all_pending && rob.has_pending_read_local();
             // A caller that already walked a complete precise keyset may pass its authoritative
             // pending-filter miss. Consume it before reloading the same filter; hit/unknown remains
             // false and takes the exact-selection path below.
-            if (!reserve_current && !fallback_count && intersect_filter_miss) return true;
+            if (!reserve_current && !fallback_count && intersect_filter_miss && !order_all)
+                return true;
             // Current intersect callers also passed a known hit when they reach the exact path.
             // Unknown remains safe without this shortcut: collecting an empty set returns below.
             if (!intersect_command && !rob.has_pending_read_local() && !reserve_current)
@@ -3262,7 +3330,7 @@ private:
             // runs the exact plan below. EX seeds are selected by id, and a reserved
             // current op needs the plan regardless of reads, so neither consults the filter.
             if (!reserve_current && !fallback_count && !intersect_command && require_hash_match &&
-                !rob.read_local_pending_may_touch(hash))
+                !order_all && !rob.read_local_pending_may_touch(hash))
                 return true;
             // Select on the stack; Storage is only paid for once a read is actually demoted or
             // the current op must be reserved.
@@ -3333,6 +3401,19 @@ private:
                         }
                     }
                 } while (changed);
+            }
+            // rlorder: one connection's reads take effect in program order. Once any pending lane
+            // read leaves the lane (or the caller's current read goes to the owner), every other
+            // still-pending lane read of the connection leaves with it: an older one left in the
+            // lane could run after the owner ran a younger one, a younger one before an older one.
+            // All are unexecuted (the lane drains a connection's prefix before demoting), so the
+            // owner wave below keeps their program order.
+            if (selective && (any_selected || order_all)) {
+                for (uint32_t i = 0; i < pending; i++) {
+                    if (selected[i]) continue;
+                    selected[i] = true;
+                    reasons[i] = ReadLocalFallbackReason::OrderFence;
+                }
             }
             uint32_t count = pending;
             if (selective) {
@@ -3493,6 +3574,12 @@ private:
             }
             if (count_) {
                 ReadLocalStats& stats = loop_->self_->read_local_stats();
+                for (uint32_t i = 0; i < count_; i++) {
+                    if (storage_->reasons[i] == ReadLocalFallbackReason::OrderFence) {
+                        stats.order_fence_opens++;  // one per wave that moved a read for order
+                        break;
+                    }
+                }
                 for (uint32_t i = 0; i < count_; i++) {
                     loop_->fused_executor_->note_local_read_demoted(rob.at(storage_->ids[i]));
                     stats.note_fallback(storage_->reasons[i],
@@ -4592,9 +4679,13 @@ private:
                         sig.ops++;
                         if constexpr (Fused)
                             if (read_local_enabled && read_local_mget_candidate &&
-                                read_local_fallback_reason != ReadLocalFallbackReason::None)
+                                read_local_fallback_reason != ReadLocalFallbackReason::None) {
                                 self_->read_local_stats().note_fallback(read_local_fallback_reason,
                                                                         true);
+                                if (read_local_fallback_reason ==
+                                    ReadLocalFallbackReason::OrderFence)
+                                    note_order_fence_parse(c, op_id);
+                            }
                         head_candidate = false;
                         if (scatter_dispatch.barrier) barrier_arm(c, BarrierOwner::Scatter);
                         mark_active(c);
@@ -4749,9 +4840,12 @@ private:
                 // unpublishes and reparses this frame; charging before it would double-count and
                 // could report a fallback for a retry that later takes the local lane.
                 if (read_local_enabled &&
-                    read_local_fallback_reason != ReadLocalFallbackReason::None)
+                    read_local_fallback_reason != ReadLocalFallbackReason::None) {
                     self_->read_local_stats().note_fallback(read_local_fallback_reason,
                                                             read_local_mget_candidate);
+                    if (read_local_fallback_reason == ReadLocalFallbackReason::OrderFence)
+                        note_order_fence_parse(c, pass_hold_end - 1);
+                }
             }
             conn.advance_parse(consumed);
             sig.ops++;
@@ -4962,7 +5056,7 @@ private:
             // distinguishes the two meanings without adding a Client field or a catalog lock here.
             if constexpr (HasUnix)
                 if (!c->retire_queued().load(std::memory_order_acquire)) {
-                    adopt_client<kEp>(c, true);
+                    adopt_accept_handoff<kEp>(c);
                     return;
                 }
             c->retire_queued().store(false, std::memory_order_release);
@@ -6084,6 +6178,9 @@ private:
     // Notification publications are sequenced through one coordinator IO. Cold-tail
     // placement keeps earlier IoLoop member offsets fixed.
     std::deque<std::shared_ptr<PubSubNotificationChain>> pubsub_notification_chains_;
+    // rlorder telemetry only (note_order_fence_parse); cold tail keeps earlier offsets fixed.
+    const Client* order_fence_last_client_ = nullptr;
+    uint64_t order_fence_last_id_ = 0;
     // Allocated only when tls-port is non-zero. Slots are released at the same deferred-free fence
     // as Client because in-flight recv/send CQEs point into the BIO pair owned by TlsConn.
     const TlsContext* tls_context_ = nullptr;
@@ -6220,6 +6317,9 @@ public:
     bool flip_borrow_held_ = false;
     uint64_t flip_skip_epoch_ = UINT64_MAX;
     uint32_t flip_skipped_local_ = 0;
+    // Accept-only state appended so existing request-path offsets stay fixed.
+    uint32_t accept_scan_ = 0;
+    uint16_t accept_balance_ = 0;
 };
 // The restricted Lua pass has its own template emission site. Keeping its
 // transport/serve instantiations out of main and genthread prevents this cold

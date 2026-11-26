@@ -14,6 +14,9 @@ import time
 import _lib
 
 
+FENCE_COUNTERS = ("read_local_fallback_order_fence", "read_local_order_fence_opens")
+
+
 def snapshot(c):
     stats = _lib.info(c, "stats")
     return {k: int(v) for k, v in stats.items()
@@ -73,7 +76,10 @@ def write_window(host, port, ctl, setup, frames, expected, inflight):
             d = delta(before, snapshot(ctl))
             expect(replies, expected, "same-connection replies/RYOW")
             held = d.get("read_local_fallback_inflight_write", 0)
-            if held >= inflight or d.get("read_local_fallbacks", 0) != held:
+            # Read-order fix 72884f6066 (rlorder F2): reads the fence sends to the owner are
+            # also read_local_fallbacks; they are not the "other fallback" this check rejects.
+            other = d.get("read_local_fallbacks", 0) - d.get("read_local_fallback_order_fence", 0)
+            if held >= inflight or other != held:
                 return d, replies
             # The owner can finish before the parser reaches a younger GET.
             # Reinsert the deleted values and re-arm a fresh ROB; never accept
@@ -165,6 +171,7 @@ def deletes(host, port):
     saved_notify = ctl.must("CONFIG", "GET", "notify-keyspace-events")[1]
     try:
         expect(_lib.info(ctl, "server")["read_local"], "1", "armed server")
+        fence_keys = _lib.info(ctl, "stats")
         ctl.must("CONFIG", "SET", "notify-keyspace-events", "")
         ctl.must("SET", "rlfix:arm", "armed")
         # Read keys must avoid the write shards: a concurrent owner deletion can
@@ -191,10 +198,29 @@ def deletes(host, port):
                     5 if broad else 1)
                 # The final GET is an exact same-connection RYOW witness, not
                 # an independent connection's eventual view of the deletion.
-                counted(d, {"read_local_hits": 0 if broad else 4,
-                            "read_local_keyspace_hits": 0 if broad else 4,
+                # Read-order fix 72884f6066 (rlorder F2): that GET goes to the owner and
+                # takes every still-pending lane GET of the connection with it in program
+                # order, so the precise form accounts exactly with the fence counters:
+                # local hits + order-fence fallbacks == the 4 other GETs. The broad form
+                # already sends all five GETs to the owner as in-flight-write fallbacks
+                # (fallbacks == inflight_write == 5 leaves no room for a fence read).
+                fence = 0
+                if not broad:
+                    missing = [k for k in FENCE_COUNTERS if k not in fence_keys]
+                    assert not missing, ("INFO stats has no %s; the delete witness cannot "
+                                         "account for its lane GETs" % ", ".join(missing))
+                    fence = d.get(FENCE_COUNTERS[0], 0)
+                    opens = d.get(FENCE_COUNTERS[1], 0)
+                    expect(d.get("read_local_hits", 0) + fence, 4,
+                           "read_local_hits + read_local_fallback_order_fence")
+                    expect(d.get("read_local_keyspace_hits", 0) + fence, 4,
+                           "read_local_keyspace_hits + read_local_fallback_order_fence")
+                    assert (opens >= 1) if fence else (opens == 0), (
+                        f"read_local_order_fence_opens: got {opens} with {fence} fenced reads")
+                counted(d, {**({"read_local_hits": 0,
+                                "read_local_keyspace_hits": 0} if broad else {}),
                             "read_local_keyspace_misses": 0,
-                            "read_local_fallbacks": 5 if broad else 1,
+                            "read_local_fallbacks": 5 if broad else 1 + fence,
                             "read_local_fallback_inflight_write": 5 if broad else 1,
                             "read_local_write_ring_records": 0 if broad else 1,
                             "keyspace_hits": 4, "keyspace_misses": 1})

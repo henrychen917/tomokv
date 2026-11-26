@@ -30,6 +30,7 @@ struct LbThreadRow {
     Role role = Role::Idle;
     uint32_t domain = 0;
     uint32_t clients = 0;  // Ifid only: connections owned
+    uint32_t accept_inflight = 0;  // Fresh accepts reserved for this owner.
     uint64_t iterations = 0;
     uint64_t ops = 0;
     uint64_t busy_ns = 0;
@@ -143,7 +144,7 @@ LbSnapshot lbsignals_capture(Server& srv);
 //          <queue_delay_samples> <queue_delay_ewma_us> <oldest_age_us>
 //          <oldest_age_samples> <oldest_age_ewma_us> <oldest_age_min_us> <oldest_age_max_us>
 //          masked_lane_high_water <n> masked_lane_full_events <n>
-//          masked_arena_occupancy_at_lane_full <fraction>
+//          masked_arena_occupancy_at_lane_full <fraction> accept_inflight=<n>
 //   shard <sid> <owner_tid> <owner_domain> <ops> <foreign_ops> <migrations> <size> <obj_bytes>
 //   rollup <io|ex|fused> <threads> <ops> <busy_ns> <idle_ns> <cpu_ns> <busy_frac> <ns_per_op>
 //          <avg_depth> <full_events> <queue_delay_samples> <queue_delay_ewma_us>

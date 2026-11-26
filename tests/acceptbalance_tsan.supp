@@ -1,0 +1,9 @@
+# Live accept-balance TSAN run: ONLY the two known diagnostic-read races, which
+# 1.1.1 keeps as they are (documented in src/cmd/lbsignals.cc:14-17):
+#  - src/cmd/lbsignals.cc:18 rd(): DEBUG LBSIGNALS reads owner-written plain counters;
+#  - src/cmd/t_server.cc:3866 cmd_info: INFO reads sig.wakes_recv written in on_cqe.
+# TSAN matches symbolized function names (both reader functions symbolize without a
+# namespace: rd is static inline, cmd_info has C-style symbolization); the anchors keep
+# each entry to exactly that one function name.
+race:^rd$
+race:^cmd_info$

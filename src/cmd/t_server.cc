@@ -468,6 +468,7 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     g_config.push_back(
         {"key-lb-damping", ConfigKind::Signed, std::to_string(cfg.key_lb_damping), true});
     g_config.push_back({"client-lb", ConfigKind::Unsigned, std::to_string(cfg.client_lb), true});
+    g_config.push_back({"accept-balance", ConfigKind::Unsigned, std::to_string(cfg.accept_balance), true});
     g_config.push_back({"flip-auto", ConfigKind::Unsigned, std::to_string(cfg.flip_auto), true});
     g_config.push_back({"appendfilename", ConfigKind::String, cfg.appendfilename, true});
     g_config.push_back({"appenddirname", ConfigKind::String, cfg.appenddirname, true});
@@ -887,7 +888,7 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
             static constexpr const char* native[] = {
                 "net-io",         "thread-mode",   "read-local",         "reorder",
                 "wb-policy",      "wb-small-pipe", "wb-complete-visits", "key-lb",
-                "key-lb-damping", "client-lb",     "flip-auto"};
+                "key-lb-damping", "client-lb",     "flip-auto",          "accept-balance"};
             for (const char* name : native)
                 if (!std::strcmp(item->name, name)) {
                     reply_err(op.sink(), "ERR parameter is immutable at runtime");
@@ -2728,6 +2729,8 @@ void add_read_local_stats(ReadLocalStats& total, const ReadLocalStats& local) {
     total.fallback_expired += local.fallback_expired;
     total.fallback_seq_churn += local.fallback_seq_churn;
     total.fallback_generation += local.fallback_generation;
+    total.fallback_order_fence += local.fallback_order_fence;
+    total.order_fence_opens += local.order_fence_opens;
     total.defer_lane_full += local.defer_lane_full;
     total.defer_quota += local.defer_quota;
     total.mget_local_hits += local.mget_local_hits;
@@ -3073,6 +3076,10 @@ void cmd_info(Shard&, Op& op) {
                                                            baseline.read_local.fallback_seq_churn);
             read_local.fallback_generation = minus_baseline(
                 read_local.fallback_generation, baseline.read_local.fallback_generation);
+            read_local.fallback_order_fence = minus_baseline(
+                read_local.fallback_order_fence, baseline.read_local.fallback_order_fence);
+            read_local.order_fence_opens = minus_baseline(
+                read_local.order_fence_opens, baseline.read_local.order_fence_opens);
             read_local.defer_lane_full =
                 minus_baseline(read_local.defer_lane_full, baseline.read_local.defer_lane_full);
             read_local.defer_quota =
@@ -4024,7 +4031,9 @@ void cmd_info(Shard&, Op& op) {
                 "read_local_fallback_seq_churn:%llu\r\n"
                 "read_local_fallback_generation:%llu\r\n"
                 "read_local_defer_lane_full:%llu\r\n"
-                "read_local_defer_quota:%llu\r\n",
+                "read_local_defer_quota:%llu\r\n"
+                "read_local_fallback_order_fence:%llu\r\n"
+                "read_local_order_fence_opens:%llu\r\n",
                 static_cast<unsigned long long>(read_local.hits),
                 static_cast<unsigned long long>(read_local.keyspace_hits),
                 static_cast<unsigned long long>(read_local.keyspace_misses),
@@ -4048,7 +4057,9 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(read_local.fallback_seq_churn),
                 static_cast<unsigned long long>(read_local.fallback_generation),
                 static_cast<unsigned long long>(read_local.defer_lane_full),
-                static_cast<unsigned long long>(read_local.defer_quota));
+                static_cast<unsigned long long>(read_local.defer_quota),
+                static_cast<unsigned long long>(read_local.fallback_order_fence),
+                static_cast<unsigned long long>(read_local.order_fence_opens));
         appendf(body,
                 "read_local_mget_local_hits:%llu\r\n"
                 "read_local_mget_fallbacks:%llu\r\n"

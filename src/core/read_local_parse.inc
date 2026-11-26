@@ -43,9 +43,25 @@ if constexpr (Fused) {
                 return read_local_owner_command_touches_hash(owner, hash);
             });
         };
-        auto owner_conflict_for_command = [&]() {
-            return classify_owner_conflict(
-                [&](const Op& owner) { return read_local_commands_overlap(*op, owner); });
+        // A lane-eligible read consults EVERY unfinished older owner-routed read of its
+        // connection (rlorder): an overlapping one keeps its precise/broad attribution; any other
+        // one still sends this read to the owner, because a younger read served locally could
+        // take effect before the older owner-side read and observe an older state.
+        auto owner_conflict_or_order_fence_for_command = [&]() {
+            bool overlap = false;
+            bool broad = false;
+            const bool unfinished =
+                rob.read_local_owner_conflicts_before(rob.dispatch_id(), [&](const Op& owner) {
+                    if (read_local_commands_overlap(*op, owner)) {
+                        overlap = true;
+                        broad |= !read_local_owner_command_is_precise(owner);
+                    }
+                    return true;
+                });
+            return !unfinished ? ReadLocalFallbackReason::None
+                   : !overlap  ? ReadLocalFallbackReason::OrderFence
+                   : broad     ? ReadLocalFallbackReason::ContextRoute
+                               : ReadLocalFallbackReason::ContextOwnerKey;
         };
 
         // Phase 2: stage write hazards and reserve any conflicting read demotion.
@@ -148,7 +164,7 @@ if constexpr (Fused) {
                 read_local_lane_demand = std::min<uint32_t>(op->argc() - 1, srv_->nshards());
             } else if (!point_route)
                 std::abort();
-            read_local_owner_conflict_reason = owner_conflict_for_command();
+            read_local_owner_conflict_reason = owner_conflict_or_order_fence_for_command();
             read_local_owner_conflict =
                 read_local_owner_conflict_reason != ReadLocalFallbackReason::None;
             bool write_conflict = false;
@@ -259,16 +275,19 @@ if constexpr (Fused) {
                     // with any older pending local read, so the intersect set is empty.
                     if (!read_local_demotion->prepare(*this, c, 0, false, -1,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
-                                                     false, nullptr, nullptr, 0, op, true))
+                                                     false, nullptr, nullptr, 0, op, true, true))
                         break;
                     read_local_commit_before_lowering = true;
                 } else {
                     const bool reserve_owner_fenced_current =
                         read_local_owner_conflict &&
                         (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
+                    // This read goes to the owner: every still-pending lane read of the
+                    // connection (all older) goes with it, in program order (rlorder).
                     if (!read_local_demotion->prepare(*this, c, op->hash, true, op->shard,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
-                                                     reserve_owner_fenced_current))
+                                                     reserve_owner_fenced_current, nullptr,
+                                                     nullptr, 0, nullptr, false, true))
                         break;
                     read_local_commit_at_ordinary = true;
                 }
@@ -288,11 +307,14 @@ if constexpr (Fused) {
             const bool reserve_owner_fenced_current =
                 read_local_owner_conflict && point_route &&
                 (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
+            // An owner-routed read takes every still-pending lane read of the connection (all
+            // older) to the owner ahead of it: the owner could otherwise run it first (rlorder).
             if (!read_local_demotion->prepare(*this, c, point_route ? op->hash : 0, point_route,
                                              point_route ? op->shard : -1,
                                              point_route ? ReadLocalFallbackReason::ContextOwnerKey
                                                          : ReadLocalFallbackReason::ContextRoute,
-                                             reserve_owner_fenced_current))
+                                             reserve_owner_fenced_current, nullptr, nullptr, 0,
+                                             nullptr, false, true))
                 break;
             if (point_route)
                 read_local_commit_at_ordinary = true;

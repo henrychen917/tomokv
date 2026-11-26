@@ -46,15 +46,19 @@ def main():
                     if k.startswith('read_local_thread_') and 'active=1' in v}
             count = server['fused_threads' if server['thread_mode'] == '1s' else 'io_threads']
             assert 0 in tids and len(tids) == int(count), server
+            # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+            misses = []
             for _ in range(32 + 32*len(tids)):
                 c = Conn(host, port)
                 tid = c.must('DEBUG', 'IO-THREAD')
                 if tid in tids and tid not in readers:
                     readers[tid] = c
                 else:
-                    c.close()
+                    misses.append(c)
                 if set(readers) == tids:
                     break
+            for c in misses:
+                c.close()
             assert set(readers) == tids, ('lanes never reached', tids-set(readers))
         mean, error = moments()
         failures = []

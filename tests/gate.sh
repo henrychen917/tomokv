@@ -369,8 +369,11 @@ python3 tests/gate_history.py prepare --history "$ROW_HISTORY" "${HISTORY_ARGS[@
 # flipfix5: job_flipfix5_units (two serverless rows) and job_flipfix5 (one live row), all three
 # collected before the quick exit: DQ=+3, DF=+3. Maintainer updates 946/963 -> 949/966 and adds
 # the three labels to the label fixture.
-EXPECT_QUICK=1310
-EXPECT_FULL=1327                 # ABBA reports only; self-test remains counted.
+# hang12: job_hang12_units, one serverless row collected before the quick exit: DQ=+1, DF=+1.
+# rlorder: job_rlorder_units (one serverless row) and job_rlorder (eight live rows), all collected
+# before the quick exit: DQ=+9, DF=+9.
+EXPECT_QUICK=1343
+EXPECT_FULL=1360                 # ABBA reports only; self-test remains counted.
 # txnfix/txnfix2: four txniso, four txn_nx, two txngroup rows before the quick exit:
 # DQ=10, DF=10; maintainer update required: 625+10=635 quick, 642+10=652 full.
 # txnorder: four rows before the quick exit, DQ=4, DF=4; cumulative +14/+14.
@@ -1050,6 +1053,7 @@ job_body(){
     rootcompat) job_rootcompat all;;
     rootcompat-*) job_rootcompat "${name#rootcompat-}";;
     tornread-*) job_tornread "$name";;
+    rlorder-*) job_rlorder "$name";;
     tornhold-progress-*) job_tornhold_progress "$name";;
     tornhold-wait-*) job_tornhold_progress "$name";;
     tornhold-flip-*) job_tornhold_progress "$name";;
@@ -1076,6 +1080,11 @@ job_body(){
     fused-*) job_fused "$name";;
     netio-*) job_netio "${name##*-}";;
     respresume-*) job_respresume "$name";;
+    acceptbalance-spread-*) job_acceptbalance_spread "$name";;
+    acceptbalance-controllers-*) job_acceptbalance_controllers "$name";;
+    acceptbalance-flip-*) job_acceptbalance_flip "$name";;
+    acceptbalance-busy-*) job_acceptbalance_busy "$name";;
+    acceptbalance-slotless-*) job_acceptbalance_slotless "$name";;
     lb-stationary-*) job_lb_stationary "${name##*-}";;
     feature-split-*) feature_split_job "${name##*-}";;
     feature-armed-*) feature_armed_job "${name##*-}";;
@@ -1293,6 +1302,11 @@ plan_jobs(){
   JOB_NAMES+=(snapstall11_drain_units)  # snapstall11: bounded snapshot cut drain (unit, ASAN+TSAN)
   JOB_NAMES+=(collapse11_units)  # collapse11: MVCC cleanup by two owners after a shard transfer (unit, ASAN+TSAN)
   JOB_NAMES+=(hot8hang11_units)  # hot8hang11: same-connection MSET cycle after a boundary service (unit, ASAN+TSAN)
+  JOB_NAMES+=(hang12_units)  # hang12: read-local lowering vs the plain-cut FIFO (unit, ASAN+TSAN)
+  JOB_NAMES+=(rlorder_units)  # rlorder: one connection's read order with local reads on (unit, ASAN+TSAN)
+  for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
+    JOB_NAMES+=("rlorder-$RO_ENGINE-$RO_ATOMIC-$RO_REORDER")  # rlorder: live read-order probe
+  done; done; done
   JOB_NAMES+=(rlfix5-monotonic rlfix5-yes-no rlfix5-no-yes)
   # One complete-gate worker retains all nine rows. Named partial jobs keep the
   # directed interface without adding nine shells to the serial scheduler.
@@ -1315,6 +1329,13 @@ plan_jobs(){
     for section in proc password replication sort-acl redact xsnotify tracking hscan setpast stringlimit hx3 errorstats xsexpiry; do JOB_NAMES+=("rootcompat-$section"); done
   fi
   JOB_NAMES+=(feature-cell-split-home-min feature-cell-fused-home-max-nopin feature-cell-split-shards-auto)
+  JOB_NAMES+=(acceptbalance acceptbalance_asan acceptbalance_tsan)
+  for mode in 1s 2s; do for section in uring epoll; do
+    JOB_NAMES+=("acceptbalance-spread-$mode-$section" "acceptbalance-controllers-$mode-$section")
+  done; done
+  for section in uring epoll; do
+    JOB_NAMES+=("acceptbalance-flip-2s-$section" "acceptbalance-busy-1s-$section" "acceptbalance-slotless-2s-$section")
+  done
 }
 start_workers(){
   phase parallel-begin
@@ -2606,6 +2627,92 @@ job_hot8hang11_units(){
   fi
 }
 
+# hang12: the fused read-local lane lowers an already-published local MGET through xshard_prepare.
+# Refused by a full eight-cut window, the lowering joined the plain-cut FIFO under its connection's
+# NEXT frame id, and its admission at the head published nothing, so the member stayed at the head
+# while that connection sent nothing new. Every later cut on the IO -- lane lowerings with every
+# local read queued behind them, fresh cross-shard read frames -- waited behind an idle connection:
+# the T3 pressure stall (v1.0, 1.1, 1.1.1 with read-local 1). One serverless row: fresh-frame and
+# lane waiters, plain and reordered demotion entries, native ASAN/UBSAN and TSAN. DQ=+1, DF=+1.
+# hang12 part 2 (audit F3) adds four variants to the same row: a frame queued at the FIFO head
+# while a lowering has room, and with the read-local lane at its parse gate (each fails on a build
+# whose lowerings wait for an empty FIFO). Same row and label; four more ARMED lines per tier.
+job_hang12_units(){
+  local label="read-local MGET lowering behind an idle connection's cut-FIFO head (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit hang12 \
+          >"$TMPDIR/hang12.log" 2>&1 && \
+      [ "$(grep -c '^ARMED hang12 cycle ' "$TMPDIR/hang12.log")" = 4 ] && \
+      [ "$(grep -c '^ARMED hang12 head ' "$TMPDIR/hang12.log")" = 4 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency hang12 (state assertions fired)' hang12 && \
+      [ "$(grep -c '^ARMED hang12 cycle ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-hang12.log")" = 4 ] && \
+      [ "$(grep -c '^ARMED hang12 head ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-hang12.log")" = 4 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/hang12.log and $TMPDIR/tsan-core-concurrency-tsan-hang12.log"
+  fi
+}
+
+# rlorder: with local reads on, one connection's reads took effect out of program order. A read
+# demoted to its owner (or an owner-routed read) ran after a younger read of another key that the
+# lane served first, and an older lane read could run after a younger owner-routed one; at atomic 0
+# a single-shard MSET of values above the IO prebuild cutoff (general path) was half-visible to a
+# local MGET. One serverless row: every class (owner-routed read, own write, execution-time
+# demotion in both key orders and two value sizes, older lane read vs younger owner read, a
+# younger write demoting a read, and the other-key control) through the plain and reordered
+# parsers with read-local 1, and the owner path with read-local 0; native ASAN/UBSAN and TSAN.
+# 30 variants, one ARMED line each. DQ=+1, DF=+1.
+job_rlorder_units(){
+  local label="read-local read order of one connection: owner-routed, own-write, demoted and older-lane reads (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit rlorder \
+          >"$TMPDIR/rlorder.log" 2>&1 && \
+      [ "$(grep -c '^ARMED rlorder ' "$TMPDIR/rlorder.log")" = 30 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency rlorder (state assertions fired)' rlorder && \
+      [ "$(grep -c '^ARMED rlorder ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-rlorder.log")" = 30 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/rlorder.log and $TMPDIR/tsan-core-concurrency-tsan-rlorder.log"
+  fi
+}
+
+# rlorder live: tests/rlorder_probe.py cells on a fused read-local boot of every mode in which
+# local reads exist (io_uring and epoll, atomic 0 and 1, reorder 0 and 1). Each cell: 32 writers and
+# 32 readers on groups whose keys share one shard, values stamped per group; any read that observes
+# an older state than an earlier read of its connection, or a torn value, fails the row; a cell that
+# checked too little or served nothing locally fails it as vacuous. The F1 cells (a single-shard
+# MSET above the IO prebuild cutoff against local MGET) run at atomic 0, where they could fail.
+# One row per boot: 8 rows. DQ=+8, DF=+8.
+job_rlorder(){
+  local prefix engine atomic reorder cell label rc=0 cells
+  IFS=- read -r prefix engine atomic reorder <<< "$1"
+  label="rlorder read order (1s read-local 1 $engine atomic $atomic reorder $reorder)"
+  row_begin "$label"
+  cells="mset-pair-4k mset-pairrev-4k mset-pair-100b mset-pairrev-100b owner-read owner-read-value owner-read-second own-write control-other-key"
+  [ "$atomic" != 0 ] || cells="$cells f1-mget-8193 f1-mget-16k f1-mget-k160"
+  if boot_fused "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" --reorder "$reorder" \
+      --read-local 1 --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes; then
+    for cell in $cells; do
+      py tests/rlorder_probe.py --port "$PORT" --cell "$cell" --seconds "${GATE_RLORDER_SECONDS:-6}" \
+        --require-read-local 1 --tag "$1-$cell" --json "$TMPDIR/$cell.json" \
+        >"$TMPDIR/$cell.log" 2>&1 || { rc=1; echo "rlorder cell $cell FAILED" >>"$TMPDIR/cells.log"; }
+    done
+  else
+    rc=1
+  fi
+  stop
+  [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/cells.log, $TMPDIR/*.log and $SRVLOG"
+}
+
 job_core_units(){
 # SURVIVING core concurrency regressions. Seven rows, all ABOVE the quick-tier exit.
 # Each selection asserts its hazardous state; ASAN/UBSAN and bounded interleaving hooks
@@ -3087,7 +3194,8 @@ job_netfix_idle_buffers(){
 
 job_netcap(){
 # Four live rows, collected before the quick exit. Same eight-core/16-shard geometry;
-# fixed client ownership makes the second-connection IO-thread claim observable.
+# fixed client ownership makes the second-connection IO-thread claim observable. The same-owner
+# victim is found by reconnecting, which balanced accept never allows: --accept-balance 0.
 local mode engine label booted
 for mode in 1s 2s; do for engine in uring epoll; do
   label="NET1 inline + query cap ($mode, $engine)"
@@ -3095,10 +3203,10 @@ for mode in 1s 2s; do for engine in uring epoll; do
   booted=0
   if [ "$mode" = 1s ]; then
     boot_fused "$CANDIDATE_BINARY" --net-io "$engine" --enable-debug-command yes \
-        --client-lb 0 --save '' && booted=1
+        --client-lb 0 --accept-balance 0 --save '' && booted=1
   else
     boot "$CANDIDATE_BINARY" --thread-mode 2s --net-io "$engine" --enable-debug-command yes \
-        --client-lb 0 --save '' && booted=1
+        --client-lb 0 --accept-balance 0 --save '' && booted=1
   fi
   if [ "$booted" = 1 ] && py tests/netcap.py 127.0.0.1 "$PORT" \
       >"$TMPDIR/gate-netcap-$mode-$engine.txt" 2>&1; then
@@ -3108,6 +3216,136 @@ for mode in 1s 2s; do for engine in uring epoll; do
   fi
   stop
 done; done
+}
+
+# 1.1.1 (accept-balance default 1): 23 rows, all collected before the quick exit.
+# acceptbalance 2 (serverless + multithreaded units); acceptbalance-spread-{1s,2s}-{uring,epoll}
+# 2 each (8); acceptbalance-controllers-* 1 each (4); acceptbalance-flip-2s-* (2);
+# acceptbalance-busy-1s-* (2); acceptbalance-slotless-2s-* (2); acceptbalance_asan (1);
+# acceptbalance_tsan (2). Every live row boots BOTH knob values explicitly (except the knob-1
+# slotless geometry); tests/acceptbalance.py states the asserted bound and why.
+job_acceptbalance(){
+  local label
+  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/acceptbalance-unit build/acceptbalance-stress \
+      >"$TMPDIR/build.log" 2>&1
+  label='accept-balance serverless placement and reservation lifetime'
+  row_begin "$label"
+  if make -q build/acceptbalance-unit &&
+      taskset -c "$CORES" build/acceptbalance-unit >"$TMPDIR/unit.log" 2>&1 &&
+      grep -Fxq 'PASS acceptbalance serverless' "$TMPDIR/unit.log"; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/unit.log and $TMPDIR/build.log"; fi
+  label='accept-balance multithreaded chooser and landing stress'
+  row_begin "$label"
+  if make -q build/acceptbalance-stress &&
+      taskset -c "$CORES" build/acceptbalance-stress >"$TMPDIR/stress.log" 2>&1 &&
+      grep -q '^PASS acceptbalance multithreaded' "$TMPDIR/stress.log"; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/stress.log and $TMPDIR/build.log"; fi
+}
+job_acceptbalance_spread(){
+  local prefix kind mode engine
+  IFS=- read -r prefix kind mode engine <<< "$1"
+  row_begin "accept-balance sequential placement and storms ($mode, $engine)"
+  if py tests/acceptbalance.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --mode "$mode" --net-io "$engine" --suite placement --output "$TMPDIR/placement" \
+      >"$TMPDIR/placement.log" 2>&1; then
+    ok "accept-balance sequential placement and storms ($mode, $engine)"
+  else bad "accept-balance sequential placement and storms ($mode, $engine)" "see $TMPDIR/placement.log and results.json"; fi
+  row_begin "accept-balance parity, lifecycle and connection storms ($mode, $engine)"
+  if py tests/acceptbalance.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --mode "$mode" --net-io "$engine" --suite lifecycle --output "$TMPDIR/lifecycle" \
+      >"$TMPDIR/lifecycle.log" 2>&1; then
+    ok "accept-balance parity, lifecycle and connection storms ($mode, $engine)"
+  else bad "accept-balance parity, lifecycle and connection storms ($mode, $engine)" "see $TMPDIR/lifecycle.log and results.json"; fi
+}
+job_acceptbalance_controllers(){
+  local prefix kind mode engine label
+  IFS=- read -r prefix kind mode engine <<< "$1"
+  label="accept-balance with the shipped balancers and controllers ($mode, $engine)"
+  row_begin "$label"
+  if py tests/acceptbalance.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --mode "$mode" --net-io "$engine" --suite controllers --output "$TMPDIR/controllers" \
+      >"$TMPDIR/controllers.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/controllers.log and results.json"; fi
+}
+job_acceptbalance_flip(){
+  local prefix kind mode engine label
+  IFS=- read -r prefix kind mode engine <<< "$1"
+  label="accept-balance FLIP under connection churn ($mode, $engine)"
+  row_begin "$label"
+  if py tests/acceptbalance_flip.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --net-io "$engine" --attempts 2 --seconds 30 --flips 20 --output "$TMPDIR/flip" \
+      >"$TMPDIR/flip.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/flip.log and results.json"; fi
+}
+job_acceptbalance_busy(){
+  local prefix kind mode engine label
+  IFS=- read -r prefix kind mode engine <<< "$1"
+  label="accept-balance busy script and connection storm ($mode, $engine)"
+  row_begin "$label"
+  if py tests/acceptbalance.py --binary "$CANDIDATE_BINARY" --cores "$CORES" --port "$PORT" \
+      --mode "$mode" --net-io "$engine" --suite busy --output "$TMPDIR/busy" \
+      >"$TMPDIR/busy.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/busy.log and results.json"; fi
+}
+job_acceptbalance_slotless(){
+  # More than 1,024 clients on the ONE IO thread with the knob at 1: completions beyond the
+  # ready slots go through the client inbox, whose retire_queued classification separates
+  # them from fresh accept handoffs (tests/slotless.py geometry, --ratio 1:7).
+  local prefix kind mode engine label failed=0
+  IFS=- read -r prefix kind mode engine <<< "$1"
+  label="slotless remote completions, accept-balance 1 on one IO thread ($mode, $engine)"
+  row_begin "$label"
+  if boot "$CANDIDATE_BINARY" --ratio 1:7 --net-io "$engine" --read-local 0 --enable-debug-command yes \
+      --key-lb 0 --client-lb 0 --flip-auto 0 --accept-balance 1; then
+    [ "$(redis-cli -p "$PORT" CONFIG GET accept-balance | tail -1)" = 1 ] || failed=1
+    [ "$(redis-cli -p "$PORT" INFO server | tr -d '\r' | sed -n 's/^io_threads://p')" = 1 ] || failed=1
+    py tests/slotless.py 127.0.0.1 "$PORT" >"$TMPDIR/live.log" 2>&1 || failed=1
+  else failed=1; fi
+  stop
+  shutdown_clean || failed=1
+  [ "$failed" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/live.log and $SRVLOG"
+}
+job_acceptbalance_asan(){
+  local label='accept-balance SIGTERM during a connect storm (ASAN, 1s and 2s)' failed=0 mode
+  row_begin "$label"
+  readelf -Ws "$ASAN" | grep -q __asan_init || failed=1
+  for mode in 1s 2s; do
+    py tests/acceptbalance.py --binary "$ASAN" --cores "$CORES" --port "$PORT" --mode "$mode" \
+        --net-io uring --suite sigterm --output "$TMPDIR/sigterm-$mode" \
+        --server-env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+        >"$TMPDIR/sigterm-$mode.log" 2>&1 || failed=1
+  done
+  [ "$failed" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/sigterm-*.log and results.json"
+}
+job_acceptbalance_tsan(){
+  # Full-server TSAN tree, built once per gate run into its own cache root. The live run
+  # suppresses only the two documented diagnostic reads (tests/acceptbalance_tsan.supp).
+  local root="$PWD/build/gate-cache/acceptbalance-tsan" label
+  local flags='-std=c++20 -O1 -g -Wall -Wextra -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -fno-pie -no-pie'
+  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" \
+      "$root/tomokv" "$root/acceptbalance-stress" >"$TMPDIR/build.log" 2>&1
+  label='accept-balance chooser and landing stress under TSAN'
+  row_begin "$label"
+  if make -q BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" "$root/acceptbalance-stress" &&
+      TSAN_OPTIONS=halt_on_error=1:exitcode=66 taskset -c "$CORES" setarch x86_64 -R \
+        "$root/acceptbalance-stress" >"$TMPDIR/stress-tsan.log" 2>&1 &&
+      grep -q '^PASS acceptbalance multithreaded' "$TMPDIR/stress-tsan.log"; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/stress-tsan.log and $TMPDIR/build.log"; fi
+  label='accept-balance live spread and parity under TSAN (1s, uring)'
+  row_begin "$label"
+  if make -q BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" "$root/tomokv" &&
+      py tests/acceptbalance.py --binary "$root/tomokv" --cores "$CORES" --port "$PORT" \
+        --mode 1s --net-io uring --suite short --output "$TMPDIR/live-tsan" --launcher setarch,x86_64,-R \
+        --server-env "TSAN_OPTIONS=halt_on_error=1:exitcode=66:suppressions=$PWD/tests/acceptbalance_tsan.supp" \
+        >"$TMPDIR/live-tsan.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/live-tsan.log and results.json"; fi
 }
 
 job_ntfix_input(){
@@ -3210,13 +3448,17 @@ job_respresume(){
   local prefix kind mode engine booted=0 ready=0 fragment_ok=0 oracle_port=$((PORT+1)) oracle_dir label
   IFS=- read -r prefix kind mode engine <<< "$1"
   label="RESP resumable $kind ($mode, $engine)"
+  # The neighbour case finds a same-owner peer by reconnecting, which balanced accept
+  # (1.1.1 default) never allows: that case keeps the kernel's spread.
+  local placement=()
+  [ "$kind" != neighbour ] || placement=(--accept-balance 0)
   row_begin "$label"
   if [ "$mode" = 1s ]; then
     boot_fused "$CANDIDATE_BINARY" --read-local 1 --reorder 1 --net-io "$engine" \
-      --client-lb 0 --key-lb 0 --enable-debug-command yes --save '' && booted=1
+      --client-lb 0 --key-lb 0 --enable-debug-command yes --save '' "${placement[@]}" && booted=1
   else
     boot "$CANDIDATE_BINARY" --thread-mode 2s --net-io "$engine" \
-      --client-lb 0 --key-lb 0 --enable-debug-command yes --save '' && booted=1
+      --client-lb 0 --key-lb 0 --enable-debug-command yes --save '' "${placement[@]}" && booted=1
   fi
   if [ "$booted" = 1 ] && [ "$kind" = fragment ]; then
     guard_port "$oracle_port"
@@ -3512,13 +3754,17 @@ job_tornhold_progress(){
     taskset -c "$CORES" "${GATE_TORNHOLD_PROGRESS_UNIT:-build/tornread-unit}" --progress \
         >"$TMPDIR/window.log" 2>&1 || window_ok=0
   fi
+  local placement=()
   if [ "$kind" = flip ]; then
     hold_binary="$PWD/tests/tornhold_progress.py"
     ptrace_binary="$CANDIDATE_BINARY"
+    # The migrating reader is placed by reconnecting until it lands on a chosen IO,
+    # which balanced accept (1.1.1 default) never does: keep the kernel's spread.
+    placement=(--accept-balance 0)
   fi
   if [ "$window_ok" = 1 ] &&
       TORNHOLD_PTRACE_BINARY="$ptrace_binary" "$boot_fn" "$hold_binary" --net-io "$engine" --atomic 0 --read-local 0 \
-      --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes &&
+      --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes "${placement[@]}" &&
       py tests/tornhold_progress.py --port "$PORT" --case "$kind" --seconds 30 \
       --json "$TMPDIR/progress.json" >"$TMPDIR/progress.log" 2>&1; then
     ok "$label"
@@ -3776,8 +4022,10 @@ job_bplus(){
 # DEBUG geometry makes false positives impossible in these arms: A/B share one physical shard but
 # use distinct filter cells, as do P/C on the other participating owner. ATOMIC-COMMIT-DELAY holds
 # A/P after raw install and atomic_commit_holds proves the reserved/unpublished window was sampled.
+# bplus.py gathers nine connections on IO 0 by reconnecting; balanced accept (1.1.1 default)
+# never places them there, so this boot keeps the kernel's spread (--accept-balance 0).
 boot_fused "$CANDIDATE_BINARY" --atomic 1 --read-local 1 \
-    --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes \
+    --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes --accept-balance 0 \
     || bad "B+ read-local purpose boot"
 row_begin "B+ held-group GET/MGET filter battery"
 py tests/bplus.py 127.0.0.1 "$PORT" >$TMPDIR/gate-bplus.txt 2>&1 \
@@ -4922,7 +5170,7 @@ local NET_IO=${1##*-}
       || bad "snapshot never tears a cross-shard MSET group ($NET_IO, atomic 1)" \
              "see $TMPDIR/gate-snapshot-groups-mset-${NET_IO}.txt"
   stop
-  # CONTROL ARM: the DEFAULT --atomic 0. EXEC force-admits a group at either setting, so a
+  # CONTROL ARM: --atomic 0 (the default until 1.1.1; the label keeps that wording). EXEC force-admits a group at either setting, so a
   # transaction is atomic to readers here too and the file must agree with them.
   txn_proof_boot "$CANDIDATE_BINARY" --protected-mode no --net-io "$NET_IO" --atomic 0 \
       --enable-debug-command yes --dir "$GROUP_DIR" --dbfilename groups.tomo \
@@ -4959,7 +5207,8 @@ local NET_IO=${1##*-}
   stop
 
   RACE_DIR=$(mktemp -d "$TMPDIR/gate-snapshot-race-${NET_IO}.XXXXXX")
-  txn_proof_boot "$CANDIDATE_BINARY" --protected-mode no --net-io "$NET_IO" \
+  # The ticket oracle exercises forced EXEC admission at atomic 0 (the default until 1.1.1).
+  txn_proof_boot "$CANDIDATE_BINARY" --protected-mode no --net-io "$NET_IO" --atomic 0 \
       --dir "$RACE_DIR" --dbfilename race.tomo --save '' --enable-debug-command yes \
       || bad "typed snapshot race boot ($NET_IO)"
   row_begin "typed snapshot preimage race ($NET_IO)"
@@ -6723,8 +6972,11 @@ job_slotless(){
       [ "$rc" = 1 ] && grep -q 'slotless completion must claim the channel' "$TMPDIR/control-$mode-$engine.log" || failed=1
     else failed=1; fi
     boot_fn=boot; [ "$mode" != 1s ] || boot_fn=boot_fused
+    # slotless.py gathers 1030 clients on one owner by reconnecting; balanced accept (1.1.1
+    # default) never places them above the minimum. The knob-1 form of this geometry is
+    # acceptbalance-slotless-2s-* (one IO thread).
     if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --read-local 0 --enable-debug-command yes \
-        --key-lb 0 --client-lb 0 --flip-auto 0; then
+        --key-lb 0 --client-lb 0 --flip-auto 0 --accept-balance 0; then
       py tests/slotless.py 127.0.0.1 "$PORT" >"$TMPDIR/live-$mode-$engine.log" 2>&1 || failed=1
     else failed=1; fi
     stop
@@ -7663,11 +7915,15 @@ job_dependencies(){
     snapstall12_units) echo 'production_units core_tsan_build';;
     collapse11_units) echo 'production_units core_tsan_build';;
     hot8hang11_units) echo 'production_units core_tsan_build';;
+    hang12_units) echo 'production_units core_tsan_build';;
+    rlorder_units) echo 'production_units core_tsan_build';;
     racefix_counters) echo racefix_tsan_build;;
     racefix_climon) echo production_units;;
     compat2) echo 'release production_units redis_tcl';;
     wave15_stream|wave15_flip_eof|wave15_idle|tls|blockfix_registry|slotless|blockfix2|blockrace) echo 'release production_units';;
     respresume-*) echo 'release production_units';;
+    acceptbalance|acceptbalance_tsan) echo production_units;;
+    acceptbalance_asan) echo asan;;
     wait_units) echo 'production_units waits_tsan_build';;
     debug-*|fused-*|txn_group_*|exec1s|txnorder_fifo|txnorder_chain|txnorder_index|txnorder_wound|txnorder2|txnorder_wake|txnorder-*|at412-owner|aof_frame|aoforder|moverfix) echo 'release production_units';;
     lbplanner_units|climonfix|persistfix_units|exbatch_units|wb_rule_units|wbland_units|splitlocal_units|atomic_units|netcmd_units|multidb-*|wb_policy|reorder_engagement|reorder_bounds|rob_portable) echo production_units;;
@@ -7825,6 +8081,15 @@ collect_job snapstall11_drain_units
 # time). Collected here, before the quick exit: DQ=+2, DF=+2 (int9v inventory).
 collect_job collapse11_units
 collect_job hot8hang11_units
+# hang12: one serverless row in JOB_NAMES for every tier (next to hot8hang11's), collected here,
+# before the quick exit: DQ=+1, DF=+1.
+collect_job hang12_units
+# rlorder: one serverless row and eight live rows (one boot each), in JOB_NAMES for every tier and
+# collected here, before the quick exit: DQ=+9, DF=+9.
+collect_job rlorder_units
+for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
+  collect_job "rlorder-$RO_ENGINE-$RO_ATOMIC-$RO_REORDER"
+done; done; done
 collect_job core_units
 # flipfix: two serverless sanitizer rows before the quick exit (+2 quick / +2 full).
 collect_job flipfix_units
@@ -8137,6 +8402,20 @@ collect_job tls
 # iowake: four wake-audit witness rows (F5, F4, F9, F13), collected before the quick exit:
 # DQ=+4, DF=+4. EXPECT_QUICK/EXPECT_FULL remain maintainer-owned.
 for IOWAKE_CASE in tls aof bgsave loadaof; do collect_job "iowake-$IOWAKE_CASE"; done
+
+# 1.1.1: accept-balance rows (23), before the quick exit: DQ=+23, DF=+23.
+collect_job acceptbalance
+for AB_MODE in 1s 2s; do for AB_ENGINE in uring epoll; do
+  collect_job "acceptbalance-spread-$AB_MODE-$AB_ENGINE"
+  collect_job "acceptbalance-controllers-$AB_MODE-$AB_ENGINE"
+done; done
+for AB_ENGINE in uring epoll; do
+  collect_job "acceptbalance-flip-2s-$AB_ENGINE"
+  collect_job "acceptbalance-busy-1s-$AB_ENGINE"
+  collect_job "acceptbalance-slotless-2s-$AB_ENGINE"
+done
+collect_job acceptbalance_asan
+collect_job acceptbalance_tsan
 
 # ---- A. mandatory feature matrix (23 rows, BEFORE the quick-tier exit) -----------------------
 # No inherited feature defaults: feature_gate.py sets --thread-mode {1s,2s}, --read-local {0,1},

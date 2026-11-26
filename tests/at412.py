@@ -394,12 +394,20 @@ def window(c, port, keys, call, oracle, mode, mget=False):
             ios = [x.must('DEBUG', 'IO-THREAD') for x in clients]
             busiest = max(set(ios), key=ios.count)
             members = [x for x, io in zip(clients, ios) if io == busiest]
-            for _ in range(256):
-                candidate = Conn('127.0.0.1', port, timeout=5)
-                if candidate.must('DEBUG', 'IO-THREAD') == busiest:
-                    bypass = candidate
-                    break
-                candidate.close()
+            # Hold the misses until one lands on the busiest IO: balanced accept (1.1.1
+            # default) never places a new connection above the minimum, so closing them
+            # would never reach it. They are closed before the window runs.
+            spare = []
+            try:
+                for _ in range(256):
+                    candidate = Conn('127.0.0.1', port, timeout=5)
+                    if candidate.must('DEBUG', 'IO-THREAD') == busiest:
+                        bypass = candidate
+                        break
+                    spare.append(candidate)
+            finally:
+                for candidate in spare:
+                    candidate.close()
             assert bypass is not None and len(members) > 4, ('no saturated IO for the bypass writer', ios)
             bypass_keys = pair(c, 'at412:T2-bypass', oracle)
             c.must('MSET', bypass_keys[0], 0, bypass_keys[1], 0)

@@ -49,6 +49,9 @@ class Run(PersistenceRun):
                 '--appendonly', 'yes', '--appendfsync', 'always', '--save', '',
                 '--auto-aof-rewrite-percentage', '0', '--enable-debug-command', 'yes',
                 '--key-lb', '0', '--client-lb', '0',
+                # on_io() reconnects until a client lands on a chosen IO; balanced accept
+                # (the 1.1.1 default) never places it above the minimum: kernel spread.
+                '--accept-balance', '0',
                 '--dir', str(self.root.resolve()), '--net-io', self.args.net_io]
         if self.args.mode == '2s':
             argv += ['--ratio', self.args.ratio]

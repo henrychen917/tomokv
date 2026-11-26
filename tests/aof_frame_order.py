@@ -176,15 +176,21 @@ def frame_state(directory):
 
 def usable_connection(host, port, blocked_tids):
     deadline = time.monotonic() + DEADLINE_S
-    while time.monotonic() < deadline:
-        client = Resp(host, port)
-        try:
-            if client.cmd("DEBUG", "IO-THREAD") not in blocked_tids:
-                return client
-        except Exception:
+    # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+    misses = []
+    try:
+        while time.monotonic() < deadline:
+            client = Resp(host, port)
+            try:
+                if client.cmd("DEBUG", "IO-THREAD") not in blocked_tids:
+                    return client
+            except Exception:
+                client.close()
+                raise
+            misses.append(client)
+    finally:
+        for client in misses:
             client.close()
-            raise
-        client.close()
     raise AssertionError("no connection outside blocked threads %r" % sorted(blocked_tids))
 
 

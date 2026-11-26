@@ -993,6 +993,10 @@ build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_c
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/collapse11_checks.inc
 # hot8hang11: the same-connection MSET cycle after a boundary service row is included by the core fixture.
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/hot8hang11_checks.inc
+# hang12: the read-local lowering vs plain-cut FIFO cycle row is included by the core fixture.
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/hang12_checks.inc
+# rlorder: one connection's read order with local reads on; the row is included by the core fixture.
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/rlorder_checks.inc
 # Fast direct-call db0 variant; both database implementations retain their existing object flags.
 build/lanefull-db0-unit: tests/core_concurrency_unit.cc tests/lanefull_checks.inc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
@@ -1897,3 +1901,12 @@ build/execonewave-db0-unit build/execonewave-control-db0-unit: tests/execonewave
 execonewave-units: build/execonewave-unit build/execonewave-db0-unit build/execonewave-control-unit build/execonewave-control-db0-unit
 	python3 tests/execonewave_units.py
 unit: execonewave-units
+
+# Accept placement: the same production objects in release, ASAN and TSAN roots.
+$(BUILD_ROOT)/acceptbalance-unit: tests/acceptbalance_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=recv,--wrap=epoll_ctl
+
+$(BUILD_ROOT)/acceptbalance-stress: tests/acceptbalance_stress.cc tests/acceptbalance_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=recv,--wrap=epoll_ctl

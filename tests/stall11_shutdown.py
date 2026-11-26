@@ -32,18 +32,24 @@ def call(c, *args):
 
 
 def conn_off(port, avoid, timeout=40):
-    for _ in range(128):
-        c = Conn('127.0.0.1', port, timeout=2)
-        try:
-            tid = call(c, 'DEBUG', 'IO-THREAD')
-        except TimeoutError:  # landed on an IO thread that BGSAVE is blocking
-            c.close(reset=True)
-            continue
-        assert isinstance(tid, int), ('DEBUG IO-THREAD placement failed', tid)
-        if tid not in avoid:
-            c.sock.settimeout(timeout)
-            return c, tid
-        c.close()
+    # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+    misses = []
+    try:
+        for _ in range(128):
+            c = Conn('127.0.0.1', port, timeout=2)
+            try:
+                tid = call(c, 'DEBUG', 'IO-THREAD')
+            except TimeoutError:  # landed on an IO thread that BGSAVE is blocking
+                misses.append((c, True))
+                continue
+            assert isinstance(tid, int), ('DEBUG IO-THREAD placement failed', tid)
+            if tid not in avoid:
+                c.sock.settimeout(timeout)
+                return c, tid
+            misses.append((c, False))
+    finally:
+        for c, reset in misses:
+            c.close(reset=reset)
     raise AssertionError('no connection off IO threads %r' % (avoid,))
 
 

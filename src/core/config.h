@@ -664,6 +664,12 @@ struct Config {
     bool pin_threads = true;
     // Live embedding overhead percentage; occupies existing alignment padding.
     uint8_t embed_budget = 25;
+    // Boot-only accept placement; default 1 since 1.1.1. A new plain TCP or AF_UNIX
+    // connection goes to the IO thread with the fewest connections (in-flight handoffs
+    // included) when the accepting thread holds at least this margin more; TLS stays on
+    // the accepting thread. 0 = the kernel's SO_REUSEPORT spread, no reservation array.
+    // Turning it off needs a restart. Uses the two existing alignment bytes before key_lb.
+    uint16_t accept_balance = 1;
     // Boot key-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
     // The shared controller is allocated only if either balancer is enabled.
     uint32_t key_lb = 1;
@@ -759,11 +765,11 @@ struct Config {
     MaxmemoryPolicy maxmemory_policy = MaxmemoryPolicy::NoEviction;
     // Live eviction sample count; default 5, 0/-1 invalid; range 1..64.
     uint32_t maxmemory_samples = 5;
-    // Cross-shard write-group switch, changeable at runtime; default 0, -1 invalid.
+    // Cross-shard write-group switch, changeable at runtime; default 1 since 1.1.2, -1 invalid.
     // 1 gives multi-key writes and snapshot reads one committed decision; collapse retains
     // the winning committed value. 0 leaves EXEC, script and read cuts active.
     // Credits derive as min(16 * shards, 1024).
-    uint32_t atomic = 0;
+    uint32_t atomic = 1;
     // Live owned collection limits; defaults/units/sentinels are in EncodingConfig.
     // The Lua instruction bound lives in scripting.cc; unused interpreters allocate nothing.
     EncodingConfig encodings;
@@ -1550,6 +1556,13 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--client-lb wants 0 or 1\n");
                 return kConfigError;
             }
+        } else if (!std::strcmp(a, "--accept-balance")) {
+            uint32_t value = 0;
+            if (!cfg_parse_u32(next(nullptr), value) || value > 255) {
+                std::fprintf(diagnostics, "--accept-balance wants 0..255\n");
+                return kConfigError;
+            }
+            cfg.accept_balance = static_cast<uint16_t>(value);
         } else if (!std::strcmp(a, "--flip-auto")) {
             if (!cfg_parse_u32(next(nullptr), cfg.flip_auto) || cfg.flip_auto > 1) {
                 std::fprintf(diagnostics, "--flip-auto wants 0 or 1\n");
@@ -1828,6 +1841,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "    --shards -1|N               default auto: min(8*executors, 256)\n"
                 "    --shard-home shard:tid,...  complete shard-to-executor map; allows empty fillers\n"
                 "  load balancing: --key-lb 0|1 --client-lb 0|1 (both default 1)\n"
+                "  accept placement: --accept-balance 0..255 (boot-only, default 1, 0 = kernel spread)\n"
                 "  key planner: --key-lb-damping -1|0|N (default -1, 0 = PRE policy)\n"
                 "  flip controller: --flip-auto 0|1\n"
                 "    --zc-min N                  owner GET borrows at >= N bytes (0=off; local reads copy)\n"
@@ -1864,7 +1878,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "            --latency-monitor-threshold MS (default 0 = off)\n"
                 "            --latency-tracking yes|no (default no; Redis defaults yes)\n"
                 "            --latency-tracking-info-percentiles P... (default 50 99 99.9)\n"
-                "  atomics: --atomic 0|1 (default 0)\n"
+                "  atomics: --atomic 0|1 (default 1)\n"
                 "  encodings: --hash-max-listpack-entries N --hash-max-listpack-value BYTES\n"
                 "    --list-max-listpack-size N (-1..-5: 4..64 KiB; >=0: entry count; default -2)\n"
                 "    --set-max-listpack-entries N --set-max-listpack-value N\n"
@@ -1905,6 +1919,10 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
     }
     if (cfg.wb_policy < 0 || cfg.wb_policy > 1) {
         std::fprintf(stderr, "--wb-policy wants 0 or 1\n");
+        return kConfigError;
+    }
+    if (cfg.accept_balance > 255) {
+        std::fprintf(stderr, "--accept-balance wants 0..255\n");
         return kConfigError;
     }
     if (cfg.key_lb > 1 || cfg.client_lb > 1) {

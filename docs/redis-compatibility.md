@@ -1,6 +1,6 @@
 # Redis compatibility
 
-TomoKV v1.1 targets Redis 7.4 command semantics on a single node and supports
+TomoKV v1.1.2 targets Redis 7.4 command semantics on a single node and supports
 RESP2 and RESP3, including `HELLO 3`. Use Redis client libraries or `redis-cli`
 to connect. A supported command name does not imply support for every Redis
 subcommand, option, encoding, or operational feature.
@@ -41,8 +41,9 @@ single-keyspace runtime and a namespace-aware runtime, selected at startup.
 
 ## Atomicity and scripts
 
-With the default `atomic 0`, ordinary multi-shard mutations can expose
-intermediate states. `atomic 1` enables grouped epoch-MVCC. Transactions and
+`atomic 1` (the default since 1.1.2) enables grouped epoch-MVCC for ordinary
+multi-key mutations. With `atomic 0`, ordinary multi-shard mutations can expose
+intermediate states. Transactions and
 staged cross-shard scripts have their own group admission even at `atomic 0`.
 Read cuts select retained MVCC versions; they are not a general snapshot
 promise against unversioned plain writes.

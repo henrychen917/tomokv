@@ -130,13 +130,20 @@ def fifo_pause(c, port, keys):
     clients = []
     try:
         owner = None
-        for _ in range(256):
-            x = Conn('127.0.0.1', port, timeout=6)
-            current = x.must('DEBUG', 'IO-THREAD')
-            if owner is None: owner = current
-            if current == owner: clients.append(x)
-            else: x.close()
-            if len(clients) == 5: break
+        # Hold the misses open until five share the owner: balanced accept (1.1.1
+        # default) places each new connection on a least-loaded IO, so closing them
+        # would never return to the first owner. They are closed before the case runs.
+        spare = []
+        try:
+            for _ in range(256):
+                x = Conn('127.0.0.1', port, timeout=6)
+                current = x.must('DEBUG', 'IO-THREAD')
+                if owner is None: owner = current
+                if current == owner: clients.append(x)
+                else: spare.append(x)
+                if len(clients) == 5: break
+        finally:
+            for x in spare: x.close()
         assert len(clients) == 5, 'five connections on one IO required'
         read = "return {redis.call('GET',KEYS[1]),redis.call('GET',KEYS[2])}"
         write = "return {redis.call('INCR',KEYS[1]),redis.call('INCR',KEYS[2])}"

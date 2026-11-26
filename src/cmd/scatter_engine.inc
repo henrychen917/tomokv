@@ -878,6 +878,7 @@ template <bool IofusedPrivateQueue>
 void txn_group_redispatch(Server&, ThreadCtx&, Ring&, ScatterArenaPool&, ScatterState&);
 void txn_group_shutdown(ScatterState&, ScatterArenaPool&);
 [[gnu::noinline]] bool cut_window_wait(Server&, ScatterArenaPool&, uint32_t, Client*);
+[[gnu::noinline]] bool cut_window_admits(Server&, ScatterArenaPool&, uint32_t, Client*, const Op&);
 [[gnu::noinline]] bool script_group_prepare(ScatterState&, Server&, uint32_t, Op&);
 
 // IO-only, fixed storage. Identity collisions affect prediction only.
@@ -2366,7 +2367,7 @@ template <bool ScriptOnly>
     } else if (needs_snapshot &&
                (server.multi_retry_lane(owner_io).cut_waiting ||
                 ((atomic_mode & ~Server::kAtomicEnabledBit) && !pool.can_register_snapshot())) &&
-               !cut_window_wait(server, pool, owner_io, origin_client)) {
+               !cut_window_admits(server, pool, owner_io, origin_client, op)) {
         if (routes != route_stack) delete[] routes;
         return ScatterPrepare::Backpressure;
     }
@@ -3955,7 +3956,20 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                 return ScatterTaskResult::Complete;
             case Kind::Mget:
                 std::abort();  // handled by the owner-hoisted arm above
-            case Kind::Mset:
+            case Kind::Mset: {
+                // F1 (rlorder): a single-shard MSET reaches this general path instead of the
+                // same-owner shortcut only because the IO prebuilt a value above the prebuild
+                // cutoff (foreign_external). The shortcut runs under a foreign-read scope over all
+                // of its keys (xshard_plain_prepare), which holds local readers back until the last
+                // key is installed; without it a local MGET could see the keys half-applied. Open
+                // the same scope over this one group's keys while local reads are armed.
+                const bool hold_local_readers =
+                    state.nsub == 1 && group.count > 1 && shard.store().read_local_enabled();
+                const auto group_key_hash = [&](uint32_t index) {
+                    return state.keys[state.key_order[group.begin + index]].hash;
+                };
+                if (hold_local_readers)
+                    shard.store().foreign_read_scope_open_span(group.count, group_key_hash);
                 for (uint32_t i = 0; i < group.count; i++) {
                     const uint32_t pos = state.key_order[group.begin + i];
                     KeyRef& key = state.keys[pos];
@@ -3989,7 +4003,10 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                     }
                     if (plain_active) shard.store().atomic_finish_plain();
                 }
+                if (hold_local_readers)
+                    shard.store().foreign_read_scope_close_span(group.count, group_key_hash);
                 return ScatterTaskResult::Complete;
+            }
             case Kind::Del:
             case Kind::Unlink:
                 for (uint32_t i = 0; i < group.count; i++) {

@@ -46,7 +46,7 @@ def inventory():
 # Deliberate existing lifetime/representation differences, exercised and recorded.
 IMMUTABLE = set('hll-sparse-max-bytes unixsocket unixsocketperm dir dbfilename '
                 'net-io thread-mode read-local zc-min-read-local reorder wb-policy wb-small-pipe wb-complete-visits '
-                'key-lb key-lb-damping client-lb flip-auto appendfilename appenddirname tls-port '
+                'key-lb key-lb-damping client-lb accept-balance flip-auto appendfilename appenddirname tls-port '
                 'tls-cert-file tls-key-file tls-ca-cert-file tls-ca-cert-dir '
                 'tls-protocols tls-ciphers tls-ciphersuites tls-prefer-server-ciphers '
                 'tracking-table-max-keys databases aclfile enable-debug-command tcp-backlog '
@@ -62,7 +62,7 @@ LIFETIME_DIFFERENCES = set('hll-sparse-max-bytes '
                            'tls-ciphersuites tls-key-file tls-port tls-prefer-server-ciphers '
                            'tls-protocols tracking-table-max-keys'.split())
 NATIVE_IMMUTABLE = set('net-io thread-mode read-local reorder wb-policy wb-small-pipe '
-                       'wb-complete-visits key-lb key-lb-damping client-lb flip-auto'.split())
+                       'wb-complete-visits key-lb key-lb-damping client-lb flip-auto accept-balance'.split())
 
 
 def probe(run, mode, label, extra):

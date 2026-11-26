@@ -29,13 +29,17 @@ def run(args):
             c = server.connect()
             populate(c)
             owner = c.cmd('DEBUG', 'SHARDS', 'iofix:list')[0][1]
+            # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+            misses = []
             for attempt in range(128):
                 if c.cmd('DEBUG', 'IO-THREAD') != owner:
                     break
-                c.close()
+                misses.append(c)
                 c = server.connect()
             else:
                 raise AssertionError('could not place the connection away from its list owner')
+            for miss in misses:
+                miss.close()
             io_owner = c.cmd('DEBUG', 'IO-THREAD')
             before = cpu_times(server.process.pid)
             cores = sorted(os.sched_getaffinity(server.process.pid))

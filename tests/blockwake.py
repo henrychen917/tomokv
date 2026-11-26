@@ -231,13 +231,17 @@ def cancel_trial(boot, admin, variant, keys, owner, trial):
     """One kill/unblock-then-push trial. Returns the deviations seen (empty: Redis behaviour)."""
     key, aux = keys
     deviations = []
+    # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+    misses = []
     for _ in range(64):
         w = boot.conn(timeout=5)
         if owner is None or io_thread(w) != owner:
             break  # in 1s the waiter's own thread must not be the key's owner
-        w.close()
+        misses.append(w)
     else:
+        for m in misses: m.close()
         raise AssertionError('no waiter connection off the owner thread')
+    for m in misses: m.close()
     wid = w.must('CLIENT', 'ID')
     if variant.startswith('xreadgroup'):
         admin.must('XGROUP', 'CREATE', key, 'g', '$', 'MKSTREAM')
@@ -547,11 +551,15 @@ def case_f8(a):
         # 256-credit window saturated so the woken BLMOVE's resume is refused (Backpressure).
         probe_io = io_threads[0]
         probe = None
+        # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged. Misses are closed before the hogs connect.
+        misses = []
         for _ in range(200):
             c = boot.conn()
             if io_thread(c) == probe_io:
                 probe = c
                 break
+            misses.append(c)
+        for c in misses:
             c.close()
         if probe is None:
             raise AssertionError('no probe connection on the chosen IO thread')

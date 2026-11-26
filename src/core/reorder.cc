@@ -564,7 +564,7 @@ class IoLoop::r7_ReadLocalDemotionPlan {
                      const uint64_t* fallback_ids = nullptr,
                      const ReadLocalFallbackReason* fallback_reasons = nullptr,
                      uint32_t fallback_count = 0, const Op* intersect_command = nullptr,
-                     bool intersect_filter_miss = false) {
+                     bool intersect_filter_miss = false, bool order_all_pending = false) {
             // Phase 1: validate the request and refine precise write hazards before early exits.
             if (loop_ || !client) std::abort();
             if (reason == ReadLocalFallbackReason::None) std::abort();
@@ -593,10 +593,14 @@ class IoLoop::r7_ReadLocalDemotionPlan {
                 }
             }
             const bool reserve_current = reserve_current_without_reads && reserve_shard >= 0;
+            // rlorder: the caller routes its current read to the owner, so every still-pending
+            // lane read of the connection must go first, whatever its keys.
+            const bool order_all = order_all_pending && rob.has_pending_read_local();
             // A caller that already walked a complete precise keyset may pass its authoritative
             // pending-filter miss. Consume it before reloading the same filter; hit/unknown remains
             // false and takes the exact-selection path below.
-            if (!reserve_current && !fallback_count && intersect_filter_miss) return true;
+            if (!reserve_current && !fallback_count && intersect_filter_miss && !order_all)
+                return true;
             // Current intersect callers also passed a known hit when they reach the exact path.
             // Unknown remains safe without this shortcut: collecting an empty set returns below.
             if (!intersect_command && !rob.has_pending_read_local() && !reserve_current)
@@ -608,7 +612,7 @@ class IoLoop::r7_ReadLocalDemotionPlan {
             // runs the exact plan below. EX seeds are selected by id, and a reserved
             // current op needs the plan regardless of reads, so neither consults the filter.
             if (!reserve_current && !fallback_count && !intersect_command && require_hash_match &&
-                !rob.read_local_pending_may_touch(hash))
+                !order_all && !rob.read_local_pending_may_touch(hash))
                 return true;
             // Select on the stack; Storage is only paid for once a read is actually demoted or
             // the current op must be reserved.
@@ -679,6 +683,19 @@ class IoLoop::r7_ReadLocalDemotionPlan {
                         }
                     }
                 } while (changed);
+            }
+            // rlorder: one connection's reads take effect in program order. Once any pending lane
+            // read leaves the lane (or the caller's current read goes to the owner), every other
+            // still-pending lane read of the connection leaves with it: an older one left in the
+            // lane could run after the owner ran a younger one, a younger one before an older one.
+            // All are unexecuted (the lane drains a connection's prefix before demoting), so the
+            // owner wave below keeps their program order.
+            if (selective && (any_selected || order_all)) {
+                for (uint32_t i = 0; i < pending; i++) {
+                    if (selected[i]) continue;
+                    selected[i] = true;
+                    reasons[i] = ReadLocalFallbackReason::OrderFence;
+                }
             }
             uint32_t count = pending;
             if (selective) {
@@ -839,6 +856,12 @@ class IoLoop::r7_ReadLocalDemotionPlan {
             }
             if (count_) {
                 ReadLocalStats& stats = loop_->self_->read_local_stats();
+                for (uint32_t i = 0; i < count_; i++) {
+                    if (storage_->reasons[i] == ReadLocalFallbackReason::OrderFence) {
+                        stats.order_fence_opens++;  // one per wave that moved a read for order
+                        break;
+                    }
+                }
                 for (uint32_t i = 0; i < count_; i++) {
                     loop_->fused_executor_->note_local_read_demoted(rob.at(storage_->ids[i]));
                     stats.note_fallback(storage_->reasons[i],
@@ -2135,12 +2158,19 @@ template <bool kEp, bool Fused>
         c->set_authenticated(!srv_->requirepass_enabled());
         c->set_acl_user_idx(kAclDefaultUser);
         c->set_id(srv_->next_client_id().fetch_add(1, std::memory_order_relaxed));
-        if (unix_socket) {
+        if (__builtin_expect(accept_balance_ != 0, false) && !tls_socket) {
+            const uint32_t target = accept_balance_target();
+            c->set_ifid_thread(target);
+            if (target == self_->id())
+                /* TOMO_TOOL_BIND r7_adopt_client */r7_adopt_client<kEp, Fused>(c, unix_socket);
+            else if (!srv_->thread(target).post_client(self_->id(), c, ring_, self_->sig()))
+                pending_handoffs_.push_back(c);
+        } else if (unix_socket) {
             const auto& ios = srv_->placement().ifid_threads();
             const uint32_t target = ios[unix_rr_++ % ios.size()];
             c->set_ifid_thread(target);
             if (target == self_->id())
-                /* TOMO_TOOL_BIND r7_adopt_client */r7_adopt_client<kEp, Fused>(c, true);
+                r7_adopt_client<kEp, Fused>(c, true);
             else if (!srv_->thread(target).post_client(self_->id(), c, ring_, self_->sig()))
                 pending_handoffs_.push_back(c);
         } else {
@@ -3662,9 +3692,13 @@ template <bool NoBorrow, uint32_t BatchOps>
                         sig.ops++;
                         if constexpr (Fused)
                             if (read_local_enabled && read_local_mget_candidate &&
-                                read_local_fallback_reason != ReadLocalFallbackReason::None)
+                                read_local_fallback_reason != ReadLocalFallbackReason::None) {
                                 self_->read_local_stats().note_fallback(read_local_fallback_reason,
                                                                         true);
+                                if (read_local_fallback_reason ==
+                                    ReadLocalFallbackReason::OrderFence)
+                                    note_order_fence_parse(c, op_id);
+                            }
                         head_candidate = false;
                         if (scatter_dispatch.barrier) barrier_arm(c, BarrierOwner::Scatter);
                         mark_active(c);
@@ -3823,9 +3857,12 @@ template <bool NoBorrow, uint32_t BatchOps>
                 // unpublishes and reparses this frame; charging before it would double-count and
                 // could report a fallback for a retry that later takes the local lane.
                 if (read_local_enabled &&
-                    read_local_fallback_reason != ReadLocalFallbackReason::None)
+                    read_local_fallback_reason != ReadLocalFallbackReason::None) {
                     self_->read_local_stats().note_fallback(read_local_fallback_reason,
                                                             read_local_mget_candidate);
+                    if (read_local_fallback_reason == ReadLocalFallbackReason::OrderFence)
+                        note_order_fence_parse(c, pass_hold_end - 1);
+                }
             }
             conn.advance_parse(consumed);
             sig.ops++;
@@ -3873,7 +3910,8 @@ bool  IoLoop::r7_fused_demote_local_read_batch(
 void IoLoop:: run_fused_reordered() {
     if (!fused_executor_) std::abort();
     const bool has_unix =
-        unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket);
+        unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket) ||
+            srv_->cfg().accept_balance != 0;
     auto run = [&] {
         if (epoll_) {
             if (tls_context_) {

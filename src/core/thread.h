@@ -141,6 +141,7 @@ enum class ReadLocalFallbackReason : uint8_t {
     Expired,
     SeqChurn,  // topology demotion to owners, never a local retry
     Generation,
+    OrderFence,  // program order: an older read of the connection is (or goes) owner-side
 };
 
 // Read-local telemetry belongs to one physical worker in either mode. That worker alone
@@ -174,8 +175,11 @@ struct ReadLocalStats {
     uint64_t fallback_expired = 0;
     uint64_t fallback_seq_churn = 0;
     uint64_t fallback_generation = 0;
-    // Inert layout slots keep telemetry offsets fixed; they are not counters.
-    std::byte reserved_lane_full[8]{};
+    // Reads sent to the owner only to keep the connection's reads in program order: an older
+    // read of the same connection was owner-routed and unfinished, or a demotion wave took every
+    // still-pending lane read of the connection with it (rlorder). Occupies the former inert slot,
+    // so every telemetry offset stays fixed. Part of fallbacks(); MGETs are not split out.
+    uint64_t fallback_order_fence = 0;
     // Lane ADMISSION deferrals. Frames the armed parser left unconsumed at rpos, to be
     // re-parsed by a later pass of the same thread, because the local-read lane had no room
     // (defer_lane_full) or because the connection already held its fair share of a lane under
@@ -202,7 +206,10 @@ struct ReadLocalStats {
     uint64_t mget_fallback_expired = 0;
     uint64_t mget_fallback_seq_churn = 0;
     uint64_t mget_fallback_generation = 0;
-    std::byte reserved_mget_lane_full[8]{};
+    // Order-fence decisions (rlorder): a demotion wave that moved at least one read for order
+    // only, or a parse-time fenced read whose connection's previous op was not itself fenced at
+    // parse time. An upper bound on fence episodes. Occupies the former inert slot.
+    uint64_t order_fence_opens = 0;
 
     // Counts connections armed by a local read, allocated RYOW sidecars and writes
     // recorded in their rings. Pure-write traffic must leave all three at zero; tests
@@ -212,7 +219,8 @@ struct ReadLocalStats {
     uint64_t fallbacks() const {
         return fallback_multi + fallback_watch + fallback_context + fallback_inflight_write +
                fallback_arm_transient + fallback_atomic_pending + fallback_missing +
-               fallback_typed + fallback_expired + fallback_seq_churn + fallback_generation;
+               fallback_typed + fallback_expired + fallback_seq_churn + fallback_generation +
+               fallback_order_fence;
     }
 
     uint64_t mget_fallbacks() const {
@@ -274,6 +282,9 @@ struct ReadLocalStats {
             case ReadLocalFallbackReason::Generation:
                 fallback_generation++;
                 break;
+            case ReadLocalFallbackReason::OrderFence:
+                fallback_order_fence++;
+                break;
             case ReadLocalFallbackReason::None:
                 std::abort();
         }
@@ -322,6 +333,8 @@ struct ReadLocalStats {
             case ReadLocalFallbackReason::Generation:
                 mget_fallback_generation++;
                 break;
+            case ReadLocalFallbackReason::OrderFence:
+                break;  // counted in the aggregate only
             // A local MGET miss is an invariant success. Keep a hard edge here so a future caller
             // cannot silently turn it into a reasoned MGET fallback counter.
             case ReadLocalFallbackReason::Missing:
@@ -331,9 +344,9 @@ struct ReadLocalStats {
     }
 };
 
-static_assert(offsetof(ReadLocalStats, reserved_lane_full) == 144);
+static_assert(offsetof(ReadLocalStats, fallback_order_fence) == 144);
 static_assert(offsetof(ReadLocalStats, defer_lane_full) == 152);
-static_assert(offsetof(ReadLocalStats, reserved_mget_lane_full) == 288);
+static_assert(offsetof(ReadLocalStats, order_fence_opens) == 288);
 static_assert(offsetof(ReadLocalStats, arm) == 296);
 static_assert(sizeof(ReadLocalStats) == 320);
 

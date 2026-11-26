@@ -8,12 +8,15 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1.2 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
-[1.1 release notes](docs/RELEASE-1.1.md) cover behavior changes, upgrade steps,
-fixed defects, and known limitations.
+[1.1.2 release notes](docs/RELEASE-1.1.2.md) cover the new atomic default, its
+cost, three fixes and the known limitations; the
+[1.1.1 release notes](docs/RELEASE-1.1.1.md) cover the new connection placement
+and its upgrade notes; the [1.1 release notes](docs/RELEASE-1.1.md) cover behavior
+changes, upgrade steps, fixed defects, and known limitations.
 
 ## Features
 
@@ -69,10 +72,11 @@ separate arguments, such as `--port 7000`.
 | `--thread-mode 2s` / `1s` | Separate IO/executor roles or fused threads |
 | `--ratio 2:2` | Initial IO/executor thread counts in split mode |
 | `--shards 16` | Shard count; `-1` derives it from executor count |
-| `--atomic 1` | Enable grouped MVCC for ordinary multi-shard commands |
+| `--atomic 0` | Leave ordinary multi-shard commands ungrouped (default `1` since 1.1.2: grouped MVCC) |
 | `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
 | `--net-io uring` / `epoll` | Network backend |
 | `--bind 127.0.0.1 --port 6379` | TCP listener |
+| `--accept-balance 0` | Leave new connections on the accepting IO thread (default `1`: least-loaded thread; boot-only) |
 | `--maxmemory 1gb` | Data budget for eviction; not a process RSS limit |
 | `--appendonly yes` | Enable native append-only persistence |
 
@@ -108,7 +112,9 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1 release notes](docs/RELEASE-1.1.md) and [chaos correctness tool](docs/chaos.md)
+- [1.1.2 release notes](docs/RELEASE-1.1.2.md), [1.1.1 release notes](docs/RELEASE-1.1.1.md),
+  [1.1 release notes](docs/RELEASE-1.1.md)
+  and [chaos correctness tool](docs/chaos.md)
 - [Testing and publication gates](docs/gates.md)
 - [Source directory map](src/README.md)
 

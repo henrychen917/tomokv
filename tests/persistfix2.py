@@ -148,11 +148,17 @@ def observer(args, conn):
     roles = conn.must('DEBUG', 'LBSIGNALS').decode().splitlines()
     writer = max(int(row.split()[1]) for row in roles
                  if row.startswith('thread ') and row.split()[2] in ('io', 'fused'))
-    for _ in range(128):
-        other = Conn('127.0.0.1', args.port, timeout=15)
-        if other.must('DEBUG', 'IO-THREAD') != writer:
-            return other
-        other.close()
+    # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged.
+    misses = []
+    try:
+        for _ in range(128):
+            other = Conn('127.0.0.1', args.port, timeout=15)
+            if other.must('DEBUG', 'IO-THREAD') != writer:
+                return other
+            misses.append(other)
+    finally:
+        for miss in misses:
+            miss.close()
     raise AssertionError('required rewrite observer was not assigned')
 
 

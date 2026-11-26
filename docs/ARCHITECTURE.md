@@ -238,7 +238,7 @@ machinery in [server.h](../src/core/server.h). A recorded one-owner multi-key
 write unit now retains history for every declared key, so a reader holding a
 cut sees the unit all-or-nothing; read-only units do not create this write history.
 
-`atomic 0` leaves ordinary multi-shard mutation waves without that group-wide
+`atomic 1` is the default since 1.1.2. `atomic 0` leaves ordinary multi-shard mutation waves without that group-wide
 visibility guarantee, including when MSET races a claim-first script. It does
 not remove the mechanism: `EXEC` and writing cross-shard scripts force admission
 when they require a group. A read fanout can

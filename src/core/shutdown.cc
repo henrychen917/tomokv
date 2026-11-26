@@ -132,12 +132,19 @@ void IoLoop::shutdown_clients_after_join() {
     for (Client* c : dead_ready_) keep(c);
     for (Client* c : dead_next_) keep(c);
     for (Client* c : pending_serve_) keep(c);
-    for (Client* c : pending_handoffs_) keep(c);
+    std::vector<Client*> accept_handoffs;
+    auto keep_handoff = [&](Client* c) {
+        keep(c);
+        if (srv_->cfg().accept_balance != 0 && c &&
+            !c->retire_queued().load(std::memory_order_acquire))
+            accept_handoffs.push_back(c);
+    };
+    for (Client* c : pending_handoffs_) keep_handoff(c);
     for (Client* c : script_busy_client_posts_) keep(c);
     // Closing clients leave clients() before their final recv/send CQE. The WB
     // slot and active set continue owning them until close_client reaches Dead.
     for (uint32_t i = 0; i < self_->wb_slot_words() * 64; ++i) keep(self_->wb_slot_client(i));
-    self_->drain_clients_unmasked(keep);
+    self_->drain_clients_unmasked(keep_handoff);
     self_->drain_client_transfers_unmasked([&](const ClientTransfer& transfer) {
         keep(transfer.client);
         command_client_migration_discard(transfer.catalog);
@@ -151,6 +158,13 @@ void IoLoop::shutdown_clients_after_join() {
     }
     std::sort(clients.begin(), clients.end(), std::less<Client*>{});
     clients.erase(std::unique(clients.begin(), clients.end()), clients.end());
+
+    // A fresh connection can appear in several gathered ownership sources. Release
+    // only the deduplicated pending/inbox reservations, against their recorded target.
+    std::sort(accept_handoffs.begin(), accept_handoffs.end(), std::less<Client*>{});
+    accept_handoffs.erase(std::unique(accept_handoffs.begin(), accept_handoffs.end()),
+                          accept_handoffs.end());
+    for (Client* c : accept_handoffs) srv_->accept_handoff_landed(c->ifid_thread());
 
     // Phase 4: attempt the completed reply prefix without executing deferred commands.
     // A completion already owed may have reached Done during the last IO pass.

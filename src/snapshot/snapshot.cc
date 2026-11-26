@@ -386,8 +386,8 @@ SnapshotManager::StartResult SnapshotManager::start(Server& server, ThreadCtx& w
     // owners and still queued on others straddles it and lands in the file half applied. Arming
     // stops new groups from being admitted, and the drain below waits out the ones already
     // dispatched. Measured on the unfixed tree: 36-51 of 100 generation-tagged cross-shard MSET
-    // groups torn per SAVE at --atomic 1, and 8-11 per SAVE for MULTI/EXEC at the default
-    // --atomic 0, while a live MGET reader on the same server never saw a single torn group.
+    // groups torn per SAVE at --atomic 1, and 8-11 per SAVE for MULTI/EXEC at
+    // --atomic 0 (then the default), while a live MGET reader on the same server never saw a single torn group.
     server.set_snapshot_atomic_barrier(true);
 
     const uint64_t next_epoch = epoch_.fetch_add(1, std::memory_order_relaxed) + 1;

@@ -73,7 +73,7 @@
             script_busy_client_posts_.push_back(client);
             return;
         }
-        adopt_client<kEp, false>(client, true);
+        adopt_accept_handoff<kEp>(client);
     }
 
     [[gnu::cold]] [[gnu::noinline]] void script_busy_replay_closes() {
@@ -356,7 +356,7 @@
                 return true;
             });
         }
-        if (srv_->cfg().unixsocket) {
+        if (srv_->cfg().unixsocket || srv_->cfg().accept_balance != 0) {
             // Ordinary client-channel callbacks never run an EVAL/FCALL body:
             // plain UNIX adoption only arms input; completion callbacks mark ready.
             // Thus this consumer cannot be re-entering an active client-lane pop.

@@ -1527,16 +1527,22 @@ private:
                 Op& op = *chunk.ops[i];
                 const bool mget = ((mget_mask >> i) & 1u) != 0;
                 if (owner_fence && chunk.fallbacks[i] == ReadLocalFallbackReason::None) {
+                    // Any unfinished older owner-routed read of the connection holds this read
+                    // back (rlorder): overlap keeps its attribution, any other is program order.
+                    bool overlap_owner = false;
                     bool broad_owner = false;
                     const bool owner_conflict = rob.read_local_owner_conflicts_before(
                         chunk.op_ids[i], [&](const Op& owner) {
-                            if (!read_local_commands_overlap(op, owner)) return false;
-                            broad_owner |= !read_local_owner_command_is_precise(owner);
+                            if (read_local_commands_overlap(op, owner)) {
+                                overlap_owner = true;
+                                broad_owner |= !read_local_owner_command_is_precise(owner);
+                            }
                             return true;
                         });
                     if (owner_conflict) {
-                        chunk.fallbacks[i] = broad_owner ? ReadLocalFallbackReason::ContextRoute
-                                                         : ReadLocalFallbackReason::ContextOwnerKey;
+                        chunk.fallbacks[i] = !overlap_owner ? ReadLocalFallbackReason::OrderFence
+                                             : broad_owner  ? ReadLocalFallbackReason::ContextRoute
+                                                            : ReadLocalFallbackReason::ContextOwnerKey;
                     }
                 }
                 if (chunk.fallbacks[i] == ReadLocalFallbackReason::None) {

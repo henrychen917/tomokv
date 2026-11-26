@@ -67,6 +67,7 @@ REMOVED_KEYS = ("read_local_fallback_lane_full", "read_local_mget_fallback_lane_
 COUNTERS = ("read_local_hits", "read_local_fallbacks",
             "read_local_defer_lane_full", "read_local_defer_quota")
 DEFERRALS = ("read_local_defer_lane_full", "read_local_defer_quota")
+FENCE_COUNTERS = ("read_local_fallback_order_fence", "read_local_order_fence_opens")
 
 
 def assert_retired_keys_absent(table):
@@ -462,16 +463,35 @@ def main():
     # the exact clean-read proof above. Preserve the old shared-read floor and every reply.
     ctl.must("DEBUG", "READ-LOCAL-LANE-CAP", str(CAP))
     base = counters(ctl)
+    base_table = _lib.info(ctl, "stats")
     ok, detail, slow, shared_gets = drive(conns, shared, values, 1, ROUNDS)
     now = counters(ctl)
+    now_table = _lib.info(ctl, "stats")
     d = {k: now[k] - base[k] for k in COUNTERS}
     rep.check("mixed order + RYOW across deferral: every expected reply", ok, detail)
     rep.check("mixed liveness: every round completes", ok and slow < ROUND_DEADLINE_S,
               "slowest=%.3fs" % slow)
-    rep.check("mixed shared GETs served locally (>= 95%%)",
-              ok and d["read_local_hits"] >= 0.95 * shared_gets,
-              "hits=%d of %d; fallbacks=%d" % (d["read_local_hits"], shared_gets,
-                                              d["read_local_fallbacks"]))
+    # Read-order fix 72884f6066 (rlorder F2): an owner-routed RYOW GET takes this connection's
+    # still-pending lane reads with it in program order, so the old >= 95% local floor is replaced
+    # by exact accounting with the fix's own counters.
+    rlyow_gets = len(conns) * ROUNDS          # one trailing GET own-key per connection per round
+    missing = [k for k in FENCE_COUNTERS if k not in base_table or k not in now_table]
+    if missing:
+        rep.check("mixed shared GETs: local hits + order-fence fallbacks == sent; "
+                  "other fallbacks == RYOW GETs; fence fired", False,
+                  "INFO stats has no %s; the check cannot account for the shared GETs"
+                  % ", ".join(missing))
+    else:
+        fence = int(now_table[FENCE_COUNTERS[0]]) - int(base_table[FENCE_COUNTERS[0]])
+        opens = int(now_table[FENCE_COUNTERS[1]]) - int(base_table[FENCE_COUNTERS[1]])
+        rep.check("mixed shared GETs: local hits + order-fence fallbacks == sent; "
+                  "other fallbacks == RYOW GETs; fence fired",
+                  ok and d["read_local_hits"] + fence == shared_gets
+                  and d["read_local_fallbacks"] - fence == rlyow_gets and opens > 0,
+                  "hits=%d + order_fence=%d vs sent=%d; fallbacks=%d - order_fence=%d vs RYOW "
+                  "GETs=%d; fence_opens=%d" % (d["read_local_hits"], fence, shared_gets,
+                                               d["read_local_fallbacks"], fence, rlyow_gets,
+                                               opens))
     ctl.must("DEBUG", "READ-LOCAL-LANE-CAP", "0")
     base = counters(ctl)
     ok, detail, slow, restored_gets = drive(conns, shared, values, ROUNDS + 1, 1)
@@ -498,7 +518,7 @@ def self_test(trace):
 
     if trace not in ("transient", "delayed-drain", "never-drains", "leak-full", "leak-quota"):
         raise AssertionError("unknown serverless trace: %s" % trace)
-    stats = dict.fromkeys(COUNTERS, 0)
+    stats = dict.fromkeys(COUNTERS + FENCE_COUNTERS, 0)
     data = {}
     clock = [0.0]
     state = {"cap": 0, "residue": False, "reset": False, "settled": False}
@@ -554,7 +574,16 @@ def self_test(trace):
         assert len(conns) == CONNS and len(shared) == len(values) == DEPTH
         drives.append((rounds, mixed))
         reads = DEPTH * len(conns) * rounds
-        stats["read_local_hits"] += reads + (len(conns) * rounds if mixed else 0)
+        if mixed:
+            # Model the read-order fence: each round's owner-routed RYOW GET takes one pending
+            # shared GET per connection off the lane with it.
+            fenced = len(conns) * rounds
+            stats["read_local_hits"] += reads - fenced
+            stats["read_local_fallbacks"] += fenced + len(conns) * rounds
+            stats["read_local_fallback_order_fence"] += fenced
+            stats["read_local_order_fence_opens"] += fenced
+        else:
+            stats["read_local_hits"] += reads
         if state["cap"]:
             for key in DEFERRALS:
                 stats[key] += (DEPTH // state["cap"] - 1) * len(conns) * rounds

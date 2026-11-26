@@ -372,15 +372,23 @@ def off_writer(s):
              if line.startswith('thread ')]
     writer = max(int(row[1]) for row in roles if row[2] in ('io', 'fused'))
     assert writer > 0
-    for _ in range(128):
-        c = s.client()
-        owner = c.cmd('DEBUG', 'IO-THREAD')
-        assert isinstance(owner, int)
-        if owner != writer:
-            emit('off_writer', owner=owner, writer=writer)
-            return c
-        c.close()
-        s.clients.remove(c)
+    # Hold a miss open until an off-writer connection arrives: balanced accept (1.1.1
+    # default) puts the next connection on a least-loaded IO, which stays the writer
+    # while each miss is closed at once. Misses are closed before returning.
+    misses = []
+    try:
+        for _ in range(128):
+            c = s.client()
+            owner = c.cmd('DEBUG', 'IO-THREAD')
+            assert isinstance(owner, int)
+            if owner != writer:
+                emit('off_writer', owner=owner, writer=writer)
+                return c
+            misses.append(c)
+    finally:
+        for c in misses:
+            c.close()
+            s.clients.remove(c)
     raise AssertionError('off-writer connection was never armed')
 
 

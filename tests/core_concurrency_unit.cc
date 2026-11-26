@@ -1129,6 +1129,8 @@ struct CoreConcurrencyTest {
 #include "snapstall12_checks.inc"
 #include "collapse11_checks.inc"
 #include "hot8hang11_checks.inc"
+#include "hang12_checks.inc"
+#include "rlorder_checks.inc"
 
     static void snapshot_forward() {
         Fixture f;
@@ -1439,6 +1441,50 @@ int main(int argc, char** argv) {
                     T::collapse11_shard_move<false>(db);
             }
         T::require(ran, "select collapse11 or collapse11-<2s|1s>-db<1|16>");
+    }
+    else if (row == "hang12" || row.starts_with("hang12-")) {
+        // hang12: a read-local lowering of an already-published MGET joined the plain-cut FIFO
+        // under its connection's next frame id and outlived its admission at the head; frame and
+        // lane waiters, plain and reordered demotion entries; hang12-<frame|lane>-<plain|r7>
+        // selects one variant. hang12-head-<room|gate>-<plain|r7>: a frame queued at the FIFO head
+        // while the lowering has room, and with the lane at its parse gate (part 2, audit F3).
+        bool ran = false;
+        for (bool frame : {true, false})
+            for (bool r7 : {false, true}) {
+                const std::string name = std::string("hang12-") + (frame ? "frame" : "lane") +
+                                         (r7 ? "-r7" : "-plain");
+                if (row != "hang12" && row != name) continue;
+                ran = true;
+                T::hang12_cycle(frame, r7);
+            }
+        for (bool gate : {false, true})
+            for (bool r7 : {false, true}) {
+                const std::string name = std::string("hang12-head-") + (gate ? "gate" : "room") +
+                                         (r7 ? "-r7" : "-plain");
+                if (row != "hang12" && row != name) continue;
+                ran = true;
+                T::hang12_head(gate, r7);
+            }
+        T::require(ran, "select hang12, hang12-<frame|lane>-<plain|r7> or "
+                        "hang12-head-<room|gate>-<plain|r7>");
+    }
+    else if (row == "rlorder" || row.starts_with("rlorder-")) {
+        // rlorder: one connection's reads take effect in program order with local reads on.
+        // rlorder-<class>-<plain|r7|rl0>-<value bytes> selects one variant (see rlorder_checks.inc).
+        bool ran = false;
+        for (const char* klass : {"owner-read", "owner-read-mget", "own-write", "exec-demote",
+                                  "exec-demote-rev", "owner-read-second", "write-demotes-read",
+                                  "control-other-key"})
+            for (const char* arm : {"plain", "r7", "rl0"})
+                for (uint32_t size : {100u, 4096u}) {
+                    const std::string k = klass;
+                    if (size != 100 && !k.starts_with("exec-demote")) continue;
+                    const std::string name = "rlorder-" + k + "-" + arm + "-" + std::to_string(size);
+                    if (row != "rlorder" && row != name) continue;
+                    ran = true;
+                    T::rlorder_cycle(k, arm, size);
+                }
+        T::require(ran, "select rlorder or rlorder-<class>-<plain|r7|rl0>-<bytes>");
     }
     else if (row == "hot8hang11" || row.starts_with("hot8hang11-")) {
         // hot8hang11: a boundary service runs a connection's younger bare MSET part ahead of its

@@ -130,6 +130,32 @@ bool cut_window_wait(Server& server, ScatterArenaPool& pool, uint32_t io, Client
     }
 }
 
+// The FIFO above queues unconsumed FRAMES: a member is (connection, ROB dispatch id), and admission
+// leaves it in place until that id is published. Only the request for the frame at the dispatch id
+// may join it. The one caller that brings a connection's ALREADY-published work here is the fused
+// read-local lane lowering a local MGET to its owners (ReadLocalDemotionPlan, and the reordered
+// parser's demotion); escalated-script re-dispatches and EXEC children carry force_atomic and never
+// reach this window. The lowered MGET has no frame at the dispatch id: joining registered the
+// connection's NEXT frame, which this admission never publishes, so the member outlived the request
+// at the FIFO head and every later cut on this IO waited for that connection to send another
+// command -- the lane head behind it, the connections fenced behind lane MGETs, and through the
+// lane parse gate every parse on the thread (hang12). The lowering needs only window room, as an
+// already-dispatched EXEC retry does (multi_dispatch_attempt), and may take it ahead of a queued
+// frame. A full ROB cannot be parsing a frame, and below 64 in flight an older op never shares the
+// dispatch id's slot; a caller passing a connection must pass one of that connection's ROB ops.
+bool cut_window_admits(Server& server, ScatterArenaPool& pool, uint32_t io, Client* client,
+                       const Op& op) {
+    if (client) {
+        auto& rob = client->rob();
+        if (rob.full() || &op != rob.materialized_at(rob.dispatch_id())) {
+            if (pool.can_register_snapshot()) return true;
+            server.note_atomic_cut_window_refusal();
+            return false;
+        }
+    }
+    return cut_window_wait(server, pool, io, client);
+}
+
 void cut_window_forget(MultiRetryLane& lane, Client& client) {
     if (!lane.cut_window) return;
     auto& window = *lane.cut_window;

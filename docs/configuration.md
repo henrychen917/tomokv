@@ -52,11 +52,12 @@ CONFIG SET also requires yes/no for these boolean settings.
 | `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership Source: `src/core/config.h:1538`. |
 | `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
 | `client-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `client_lb` | Census client demand and move connections between IO owners Source: `src/core/config.h:1548`. |
+| `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
 | `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1 Source: `src/core/config.h:1553`. |
 | `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation Source: `src/core/config.h:1790`. |
 | `zc-min` | T | u32 bytes | `8192` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
 | `embed-budget` | T | u32 percent, 0..100 | `25` | Live | `embed_budget_shard_N` (Server); DEBUG EMBED-FIT STATE | Allocator-rounded extra allowance for newly built strings of 193..1024 bytes without maxmemory. Zero permits free embedding. Any memory limit forces new strings over 192 bytes external, including recovery. Existing objects retain layout until rebuilt; see string layout below. Source: `src/core/config.h:1765`. |
-| `atomic` | T | u32, 0 or 1 | `0` | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. Source: `src/core/config.h:1781`. |
+| `atomic` | T | u32, 0 or 1 | `1` (1.1.1 and earlier: `0`) | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. Source: `src/core/config.h:1781`. |
 
 `INFO stats`'s `atomic_window_stalls` counts failed **attempts** at
 `Server::atomic_try_admit` whose credit result is `Full`. It is neither elapsed
@@ -78,7 +79,8 @@ IO thread. Read-only/hinted script calls can use optimistic validation. A
 crossing blind group can force placement to restart, so continuous contention
 has no completion-time bound. See [Ordering and atomicity](ARCHITECTURE.md#ordering-and-atomicity).
 
-At `atomic 0`, ordinary multi-shard mutations still lack group-wide atomic
+The default is `atomic 1` since 1.1.2: ordinary multi-key mutations are
+grouped. At `atomic 0`, ordinary multi-shard mutations still lack group-wide atomic
 visibility, even when an MSET races a claim-first script. Use `atomic 1` for
 that guarantee. EXEC and scripts retain their own admission machinery at
 both settings. During a background save, a connection's later multi-key tasks
@@ -779,6 +781,51 @@ Pidfiles are removed on orderly exit. Hidden settings require an exact CONFIG GE
 | `pidfile` | R | String | Empty | Boot/GET | Process sidecar | PID file; daemon default `/var/run/redis.pid`. |
 | `supervised` | R | upstart, systemd, auto, no | `no` | Boot/GET | Process sidecar | Supervisor readiness; successful supervision suppresses daemonization. |
 | `key-load-delay` | R | Integer INT_MIN..INT_MAX | `0` | Boot/GET/SET, hidden | Process sidecar | Positive values delay each loaded key/command by that many microseconds. Negative values sample a one-microsecond delay with probability 1/abs(value); zero disables. |
+
+## Atomic mode on by default in 1.1.2
+
+TomoKV 1.1.2 (`1.1.2-cpp`) changes one default: `atomic` is now `1`. Ordinary
+multi-key writes (MSET, MSETNX, DEL, UNLINK spanning shards) publish one group
+decision, so a reader sees all of such a write or none of it, and MGET, EXISTS
+and TOUCH read one committed snapshot. No behaviour changes at an explicit
+setting: a server started with `--atomic 0` (or `atomic 0` in the
+configuration file, or switched with `CONFIG SET atomic 0`) behaves as 1.1.1
+did, with its documented relaxation: ordinary multi-shard mutations can expose
+intermediate states, and an MSET racing a claim-first script is not a grouped
+write. EXEC and writing cross-shard scripts use their own group admission at
+both settings, as before.
+
+1.1.2 also contains three fixes:
+
+| Area | 1.1.2 behavior | Before |
+|---|---|---|
+| Local reads with atomic multi-key writes | No stall | Under `--read-local 1` with atomic multi-key writes, the server could stall |
+| Program order of one connection's reads with local reads on | One connection's reads take effect in program order | A later read could be served before an earlier one that left the local lane |
+| Single-shard MSET with values over 8 KiB at `atomic 0` | Local readers see it all or nothing | Local readers could observe it half applied |
+
+## Connection balancing in 1.1.1
+
+TomoKV 1.1.1 (`1.1.1-cpp`) turns on `accept-balance` by default. Each IO thread
+still accepts on its own SO_REUSEPORT listener, but a new plain TCP or AF_UNIX
+connection is then handed to the IO thread with the fewest connections
+(connections already handed off and not yet adopted count), unless the
+accepting thread holds fewer than `accept-balance` more than that thread. The
+receiving thread adopts it before it serves the first command. In 1.1 the
+kernel's flow hash decided, so a fixed set of connections could leave one IO
+thread with several more connections than another, and that thread's latency
+dominated the server's at high load.
+
+| Area | 1.1.1 behavior | Option for 1.1 behavior |
+| --- | --- | --- |
+| Plain TCP | Least-loaded IO thread at accept; existing connections never move because of this setting (the client balancer is unchanged). | `accept-balance 0` (boot-only: restart needed). |
+| AF_UNIX | Least-loaded IO thread instead of round-robin from the listener's owner. | `accept-balance 0` restores round-robin. |
+| TLS | Unchanged: stays on the thread whose listener accepted it. | — |
+| Simultaneous connects | Approximate. Exact (spread at most `max(accept-balance, 1)`) only when each connection is adopted before the next arrives; concurrent accepts on several threads can exceed that by a few connections. | — |
+| Visibility | A handed-off connection appears in CLIENT LIST and `connected_clients` after its thread adopts it; `total_connections_received` counts at accept. DEBUG LBSIGNALS ends every thread row with `accept_inflight=<n>`, the handoffs reserved for that thread (always 0 with `accept-balance 0`). | — |
+| FLIP | Fixed: a FLIP that ran while connections were being accepted could refuse with `ERR FLIP connection ownership count is not conserved`; the coordinator now waits for in-flight handoffs before planning. | — |
+
+maxclients, protected mode and AUTH are decided on the accepting thread before
+the handoff, exactly as before.
 
 ## Changed control replies and diagnostics in 1.1
 

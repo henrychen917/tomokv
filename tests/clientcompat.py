@@ -459,6 +459,10 @@ def main():
             if not oracle:
                 extra += ['--net-io', engine, '--databases', str(db), '--atomic', str(atomic),
                           '--read-local', str(local)]
+                if args.case == 'enable-race':
+                    # The tracker is found by reconnecting until it lands on maxmemrace's
+                    # most-populated IO; balanced accept never places it there (1.1.1).
+                    extra += ['--accept-balance', '0']
             rows = []
             try:
                 with Server(run, label, mode, extra=extra):
