@@ -64,6 +64,17 @@ endif
 ifeq ($(TORNREG_OFF),1)
   JEFLAGS += -DTOMO_TORNREG_OFF
 endif
+# Test-only receive images (scratch-msr): a smaller provided-buffer ring, or every IO thread on
+# the single-shot fallback. Use a separate BUILD_ROOT; the product has no runtime switch.
+ifneq ($(RECV_TEST_BUF_SIZE),)
+  JEFLAGS += -DTOMO_RECV_BUF_SIZE=$(RECV_TEST_BUF_SIZE)
+endif
+ifneq ($(RECV_TEST_BUF_COUNT),)
+  JEFLAGS += -DTOMO_RECV_BUF_COUNT=$(RECV_TEST_BUF_COUNT)
+endif
+ifeq ($(RECV_TEST_SINGLE_SHOT),1)
+  JEFLAGS += -DTOMO_RECV_FORCE_SINGLE_SHOT
+endif
 BUILD_ROOT ?= build
 BIN      := $(BUILD_ROOT)/tomokv
 OBJ      := $(SRC:%.cc=$(BUILD_ROOT)/%.o)
@@ -997,6 +1008,8 @@ build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_c
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/hang12_checks.inc
 # rlorder: one connection's read order with local reads on; the row is included by the core fixture.
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/rlorder_checks.inc
+# rlxshard: the forced cross-shard read-local schedule; the row is included by the core fixture.
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/rlxshard_checks.inc
 # Fast direct-call db0 variant; both database implementations retain their existing object flags.
 build/lanefull-db0-unit: tests/core_concurrency_unit.cc tests/lanefull_checks.inc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)

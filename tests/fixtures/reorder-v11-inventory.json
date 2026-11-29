@@ -1,6 +1,6 @@
 {
-  "base_commit": "121588dce6",
-  "binary_sha256": "d4f59f3262e57f9811fa0815193f5ae8e182a87747e9858d1bb82133d300c2f7",
+  "base_commit": "1b0ec2b073",
+  "binary_sha256": "cc8fd4a689f9ceb53f9291ce6fa193308006285d8f733c7d7f200bb4710cb781",
   "bodies": {
     "auto tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(auto:1&&)#1}::operator()<tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(tomo::Op const&)#1}>(tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(tomo::Op const&)#1}&&) const": 1,
     "auto tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(auto:1&&)#1}::operator()<tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(unsigned long)#1}::operator()(unsigned long) const::{lambda(tomo::Op const&)#1}>(tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)::{lambda(unsigned long)#1}::operator()(unsigned long) const::{lambda(tomo::Op const&)#1}&&) const": 1,
@@ -46,6 +46,8 @@
     "tomo::ExLoopT<true>::prefetch_owner_batch(tomo::Task const*, unsigned int)": 1,
     "tomo::ExLoopT<true>::prepare_captured_local_mget(tomo::Op&)": 1,
     "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<false, 0u>(tomo::Client*)": 1,
+    "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<false, 0u>(tomo::Client*) [clone .isra.0]": 1,
+    "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<false, 0u>(tomo::Client*) [clone .isra.0] [clone .cold]": 1,
     "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<false, 32u>(tomo::Client*)": 1,
     "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<true, 0u>(tomo::Client*)": 1,
     "tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<true, 0u>(tomo::Client*) [clone .isra.0]": 2,
@@ -116,6 +118,8 @@
     "tomo_db0::ExLoopT<true>::prefetch_owner_batch(tomo_db0::Task const*, unsigned int)": 1,
     "tomo_db0::ExLoopT<true>::prepare_captured_local_mget(tomo_db0::Op&)": 1,
     "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<false, 0u>(tomo_db0::Client*)": 1,
+    "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<false, 0u>(tomo_db0::Client*) [clone .isra.0]": 1,
+    "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<false, 0u>(tomo_db0::Client*) [clone .isra.0] [clone .cold]": 1,
     "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<false, 32u>(tomo_db0::Client*)": 1,
     "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<true, 0u>(tomo_db0::Client*)": 1,
     "tomo_db0::IoLoop::DispatchResult tomo_db0::IoLoop::parse_and_dispatch<true, 0u>(tomo_db0::Client*) [clone .isra.0]": 2,

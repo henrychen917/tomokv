@@ -68,6 +68,9 @@ enum class UrKind : uint8_t {
     // 18/19 are fliplisten's accept/cancel tags.
     WakeSent = 20,      // issuer-side completion, distinct from a peer notification
     DatabaseWake = 17,  // physical-worker database grace/boundary eventfd
+    // Multishot recv into the IO ring's provided buffers (plain TCP receive); pointer is
+    // Client, live until the completion without IORING_CQE_F_MORE (recv_multishot.inc).
+    RecvMulti = 21,
 };
 
 inline uint64_t ur_tag(UrKind k, void* p) {

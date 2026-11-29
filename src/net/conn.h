@@ -463,9 +463,45 @@ public:
 
     // Exactly one recv may be outstanding, and while it is, the kernel holds a RAW POINTER into
     // this buffer. Nothing may move or reallocate it until that recv completes — see
-    // reset_rbuf_at_quiescence().
+    // reset_rbuf_at_quiescence(). Exception: a multishot recv (msr_armed() below) receives into
+    // provided buffers, never into this one; recv_armed() then fences only the Client itself.
     bool recv_armed() const { return recv_armed_; }
     void set_recv_armed(bool v) { recv_armed_ = v; }
+
+    // ---- multishot receive (io_uring plain TCP; src/core/recv_multishot.inc) ---------------
+    // IO-owner-only state in former IO padding. kMsrEligible marks a plain TCP connection whose
+    // owner receives through one multishot recv into its ring's provided buffers; kMsrArmed means
+    // that request still names this Client (set together with recv_armed); kMsrCancel means a
+    // cancellation of it was submitted; kMsrEnded means the previous request ended (the next arm
+    // is a re-arm); kMsrEof means it ended with EOF while bytes were still parked, so receive_fin
+    // is owed once they are delivered; kMsrParked mirrors "the FIFO is not empty". msr_head/
+    // msr_tail are 24-bit ids of the oldest/newest parked slice (buffer, offset, length): bytes
+    // that arrived but did not fit the read buffer yet, in arrival order (kMsrNone when none).
+    // Adaptive switching: kMsrSingle means the connection receives with the plain single-shot
+    // recv into its read buffer (once its multishot request has ended and no byte is parked);
+    // msr_streak counts its consecutive small single-shot receives.
+    // All zero/kMsrNone for every other connection (TLS, AF_UNIX, epoll, single-shot fallback).
+    static constexpr uint32_t kMsrNone = 0xffffff;
+    static constexpr uint8_t kMsrEligible = 1u << 0;
+    static constexpr uint8_t kMsrArmed = 1u << 1;
+    static constexpr uint8_t kMsrCancel = 1u << 2;
+    static constexpr uint8_t kMsrEnded = 1u << 3;
+    static constexpr uint8_t kMsrEof = 1u << 4;
+    static constexpr uint8_t kMsrParked = 1u << 5;
+    static constexpr uint8_t kMsrSingle = 1u << 6;
+    uint8_t msr_flags() const { return msr_flags_; }
+    void msr_set(uint8_t bits) { msr_flags_ |= bits; }
+    void msr_clear(uint8_t bits) { msr_flags_ &= static_cast<uint8_t>(~bits); }
+    bool msr_eligible() const { return msr_flags_ & kMsrEligible; }
+    bool msr_armed() const { return msr_flags_ & kMsrArmed; }
+    bool msr_held() const { return msr_flags_ & kMsrParked; }
+    bool msr_single() const { return msr_flags_ & kMsrSingle; }
+    uint8_t msr_streak() const { return msr_streak_; }
+    void set_msr_streak(uint8_t n) { msr_streak_ = n; }
+    uint32_t msr_head() const { return msr_link(0); }
+    uint32_t msr_tail() const { return msr_link(3); }
+    void set_msr_head(uint32_t slice) { set_msr_link(0, slice); }
+    void set_msr_tail(uint32_t slice) { set_msr_link(3, slice); }
 
     // Requires ROB quiescence and no kernel receive pointer into rbuf_. These are distinct fences:
     // the former releases argv slices, the latter prevents recv writing into moved/freed storage.
@@ -903,6 +939,9 @@ public:
     static constexpr size_t obuf_bytes_offset();
     static constexpr size_t atomic_groups_io_offset();
     static constexpr size_t inline_scanned_offset();
+    static constexpr size_t msr_flags_offset();
+    static constexpr size_t multibulk_offset();
+    static constexpr size_t msr_streak_offset();
 
 private:
     friend class IdleBuffers;
@@ -953,11 +992,23 @@ private:
     uint32_t atomic_groups_io_ = 0;  // 64..67
     Session session_;                // 68..71
     uint8_t wb_deferrals_ = 0;       // 72: IO-only padding before ROB
+    uint8_t msr_streak_ = 0;         // 73: small single-shot receives in a row (padding)
     uint32_t inline_scanned_ = 0;    // 76..79: cursor relative to rpos_; IO-only padding
     // Consume eight reserved IO bytes, preserving all following offsets.
     uint64_t reorder_long_slots_ = 0;  // 80..87, travels with a migrated Client
     uint8_t output_small_sends_ = 0;  // 88: owner-only completed-send hysteresis
-    uint8_t io_reserved_[7];
+    uint8_t msr_flags_ = 0;            // 89: multishot receive state (see msr_flags())
+    // 90..95: 24-bit oldest (90..92) and newest (93..95) parked slice ids, little endian.
+    uint8_t msr_fifo_[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    uint32_t msr_link(unsigned at) const {
+        return uint32_t(msr_fifo_[at]) | uint32_t(msr_fifo_[at + 1]) << 8 |
+               uint32_t(msr_fifo_[at + 2]) << 16;
+    }
+    void set_msr_link(unsigned at, uint32_t slice) {
+        msr_fifo_[at] = static_cast<uint8_t>(slice);
+        msr_fifo_[at + 1] = static_cast<uint8_t>(slice >> 8);
+        msr_fifo_[at + 2] = static_cast<uint8_t>(slice >> 16);
+    }
     RespFrontier multibulk_;  // 96..127: IO-only alignment hole
 
     // --- the ROB (manages its own cross-thread layout) ------------------------------------------
@@ -1018,6 +1069,12 @@ constexpr size_t Client::obuf_bytes_offset() { return offsetof(Client, obuf_byte
 constexpr size_t Client::atomic_groups_io_offset() { return offsetof(Client, atomic_groups_io_); }
 constexpr size_t Client::inline_scanned_offset() { return offsetof(Client, inline_scanned_); }
 static_assert(Client::inline_scanned_offset() == 76, "Inline cursor must consume IO-only padding");
+constexpr size_t Client::msr_flags_offset() { return offsetof(Client, msr_flags_); }
+constexpr size_t Client::multibulk_offset() { return offsetof(Client, multibulk_); }
+static_assert(Client::msr_flags_offset() == 89 && Client::multibulk_offset() == 96,
+              "multishot receive state must stay inside the former IO padding at 89..95");
+constexpr size_t Client::msr_streak_offset() { return offsetof(Client, msr_streak_); }
+static_assert(Client::msr_streak_offset() == 73, "receive streak must use the padding at 73");
 static_assert(Client::executor_line_offset() % 64 == 0, "executor-facing line must start a line");
 static_assert(Client::wb_slot_offset() / 64 == Client::executor_line_offset() / 64,
               "wb_slot_ left the executor-facing line");

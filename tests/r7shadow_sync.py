@@ -17,7 +17,7 @@ import source_tokens as cpp
 
 IO = ('run_loop', 'sweep', 'flush_ready', 'admit_fd', 'admit_retained_fd', 'adopt_client',
       'arm_tls_recv', 'drive_tls', 'epoll_accept', 'epoll_pass',
-      'on_accept', 'on_cqe', 'on_recv', 'on_tls_recv',
+      'on_accept', 'on_cqe', 'on_recv', 'on_recv_multishot', 'on_tls_recv',
       'on_tls_socket_poll', 'parse_and_dispatch', 'fused_demote_local_read_batch')
 
 

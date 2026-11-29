@@ -33,13 +33,17 @@
                    self_->role() == Role::Ifid && !accepts_paused();
         }
         if (kind != UrKind::Recv && kind != UrKind::TlsRecv && kind != UrKind::Send &&
-            kind != UrKind::TlsSend && kind != UrKind::TlsReadPoll && kind != UrKind::TlsWritePoll)
+            kind != UrKind::TlsSend && kind != UrKind::TlsReadPoll && kind != UrKind::TlsWritePoll &&
+            kind != UrKind::RecvMulti)
             return false;
         Client* c = ur_ptr<Client>(cqe.user_data);
         if (!script_busy_eligible(c)) return false;
         // Cancellation belongs to buffer maintenance/normal EOF admission. A full
         // ROB keeps its already-completed recv pinned until ordinary retirement.
-        const bool receive = kind == UrKind::Recv || kind == UrKind::TlsRecv;
+        // Multishot completions follow the same rule; a deferred one keeps its provided buffer
+        // and its place in the connection's completion order until the ordinary loop runs.
+        const bool receive =
+            kind == UrKind::Recv || kind == UrKind::TlsRecv || kind == UrKind::RecvMulti;
         const bool input_progress = receive || kind == UrKind::TlsReadPoll || kind == UrKind::TlsWritePoll;
         if ((receive && cqe.res <= 0) || (input_progress && c->rob().full())) return false;
         return true;
@@ -355,6 +359,7 @@
                 else on_cqe<true, false, false>(cqe);
                 return true;
             });
+            msr_publish();
         }
         if (srv_->cfg().unixsocket || srv_->cfg().accept_balance != 0) {
             // Ordinary client-channel callbacks never run an EVAL/FCALL body:
@@ -396,6 +401,11 @@
             }
             if (script_busy_eligible(c) && !c->rob().full() && !c->blocked() && !c->scatter_barrier()) {
                 if (c->rob().quiesced() && (kEp || !c->recv_armed())) c->reset_rbuf_at_quiescence();
+                // Multishot bytes parked behind a full read buffer: the next busy pass parses
+                // them, as it would a single-shot recv armed here.
+                if constexpr (!kEp)
+                    if (msr_on_ && c->msr_held()) msr_deliver_visit(c);
+                if (!script_busy_eligible(c)) continue;
                 if (tls && tls->memory_bio()) arm_tls_recv<kEp, false>(c);
                 else if (!tls) arm_recv<kEp>(c);
             }

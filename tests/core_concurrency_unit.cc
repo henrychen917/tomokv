@@ -1131,6 +1131,7 @@ struct CoreConcurrencyTest {
 #include "hot8hang11_checks.inc"
 #include "hang12_checks.inc"
 #include "rlorder_checks.inc"
+#include "rlxshard_checks.inc"
 
     static void snapshot_forward() {
         Fixture f;
@@ -1485,6 +1486,21 @@ int main(int argc, char** argv) {
                     T::rlorder_cycle(k, arm, size);
                 }
         T::require(ran, "select rlorder or rlorder-<class>-<plain|r7|rl0>-<bytes>");
+    }
+    else if (row == "rlxshard" || row.starts_with("rlxshard-")) {
+        // rlxshard: the reviewer's forced cross-shard read-local schedule (rlxshard_checks.inc).
+        // rlxshard runs every variant and the row verdict (incl. the vacuity rule);
+        // rlxshard-<prefix> runs the variants whose name starts with it (one exact name: one).
+        bool ran = false;
+        T::rlxshard_for_each([&](bool mirrored, const std::string& arm, const std::string& sched,
+                                 bool cx, bool cy, const std::string& hold, bool rotating) {
+            const std::string name = T::rlxshard_name(mirrored, arm, sched, cx, cy, hold, rotating);
+            if (row != "rlxshard" && !name.starts_with(row)) return;
+            ran = true;
+            T::rlxshard_cycle(mirrored, arm, sched, cx, cy, hold, rotating);
+        });
+        T::require(ran, "select rlxshard or rlxshard-<variant prefix>");
+        T::rlxshard_verdict(row == "rlxshard");
     }
     else if (row == "hot8hang11" || row.starts_with("hot8hang11-")) {
         // hot8hang11: a boundary service runs a connection's younger bare MSET part ahead of its

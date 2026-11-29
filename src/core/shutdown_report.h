@@ -17,6 +17,7 @@
 // parses only the final `shutdown_report {...}` JSON record, whose names are equally stable.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "../net/conn.h"
+#include "../net/recv_multishot.h"
 #include "server.h"
 #include "signalacct.h"
 
@@ -59,6 +61,7 @@ private:
         uint64_t wakes_sent = 0;
         uint64_t wakes_recv = 0;
         Exec1sCounters exec1s;
+        RecvMultishotSnapshot recv_multishot;  // multishot receive; zero when unused
         uint32_t tid = 0;
         ThreadRole role = ThreadRole::Idle;
         std::vector<IoTenureRecord> io_tenures;
@@ -131,6 +134,8 @@ private:
 
     Mode mode_ = Mode::Split;
     uint32_t thread_count_ = 0;
+    bool recv_multishot_ = false;  // some IO thread registered a provided-buffer ring
+    bool recv_adaptive_ = false;   // some IO thread switches connections adaptively
     std::array<ThreadRow, kMaxThreads> threads_{};
     Work work_{};
     Wb wb_{};
@@ -176,6 +181,9 @@ ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
         row.exec1s.ex_enters = exec1s_ring_counters[2 * tid + 1].enters;
         row.exec1s.io_waits = exec1s_ring_counters[2 * tid].waits;
         row.exec1s.ex_waits = exec1s_ring_counters[2 * tid + 1].waits;
+        row.recv_multishot = recv_multishot_snapshot(tid);
+        if (row.recv_multishot.enabled) report.recv_multishot_ = true;
+        if (row.recv_multishot.adaptive) report.recv_adaptive_ = true;
         row.io_tenures = server.io_tenures(tid);
         if (report.mode_ == ShutdownReport::Mode::Fused) {
             row.role = ShutdownReport::ThreadRole::Fused;
@@ -264,6 +272,36 @@ ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
     return report;
 }
 
+// Multishot receive row, printed only when some IO thread registered its buffer ring (so the
+// epoll report is unchanged). JSON mode emits a "recv_multishot" member plus a comma.
+inline void recv_multishot_print(const RecvMultishotSnapshot& s, bool json) {
+    std::printf(json ? "\"recv_multishot\":{\"enabled\":%llu,\"arms\":%llu,\"rearms\":%llu,"
+                       "\"completions\":%llu,\"bytes\":%llu,\"ends\":%llu,\"enobufs\":%llu,"
+                       "\"holds\":%llu,\"held\":%llu,\"held_hwm\":%llu,\"cancels\":%llu},"
+                     : "recv_multishot enabled=%llu arms=%llu rearms=%llu completions=%llu "
+                       "bytes=%llu ends=%llu enobufs=%llu holds=%llu held=%llu held_hwm=%llu "
+                       "cancels=%llu\n",
+                static_cast<unsigned long long>(s.enabled), static_cast<unsigned long long>(s.arms),
+                static_cast<unsigned long long>(s.rearms),
+                static_cast<unsigned long long>(s.completions),
+                static_cast<unsigned long long>(s.bytes), static_cast<unsigned long long>(s.ends),
+                static_cast<unsigned long long>(s.enobufs),
+                static_cast<unsigned long long>(s.holds), static_cast<unsigned long long>(s.held),
+                static_cast<unsigned long long>(s.held_hwm),
+                static_cast<unsigned long long>(s.cancels));
+}
+
+// Adaptive receive row (switches between multishot and single-shot), printed only when some IO
+// thread runs the adaptive receive. JSON mode emits a "recv_adaptive" member plus a comma.
+inline void recv_adaptive_print(const RecvMultishotSnapshot& s, bool json) {
+    std::printf(json ? "\"recv_adaptive\":{\"to_single\":%llu,\"to_multishot\":%llu,"
+                       "\"single_recvs\":%llu},"
+                     : "recv_adaptive to_single=%llu to_multishot=%llu single_recvs=%llu\n",
+                static_cast<unsigned long long>(s.to_single),
+                static_cast<unsigned long long>(s.to_multishot),
+                static_cast<unsigned long long>(s.single_recvs));
+}
+
 inline const char* shutdown_thread_role_human(ShutdownReport::ThreadRole role) {
     switch (role) {
         case ShutdownReport::ThreadRole::Io:
@@ -319,6 +357,14 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
                     static_cast<unsigned long long>(row.wakes_recv));
         std::printf("t%u ", row.tid);
         exec1s_print(row.exec1s, false);
+        if (report.recv_multishot_) {
+            std::printf("t%u ", row.tid);
+            recv_multishot_print(row.recv_multishot, false);
+        }
+        if (report.recv_adaptive_) {
+            std::printf("t%u ", row.tid);
+            recv_adaptive_print(row.recv_multishot, false);
+        }
         for (size_t tenure = 0; tenure < row.io_tenures.size(); ++tenure) {
             const auto& tenure_record = row.io_tenures[tenure];
             std::printf(
@@ -389,6 +435,33 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
                     static_cast<unsigned long long>(report.epoll_.recvs));
     }
 
+    if (report.recv_multishot_) {
+        RecvMultishotSnapshot total;
+        for (uint32_t index = 0; index < report.thread_count_; index++) {
+            const RecvMultishotSnapshot& s = report.threads_[index].recv_multishot;
+            total.enabled += s.enabled;
+            total.arms += s.arms;
+            total.rearms += s.rearms;
+            total.completions += s.completions;
+            total.bytes += s.bytes;
+            total.ends += s.ends;
+            total.enobufs += s.enobufs;
+            total.holds += s.holds;
+            total.held += s.held;
+            total.held_hwm = std::max(total.held_hwm, s.held_hwm);
+            total.cancels += s.cancels;
+            total.to_single += s.to_single;
+            total.to_multishot += s.to_multishot;
+            total.single_recvs += s.single_recvs;
+        }
+        std::printf("total ");  // enabled = IO threads with a registered buffer ring
+        recv_multishot_print(total, false);
+        if (report.recv_adaptive_) {
+            std::printf("total ");
+            recv_adaptive_print(total, false);
+        }
+    }
+
     const ShutdownReport::Accept& accept = report.accept_;
     if (report.mode_ == ShutdownReport::Mode::Split) {
         std::printf(
@@ -435,6 +508,8 @@ inline void print_shutdown_report_json(const ShutdownReport& report) {
         if (index) std::putchar(',');
         std::putchar('{');
         exec1s_print(row.exec1s, true);
+        if (report.recv_multishot_) recv_multishot_print(row.recv_multishot, true);
+        if (report.recv_adaptive_) recv_adaptive_print(row.recv_multishot, true);
         std::printf(
             "\"tid\":%u,\"role\":\"%s\",\"ops\":%llu,\"iterations\":%llu,"
             "\"busy_ns\":%llu,\"idle_ns\":%llu,\"cpu_ns\":%llu,"

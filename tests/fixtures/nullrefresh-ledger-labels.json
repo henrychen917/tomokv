@@ -213,6 +213,7 @@
     "rlorder read order (1s read-local 1 epoll atomic 0 reorder 1)",
     "rlorder read order (1s read-local 1 epoll atomic 1 reorder 0)",
     "rlorder read order (1s read-local 1 epoll atomic 1 reorder 1)",
+    "read-local forced cross-shard schedule: older lane GET, younger owner GET vs one atomic MSET (ASAN+TSAN)",
     "core concurrency watch",
     "core concurrency lifetime",
     "core concurrency drain",
@@ -2035,5 +2036,12 @@
     "required_quick": 1343,
     "required_full": 1360,
     "note": "One serverless sanitizer row (core-concurrency-unit rlorder: 30 variants, ASAN/UBSAN then TSAN) and eight live rows rlorder-{uring,epoll}-{0,1}-{0,1} (tests/rlorder_probe.py cells on a fused read-local boot per engine x atomic x reorder), in JOB_NAMES for every tier next to hang12's and collected before the quick exit (+9 quick/+9 full); labels inserted after hang12's in source order. No row retired. EXPECT_QUICK 1334 -> 1343, EXPECT_FULL 1351 -> 1360."
+  },
+  "rlxshard_supplement": {
+    "source": "tests/gate.sh job_rlxshard_units (rlxshard, on the 1.1.2 development tree)",
+    "added_rows": 1,
+    "required_quick": 1344,
+    "required_full": 1361,
+    "note": "One serverless sanitizer row (core-concurrency-unit rlxshard: 1840 variants, ASAN/UBSAN then TSAN): the forced cross-shard read-local schedule a reviewer of the paper asked for. The label is inserted after rlorder's in source order. No row retired. EXPECT_QUICK 1343 -> 1344, EXPECT_FULL 1360 -> 1361. Serverless fixture only, no claimed execution (mainline bookkeeping 2026-11-27)."
   }
 }

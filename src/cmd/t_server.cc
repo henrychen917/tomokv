@@ -37,6 +37,7 @@
 #include "../net/conn.h"
 #include "../net/resp.h"
 #include "../net/query_limit_stats.h"
+#include "../net/recv_multishot.h"
 #include "../store/kvobj.h"
 #include "../store/eviction.h"
 #include "../snapshot/snapshot.h"
@@ -3862,6 +3863,92 @@ void cmd_info(Shard&, Op& op) {
             // must fail, not pass.
             static_cast<unsigned long long>(g_server ? g_server->barrier_owner_overlaps() : 0),
             static_cast<unsigned long long>(g_server ? g_server->barrier_releases_held() : 0));
+        {
+            // Multishot receive counters (net/recv_multishot.h). Every field reads zero unless an
+            // IO thread registered its provided-buffer ring (io_uring engine, boot probe passed);
+            // a run claiming the multishot path with net_io_recv_multishot_completions at 0
+            // never used it.
+            RecvMultishotSnapshot total;
+            uint32_t threads = 0;
+            const uint32_t n = g_server ? g_server->nthreads() : 0;
+            for (uint32_t t = 0; t < n; ++t) {
+                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
+                threads += s.enabled ? 1u : 0u;
+                total.arms += s.arms;
+                total.rearms += s.rearms;
+                total.completions += s.completions;
+                total.bytes += s.bytes;
+                total.ends += s.ends;
+                total.enobufs += s.enobufs;
+                total.holds += s.holds;
+                total.held += s.held;
+                total.held_hwm = std::max(total.held_hwm, s.held_hwm);
+                total.cancels += s.cancels;
+            }
+            appendf(body,
+                    "net_io_recv_multishot_threads:%u\r\nnet_io_recv_multishot_arms:%llu\r\n"
+                    "net_io_recv_multishot_rearms:%llu\r\nnet_io_recv_multishot_completions:%llu\r\n"
+                    "net_io_recv_multishot_bytes:%llu\r\nnet_io_recv_multishot_ends:%llu\r\n"
+                    "net_io_recv_multishot_enobufs:%llu\r\nnet_io_recv_multishot_holds:%llu\r\n"
+                    "net_io_recv_multishot_held:%llu\r\nnet_io_recv_multishot_held_hwm:%llu\r\n"
+                    "net_io_recv_multishot_cancels:%llu\r\n",
+                    threads, static_cast<unsigned long long>(total.arms),
+                    static_cast<unsigned long long>(total.rearms),
+                    static_cast<unsigned long long>(total.completions),
+                    static_cast<unsigned long long>(total.bytes),
+                    static_cast<unsigned long long>(total.ends),
+                    static_cast<unsigned long long>(total.enobufs),
+                    static_cast<unsigned long long>(total.holds),
+                    static_cast<unsigned long long>(total.held),
+                    static_cast<unsigned long long>(total.held_hwm),
+                    static_cast<unsigned long long>(total.cancels));
+            for (uint32_t t = 0; t < n; ++t) {
+                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
+                if (!s.enabled) continue;
+                appendf(body,
+                        "recv_multishot_thread_%u:arms=%llu,rearms=%llu,completions=%llu,"
+                        "bytes=%llu,ends=%llu,enobufs=%llu,holds=%llu,held=%llu,held_hwm=%llu,"
+                        "cancels=%llu\r\n",
+                        t, static_cast<unsigned long long>(s.arms),
+                        static_cast<unsigned long long>(s.rearms),
+                        static_cast<unsigned long long>(s.completions),
+                        static_cast<unsigned long long>(s.bytes),
+                        static_cast<unsigned long long>(s.ends),
+                        static_cast<unsigned long long>(s.enobufs),
+                        static_cast<unsigned long long>(s.holds),
+                        static_cast<unsigned long long>(s.held),
+                        static_cast<unsigned long long>(s.held_hwm),
+                        static_cast<unsigned long long>(s.cancels));
+            }
+            // Adaptive switching: connections moving between multishot and single-shot receive.
+            // Zero unless a thread runs the adaptive receive; rows only for those threads.
+            uint32_t adaptive_threads = 0;
+            uint64_t to_single = 0, to_multishot = 0, single_recvs = 0;
+            for (uint32_t t = 0; t < n; ++t) {
+                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
+                adaptive_threads += s.adaptive ? 1u : 0u;
+                to_single += s.to_single;
+                to_multishot += s.to_multishot;
+                single_recvs += s.single_recvs;
+            }
+            appendf(body,
+                    "net_io_recv_adaptive_threads:%u\r\nnet_io_recv_adaptive_to_single:%llu\r\n"
+                    "net_io_recv_adaptive_to_multishot:%llu\r\n"
+                    "net_io_recv_adaptive_single_recvs:%llu\r\n",
+                    adaptive_threads, static_cast<unsigned long long>(to_single),
+                    static_cast<unsigned long long>(to_multishot),
+                    static_cast<unsigned long long>(single_recvs));
+            for (uint32_t t = 0; t < n; ++t) {
+                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
+                if (!s.adaptive) continue;
+                appendf(body,
+                        "recv_adaptive_thread_%u:to_single=%llu,to_multishot=%llu,"
+                        "single_recvs=%llu\r\n",
+                        t, static_cast<unsigned long long>(s.to_single),
+                        static_cast<unsigned long long>(s.to_multishot),
+                        static_cast<unsigned long long>(s.single_recvs));
+            }
+        }
         if (g_server) for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
             const auto& idle = g_server->idle_stats(t);
             const auto& sig = g_server->thread(t).sig();

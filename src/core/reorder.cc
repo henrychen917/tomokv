@@ -1572,6 +1572,7 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
                     // stream, and therefore this switch, is identical. See uring.h.
                     did += ring_.for_each_cqe(
                         [&](io_uring_cqe* cqe) { /* TOMO_TOOL_BIND r7_on_cqe */r7_on_cqe<HasTls, kEp, Fused>(cqe); });
+                    if constexpr (!kEp) msr_publish();  // returned provided buffers, one store
                     if constexpr (kEp) did += /* TOMO_TOOL_BIND r7_epoll_pass */r7_epoll_pass<HasUnix, HasTls, Fused>(0);
                 }
                 did += service_client_migrations<kEp>();
@@ -1911,7 +1912,16 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
             // steady state -- armed and quiet -- the one state in which the append-only read
             // buffer never resets, and a long-lived connection would grow to the soft cap and
             // stall there. Quiescence alone is the real precondition, and it still holds.
-            if (c->rob().quiesced() && (kEp || !conn.recv_armed())) conn.reset_rbuf_at_quiescence();
+            // An armed multishot recv (recv_multishot.inc) receives into provided buffers,
+            // never into rbuf, so it does not pin the read buffer either.
+            if (c->rob().quiesced() &&
+                (kEp || !conn.recv_armed() || (__builtin_expect(msr_on_, false) && conn.msr_armed())))
+                conn.reset_rbuf_at_quiescence();
+            // Multishot bytes parked while the read buffer was full: deliver what fits now, before
+            // the re-parse below, so they are parsed in the pass that freed the room.
+            if constexpr (!kEp)
+                if (__builtin_expect(msr_on_, false) && conn.msr_held() && !c->closing())
+                    msr_deliver_visit(c);
             // Fill from the socket BEFORE the re-parse below, so bytes that arrived while the ROB
             // window was full are parsed in the same pass that freed the slots.
             if constexpr (kEp) {
@@ -2240,8 +2250,11 @@ template <bool kEp, bool Fused>
             } else {
                 r7_arm_tls_recv<kEp, Fused>(c);
             }
-        } else
+        } else {
+            // Multishot receive: plain TCP only; TLS and AF_UNIX keep single-shot recv.
+            if (__builtin_expect(msr_on_, false) && !unix_socket) c->msr_set(Client::kMsrEligible);
             arm_recv<kEp>(c);
+        }
         // Keep the client reachable after SQE starvation: the active-set read phase retries
         // receive arming until it succeeds. An accepted client with no receive and no active-set
         // entry has no future event that can make it progress.
@@ -2579,6 +2592,9 @@ template <bool HasTls, bool kEp, bool Fused>
                 case UrKind::Recv:
                     /* TOMO_TOOL_BIND r7_on_recv */r7_on_recv<false, kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
                     break;
+                case UrKind::RecvMulti:
+                    if constexpr (!kEp) /* TOMO_TOOL_BIND r7_on_recv_multishot */r7_on_recv_multishot<Fused>(cqe);
+                    break;
                 case UrKind::Send:
                     on_plain_send_cqe<kEp, ImmediateSendProgress, false>(cqe);
                     break;
@@ -2632,6 +2648,9 @@ template <bool HasTls, bool kEp, bool Fused>
                     break;
                 case UrKind::Recv:
                     r7_on_recv<true, kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
+                    break;
+                case UrKind::RecvMulti:
+                    if constexpr (!kEp) r7_on_recv_multishot<Fused>(cqe);
                     break;
                 case UrKind::TlsRecv:
                     r7_on_tls_recv<kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
@@ -2745,6 +2764,9 @@ template <bool HasTls, bool kEp, bool Fused>
                 close_client(c);
             return;
         }
+        // Adaptive receive: count this receive toward the connection's switch back to multishot.
+        if constexpr (!kEp)
+            if (__builtin_expect(msr_on_, false)) msr_single_recv(c, res);
         c->commit_read(static_cast<size_t>(res));
         if (query_buffer_exceeded(*c)) {
             close_client(c);
@@ -2763,6 +2785,20 @@ template <bool HasTls, bool kEp, bool Fused>
         }
         // Deliberately NOT re-armed here. r7_flush_ready() re-arms AFTER it may have reset the read
         // buffer; arming first would leave the kernel holding a pointer that the reset then moves.
+        mark_active(c);
+    }
+
+template <bool Fused>
+    void  IoLoop::r7_on_recv_multishot(io_uring_cqe* cqe) {
+    TOMO_R7_PATH();
+        Client* c = ur_ptr<Client>(cqe->user_data);
+        if (!msr_complete(c, cqe->res, cqe->flags)) return;
+        if (query_buffer_exceeded(*c)) {
+            close_client(c);
+            return;
+        }
+        c->set_last_interaction_s(cached_now_s_);
+        r7_parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
         mark_active(c);
     }
 

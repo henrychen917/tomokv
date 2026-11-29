@@ -197,6 +197,17 @@ this build: that candidate was reverted.
 | `long_yield_quantum_max_ns` | nanoseconds maximum | Largest observed service duration, max across threads; it can exceed a budget because a slice is cooperative. |
 | `long_yield_quantum_ns` | nanoseconds constant | Production quantum Q = 50000; not a latency promise. |
 | `idle_thread_%u` | per-thread counters | Physical thread N: parks, sent/received wake signals, empty passes, passes continuing to spin, and shortened spin episodes ending at the production limit; sampled independently. |
+| `net_io_recv_multishot_threads` | count | Physical threads whose IO loop registered its provided-buffer ring (io_uring engine and the boot probe passed; in 2s every thread provisions a dormant IO loop). 0 means every plain TCP connection uses single-shot recv (epoll engine, or the kernel or ring registration refused multishot) and every `net_io_recv_*` field below stays 0. See [io_uring receive in 1.1.3](configuration.md#io_uring-receive-in-113). |
+| `net_io_recv_multishot_arms`, `net_io_recv_multishot_rearms` | counters | Multishot recv requests armed / of which re-arms after a completion without `IORING_CQE_F_MORE` (a connection's return from single-shot to multishot counts as an arm, not a re-arm). |
+| `net_io_recv_multishot_completions`, `net_io_recv_multishot_bytes` | counters | Completions carrying a provided buffer / bytes copied from provided buffers into connection read buffers. |
+| `net_io_recv_multishot_ends`, `net_io_recv_multishot_enobufs` | counters | Requests ended (completion without `IORING_CQE_F_MORE`) / of which ENOBUFS because the ring had no buffer. |
+| `net_io_recv_multishot_holds`, `net_io_recv_multishot_held`, `net_io_recv_multishot_held_hwm` | counter, gauge, maximum | Buffers parked because a read buffer was full / parked now / most parked at once on one thread (max across threads). |
+| `net_io_recv_multishot_cancels` | counter | Request cancellations submitted for backpressure, close or a switch to single-shot recv (migration cancels are not counted). |
+| `recv_multishot_thread_%u` | per-thread counters | The fields above for physical thread N, emitted only for threads with a registered ring. |
+| `net_io_recv_adaptive_threads` | count | IO threads that switch connections between multishot and single-shot recv; equals `net_io_recv_multishot_threads`. |
+| `net_io_recv_adaptive_to_single`, `net_io_recv_adaptive_to_multishot` | counters | Connections moved from multishot to single-shot recv (a receive of at least 2048 bytes, or onto unparsed or parked input) / moved back to multishot (after 4 small single-shot receives in a row). |
+| `net_io_recv_adaptive_single_recvs` | counter | Single-shot receives with data by connections in their single-shot state. |
+| `recv_adaptive_thread_%u` | per-thread counters | `to_single`, `to_multishot` and `single_recvs` for physical thread N, emitted only for threads with a registered ring. |
 | `rlalloc_alloc_object`, `rlalloc_alloc_external` | counters | Allocator attempts for object / external-value blocks after cache misses, including a retry after cache release on allocation failure. |
 | `rlalloc_cache_takes`, `rlalloc_cache_puts`, `rlalloc_put_bound_rejects`, `rlalloc_allocator_frees` | counters | Successful cache takes / puts / puts refused at a bound / frees to the allocator. Published owner snapshots can lag maintenance. |
 | `rlwrite_block_hints`, `rlwrite_string_reclaims`, `rlwrite_key_hints` | counters | Cached-block prefetch hints / retired string reclamations / write-path key hints. |

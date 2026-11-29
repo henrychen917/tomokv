@@ -6421,7 +6421,7 @@ def infofields_server_versions(target, oracle):
     required = INFOFIELDS_REQUIRED[b"Server"]
     assert required <= target.keys() and required <= oracle.keys(), "INFO Server field names"
     assert list(target)[:3] == [b"redis_version", b"tomokv_version", b"redis_mode"], "INFO version field order"
-    assert target[b"tomokv_version"] == b"1.1.2-cpp", target[b"tomokv_version"]
+    assert target[b"tomokv_version"] == b"1.1.3-cpp", target[b"tomokv_version"]
     assert target[b"redis_version"] == b"7.4.10", target[b"redis_version"]
     assert infofields_version(target[b"redis_version"]) == (7, 4, 10)
     assert infofields_version(oracle[b"redis_version"])[:2] == (7, 4), "requires Redis 7.4 oracle"
@@ -6466,7 +6466,7 @@ def run_infofields_properties(peers):
             assert selected[b"Server"][b"redis_version"] == version, side
             print("  versionstr %s HELLO %d / INFO redis_version=%s" % (side, protocol, version.decode()))
             art = parse_reply(issue(peer, ["LOLWUT"]))
-            footer = (b"TomoKV ver. 1.1.2-cpp\n" if side == "target"
+            footer = (b"TomoKV ver. 1.1.3-cpp\n" if side == "target"
                       else b"Redis ver. " + version + b"\n")
             assert isinstance(art, bytes) and art.endswith(footer), (side, "LOLWUT footer", art)
             print("  versionstr %s RESP%d LOLWUT footer=%s" % (side, protocol, footer.decode().strip()))

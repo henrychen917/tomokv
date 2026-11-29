@@ -142,7 +142,7 @@ Unterminated inline requests have Redis's fixed 64 KiB `PROTO_INLINE_MAX_SIZE` b
 | `bind` | R | Whitespace-separated address list at boot; one distinct IPv4 address | `127.0.0.1` | Boot/GET/SET | `bind_ipv6_addresses_skipped` | Boot skips IPv6 addresses with a warning; multiple distinct IPv4 addresses, or no supported IPv4 address, fail. Live rebind uses the supported IPv4 listener. Source: `src/core/config.h:1237`. |
 | `unixsocket` | R | Path string | Unset | Boot/GET | — | Optional Unix listener Source: `src/core/config.h:1265`. |
 | `unixsocketperm` | R | Octal mode 0..777 | `0` | Boot/GET | — | 0 preserves umask; otherwise chmod the socket Source: `src/core/config.h:1267`. |
-| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one Source: `src/core/config.h:1690`. |
+| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one. With `uring`, plain TCP connections receive through adaptive multishot recv ([io_uring receive in 1.1.3](#io_uring-receive-in-113); no option) Source: `src/core/config.h:1690`. |
 | `maxclients` | R | Integer 1..4294967295 | `10000` | Live | — | Accept admission ceiling; concurrent acceptors reserve a shared slot atomically before adopting a client. Source: `src/core/config.h:1273`. |
 | `timeout` | R | Integer 0..2147483647 seconds | `0` | Live | — | Idle normal-client timeout, 0 off; blocked/pubsub exempt, Source: `src/core/config.h:1278`. |
 | `hz` | R | Integer 0..2147483647, clamped to 1..500 | `10` | Live | — | Client cron beats per second and per-beat client share; Redis 7.4 grammar and clamp; `src/core/client_hz.h`. Source: `src/core/config.h:1283`. |
@@ -781,6 +781,41 @@ Pidfiles are removed on orderly exit. Hidden settings require an exact CONFIG GE
 | `pidfile` | R | String | Empty | Boot/GET | Process sidecar | PID file; daemon default `/var/run/redis.pid`. |
 | `supervised` | R | upstart, systemd, auto, no | `no` | Boot/GET | Process sidecar | Supervisor readiness; successful supervision suppresses daemonization. |
 | `key-load-delay` | R | Integer INT_MIN..INT_MAX | `0` | Boot/GET/SET, hidden | Process sidecar | Positive values delay each loaded key/command by that many microseconds. Negative values sample a one-microsecond delay with probability 1/abs(value); zero disables. |
+
+## io_uring receive in 1.1.3
+
+TomoKV 1.1.3 (`1.1.3-cpp`) changes how the io_uring engine receives on plain TCP connections.
+There is no option: the behavior follows from `net-io uring` (the default) and the kernel.
+
+Each IO thread registers a ring of provided buffers (512 buffers of 4 KiB, 2 MiB per IO
+thread) at boot. A connection starts with one multishot receive (`IORING_RECV_MULTISHOT` with
+buffer selection) that stays armed across completions, so a reply-then-request exchange no
+longer costs a re-arm and an empty receive. Each completion's bytes are copied into the
+connection's read buffer through the same commit path as before; when the read buffer is full
+the buffer is parked and the request is cancelled until the backlog drains, so TCP flow control
+holds the rest, as before.
+
+A completion of at least 2048 bytes, or one that lands on unparsed or parked input, switches
+that connection to the single-shot receive straight into its read buffer (the 1.1.2 path),
+which avoids the extra copy for large requests and pipelines: the multishot request is
+cancelled, bytes that arrived before the cancellation are delivered first, in order, and only
+then is the single-shot receive armed. After 4 single-shot receives in a row below 2048 bytes,
+each onto an empty read buffer, the connection's next receive is multishot again. A connection
+never has two receives armed.
+
+| Area | 1.1.3 behavior | 1.1.2 |
+| --- | --- | --- |
+| Plain TCP on io_uring | Adaptive multishot receive per connection, as above | One single-shot receive per arm |
+| Kernel without buffer-select multishot recv (once-per-process boot probe), or a ring that refuses the buffer registration | That IO thread (all threads, for the probe) keeps single-shot receive; one boot warning names the reason | — |
+| A socket that refuses the multishot request (EINVAL/EOPNOTSUPP) | That connection is demoted to single-shot receive instead of being closed | — |
+| TLS (including kTLS), AF_UNIX, `net-io epoll` | Unchanged | — |
+| Memory | 2 MiB of provided buffers per IO thread, plus an 8 KiB descriptor ring | — |
+| Observability | INFO Stats `net_io_recv_multishot_*`, `recv_multishot_thread_N`, `net_io_recv_adaptive_*`, `recv_adaptive_thread_N` ([info.md](info.md)); the shutdown report adds `recv_multishot` and `recv_adaptive` rows | — |
+
+Close, QUIT, CLIENT KILL, protocol errors, end of stream behind parked bytes, query-buffer
+limits and client migration between IO threads keep their 1.1.2 behavior: a connection's
+receive request is cancelled and its final completion is the same lifetime fence that the
+single-shot receive was.
 
 ## Atomic mode on by default in 1.1.2
 

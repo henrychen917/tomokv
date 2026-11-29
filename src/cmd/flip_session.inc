@@ -39,5 +39,9 @@ bool IoLoop::flip_session_close_held() {
 // Both IO engines call it in their already-closing branch; ordinary GET/SET dispatch does not.
 bool IoLoop::closing_client_ready(Client* client) {
     multi_close_entry(*this, *client);
+    // Multishot receive: the request stays armed across the completion that delivered
+    // QUIT, CLIENT KILL of itself or a protocol error. End it here, or safe_to_release would
+    // wait for a quiet peer forever (single-shot recv is never re-armed for a closing client).
+    if (__builtin_expect(client->msr_armed(), false)) msr_cancel(client);
     return client->safe_to_release();
 }

@@ -171,6 +171,8 @@
     "TOMO_TOOL_BIND adopt_client",
     "TOMO_TOOL_FUNCTION on_recv",
     "TOMO_TOOL_BIND on_recv",
+    "TOMO_TOOL_FUNCTION on_recv_multishot",
+    "TOMO_TOOL_BIND on_recv_multishot",
     "TOMO_TOOL_FUNCTION drive_tls",
     "TOMO_TOOL_BIND drive_tls",
     "TOMO_TOOL_FUNCTION on_tls_socket_poll",
@@ -229,6 +231,7 @@
     "TOMO_TOOL_BIND r7_epoll_accept",
     "TOMO_TOOL_BIND r7_on_accept",
     "TOMO_TOOL_BIND r7_on_recv",
+    "TOMO_TOOL_BIND r7_on_recv_multishot",
     "TOMO_TOOL_BIND r7_on_tls_socket_poll"
   ],
   "src/core/server.h": [

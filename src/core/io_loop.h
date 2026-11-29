@@ -39,6 +39,7 @@
 #include "../net/conn.h"
 #include "../net/resp.h"
 #include "../net/uring.h"
+#include "../net/recv_multishot.h"
 #include "../net/epoll.h"
 #include "../net/wb.h"
 #include "../net/tls.h"
@@ -126,6 +127,7 @@ public:
         lb_controller_armed_ = srv_->lb_controller_enabled();
         if (!ring_.init(4096)) return false;
         ring_.bind_entry_counters(self_->id(), false);
+        msr_init();  // multishot receive: provided-buffer ring, registered on this issuer
         if (!srv_->databases().watch_wake(self_->id(), ring_)) return false;
         if (epoll_ && !init_epoll()) return false;
         wb_.bind(
@@ -385,7 +387,8 @@ public:
             error = "TLS connection has owner-local engine state";
             return false;
         }
-        if (receive_eof_pending(client)) {
+        // A multishot receive that ended with EOF behind parked bytes owes receive_fin here.
+        if (receive_eof_pending(client) || (client->msr_flags() & Client::kMsrEof)) {
             error = "connection is draining its end of stream";
             return false;
         }
@@ -584,6 +587,7 @@ private:
     std::vector<std::pair<Client*, bool>> script_busy_closes_;
     std::deque<Client*> script_busy_client_posts_;
 #include "script_busy.inc"
+#include "recv_multishot.inc"
 
     // Source-IO transfer record. Borrows client until the owner edge; owns rollback fd,
     // catalog/routing allocations, and destination registration until commit or cancellation
@@ -748,6 +752,7 @@ private:
                     // stream, and therefore this switch, is identical. See uring.h.
                     did += ring_.for_each_cqe(
                         [&](io_uring_cqe* cqe) { on_cqe<HasTls, kEp, Fused>(cqe); });
+                    if constexpr (!kEp) msr_publish();  // returned provided buffers, one store
                     if constexpr (kEp) did += epoll_pass<HasUnix, HasTls, Fused>(0);
                 }
                 did += service_client_migrations<kEp>();
@@ -1065,6 +1070,10 @@ private:
             epoll_recv(c);
             return;
         }
+        // Multishot receive: one request stays armed across completions (recv_multishot.inc).
+        // msr_arm returns true only for a connection in its single-shot state, which takes the
+        // plain recv below.
+        if (__builtin_expect(msr_on_, false) && c->msr_eligible() && !msr_arm(c)) return;
         size_t avail = 0;
         // may_grow ONLY at quiescence: realloc moves the buffer that every in-flight argv Slice
         // points into. See Conn::read_space.
@@ -1374,6 +1383,9 @@ private:
                 case UrKind::Recv:
                     on_recv<false, kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
                     break;
+                case UrKind::RecvMulti:
+                    if constexpr (!kEp) on_recv_multishot<Fused>(cqe);
+                    break;
                 case UrKind::Send:
                     on_plain_send_cqe<kEp, ImmediateSendProgress, false>(cqe);
                     break;
@@ -1427,6 +1439,9 @@ private:
                     break;
                 case UrKind::Recv:
                     on_recv<true, kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
+                    break;
+                case UrKind::RecvMulti:
+                    if constexpr (!kEp) on_recv_multishot<Fused>(cqe);
                     break;
                 case UrKind::TlsRecv:
                     on_tls_recv<kEp, Fused>(ur_ptr<Client>(cqe->user_data), cqe->res);
@@ -1943,6 +1958,10 @@ private:
     bool finish_client_transfer(Client* client) {
         ClientMigration* migration = find_client_migration(client);
         if (!migration || client->recv_armed()) return false;
+        // Parked multishot buffers belong to this ring: copy them into the read buffer first.
+        if constexpr (!kEp)
+            if (__builtin_expect(client->msr_held(), false) && !msr_settle_transfer(client))
+                return false;
         if (migration->prepared) return true;
         const uint32_t destination = migration->destination;
         ThreadCtx& target = srv_->thread(destination);
@@ -1975,6 +1994,7 @@ private:
         ClientMigration* migration = find_client_migration(client);
         if (!migration || !migration->catalog || client->recv_armed()) return false;
         if (client->rob().plain_hold().live()) std::abort();
+        if (client->msr_held()) std::abort();  // provided buffers never cross rings
         const uint32_t destination = migration->destination;
         const bool flip_transfer = migration->hold_for_commit;
         const bool session_transfer = flip_transfer && client->multi_session();
@@ -2068,8 +2088,12 @@ private:
                         i++;
                         continue;
                     }
-                    io_uring_prep_cancel64(sqe, ur_tag(UrKind::Recv, client), 0);
+                    // A multishot request carries its own tag; its final completion is the fence.
+                    const bool multishot = client->msr_armed();
+                    io_uring_prep_cancel64(
+                        sqe, ur_tag(multishot ? UrKind::RecvMulti : UrKind::Recv, client), 0);
                     sqe->user_data = ur_tag(UrKind::MigrateCancel, client);
+                    if (multishot) client->msr_set(Client::kMsrCancel);
                     migration.cancel_submitted = true;
                     work++;
                 }
@@ -2909,8 +2933,11 @@ private:
             } else {
                 arm_tls_recv<kEp, Fused>(c);
             }
-        } else
+        } else {
+            // Multishot receive: plain TCP only; TLS and AF_UNIX keep single-shot recv.
+            if (__builtin_expect(msr_on_, false) && !unix_socket) c->msr_set(Client::kMsrEligible);
             arm_recv<kEp>(c);
+        }
         // Keep the client reachable after SQE starvation: the active-set read phase retries
         // receive arming until it succeeds. An accepted client with no receive and no active-set
         // entry has no future event that can make it progress.
@@ -2993,6 +3020,9 @@ private:
                 close_client(c);
             return;
         }
+        // Adaptive receive: count this receive toward the connection's switch back to multishot.
+        if constexpr (!kEp)
+            if (__builtin_expect(msr_on_, false)) msr_single_recv(c, res);
         c->commit_read(static_cast<size_t>(res));
         if (query_buffer_exceeded(*c)) {
             close_client(c);
@@ -3011,6 +3041,26 @@ private:
         }
         // Deliberately NOT re-armed here. flush_ready() re-arms AFTER it may have reset the read
         // buffer; arming first would leave the kernel holding a pointer that the reset then moves.
+        mark_active(c);
+    }
+
+    // Consume one multishot receive completion (plain TCP connections on the
+    // io_uring engine) on the issuing IO worker. msr_complete copies the provided buffer's bytes
+    // into the read buffer through the same commit path as on_recv, returns or parks the buffer,
+    // and settles end-of-request, migration, close and corpse states (recv_multishot.inc). Only
+    // freshly committed bytes of a live connection reach the parser, exactly as in on_recv; the
+    // request stays armed while IORING_CQE_F_MORE is set, so nothing is re-armed here either.
+    /* TOMO_TOOL_FUNCTION on_recv_multishot */
+    template <bool Fused = false>
+    void /* TOMO_TOOL_BIND on_recv_multishot */ on_recv_multishot(io_uring_cqe* cqe) {
+        Client* c = ur_ptr<Client>(cqe->user_data);
+        if (!msr_complete(c, cqe->res, cqe->flags)) return;
+        if (query_buffer_exceeded(*c)) {
+            close_client(c);
+            return;
+        }
+        c->set_last_interaction_s(cached_now_s_);
+        parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
         mark_active(c);
     }
 
@@ -5177,7 +5227,16 @@ private:
             // steady state -- armed and quiet -- the one state in which the append-only read
             // buffer never resets, and a long-lived connection would grow to the soft cap and
             // stall there. Quiescence alone is the real precondition, and it still holds.
-            if (c->rob().quiesced() && (kEp || !conn.recv_armed())) conn.reset_rbuf_at_quiescence();
+            // An armed multishot recv (recv_multishot.inc) receives into provided buffers,
+            // never into rbuf, so it does not pin the read buffer either.
+            if (c->rob().quiesced() &&
+                (kEp || !conn.recv_armed() || (__builtin_expect(msr_on_, false) && conn.msr_armed())))
+                conn.reset_rbuf_at_quiescence();
+            // Multishot bytes parked while the read buffer was full: deliver what fits now, before
+            // the re-parse below, so they are parsed in the pass that freed the room.
+            if constexpr (!kEp)
+                if (__builtin_expect(msr_on_, false) && conn.msr_held() && !c->closing())
+                    msr_deliver_visit(c);
             // Fill from the socket BEFORE the re-parse below, so bytes that arrived while the ROB
             // window was full are parsed in the same pass that freed the slots.
             if constexpr (kEp) {
@@ -5630,8 +5689,9 @@ private:
     [[gnu::noinline, gnu::cold]] void client_buffer_cron(Client* c) {
         if (find_client_migration(c)) return;
         TlsConn* tls = tls_engine(c);
-        // Userspace TLS pins its BIO/poll, not Client::rbuf. kTLS and plaintext recv pin rbuf.
-        const bool pinned = !epoll_ && c->recv_armed() && (!tls || tls->ktls());
+        // Userspace TLS pins its BIO/poll, not Client::rbuf. kTLS and plaintext recv pin rbuf;
+        // a multishot recv receives into provided buffers and pins nothing here.
+        const bool pinned = !epoll_ && c->recv_armed() && !c->msr_armed() && (!tls || tls->ktls());
         if (!idle_buffers_.visit(*c, cached_now_ms_, pinned, tls && tls->has_pinned_plain()))
             return;
         io_uring_sqe* sqe = ring_.sqe();
@@ -5885,6 +5945,9 @@ private:
                 srv_->note_txn(self_->id(), TxnCounter::TlsShutdownDrains);
             if (!(drain_tls_output && pending_tls_output)) ::shutdown(c->fd(), SHUT_RDWR);
         }
+        // Multishot receive: cancel the request (retried on every attempt) and return parked
+        // buffers. Its final completion clears recv_armed for the safe_to_release fence below.
+        if (__builtin_expect(c->msr_flags() != 0, false)) msr_close(c);
         multi_close_entry(*this, *c);
         if (TlsConn* tls = tls_engine(c)) {
             if (drain_tls_output && (tls->output_pending() || c->send_inflight())) {
@@ -6270,6 +6333,8 @@ public:
         void  r7_on_cqe(io_uring_cqe* cqe);
     template <bool HasTls, bool kEp, bool Fused = false>
         void  r7_on_recv(Client* c, int res);
+    template <bool Fused = false>
+        void  r7_on_recv_multishot(io_uring_cqe* cqe);
     template <bool kEp, bool Fused = false>
         void  r7_on_tls_recv(Client* c, int res);
     template <bool kEp, bool Fused = false>
@@ -6320,6 +6385,13 @@ public:
     // Accept-only state appended so existing request-path offsets stay fixed.
     uint32_t accept_scan_ = 0;
     uint16_t accept_balance_ = 0;
+    // Multishot receive (recv_multishot.inc), appended so existing offsets stay fixed.
+    // msr_on_ is boot-latched on the issuer: the engine is io_uring, the probe passed and this
+    // ring registered its provided buffers. msr_held_ counts buffers parked by its connections.
+    bool msr_on_ = false;
+    uint32_t msr_held_ = 0;
+    RecvMultishotCounters* msr_stats_ = nullptr;
+    RecvBufferRing msr_ring_;
 };
 // The restricted Lua pass has its own template emission site. Keeping its
 // transport/serve instantiations out of main and genthread prevents this cold

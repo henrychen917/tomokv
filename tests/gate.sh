@@ -372,8 +372,10 @@ python3 tests/gate_history.py prepare --history "$ROW_HISTORY" "${HISTORY_ARGS[@
 # hang12: job_hang12_units, one serverless row collected before the quick exit: DQ=+1, DF=+1.
 # rlorder: job_rlorder_units (one serverless row) and job_rlorder (eight live rows), all collected
 # before the quick exit: DQ=+9, DF=+9.
-EXPECT_QUICK=1343
-EXPECT_FULL=1360                 # ABBA reports only; self-test remains counted.
+# rlxshard: job_rlxshard_units, one serverless row collected before the quick exit: DQ=+1, DF=+1.
+# Maintainer, 27 November 2026: 1343/1360 -> 1344/1361 and the label added to the label fixture.
+EXPECT_QUICK=1344
+EXPECT_FULL=1361                 # ABBA reports only; self-test remains counted.
 # txnfix/txnfix2: four txniso, four txn_nx, two txngroup rows before the quick exit:
 # DQ=10, DF=10; maintainer update required: 625+10=635 quick, 642+10=652 full.
 # txnorder: four rows before the quick exit, DQ=4, DF=4; cumulative +14/+14.
@@ -1304,6 +1306,7 @@ plan_jobs(){
   JOB_NAMES+=(hot8hang11_units)  # hot8hang11: same-connection MSET cycle after a boundary service (unit, ASAN+TSAN)
   JOB_NAMES+=(hang12_units)  # hang12: read-local lowering vs the plain-cut FIFO (unit, ASAN+TSAN)
   JOB_NAMES+=(rlorder_units)  # rlorder: one connection's read order with local reads on (unit, ASAN+TSAN)
+  JOB_NAMES+=(rlxshard_units)  # rlxshard: forced cross-shard read-local schedule vs one atomic MSET (unit, ASAN+TSAN)
   for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
     JOB_NAMES+=("rlorder-$RO_ENGINE-$RO_ATOMIC-$RO_REORDER")  # rlorder: live read-order probe
   done; done; done
@@ -2682,6 +2685,33 @@ job_rlorder_units(){
     ok "$label"
   else
     bad "$label" "see $TMPDIR/rlorder.log and $TMPDIR/tsan-core-concurrency-tsan-rlorder.log"
+  fi
+}
+
+# rlxshard: the paper reviewer's forced schedule. One connection queues GET F; GET S (keys on two
+# shards with two owners), one atomic cross-shard MSET {x, y} from another client is driven phase by
+# phase (each part on its owner, the group decision, the per-shard cleanup early or late), the older
+# GET is served by the local lane and the younger one by its owner; plain and reordered parsers
+# with read-local 1 and the owner path with read-local 0, both key orders, every writer schedule,
+# the four cleanup timings, the read hold absent or present at the first read, the reader's QSBR
+# publication pinned or rotating. Fails on any new-then-predecessor pair, and as vacuous unless
+# every arm x key order x timing returned the new value to the first read while the second was
+# served by its owner. Native ASAN/UBSAN and TSAN; 1840 variants, one ARMED line each. DQ=+1, DF=+1.
+job_rlxshard_units(){
+  local label="read-local forced cross-shard schedule: older lane GET, younger owner GET vs one atomic MSET (ASAN+TSAN)"
+  row_begin "$label"
+  if unit_ready core-concurrency-unit && \
+      ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+      taskset -c "$CORES" ./build/core-concurrency-unit rlxshard \
+          >"$TMPDIR/rlxshard.log" 2>&1 && \
+      [ "$(grep -c '^ARMED rlxshard ' "$TMPDIR/rlxshard.log")" = 1840 ] && \
+      tsan_unit "$CORE_TSAN" core-concurrency-tsan \
+          'PASS core concurrency rlxshard (state assertions fired)' rlxshard && \
+      [ "$(grep -c '^ARMED rlxshard ' \
+          "$TMPDIR/tsan-core-concurrency-tsan-rlxshard.log")" = 1840 ]; then
+    ok "$label"
+  else
+    bad "$label" "see $TMPDIR/rlxshard.log and $TMPDIR/tsan-core-concurrency-tsan-rlxshard.log"
   fi
 }
 
@@ -7917,6 +7947,7 @@ job_dependencies(){
     hot8hang11_units) echo 'production_units core_tsan_build';;
     hang12_units) echo 'production_units core_tsan_build';;
     rlorder_units) echo 'production_units core_tsan_build';;
+    rlxshard_units) echo 'production_units core_tsan_build';;
     racefix_counters) echo racefix_tsan_build;;
     racefix_climon) echo production_units;;
     compat2) echo 'release production_units redis_tcl';;
@@ -8090,6 +8121,9 @@ collect_job rlorder_units
 for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
   collect_job "rlorder-$RO_ENGINE-$RO_ATOMIC-$RO_REORDER"
 done; done; done
+# rlxshard: one serverless row in JOB_NAMES for every tier (next to rlorder's), collected here,
+# before the quick exit: DQ=+1, DF=+1.
+collect_job rlxshard_units
 collect_job core_units
 # flipfix: two serverless sanitizer rows before the quick exit (+2 quick / +2 full).
 collect_job flipfix_units
