@@ -147,7 +147,7 @@ struct ScriptBusyTest {
         std::memcpy(io.msr_ring_.data(bid), bytes.data(), bytes.size());
         io.msr_ring_.take(bid);
         io.msr_park(&killer, bid, 0, bytes.size());
-        io.msr_release(bid);
+        io.msr_release(&killer, bid);
         check(io.msr_ring_.pinned() == 1, "parked buffer remains pinned");
     }
 
@@ -261,4 +261,5 @@ int main(int argc, char** argv) {
             test.run(scenario);
         }
     }
+    return 0;
 }

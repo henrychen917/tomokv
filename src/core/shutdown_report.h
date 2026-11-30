@@ -28,6 +28,8 @@
 
 #include "../net/conn.h"
 #include "../net/recv_multishot.h"
+#include "../net/recv_ring_control.h"
+#include "pass_requests.h"
 #include "server.h"
 #include "signalacct.h"
 
@@ -361,6 +363,7 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
             std::printf("t%u ", row.tid);
             recv_multishot_print(row.recv_multishot, false);
         }
+        std::printf("%s%s", recv_ring_report(row.tid).c_str(), pass_requests_report(row.tid).c_str());
         if (report.recv_adaptive_) {
             std::printf("t%u ", row.tid);
             recv_adaptive_print(row.recv_multishot, false);
@@ -510,6 +513,7 @@ inline void print_shutdown_report_json(const ShutdownReport& report) {
         exec1s_print(row.exec1s, true);
         if (report.recv_multishot_) recv_multishot_print(row.recv_multishot, true);
         if (report.recv_adaptive_) recv_adaptive_print(row.recv_multishot, true);
+        std::printf("%s%s", recv_ring_report(row.tid, true).c_str(), pass_requests_report(row.tid, true).c_str());
         std::printf(
             "\"tid\":%u,\"role\":\"%s\",\"ops\":%llu,\"iterations\":%llu,"
             "\"busy_ns\":%llu,\"idle_ns\":%llu,\"cpu_ns\":%llu,"

@@ -1490,6 +1490,12 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
                 if (unix_listen_fd_ >= 0) arm_accept(UrKind::UnixAccept);
         }
         while (!self_->stop_flag().load(std::memory_order_relaxed) && self_->role() == Role::Ifid) {
+            // An index (never a saved Client*) rotates first service after a capped pass.
+            // Active-set order has no per-connection meaning; bounded work must not starve
+            // later clients behind an indefinitely replenished first pipeline.
+            if (pass_requests_local && pass_requests_local->capped && !active_.v.empty())
+                std::swap(active_.v.front(), active_.v[++pass_requests_local->cursor % active_.v.size()]);
+            PassRequestWindow request_window;
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
             const uint64_t pass_ns = tenure.pass();
@@ -1572,7 +1578,10 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
                     // stream, and therefore this switch, is identical. See uring.h.
                     did += ring_.for_each_cqe(
                         [&](io_uring_cqe* cqe) { /* TOMO_TOOL_BIND r7_on_cqe */r7_on_cqe<HasTls, kEp, Fused>(cqe); });
-                    if constexpr (!kEp) msr_publish();  // returned provided buffers, one store
+                    if constexpr (!kEp) {
+                        msr_publish();  // returned provided buffers, one store
+                        if (recv_ring_controls[self_->id()]) msr_ring_pass(pass_ns);
+                    }
                     if constexpr (kEp) did += /* TOMO_TOOL_BIND r7_epoll_pass */r7_epoll_pass<HasUnix, HasTls, Fused>(0);
                 }
                 did += service_client_migrations<kEp>();
@@ -2773,7 +2782,7 @@ template <bool HasTls, bool kEp, bool Fused>
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        {
+        if (!pass_requests_local || !pass_requests_local->limit() || c->is_tls()) {
             if constexpr (HasTls) {
                 if (c->is_tls())
                     r7_parse_and_dispatch<true, Fused ? kGenthreadIfidBatchOps : 0>(c);
@@ -2798,7 +2807,8 @@ template <bool Fused>
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        r7_parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
+        if (!pass_requests_local || !pass_requests_local->limit())
+            r7_parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
         mark_active(c);
     }
 
@@ -2949,6 +2959,9 @@ template <bool NoBorrow, uint32_t BatchOps>
         // the 64-slot ROB boundary. Local/error completions publish Done; they do not retire.
         for (;;) {
             // Phase 2: reserve a ROB slot and parse a frame without consuming retryable input.
+            PassRequests* pass_budget = c->is_tls() ? nullptr : pass_requests_local;
+            if (pass_budget && conn.rpos() < conn.rlen() && pass_budget->full()) break;
+            PassRequestCharge request_charge(pass_budget, rob);
             if constexpr (BatchOps != 0)
                 if (sig.ops - batch_start_ops >= BatchOps) break;
             // The coordinator's own connection already holds the unfinished FLIP head. Do not

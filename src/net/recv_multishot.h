@@ -1,7 +1,7 @@
 // Provided-buffer ring, constants, per-thread counters and the boot probe for the io_uring
-// receive of plain TCP connections: one multishot recv per connection, switched per connection
-// to the single-shot recv while its receives are large (src/core/recv_multishot.inc,
-// IoLoop::on_recv_multishot in io_loop.h). There is no runtime switch; the epoll engine, TLS and
+// receive of plain TCP connections: one multishot recv per connection. uring-recv-ring 0 switches
+// large receives to single-shot; the default -1 resizes the ring (src/core/recv_multishot.inc,
+// IoLoop::on_recv_multishot in io_loop.h). The setting is boot-only; the epoll engine, TLS and
 // AF_UNIX connections never use it.
 //
 // One RecvBufferRing per IoLoop ring, touched only by that ring's issuer. A multishot recv with
@@ -37,9 +37,9 @@
 #include <new>
 #include <vector>
 
-// Provided buffers per IO thread: 512 x 4 KiB (2 MiB). Measured equal to 512 x 16 KiB on the
-// pipeline-1 and pipeline-32 cells at a quarter of the memory. Test images override them at
-// compile time (Makefile RECV_TEST_BUF_SIZE / RECV_TEST_BUF_COUNT), never at run time.
+// Legacy buffers for uring-recv-ring 0: 512 x 4 KiB (2 MiB). Measured equal to 512 x 16 KiB on
+// pipeline-1 and pipeline-32 at a quarter of the memory. Test images override these legacy
+// constants (Makefile RECV_TEST_BUF_SIZE / RECV_TEST_BUF_COUNT); auto uses 64..128 x 4 KiB.
 #ifndef TOMO_RECV_BUF_SIZE
 #define TOMO_RECV_BUF_SIZE 4096
 #endif
@@ -126,6 +126,7 @@ inline RecvMultishotSnapshot recv_multishot_snapshot(uint32_t tid) {
 class RecvBufferRing {
 public:
     static constexpr uint32_t kNoSlice = 0xffffff;  // 24-bit FIFO link: no slice
+    static constexpr uint16_t kDetached = 0xffff;  // slice owns a copy outside the pool
     static constexpr int kGroup = 0;  // buffer group id; each IoLoop ring has its own namespace
 
     // Parked bytes [off, off + len) of buffer bid, and the next slice of the same connection.
@@ -144,7 +145,7 @@ public:
     // Issuer only, on an enabled native ring (SINGLE_ISSUER registration). count is a power of
     // two <= 32768 and size a power of two. Returns 0, or a negative errno with nothing
     // registered or mapped.
-    int setup(io_uring* ring, uint32_t count, uint32_t size) {
+    int setup(io_uring* ring, uint32_t count, uint32_t size, uint16_t group = kGroup) {
         if (br_ || !count || count > 32768 || (count & (count - 1)) || !size) return -EINVAL;
         const size_t ring_bytes = size_t(count) * sizeof(io_uring_buf);
         const size_t pool_bytes = size_t(count) * size;
@@ -172,7 +173,7 @@ public:
         io_uring_buf_reg reg{};
         reg.ring_addr = reinterpret_cast<uint64_t>(descriptors);
         reg.ring_entries = count;
-        reg.bgid = kGroup;
+        reg.bgid = group;
         const int rc = io_uring_register_buf_ring(ring, &reg, 0);
         if (rc < 0) {
             bufs_.clear();
@@ -201,6 +202,10 @@ public:
         pool_ = nullptr;
         br_ = nullptr;
         pending_ = 0;
+        pinned_ = 0;
+        free_slice_ = kNoSlice;
+        std::vector<Buffer>().swap(bufs_);
+        std::vector<Slice>().swap(slices_);
     }
 
     bool active() const { return br_ != nullptr; }
@@ -252,12 +257,20 @@ public:
         if (bufs_[bid].refs++ == 0) ++pinned_;
         return index;
     }
+    // The caller copied the slice into owned storage. Detach its buffer reference
+    // immediately; the FIFO link remains live until those owned bytes are delivered.
+    void slice_detach(uint32_t index) {
+        Slice& s = slices_[index];
+        if (--bufs_[s.bid].refs == 0) --pinned_;
+        s.bid = kDetached;
+        s.off = 0;
+    }
     Slice& slice(uint32_t index) { return slices_[index]; }
     // Drop the slice's buffer reference; the caller then offers the buffer to release_if_idle.
     uint16_t slice_free(uint32_t index) {
         Slice& s = slices_[index];
         const uint16_t bid = s.bid;
-        if (--bufs_[bid].refs == 0) --pinned_;
+        if (bid != kDetached && --bufs_[bid].refs == 0) --pinned_;
         s.next = free_slice_;
         free_slice_ = index;
         return bid;

@@ -38,6 +38,8 @@
 #include "../net/resp.h"
 #include "../net/query_limit_stats.h"
 #include "../net/recv_multishot.h"
+#include "../net/recv_ring_control.h"
+#include "../core/pass_requests.h"
 #include "../store/kvobj.h"
 #include "../store/eviction.h"
 #include "../snapshot/snapshot.h"
@@ -3950,6 +3952,7 @@ void cmd_info(Shard&, Op& op) {
             }
         }
         if (g_server) for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+            appendf(body, "%s%s", recv_ring_report(t).c_str(), pass_requests_report(t).c_str());
             const auto& idle = g_server->idle_stats(t);
             const auto& sig = g_server->thread(t).sig();
             appendf(body, "idle_thread_%u:parks=%llu,wakes_sent=%llu,wakes_recv=%llu,"

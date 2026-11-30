@@ -84,6 +84,8 @@ inline constexpr ProcessConfigSpec /* TOMO_TOOL_BIND process_configs */ process_
     {"loglevel", "notice", "debug, verbose, notice, warning, nothing", false},
     {"pidfile", "", nullptr, true},
     {"supervised", "no", "upstart, systemd, auto, no", true},
+    {"pass-requests", "-1", "integer", true, false, false, false, 1, -1, INT_MAX},
+    {"uring-recv-ring", "-1", "integer", true, false, false, false, 1, -1, 1024},
     {"key-load-delay", "0", "integer", false, true},
 #include "redis_config_compat.inc"
 };
@@ -159,6 +161,11 @@ inline bool cfg_process_normalize_value(int index, Slice input, std::string& out
         }
         if (value < spec.minimum || (value >= 0 && static_cast<uint64_t>(value) > spec.maximum))
             return range_error();
+        if (!std::strcmp(spec.name, "uring-recv-ring") && value > 0 &&
+            (value < 16 || (value & (value - 1)))) {
+            error = "uring-recv-ring wants -1, 0, or a power of two in 16..1024";
+            return false;
+        }
         out = std::to_string(value);
         return true;
     }
@@ -1853,6 +1860,8 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "          --tcp-backlog N --client-output-buffer-limit CLASS HARD SOFT SECONDS ...\n"
                 "          --unixsocket PATH --unixsocketperm OCTAL\n"
                 "  network engine: --net-io uring|epoll (boot-only; default uring)\n"
+                "    --uring-recv-ring -1|0|N (boot-only; default -1=auto; N=16..1024, power of two)\n"
+                "    --pass-requests -1|0|N (boot-only; default -1=auto; requests per IO pass)\n"
                 "  TLS: --tls-port N --tls-cert-file PATH --tls-key-file PATH\n"
                 "       --tls-ca-cert-file PATH --tls-ca-cert-dir PATH\n"
                 "       --tls-auth-clients yes|no|optional --tls-protocols LIST\n"

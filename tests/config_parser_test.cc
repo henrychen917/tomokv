@@ -518,6 +518,17 @@ int main() {
         fail("net-io boot grammar differs");
     tomo::Config network_default;
     if (network_default.net_io != tomo::NetIoEngine::Uring) fail("net-io default is not uring");
+    for (const char* name : {"uring-recv-ring", "pass-requests"}) {
+        const int index = tomo::cfg_process_find(tomo::Slice(name));
+        if (index < 0 || std::strcmp(tomo::cfg_process_value(network_default, index), "-1"))
+            fail("receive control default is not auto");
+        tomo::Config disabled;
+        tomo::ConfigParseState state;
+        const std::string flag = std::string("--") + name;
+        if (tomo::parse_config_args({flag.c_str(), "0"}, disabled, state, 2, "test") !=
+                tomo::kConfigParsed || std::strcmp(tomo::cfg_process_value(disabled, index), "0"))
+            fail("explicit zero did not disable the receive control");
+    }
 
     tomo::Config thread_default;
     if (thread_default.thread_mode != tomo::ThreadMode::Split) fail("thread default is not 2s");

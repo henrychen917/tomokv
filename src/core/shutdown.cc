@@ -203,6 +203,12 @@ void IoLoop::shutdown_clients_after_join() {
     // No callbacks below may submit work. Queue exit is the final fence for raw
     // Client/buffer pointers, independent of whether their original CQE arrived.
     ring_.shutdown();
+    if (auto* pass = pass_request_states[self_->id()].get()) {
+        pass->parked.clear();
+        pass->held.clear();
+        pass->owned_bytes.store(0, std::memory_order_relaxed);
+    }
+    if (auto* state = recv_ring_controls[self_->id()].get()) state->alternate.release();
     auto release = [&](int32_t shard, const char* ptr) {
         srv_->shard(shard).store().unborrow(ptr);
     };

@@ -304,6 +304,7 @@
     template <bool kEp>
     [[gnu::cold]] [[gnu::noinline]] void script_busy_connections(Op* body, bool function, uint64_t generation) {
         if (script_busy_active_) return;
+        PassRequestSuspend request_budget;
         if (generation != script_busy_generation_) {
             script_busy_first_.clear();
             script_busy_generation_ = generation;

@@ -489,6 +489,8 @@ public:
     static constexpr uint8_t kMsrEof = 1u << 4;
     static constexpr uint8_t kMsrParked = 1u << 5;
     static constexpr uint8_t kMsrSingle = 1u << 6;
+    // Buffer-group identity stays with the request and its parked FIFO until both end.
+    static constexpr uint8_t kMsrGroup = 1u << 7;
     uint8_t msr_flags() const { return msr_flags_; }
     void msr_set(uint8_t bits) { msr_flags_ |= bits; }
     void msr_clear(uint8_t bits) { msr_flags_ &= static_cast<uint8_t>(~bits); }

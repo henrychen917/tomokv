@@ -40,6 +40,8 @@
 #include "../net/resp.h"
 #include "../net/uring.h"
 #include "../net/recv_multishot.h"
+#include "../net/recv_ring_control.h"
+#include "pass_requests.h"
 #include "../net/epoll.h"
 #include "../net/wb.h"
 #include "../net/tls.h"
@@ -80,6 +82,7 @@ class /* TOMO_TOOL_BIND IoLoop */ IoLoop {
     friend struct CoreConcurrencyTest;
     friend struct LbPlannerTest;
     friend struct ScriptBusyTest;
+    friend struct Adapt1Test;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
     inline static void (*test_after_lb_observe_)(IoLoop&) = nullptr;
     // Fixture observes successful ordinary-owner dispatch, after publication and before retirement.
@@ -127,6 +130,17 @@ public:
         lb_controller_armed_ = srv_->lb_controller_enabled();
         if (!ring_.init(4096)) return false;
         ring_.bind_entry_counters(self_->id(), false);
+        if (!epoll_) {
+            const int setting = std::atoi(cfg_process_value(srv_->cfg(),
+                cfg_process_find(Slice("pass-requests"))));
+            if (setting) {
+                auto state = std::make_unique<PassRequests>();
+                state->setting = setting;
+                state->active.store(setting > 0, std::memory_order_relaxed);
+                pass_request_states[self_->id()] = std::move(state);
+            }
+        }
+        pass_requests_local = pass_request_states[self_->id()].get();
         msr_init();  // multishot receive: provided-buffer ring, registered on this issuer
         if (!srv_->databases().watch_wake(self_->id(), ring_)) return false;
         if (epoll_ && !init_epoll()) return false;
@@ -671,6 +685,12 @@ private:
                 if (unix_listen_fd_ >= 0) arm_accept(UrKind::UnixAccept);
         }
         while (!self_->stop_flag().load(std::memory_order_relaxed) && self_->role() == Role::Ifid) {
+            // An index (never a saved Client*) rotates first service after a capped pass.
+            // Active-set order has no per-connection meaning; bounded work must not starve
+            // later clients behind an indefinitely replenished first pipeline.
+            if (pass_requests_local && pass_requests_local->capped && !active_.v.empty())
+                std::swap(active_.v.front(), active_.v[++pass_requests_local->cursor % active_.v.size()]);
+            PassRequestWindow request_window;
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
             const uint64_t pass_ns = tenure.pass();
@@ -752,7 +772,10 @@ private:
                     // stream, and therefore this switch, is identical. See uring.h.
                     did += ring_.for_each_cqe(
                         [&](io_uring_cqe* cqe) { on_cqe<HasTls, kEp, Fused>(cqe); });
-                    if constexpr (!kEp) msr_publish();  // returned provided buffers, one store
+                    if constexpr (!kEp) {
+                        msr_publish();  // returned provided buffers, one store
+                        if (recv_ring_controls[self_->id()]) msr_ring_pass(pass_ns);
+                    }
                     if constexpr (kEp) did += epoll_pass<HasUnix, HasTls, Fused>(0);
                 }
                 did += service_client_migrations<kEp>();
@@ -1045,8 +1068,9 @@ private:
                    : client_query_buffer_limit_;
     }
     uint64_t queued_query_bytes(const Client& c) const {
-        return __builtin_expect(c.multi_session() != nullptr, false) ? multi_session_query_bytes(c)
-                                                                     : 0;
+        const auto* pass = pass_request_states[self_->id()].get();
+        return (pass ? pass->queued(&c) : 0) +
+               (__builtin_expect(c.multi_session() != nullptr, false) ? multi_session_query_bytes(c) : 0);
     }
     bool query_buffer_exceeded(const Client& c) const {
         return c.query_buffer_exceeded(query_buffer_limit(c), queued_query_bytes(c)) &&
@@ -3029,7 +3053,7 @@ private:
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        {
+        if (!pass_requests_local || !pass_requests_local->limit() || c->is_tls()) {
             if constexpr (HasTls) {
                 if (c->is_tls())
                     parse_and_dispatch<true, Fused ? kGenthreadIfidBatchOps : 0>(c);
@@ -3060,7 +3084,8 @@ private:
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
+        if (!pass_requests_local || !pass_requests_local->limit())
+            parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
         mark_active(c);
     }
 
@@ -3950,6 +3975,9 @@ private:
         // the 64-slot ROB boundary. Local/error completions publish Done; they do not retire.
         for (;;) {
             // Phase 2: reserve a ROB slot and parse a frame without consuming retryable input.
+            PassRequests* pass_budget = c->is_tls() ? nullptr : pass_requests_local;
+            if (pass_budget && conn.rpos() < conn.rlen() && pass_budget->full()) break;
+            PassRequestCharge request_charge(pass_budget, rob);
             if constexpr (BatchOps != 0)
                 if (sig.ops - batch_start_ops >= BatchOps) break;
             // The coordinator's own connection already holds the unfinished FLIP head. Do not

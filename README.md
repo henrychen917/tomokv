@@ -8,10 +8,12 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1.4 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1.5 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.1.5 release notes](docs/RELEASE-1.1.5.md) cover the automatic io_uring receive
+ring and loop pass budget and their measurements; the
 [1.1.4 release notes](docs/RELEASE-1.1.4.md) cover a fix for SCRIPT KILL during
 busy scripts; the
 [1.1.3 release notes](docs/RELEASE-1.1.3.md) cover the new io_uring receive
@@ -79,6 +81,8 @@ separate arguments, such as `--port 7000`.
 | `--atomic 0` | Leave ordinary multi-shard commands ungrouped (default `1` since 1.1.2: grouped MVCC) |
 | `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
 | `--net-io uring` / `epoll` | Network backend |
+| `--uring-recv-ring -1` | io_uring receive buffer ring per IO thread: `-1` automatic (default since 1.1.5), `0` the 1.1.4 adaptive receive, `N` fixed buffers |
+| `--pass-requests -1` | io_uring loop: requests parsed per pass: `-1` automatic (default since 1.1.5), `0` unbounded, `N` fixed |
 | `--bind 127.0.0.1 --port 6379` | TCP listener |
 | `--accept-balance 0` | Leave new connections on the accepting IO thread (default `1`: least-loaded thread; boot-only) |
 | `--maxmemory 1gb` | Data budget for eviction; not a process RSS limit |
@@ -116,7 +120,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1.4 release notes](docs/RELEASE-1.1.4.md), [1.1.3 release notes](docs/RELEASE-1.1.3.md),
+- [1.1.5 release notes](docs/RELEASE-1.1.5.md), [1.1.4 release notes](docs/RELEASE-1.1.4.md),
+  [1.1.3 release notes](docs/RELEASE-1.1.3.md),
   [1.1.2 release notes](docs/RELEASE-1.1.2.md),
   [1.1.1 release notes](docs/RELEASE-1.1.1.md),
   [1.1 release notes](docs/RELEASE-1.1.md)

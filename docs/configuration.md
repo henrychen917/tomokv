@@ -47,8 +47,8 @@ CONFIG SET also requires yes/no for these boolean settings.
 | `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET on the parsing thread, `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
 | `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s scheduler for long reads (held admission; see [Long commands](ARCHITECTURE.md#long-commands)); `reorder 1` with 2s is refused at boot Source: `src/core/config.h:1513`. |
 | `wb-policy` | T | Literal `0` or `1` | `1` | Boot/GET | `wb_policy` (Writeback) | Flush-all, or the composite rule: small-pipeline completion, half prefix, 512 reply units (a reply counts at most 71 bytes) or 16,384 raw bytes Source: `src/core/config.h:1519`. |
-| `wb-small-pipe` | T | Canonical decimal 0..64 | `16` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule, no completion; measured default, ledger addendum 12; `src/core/config.h:829`. |
-| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | 0 = unbounded completion; measured default, ledger addendum 12; `src/core/config.h:831`. |
+| `wb-small-pipe` | T | Canonical decimal 0..64 | `16` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule, no completion; measured default, ledger addendum 12; `src/core/config.h:842`. |
+| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | 0 = unbounded completion; measured default, ledger addendum 12; `src/core/config.h:844`. |
 | `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership Source: `src/core/config.h:1538`. |
 | `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
 | `client-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `client_lb` | Census client demand and move connections between IO owners Source: `src/core/config.h:1548`. |
@@ -142,7 +142,9 @@ Unterminated inline requests have Redis's fixed 64 KiB `PROTO_INLINE_MAX_SIZE` b
 | `bind` | R | Whitespace-separated address list at boot; one distinct IPv4 address | `127.0.0.1` | Boot/GET/SET | `bind_ipv6_addresses_skipped` | Boot skips IPv6 addresses with a warning; multiple distinct IPv4 addresses, or no supported IPv4 address, fail. Live rebind uses the supported IPv4 listener. Source: `src/core/config.h:1237`. |
 | `unixsocket` | R | Path string | Unset | Boot/GET | — | Optional Unix listener Source: `src/core/config.h:1265`. |
 | `unixsocketperm` | R | Octal mode 0..777 | `0` | Boot/GET | — | 0 preserves umask; otherwise chmod the socket Source: `src/core/config.h:1267`. |
-| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one. With `uring`, plain TCP connections receive through adaptive multishot recv ([io_uring receive in 1.1.3](#io_uring-receive-in-113); no option) Source: `src/core/config.h:1690`. |
+| `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one. Plain TCP uses multishot recv with an adaptive buffer ring by default; see [1.1.5 receive controls](#adaptive-receive-and-pass-budget-defaults-in-115). Source: `src/core/config.h:1690`. |
+| `uring-recv-ring` | T | Canonical decimal -1, 0, or powers of two from 16 to 1024 | `-1` | Boot/GET | `recv_ring_thread_%u` (counters) | Auto starts with 64 buffers and grows to 128 under pressure; 0 preserves 1.1.4 receive policy, positive values fix the ring size. See [receive policy](#receive-ring). Source: `src/core/config.h:88`. |
+| `pass-requests` | T | Canonical decimal -1..2147483647 | `-1` | Boot/GET | `pass_requests_thread_%u` (counters) | Auto engages a 256-request cap after a pass exceeds 512 requests; 0 disables the cap, positive values fix it. See [request budget](#request-budget). Source: `src/core/config.h:87`. |
 | `maxclients` | R | Integer 1..4294967295 | `10000` | Live | — | Accept admission ceiling; concurrent acceptors reserve a shared slot atomically before adopting a client. Source: `src/core/config.h:1273`. |
 | `timeout` | R | Integer 0..2147483647 seconds | `0` | Live | — | Idle normal-client timeout, 0 off; blocked/pubsub exempt, Source: `src/core/config.h:1278`. |
 | `hz` | R | Integer 0..2147483647, clamped to 1..500 | `10` | Live | — | Client cron beats per second and per-beat client share; Redis 7.4 grammar and clamp; `src/core/client_hz.h`. Source: `src/core/config.h:1283`. |
@@ -253,23 +255,23 @@ at u32; a CONFIG update does not eagerly rebuild existing collections.
 
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `hash-max-listpack-entries` | R | Count64 | `512` | Live | — | Compact hash entry ceiling; `src/core/config.h:520`. |
-| `hash-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact hash field/value byte ceiling; `src/core/config.h:522`. |
-| `list-max-listpack-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | -1..-5: 4/8/16/32/64 KiB; smaller negatives clamp to 64 KiB; nonnegative count with 8 KiB ceiling, 0 allows one element; `src/core/config.h:523`. |
-| `set-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact string-set entry ceiling; `src/core/config.h:524`. |
-| `set-max-listpack-value` | R | Count64, no memory suffix | `64` | Live | — | Compact string-set element byte ceiling; `src/core/config.h:525`. |
-| `zset-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact sorted-set entry ceiling; `src/core/config.h:526`. |
-| `zset-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact sorted-set member byte ceiling; `src/core/config.h:528`. |
-| `set-max-intset-entries` | R | Count64 | `512` | Live | — | Integer-set entry ceiling; 0 disables intsets; internal cap 1073741824; `src/core/config.h:529`. |
-| `hash-max-ziplist-entries` | R | Count64 | `512` | Live | — | Alias of hash-max-listpack-entries; `src/core/config.h:520`. |
-| `hash-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of hash-max-listpack-value; `src/core/config.h:522`. |
-| `list-max-ziplist-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | Alias of list-max-listpack-size; `src/core/config.h:523`. |
-| `zset-max-ziplist-entries` | R | Count64 | `128` | Live | — | Alias of zset-max-listpack-entries; `src/core/config.h:526`. |
-| `zset-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of zset-max-listpack-value; `src/core/config.h:528`. |
-| `hash-max-compact-entries` | T | u32 decimal | `512` | Live | — | Legacy alias of hash-max-listpack-entries; `src/core/config.h:520`. |
-| `hash-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of hash-max-listpack-value; `src/core/config.h:522`. |
-| `zset-max-compact-entries` | T | u32 decimal | `128` | Live | — | Legacy alias of zset-max-listpack-entries; `src/core/config.h:526`. |
-| `zset-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of zset-max-listpack-value; `src/core/config.h:528`. |
+| `hash-max-listpack-entries` | R | Count64 | `512` | Live | — | Compact hash entry ceiling; `src/core/config.h:527`. |
+| `hash-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact hash field/value byte ceiling; `src/core/config.h:529`. |
+| `list-max-listpack-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | -1..-5: 4/8/16/32/64 KiB; smaller negatives clamp to 64 KiB; nonnegative count with 8 KiB ceiling, 0 allows one element; `src/core/config.h:530`. |
+| `set-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact string-set entry ceiling; `src/core/config.h:531`. |
+| `set-max-listpack-value` | R | Count64, no memory suffix | `64` | Live | — | Compact string-set element byte ceiling; `src/core/config.h:532`. |
+| `zset-max-listpack-entries` | R | Count64 | `128` | Live | — | Compact sorted-set entry ceiling; `src/core/config.h:533`. |
+| `zset-max-listpack-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Compact sorted-set member byte ceiling; `src/core/config.h:535`. |
+| `set-max-intset-entries` | R | Count64 | `512` | Live | — | Integer-set entry ceiling; 0 disables intsets; internal cap 1073741824; `src/core/config.h:536`. |
+| `hash-max-ziplist-entries` | R | Count64 | `512` | Live | — | Alias of hash-max-listpack-entries; `src/core/config.h:527`. |
+| `hash-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of hash-max-listpack-value; `src/core/config.h:529`. |
+| `list-max-ziplist-size` | R | Canonical signed 32-bit decimal | `-2` | Live | — | Alias of list-max-listpack-size; `src/core/config.h:530`. |
+| `zset-max-ziplist-entries` | R | Count64 | `128` | Live | — | Alias of zset-max-listpack-entries; `src/core/config.h:533`. |
+| `zset-max-ziplist-value` | R | Memory ≤9223372036854775807 | `64` | Live | — | Alias of zset-max-listpack-value; `src/core/config.h:535`. |
+| `hash-max-compact-entries` | T | u32 decimal | `512` | Live | — | Legacy alias of hash-max-listpack-entries; `src/core/config.h:527`. |
+| `hash-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of hash-max-listpack-value; `src/core/config.h:529`. |
+| `zset-max-compact-entries` | T | u32 decimal | `128` | Live | — | Legacy alias of zset-max-listpack-entries; `src/core/config.h:533`. |
+| `zset-max-compact-value` | T | u32 decimal bytes | `64` | Live | — | Legacy alias of zset-max-listpack-value; `src/core/config.h:535`. |
 | `hll-sparse-max-bytes` | R | Memory, 0..4294967295 bytes | `3000` | Boot/GET | — | Sparse HLL promotion cutoff; 0 forces dense on sparse growth, Source: `src/core/config.h:1745`. |
 | `stream-node-max-bytes` | R | Memory, 0..4294967295; empty/bare unit = 0 | `4096` | Live | — | Stream macro-node byte rollover, 0 disables this axis Source: `src/core/config.h:1754`. |
 | `stream-node-max-entries` | R | Canonical decimal 0..4294967295 | `100` | Live | — | Stream macro-node entry rollover, 0 disables this axis Source: `src/core/config.h:1755`. |
@@ -782,10 +784,27 @@ Pidfiles are removed on orderly exit. Hidden settings require an exact CONFIG GE
 | `supervised` | R | upstart, systemd, auto, no | `no` | Boot/GET | Process sidecar | Supervisor readiness; successful supervision suppresses daemonization. |
 | `key-load-delay` | R | Integer INT_MIN..INT_MAX | `0` | Boot/GET/SET, hidden | Process sidecar | Positive values delay each loaded key/command by that many microseconds. Negative values sample a one-microsecond delay with probability 1/abs(value); zero disables. |
 
+## Adaptive receive and pass budget defaults in 1.1.5
+
+TomoKV 1.1.5 defaults both `uring-recv-ring` and `pass-requests` to `-1`
+(automatic). The receive ring starts at 64 buffers of 4 KiB, grows to 128 under
+sustained ENOBUFS pressure, and shrinks after four low-connection sampling windows.
+Eligible TCP sockets stay on multishot. The pass budget starts uncapped, engages
+a 256-request limit after a pass dispatches more than 512 requests, and disengages
+after 32 consecutive passes below 256. Both fused and split IO loops use it.
+
+Both settings are boot-only and visible through CONFIG GET. INFO Stats reports
+their per-thread counters. Explicit zero preserves the corresponding 1.1.4 path
+without allocating that policy's sidecar; use both zero settings to restore both
+old paths. Positive values fix the ring size or pass cap. See
+[receive and loop configuration](#receive-and-loop-configuration) for grammar, lifetime rules,
+fallbacks, transport exceptions and counter meanings.
+
 ## io_uring receive in 1.1.3
 
 TomoKV 1.1.3 (`1.1.3-cpp`) changes how the io_uring engine receives on plain TCP connections.
-There is no option: the behavior follows from `net-io uring` (the default) and the kernel.
+In 1.1.3 and 1.1.4 this behavior followed from `net-io uring` and the kernel,
+without a separate option. In 1.1.5, `uring-recv-ring 0` selects this legacy policy.
 
 Each IO thread registers a ring of provided buffers (512 buffers of 4 KiB, 2 MiB per IO
 thread) at boot. A connection starts with one multishot receive (`IORING_RECV_MULTISHOT` with
@@ -917,3 +936,121 @@ subject to `enable-debug-command` and are not application commands.
 
 DEBUG EMBED-FIT STATE reports per-shard `budget_percent`, `external`,
 `embedded_free` and `embedded_budget`; it has no pressure-switch fields.
+
+## Receive and loop configuration
+
+These product options are boot-only integers. They work as command-line options or
+as configuration-file directives without the leading `--`. `CONFIG GET` reports
+them; `CONFIG SET` rejects changes. Both default to `-1` (auto) in 1.1.5.
+Setting both to `0` preserves the 1.1.4 receive and scheduling policy.
+Disabled controls allocate no policy sidecars or owned parked-input copies.
+The legacy receive ring still exists when `uring-recv-ring` is zero.
+
+| Option | Accepted values | Default | Meaning |
+| --- | --- | --- | --- |
+| `--uring-recv-ring N` | `-1`, `0`, powers of two from `16` to `1024` | `-1` (auto) | Provided buffers per IO thread, each 4 KiB |
+| `--pass-requests N` | `-1`, `0`, positive integers through `2147483647` | `-1` (auto) | Requests parsed and dispatched per ordinary IO loop pass |
+
+### Receive ring
+
+`--uring-recv-ring 0` keeps 1.1.4's adaptive switching between multishot and
+single-shot receives over 512 buffers. A positive value uses that many buffers
+and keeps eligible TCP connections on multishot. Unsupported kernels, failed
+initial buffer registration, and sockets refusing multishot retain the ordinary
+single-shot fallback. TLS, Unix sockets and epoll do not use provided buffers.
+
+`--uring-recv-ring -1` starts with 64 buffers (256 KiB). Every 100 ms, a window
+with at least 256 buffer-bearing completions, ENOBUFS terminations above 1% of
+those completions, and more clients on the thread than buffers grows the ring to
+the next power of two. The maximum is 128 buffers (512 KiB). Four consecutive
+sampling windows with at most 64 clients shrink it to 64. Sampling uses the
+thread's client population, including inactive clients. A sleeping thread samples
+when its loop next runs; this is not a separate timer.
+
+A resize registers another buffer group before moving new receive arms to it.
+Existing requests are cancelled and retain their old group identity through the
+original terminal CQE. Their parked FIFO slices also retain that identity. The
+old group is unregistered and unmapped only after both counts reach zero. Failed
+registration keeps the current group; failed unregistration retains old storage.
+Only one group can be retiring. During a successful transition, up to 192 buffers
+(768 KiB) coexist; steady-state capacity remains at most 128. Client migration
+settles the FIFO before handoff and selects the destination's group when rearmed.
+
+`INFO stats` and the human shutdown report contain one row per enabled thread:
+
+```
+recv_ring_thread_0:size=64,grows=0,shrinks=0,retired=0,failures=0
+```
+
+Prepared but dormant IO roles can also appear with zero activity.
+`size` is the current arming group's buffer count. `retired` counts successful old
+group unregistrations; `failures` counts failed resize registration/unregistration
+attempts. The shutdown JSON contains the same fields in each thread's `recv_ring`
+object. Existing `net_io_recv_multishot_*` counters report completions, ENOBUFS and
+parking, and `net_io_recv_adaptive_*` identifies the legacy switching path
+selected by `--uring-recv-ring 0`.
+
+### Request budget
+
+`--pass-requests 0` leaves parsing unchanged. A positive value limits the requests
+published into the ROB in each ordinary IO loop pass, across all its connections
+and parser visits. Published error replies count; partial input, empty inline
+lines and refused dispatches do not. Each queued MULTI command and EXEC frame
+counts separately. Transaction execution retains its existing atomic semantics.
+
+`--pass-requests -1` starts uncapped. A pass dispatching more than 512 requests
+engages a 256-request limit for subsequent passes. Thirty-two consecutive passes
+with fewer than 256 requests disengage it. A pass with 256 resets the low-load
+streak. This is a pass-count policy, not a wall-clock timeout.
+
+Receive completions are always drained by the ordinary loop. While a cap is
+engaged, receive handlers copy input and mark clients active; parsing runs in the
+active-client walk. Unparsed input and reply order stay with each connection, and
+the active set retries it on the next pass. After a capped pass, the next pass
+swaps a rotating active-set index into first position to prevent a replenished
+pipeline from permanently taking precedence over the remaining clients.
+
+If parsed arguments still pin the read buffer, input that cannot fit is copied
+into owned FIFO storage and its provided buffer is immediately returned. Owned
+bytes count against the client query-buffer limit and are freed on delivery or
+close. A parked FIFO still cancels its receive for TCP backpressure. This applies
+whenever the option is nonzero, including auto's uncapped state, so a cap never
+retains provided buffers and composes with automatic ring resizing.
+
+In split (`2s`) mode, the budget belongs to each IO thread's parse/dispatch pass;
+executor scheduling is unchanged. In fused (`1s`) mode it bounds the same input
+work before the existing owner and reply work. It applies to non-TLS connections
+on io_uring, including single-shot fallback and Unix sockets. Epoll and TLS keep
+their existing path. Restricted busy-script service is outside the ordinary pass
+budget, preserving BUSY replies and SCRIPT/FUNCTION KILL progress.
+
+`INFO stats` and the human shutdown report expose:
+
+```
+pass_requests_thread_0:passes=0,requests=0,capped=0,deferred=0,engages=0,disengages=0,active=0,peak=0,copies=0,copied_bytes=0,owned_bytes=0
+```
+
+- `passes`, `requests`: completed ordinary passes and frames dispatched in them.
+- `capped`: passes that refused parsing because the budget was exhausted.
+- `deferred`: head-request deferrals at parser visits. Repeated visits can count
+  the same deferred request again; this is **not** a count of all buffered frames.
+- `engages`, `disengages`, `active`: automatic transitions and current engagement
+  (positive fixed settings report active throughout).
+- `peak`: largest completed pass, including uncapped auto passes.
+- `copies`, `copied_bytes`, `owned_bytes`: parked-input copies, cumulative copied
+  bytes and currently pending owned bytes. Delivery/close releases this storage.
+
+The shutdown JSON uses the same fields in each thread's `pass_requests` object.
+Counters are sampled independently with relaxed loads. They are diagnostics,
+not a simultaneous snapshot of the whole process.
+
+### Examples
+
+```
+tomokv --uring-recv-ring 64 --pass-requests 256
+tomokv
+tomokv --uring-recv-ring 0 --pass-requests 0
+```
+
+The flagless command uses both automatic controls. The last command restores
+1.1.4 receive and scheduling behavior.

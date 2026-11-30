@@ -112,13 +112,16 @@ class Server:
         self.args = args
         self.directory = args.output / label
         self.directory.mkdir(parents=True, exist_ok=False)
+        data_dir = args.data_dir / label if args.data_dir else self.directory
+        data_dir.mkdir(parents=True, exist_ok=True)
         free_port(args.port)
         argv = ['taskset', '-c', args.cores, str(args.binary), '--bind', '127.0.0.1',
-                '--port', str(args.port), '--dir', str(self.directory), '--save', '',
+                '--port', str(args.port), '--dir', str(data_dir), '--save', '',
                 '--appendonly', 'no', '--protected-mode', 'no', '--net-io', 'uring',
                 '--thread-mode', args.mode, '--shards', '16', '--databases', str(args.databases),
                 '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0',
                 '--enable-debug-command', 'yes']
+        argv += ['--uring-recv-ring', str(args.uring_recv_ring), '--pass-requests', str(args.pass_requests)]
         if args.mode == '2s':
             argv += ['--ratio', args.ratio]
         (self.directory / 'argv.json').write_text(json.dumps(argv) + '\n')
@@ -230,7 +233,7 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                 require(time.monotonic() < deadline, 'Lua busy window never opened')
                 time.sleep(0.005)
             # This exact connection receives the large command only AFTER the BUSY witness.
-            require(busy_reply(killer, 'ECHO', b'x' * (16384 if receive == 'adapt' else 1)),
+            require(busy_reply(killer, 'ECHO', b'x' * (16384 if receive in ('adapt', 'multishot') else 1)),
                     'killer did not receive BUSY')
             control = ('SHUTDOWN', 'NOSAVE') if shutdown else (
                 'SCRIPT' if kind == 'eval' else 'FUNCTION', 'KILL')
@@ -250,15 +253,19 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                 for group, field, suffix in (
                         ('recv_adaptive', 'to_single', 'adaptive_to_single'),
                         ('recv_adaptive', 'single_recvs', 'adaptive_single_recvs'),
-                        ('recv_multishot', 'cancels', 'multishot_cancels')):
+                        ('recv_multishot', 'cancels', 'multishot_cancels'),
+                        ('recv_multishot', 'completions', 'multishot_completions')):
                     deltas[suffix] = sum(t[group][field] for t in threads if group in t) - count(before, suffix)
                 result['counters'] = deltas
                 if receive == 'adapt':
                     require(deltas['adaptive_to_single'] > 0 and deltas['multishot_cancels'] > 0,
                             'shutdown never exercised adaptive cancellation')
-                else:
+                elif receive == 'primed':
                     require(deltas['adaptive_single_recvs'] >= 2,
                             'BUSY and SHUTDOWN did not both use single-shot')
+                else:
+                    require(deltas['multishot_completions'] > 0 and deltas['adaptive_to_single'] == 0,
+                            'busy shutdown did not use always-multishot')
             else:
                 require(killer.read() == b'OK', 'KILL reply')
                 try:
@@ -284,8 +291,13 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                             'adaptive switch never happened')
                     require(count(after, 'multishot_cancels') > count(before, 'multishot_cancels'),
                             'multishot cancellation never happened')
-                require(count(after, 'adaptive_single_recvs') > count(before, 'adaptive_single_recvs'),
-                        'no single-shot receive after switching')
+                if receive == 'multishot':
+                    require(count(after, 'multishot_completions') > count(before, 'multishot_completions'),
+                            'no multishot input during busy service')
+                    require(count(after, 'adaptive_to_single') == 0, 'always-multishot switched')
+                else:
+                    require(count(after, 'adaptive_single_recvs') > count(before, 'adaptive_single_recvs'),
+                            'no single-shot receive after switching')
                 if args.mode == '1s' or front:
                     require(int(after['script_busy_passes']) > int(before['script_busy_passes']),
                             'script did not enter the restricted IO service')
@@ -311,15 +323,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--cores', required=True)
+    parser.add_argument('--data-dir', '--scratch', dest='data_dir', type=Path,
+                        help='optional server data directory inside this worktree (default: output directory)')
+    # This regression's adaptive/primed witnesses exercise the explicit legacy arm.
+    # The product defaults are -1; select both -1 with --receive multishot to cover them.
+    parser.add_argument('--uring-recv-ring', type=int, default=0,
+                        help='explicit receive policy (default: 0, legacy regression arm)')
+    parser.add_argument('--pass-requests', type=int, default=0,
+                        help='explicit pass policy (default: 0, legacy regression arm)')
     parser.add_argument('--mode', choices=('1s', '2s'), required=True)
     parser.add_argument('--ratio', default='2:2')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--databases', type=int, choices=(1, 16), default=1)
-    parser.add_argument('--receive', nargs='+', choices=('adapt', 'primed'), default=['adapt', 'primed'])
+    parser.add_argument('--receive', nargs='+', choices=('adapt', 'primed', 'multishot'), default=['adapt', 'primed'])
     parser.add_argument('--kinds', nargs='+', choices=('eval', 'fcall'), default=['eval', 'fcall'])
     parser.add_argument('--kill-only', action='store_true', help='omit shutdown and half-close cases')
     args = parser.parse_args()
+    if args.data_dir:
+        args.data_dir = args.data_dir.resolve()
+        require(args.data_dir.is_relative_to(ROOT), 'server data must be inside this worktree')
+    require(not args.uring_recv_ring or args.receive == ['multishot'],
+            'always-multishot needs --receive multishot; adaptive witnesses are inapplicable')
     args.binary = args.binary.resolve()
     args.output = args.output.resolve()
     require(args.binary.is_file(), 'missing binary')

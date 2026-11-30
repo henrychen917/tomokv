@@ -1929,3 +1929,7 @@ $(BUILD_ROOT)/acceptbalance-unit: tests/acceptbalance_unit.cc $(filter-out $(BUI
 $(BUILD_ROOT)/acceptbalance-stress: tests/acceptbalance_stress.cc tests/acceptbalance_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=recv,--wrap=epoll_ctl
+
+# Opt-in adaptive receive/pass checks; no automatic gate rows.
+$(BUILD_ROOT)/adapt1-unit: tests/adapt1_unit.cc tests/busyrecv_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events -Wl,--wrap=io_uring_register_buf_ring -Wl,--wrap=io_uring_unregister_buf_ring
