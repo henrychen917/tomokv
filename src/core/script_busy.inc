@@ -38,13 +38,15 @@
             return false;
         Client* c = ur_ptr<Client>(cqe.user_data);
         if (!script_busy_eligible(c)) return false;
-        // Cancellation belongs to buffer maintenance/normal EOF admission. A full
-        // ROB keeps its already-completed recv pinned until ordinary retirement.
-        // Multishot completions follow the same rule; a deferred one keeps its provided buffer
-        // and its place in the connection's completion order until the ordinary loop runs.
-        const bool receive =
-            kind == UrKind::Recv || kind == UrKind::TlsRecv || kind == UrKind::RecvMulti;
-        const bool input_progress = receive || kind == UrKind::TlsReadPoll || kind == UrKind::TlsWritePoll;
+        // Single-shot cancellation belongs to buffer maintenance/normal EOF admission.
+        // Multishot terminals must reach on_recv_multishot: only the original terminal
+        // clears recv_armed, allowing this pass to arm the next receive after an adaptive
+        // cancellation or ENOBUFS. That handler also preserves racing bytes and defers EOF.
+        // A full ROB still pins every receive CQE, including the multishot terminal, so
+        // it cannot overtake earlier deferred data from the same request.
+        const bool receive = kind == UrKind::Recv || kind == UrKind::TlsRecv;
+        const bool input_progress = receive || kind == UrKind::RecvMulti ||
+                                    kind == UrKind::TlsReadPoll || kind == UrKind::TlsWritePoll;
         if ((receive && cqe.res <= 0) || (input_progress && c->rob().full())) return false;
         return true;
     }

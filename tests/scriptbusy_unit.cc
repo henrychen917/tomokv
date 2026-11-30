@@ -245,9 +245,14 @@ struct ScriptBusyTest {
             check(script.retire_queued().load() && killer.retire_queued().load() &&
                   io.script_busy_client_posts_.size() == 3 && io.script_busy_pending(&script),
                   "claimed posts stay claimed and script-client notification remains untouched");
+            // A real accepted handoff owns a reservation until adoption finishes.
+            // Model that producer step before exercising the busy consumer.
+            uint32_t inflight = 0;
+            check(server.accept_inflight_cas(worker, inflight, 1), "reserve accepted handoff");
             io.script_busy_take_client<true>(&accepted);
             check(io.self_->clients().size() == 4 && accepted.recv_armed() && !accepted.closing(),
                   "new UNIX handoff is adopted without owner or ordinary retirement work");
+            check(server.accept_inflight(worker) == 0, "accepted handoff releases its reservation");
             io.script_busy_active_ = false;
             io.script_busy_client_ = nullptr;
             io.collect_retire_work<true, true>();

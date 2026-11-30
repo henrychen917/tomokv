@@ -1858,6 +1858,12 @@ embedbudget-config-units: build/embedbudget-config-unit build/embedbudget-config
 	./build/embedbudget-config-db0-unit
 
 # Busy interpreter connection pass, real hook and production RESP/ROB/WB, no sockets.
+# Opt-in busyrecv terminal schedules; no gate rows or automatic test registration.
+$(BUILD_ROOT)/busyrecv-unit: tests/busyrecv_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events -Wl,--wrap=io_uring_register_buf_ring
+$(BUILD_ROOT)/busyrecv-db0-unit: tests/busyrecv_unit.cc $(filter-out $(BUILD_ROOT)/db0/src/main.o,$(DB0_OBJ)) $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(filter-out $(BUILD_ROOT)/db0/src/main.o,$(DB0_OBJ)) $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events -Wl,--wrap=io_uring_register_buf_ring
+
 SCRIPTBUSY_WRAP := -Wl,--wrap=send -Wl,--wrap=sendmsg -Wl,--wrap=recv -Wl,--wrap=epoll_wait -Wl,--wrap=epoll_ctl -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events
 build/scriptbusy-unit: tests/scriptbusy_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o,$(OBJ))
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm $(SCRIPTBUSY_WRAP)

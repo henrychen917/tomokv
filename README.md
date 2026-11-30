@@ -8,10 +8,12 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1.3 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1.4 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.1.4 release notes](docs/RELEASE-1.1.4.md) cover a fix for SCRIPT KILL during
+busy scripts; the
 [1.1.3 release notes](docs/RELEASE-1.1.3.md) cover the new io_uring receive
 options and their measurements; the
 [1.1.2 release notes](docs/RELEASE-1.1.2.md) cover the new atomic default, its
@@ -114,7 +116,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1.3 release notes](docs/RELEASE-1.1.3.md), [1.1.2 release notes](docs/RELEASE-1.1.2.md),
+- [1.1.4 release notes](docs/RELEASE-1.1.4.md), [1.1.3 release notes](docs/RELEASE-1.1.3.md),
+  [1.1.2 release notes](docs/RELEASE-1.1.2.md),
   [1.1.1 release notes](docs/RELEASE-1.1.1.md),
   [1.1 release notes](docs/RELEASE-1.1.md)
   and [chaos correctness tool](docs/chaos.md)
