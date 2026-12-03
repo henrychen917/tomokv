@@ -35,6 +35,7 @@
 #include "../core/version.h"
 #include "../exec/op.h"
 #include "../net/conn.h"
+#include "../net/napi.h"
 #include "../net/resp.h"
 #include "../net/query_limit_stats.h"
 #include "../net/recv_multishot.h"
@@ -467,11 +468,16 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
         {"wb-small-pipe", ConfigKind::Unsigned, std::to_string(cfg.wb_small_pipe), true});
     g_config.push_back(
         {"wb-complete-visits", ConfigKind::Unsigned, std::to_string(cfg.wb_complete_visits), true});
+    g_config.push_back(
+        {"wb-complete-wait-us", ConfigKind::Signed, std::to_string(cfg.wb_complete_wait_us), true});
     g_config.push_back({"key-lb", ConfigKind::Unsigned, std::to_string(cfg.key_lb), true});
     g_config.push_back(
         {"key-lb-damping", ConfigKind::Signed, std::to_string(cfg.key_lb_damping), true});
     g_config.push_back({"client-lb", ConfigKind::Unsigned, std::to_string(cfg.client_lb), true});
     g_config.push_back({"accept-balance", ConfigKind::Unsigned, std::to_string(cfg.accept_balance), true});
+    g_config.push_back({"net-incoming-cpu", ConfigKind::Unsigned, std::to_string(cfg.net_incoming_cpu), true});
+    g_config.push_back({"net-busy-poll-us", ConfigKind::Unsigned, std::to_string(cfg.net_busy_poll_us), true});
+    g_config.push_back({"net-prefer-busy-poll", ConfigKind::Unsigned, std::to_string(cfg.net_prefer_busy_poll), true});
     g_config.push_back({"flip-auto", ConfigKind::Unsigned, std::to_string(cfg.flip_auto), true});
     g_config.push_back({"appendfilename", ConfigKind::String, cfg.appendfilename, true});
     g_config.push_back({"appenddirname", ConfigKind::String, cfg.appenddirname, true});
@@ -890,8 +896,9 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
         if (item->immutable) {
             static constexpr const char* native[] = {
                 "net-io",         "thread-mode",   "read-local",         "reorder",
-                "wb-policy",      "wb-small-pipe", "wb-complete-visits", "key-lb",
-                "key-lb-damping", "client-lb",     "flip-auto",          "accept-balance"};
+                "wb-policy",      "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us", "key-lb",
+                "key-lb-damping", "client-lb",     "flip-auto",          "accept-balance",
+                "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll"};
             for (const char* name : native)
                 if (!std::strcmp(item->name, name)) {
                     reply_err(op.sink(), "ERR parameter is immutable at runtime");
@@ -4286,6 +4293,15 @@ void cmd_info(Shard&, Op& op) {
                         static_cast<unsigned long long>(dbexpires ? ttl_sum / dbexpires : 0), 0ULL);
             }
         }
+    }
+    if (g_server && info_section(op, "NAPI")) {
+        body += "# NAPI\r\n";
+        appendf(body, "net_incoming_cpu:%u\r\nnet_busy_poll_us:%u\r\nnet_prefer_busy_poll:%u\r\n",
+                g_server->cfg().net_incoming_cpu, g_server->cfg().net_busy_poll_us,
+                g_server->cfg().net_prefer_busy_poll);
+        napi_selector_info(body);
+        for (uint32_t tid = 0; tid < g_server->nthreads(); ++tid)
+            napi_info(body, tid, g_server->serves_clients(tid));
     }
     if (g_server && info_section(op, "WRITEBACK")) g_server->wb_policy_info(body);
     if (g_server && info_section(op, "LB", false)) lbsignals_info_section(*g_server, body);

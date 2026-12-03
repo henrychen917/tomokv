@@ -21,7 +21,10 @@ def main():
     parser = str(cpp.function(bodies, 'r7_parse_and_dispatch'))
     publication = parser.index('Task t{c, rob.dispatch_id(), -1, nullptr};')
     assert parser.index('r7::parser_stamp(t, *spec, *op, *learning);', publication) < parser.index('rob.publish();', publication)
-    assert parser.index('if (!posted && !post_task_quiet(worker, t))', publication) < parser.index('c->reorder_mark_long(t.op_id);', publication)
+    post = parser.index('posted = worker.post_task_quiet(self_id, t, sig);', publication)
+    assert parser.index('wblat::route_first(*op, worker_id);', publication) < post
+    refused = parser.index('if (!posted) {', post)
+    assert refused < parser.index('rob.unpublish();', refused) < parser.index('c->reorder_mark_long(t.op_id);', publication)
     assert 'HeldPhase2::serve<HasTls, kEp, IoLoop, Fused>' in str(cpp.function(bodies, 'r7_flush_ready'))
     ordinary = cpp.read(sync.ROOT / 'src/core/io_loop.h')
     assert 'reorder_long_slots' not in ordinary and 'reorder_mark_long' not in ordinary

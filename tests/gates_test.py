@@ -1065,10 +1065,14 @@ collect_job(){
             cpus.update(parse_cpus(os.environ['GATE_CORES']))
         cls.fixture_cpus = sorted(cpus)
         cpus = cls.fixture_cpus
-        workers = min(4, max(1, len(cpus) // 4))
+        # Three CPUs cover the explicit three-slot controls. Spread the whole
+        # owned allocation across fixtures: fixed four-CPU chunks discarded two
+        # CPUs in the normal 8+2 gate slot and serialized these independent
+        # controls close to the unchanged enclosing row deadline.
+        workers = min(4, max(1, len(cpus) // 3))
         cls.cpu_groups = queue.Queue()
         for index in range(workers):
-            cls.cpu_groups.put(cpus[index * 4:(index + 1) * 4])
+            cls.cpu_groups.put(cpus[index::workers][:4])
         pool = ThreadPoolExecutor(max_workers=workers)
         cls.addClassCleanup(pool.shutdown, wait=True, cancel_futures=True)
         scenarios = [

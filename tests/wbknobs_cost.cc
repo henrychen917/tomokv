@@ -15,7 +15,7 @@ extern "C" __attribute__((noinline, noclone)) bool wbknobs_defer(Client* c,
 #ifdef WBKNOBS_PRE
     return wb_rule::defer(*c, cache->policy);
 #else
-    return wb_rule::defer(*c, *cache);
+    return wb_rule::defer(*c, *cache, nullptr, trace_clock);
 #endif
 }
 int main(int argc, char** argv) {
@@ -53,7 +53,11 @@ int main(int argc, char** argv) {
             op.reply_ival_ = 12345;
         }
     }
+#ifdef WBKNOBS_PRE
     const CostCache cache{static_cast<uint8_t>(policy), 16, 3};
+#else
+    const CostCache cache{static_cast<uint8_t>(policy), 64, -1};
+#endif
     require(wbknobs_defer(&c, &cache) ==
                 (policy && n > 1 && bytes < 512 && !scatter && done < threshold(n, waits)),
             "runtime-cache trace decision");

@@ -18,7 +18,7 @@ void multidb_db0_probeadapter_checks() { probeadapter::states(0); }
 void multidb_db0_unit() {
     multidb_db0_probeadapter_checks();
     static_assert(kSingleDatabase && sizeof(KeyIdentity) == 4);
-    static_assert(sizeof(Slice) == 16 && sizeof(Op) == 336 && sizeof(Client) == 1984);
+    static_assert(sizeof(Slice) == 16 && sizeof(Op) == 384 && sizeof(Client) == 1984);
     static_assert(sizeof(ThreadCtx) == 1408 && sizeof(Shard) == 1440 && sizeof(FlatStore) == 944);
     static_assert(sizeof(Rob<64>) == 192 && sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     require(Config{}.databases == 16,

@@ -3610,6 +3610,7 @@ void multi_io_child_completed(void* raw) {
 }
 
 bool multi_exec_io_commands(IoLoop& loop, MultiExecState& state) {
+    auto wb_slow = loop.wb_slow_scope(state.io_cursor < state.commands.size());
     // Reuse the post-commit publication phase. Subscription homes acknowledge
     // each child before the next IO effect starts, while EXEC retains its ROB
     // slot and connection barrier. No child publishes a second ROB slot.

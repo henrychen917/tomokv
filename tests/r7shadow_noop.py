@@ -341,11 +341,12 @@ def paper1_inventory_delta(expected):
 
 
 def v11_inventory(binary):
-    """Exact GCC 13.3/a8d5b95df6 ordinary bodies after droprl2s/reorderlearn.
+    """Exact ordinary-body inventory for the integrated candidate in the fixture.
 
     Every emitted clone stays in the byte audit. Inlined baseline work is
-    covered by its fused owner-turn caller. Historical inventories remain
-    available for their frozen links, including their old split-local bodies.
+    covered by its fused owner-turn caller. The fixture records its source and
+    binary digest; integration can change compiler outlining without adding an
+    R7 path. Missing/extra clones and ordinary-to-R7 reachability still fail.
     """
     expected = json.loads((Path(__file__).parent / 'fixtures/reorder-v11-inventory.json').read_text())['bodies']
     actual = {name: len(bodies) for name, bodies in binary.groups.items() if audit.category(name)}

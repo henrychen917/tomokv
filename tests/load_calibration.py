@@ -503,6 +503,8 @@ def self_test():
                             harness_fingerprint=mock.Mock(return_value={"sha256": "f" * 64}),
                             instrument_fingerprint=mock.Mock(return_value=fingerprint)), \
                          mock.patch.object(abba.Runner, "measure", measure), \
+                         mock.patch("abba_binaries.shutil.disk_usage",
+                                    return_value=SimpleNamespace(free=1 << 50)), \
                          mock.patch.object(os, "sched_setaffinity"), mock.patch.dict(os.environ, {}, clear=True), \
                          contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), legacy:
                         rc = abba.main(args)

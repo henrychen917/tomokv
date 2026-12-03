@@ -126,6 +126,13 @@ def claimed_wakeup(c, port, keys):
 
 
 def fifo_pause(c, port, keys):
+    for _ in range(8):
+        if fifo_pause_attempt(c, port, keys):
+            return
+    raise AssertionError('four occupied read slots never armed on eight fresh connection sets')
+
+
+def fifo_pause_attempt(c, port, keys):
     c.must('MSET', keys[0], 0, keys[1], 0)
     clients = []
     try:
@@ -153,7 +160,19 @@ def fifo_pause(c, port, keys):
         assert clients[4].must('EVAL', hinted, 2, *keys, 'read') == [b'0', b'0'], 'hint seed'
         before = stats(c)
         c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 1000000)
-        for x in clients[:4]: x.send('EVAL_RO', read, 2, *keys)
+        # Arrival order across sockets does not establish execution order. The
+        # writer must be fifth in the cut window, not merely fifth in send().
+        for x in clients[:4]:
+            c.must('DEBUG', 'SCRIPT-STAGE-WATCH', x.must('CLIENT', 'ID'))
+            x.send('EVAL_RO', read, 2, *keys)
+            wait(lambda: stats(c)['script_stage_watch_tasks'] == 1,
+                 'reader never pinned its cut and entered READ')
+        c.must('DEBUG', 'SCRIPT-STAGE-WATCH', 0)
+        if select.select([x.sock for x in clients[:4]], [], [], 0)[0]:
+            # The debug window elapsed while arming; consume and verify this
+            # attempt, then re-arm on fresh connections rather than skipping.
+            for x in clients[:4]: assert x.read() == [b'0', b'0']
+            return False
         clients[4].send('EVAL', hinted, 2, *keys, 'write')
         wait(lambda: stats(c)['script_crossshard_window_waits'] >
              before['script_crossshard_window_waits'], 'fifth script never entered FIFO')
@@ -183,8 +202,10 @@ def fifo_pause(c, port, keys):
     finally:
         c.must('CLIENT', 'UNPAUSE')
         c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
+        c.must('DEBUG', 'SCRIPT-STAGE-WATCH', 0)
         for x in clients: x.close()
-    settle(c)
+        settle(c)
+    return True
 
 
 def trimmed_stream_removal(c, port, key):

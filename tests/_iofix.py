@@ -40,10 +40,13 @@ class Listener:
         if config is not None:
             command.append(str(config.resolve()))
         command += ['--bind', '127.0.0.1', '--port', str(self.port), '--dir', str(self.directory.resolve()),
-                    '--save', '', '--appendonly', 'no', '--enable-debug-command', 'yes']
+                    '--save', '', '--appendonly', 'no', '--protected-mode', 'no',
+                    '--enable-debug-command', 'yes']
         if not oracle:
             command += ['--shards', '16', '--thread-mode', args.mode,
-                        '--net-io', args.net_io, '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
+                        '--net-io', args.net_io, '--flip-auto', '0']
+            if not getattr(args, 'boot_defaults', False):
+                command += ['--key-lb', '0', '--client-lb', '0']
             if args.mode == '2s':
                 command += ['--ratio', args.ratio]
         command += list(extra)

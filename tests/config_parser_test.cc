@@ -123,7 +123,7 @@ void documented_example() {
         fail("documented config example must parse and validate");
     if (config.thread_mode != tomo::ThreadMode::Split || config.port != 6399 ||
         config.shards != 16 || config.read_local || config.reorder || config.key_lb != 1 ||
-        config.client_lb != 1 || config.slowlog_log_slower_than != 10000 ||
+        config.client_lb != 0 || config.slowlog_log_slower_than != 10000 ||
         tomo::cfg_save_schedule_string(config.save) != "3600 1 300 100 60 10000")
         fail("documented config example posture differs");
     cpu_set_t allowed;
@@ -239,7 +239,54 @@ void authfix_parser() {
     ::unlink(path);
 }
 
-int main() {
+static void writeback_time_grammar() {
+    using namespace tomo;
+    if (Config{}.wb_policy != 2) fail("default writeback policy is not IF/ID groups");
+    for (const char* value : {"0", "1", "2"}) {
+        Config cfg; ConfigParseState state;
+        if (parse_config_args({"--wb-policy", value}, cfg, state, 2, "test") != kConfigParsed ||
+            cfg.wb_policy != std::atoi(value)) fail("writeback policy grammar");
+    }
+    (void)rejection_text({"--wb-throughput-budget-pct", "1"}); // retired policy-2 estimator knob
+    for (const char* value : {"-1", "3", "02", "+2", ""}) (void)rejection_text({"--wb-policy", value});
+    if (Config{}.wb_small_pipe != 64 || Config{}.wb_complete_wait_us != -1 || sizeof(Config) != 624)
+        fail("writeback defaults/layout");
+    for (const char* value : {"-1", "0", "1", "200", "2147483647"}) {
+        Config cfg; ConfigParseState state;
+        std::vector<std::string> storage = {"--wb-complete-wait-us", value};
+        if (parse_config_file(storage, {2}, cfg, state, "wb-time") != kConfigParsed ||
+            cfg.wb_complete_wait_us != std::stoll(value)) fail("writeback wait file grammar");
+        if (parse_config_args({"--wb-complete-wait-us", "17"}, cfg, state, 2, "test") != kConfigParsed ||
+            cfg.wb_complete_wait_us != 17) fail("writeback wait CLI override");
+    }
+    for (const char* value : {"-2", "-0", "+1", "01", "00", "1.0", "1us", "auto", "", " 1", "1 ",
+                             "2147483648", "18446744073709551616"})
+        (void)rejection_text({"--wb-complete-wait-us", value});
+    (void)rejection_text({"--wb-complete-wait-us"});
+    for (const char* legacy : {"0", "1", "3", "255"}) {
+        for (bool new_first : {false, true}) {
+            Config cfg; ConfigParseState state;
+            const std::vector<const char*> args = new_first
+                ? std::vector<const char*>{"--wb-complete-wait-us", "19", "--wb-complete-visits", legacy}
+                : std::vector<const char*>{"--wb-complete-visits", legacy, "--wb-complete-wait-us", "19"};
+            if (parse_config_args(args, cfg, state, 1, "file") != kConfigParsed ||
+                cfg.wb_complete_wait_us != 19) fail("explicit time overrides legacy in either order");
+            if (parse_config_args({"--wb-complete-visits", legacy}, cfg, state, 2, "CLI") != kConfigParsed ||
+                cfg.wb_complete_wait_us != (std::string(legacy) == "0" ? 0 : -1))
+                fail("CLI legacy overrides file time");
+            if (parse_config_args({"--wb-complete-wait-us", "-1", "--wb-complete-visits", "0"},
+                                  cfg, state, 2, "CLI") != kConfigParsed || cfg.wb_complete_wait_us != -1)
+                fail("explicit auto supersedes legacy zero");
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    writeback_time_grammar();
+    if (argc == 2 && std::string_view(argv[1]) == "writeback") {
+        std::puts("PASS writeback config grammar, defaults and retired budget rejection");
+        return 0;
+    }
     authfix_parser();
     documented_example();
     boot_support_checks::run();
@@ -668,8 +715,8 @@ int main() {
     for (const char* value : {"-2", "2147483648", "1x", "yes", "", "+1", "01", "-0", " 1"})
         if (!rejects({"--key-lb-damping", value})) fail("invalid key damping grammar accepted");
     if (!rejects({"--key-lb-damping"})) fail("missing key damping level accepted");
-    if (lb_defaults.key_lb != 1 || lb_defaults.client_lb != 1)
-        fail("independent LB defaults are not both enabled");
+    if (lb_defaults.key_lb != 1 || lb_defaults.client_lb != 0)
+        fail("LB defaults must enable keys and disable clients");
     for (const char* mode : {"1s", "2s"})
         for (const char* key : {"0", "1"})
             for (const char* client : {"0", "1"}) {

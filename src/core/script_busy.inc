@@ -155,9 +155,13 @@
             close_client(c);
             return DispatchResult::Error;
         }
+        wblat::GroupScope wb_group(*c, wb_group_policy());
         for (unsigned frames = 0; frames != kRobWindow; ++frames) {
             Op* op = rob.acquire<false>(c->op_route_flags());
             if (!op) break;
+            op->wb_dispatch_us = wb_clock_.now_us;
+            op->wb_latency_sample = false;  // busy replies are local control work
+            if (wb_group_policy()) wblat::prepare(*op);
             // acquire<false> keeps a fused slot's reply code and arming from its previous use
             // (the ordinary fused parser acquires coded slots). This pass writes byte replies only:
             // a stale code would be retired as "+OK"/":n" in front of this reply and shift every

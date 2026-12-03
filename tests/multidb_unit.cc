@@ -132,7 +132,7 @@ static void prebuilt_ttl(bool armed) {
 }
 static void layout_and_store(bool armed) {
     static_assert(sizeof(Slice) == 16);
-    static_assert(sizeof(Op) == 336);
+    static_assert(sizeof(Op) == 384);
     static_assert(sizeof(Client) == 1984);
     static_assert(sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440);

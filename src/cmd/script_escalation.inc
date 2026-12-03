@@ -409,6 +409,13 @@ void script_front_resume(Server& server, ThreadCtx& self, Ring& ring, ScatterSta
             state.final_error = WorkError::Oom;
             state.aborted.store(true, std::memory_order_release);
         } else {
+            // Split scripts RUN on their connection IO, including snapshot drains.
+            // They must publish the same slow-owner word as executor RUN tasks.
+            wblat::SlowScope wb_slow(server.wb_group_thread(self.id()), true, [&] {
+                for (unsigned i = 0; i < server.nthreads(); ++i)
+                    if (i != self.id()) server.thread(i).wake_if_parked(ring, self.sig());
+                ring.submit_and_reap();
+            });
             script_run_front_body<Drain>(server, self, state, op);
         }
         state.pending.store(1, std::memory_order_release);

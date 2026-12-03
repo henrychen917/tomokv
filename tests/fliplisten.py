@@ -6,6 +6,10 @@ and before ExDrain. Other workers and both kernel listener engines keep running.
 This reaches prepared EX->IO listeners, unlike a BLPOP-held IoDrain. No server
 hook, modified binary, or substitute gate runner is used. Each row runs all four
 engine/atomic legs, even when an earlier leg fails on the frozen PRE control.
+
+With CPU-directed reuseport enabled, pin the client process to a CPU outside the
+server's L3 domains when exercising every retained kernel queue. That selects
+the documented hash fallback; several retained listeners can share one IO CPU.
 """
 import argparse
 import hashlib
@@ -64,8 +68,9 @@ def leg(args, engine, atomic):
         '    def stop(self):',
         "        if not str(gdb.parse_and_eval('stage')).endswith('ExDrain'): return False",
         '        self.enabled = False',
-        f'        with open({str(hit)!r}, "w") as f:',
+        f'        with open({str(hit) + ".tmp"!r}, "w") as f:',
         "            json.dump(dict(pid=gdb.selected_inferior().pid, stage=str(gdb.parse_and_eval('stage'))), f)",
+        f'        os.replace({str(hit) + ".tmp"!r}, {str(hit)!r})',
         '        deadline = time.monotonic() + 15',
         f'        while not os.path.exists({str(release)!r}) and time.monotonic() < deadline:',
         '            time.sleep(.005)',
@@ -78,7 +83,8 @@ def leg(args, engine, atomic):
     initial, target = (6, 4) if args.direction == 'io-ex' else (4, 6)
     argv = ['taskset', '-c', args.cores, 'gdb', '-nx', '-q', '-x', str(script), '--args',
             str(args.binary.resolve()), '--bind', '127.0.0.1', '--port', str(args.port),
-            '--dir', str(out), '--save', '', '--appendonly', 'no', '--thread-mode', '2s',
+            '--dir', str(out), '--save', '', '--appendonly', 'no', '--protected-mode', 'no',
+            '--thread-mode', '2s',
             '--ratio', f'{initial}:{8-initial}', '--shards', '16', '--databases', '1',
             '--atomic', str(atomic), '--net-io', engine, '--key-lb', '0', '--client-lb', '0',
             '--flip-auto', '0', '--enable-debug-command', 'yes',
@@ -86,6 +92,10 @@ def leg(args, engine, atomic):
             '--tls-cert-file', str(args.output / 'certs/server.crt'),
             '--tls-key-file', str(args.output / 'certs/server.key'),
             '--tls-ca-cert-file', str(args.output / 'certs/ca.crt')]
+    for option, value in (('net-incoming-cpu', args.net_incoming_cpu),
+                          ('net-busy-poll-us', args.net_busy_poll_us),
+                          ('net-prefer-busy-poll', args.net_prefer_busy_poll)):
+        argv += ['--' + option, str(value)]
     (out / 'command.json').write_text(json.dumps(argv, indent=2) + '\n')
     deadline = time.monotonic() + 10
     while listeners(args.port):
@@ -121,6 +131,8 @@ def leg(args, engine, atomic):
             assert established_unix.must('PING') == b'PONG'
             admin.must('SET', 'fliplisten:once', 0)
             before = int(info(admin, 'stats')['total_connections_received'])
+            napi_before = (info(admin, 'napi') if args.net_incoming_cpu or
+                           args.net_busy_poll_us or args.net_prefer_busy_poll else None)
             old = listeners(args.port)
             old_tls = listeners(args.port + 1)
             issuer.send('FLIP', target, 8-target)
@@ -217,6 +229,15 @@ def leg(args, engine, atomic):
             assert len(set(ids)) == len(peers), result
             assert sorted(counters) == list(range(1, len(peers)+1)), result
             assert after-before == len(peers), result
+            if napi_before is not None:
+                napi_after = info(admin, 'napi')
+                result['placed_delta'] = sum(
+                    int(napi_after[key]) - int(napi_before[key])
+                    for key in ('placed_same_cpu', 'placed_same_l3', 'placed_other'))
+                # Every retained TCP/TLS fd is counted once on final admission;
+                # the eight Unix arrivals have no incoming CPU/NAPI attributes.
+                assert result['placed_delta'] == len(peers) - 8, result
+                assert int(napi_after['net_incoming_cpu_selector_failures']) == 0, napi_after
             assert result['remaining_quiesce_s'] < 6.5, result
             assert result['executions'] == str(len(peers)), result
             for peer in peers:
@@ -267,6 +288,9 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--direction', choices=('io-ex', 'ex-io'), required=True)
     parser.add_argument('--outcome', choices=('complete', 'rollback'), required=True)
+    parser.add_argument('--net-incoming-cpu', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--net-busy-poll-us', type=int, default=0)
+    parser.add_argument('--net-prefer-busy-poll', type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
     args.output = args.output.resolve()
     generate(str(args.output / 'certs'))

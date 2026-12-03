@@ -648,6 +648,7 @@ int main(int argc, char** argv) {
     }
     require(command_registry_init(false), "registry");
     Config cfg;
+    cfg.wb_policy = 1;  // owner-turn fixture, without policy-2 transport wakeups
     cfg.databases = 1;
     cfg.shards = argc > 4 ? std::atoi(argv[4]) : 16;
     cfg.even_ifid = 6;

@@ -28,6 +28,8 @@ struct ExecWave {
         for (auto& command : state->commands)
             if (command->scatter) command->scatter->now_cut_ms = state->now_cut_ms;
         initialize_multi_owner_record_refs(*state);
+        // The real IO dispatch opens the apply window after preparation.
+        server.atomic_apply_open(0, state->apply_open);
         multi_dispatch_started(client, state);
         require(state->apply_open.load(), "preparation opened apply window");
         auto* carrier = client.rob().acquire();

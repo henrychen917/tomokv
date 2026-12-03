@@ -145,6 +145,7 @@ if (__builtin_expect(maxmemory_enabled_, false)) {
     if (no_touch) srv_->climon_note_no_touch();
 }
 if (op.has_blocking_state()) {
+    auto wb_slow = wb_slow_scope(true);
     sh.note_execution(self_->domain());
     note_lb_hash(sh, op.hash);
     if constexpr (IofusedPrivateQueue) {
@@ -172,6 +173,8 @@ if (has_parked_predecessor(t, op, shard_id) ||
 if (!t.scatter && (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
     __builtin_expect(sh.has_watches(), false) && !multi_plain_write_ready(sh, op))
     return false;
+// Publish only after dispatch parking: a queued slow task is not running.
+auto wb_slow = wb_slow_scope(op.spec->wb_class == wblat::Heavy);
 // Records the op AND whether it was executed from this shard's home L3 domain. One compare
 // and one increment, no atomics — the shard has a single owner.
 sh.note_execution(self_->domain());

@@ -32,7 +32,7 @@ executors are FIFO, and `--reorder 1` with `2s` is refused at boot. See
 [configuration.md](configuration.md#threads-placement-and-execution).
 
 The shipped posture is `thread-mode 2s`, `read-local 0`,
-`key-lb 1`, `client-lb 1`, and `reorder 0`. Periodic snapshots use Redis's three clauses,
+`key-lb 1`, `client-lb 0`, `wb-policy 2`, `net-incoming-cpu 1`, and `reorder 0`. Periodic snapshots use Redis's three clauses,
 `save 3600 1`, `save 300 100`, `save 60 10000`.
 Slowlog is armed: `slowlog-log-slower-than 10000`, `slowlog-max-len 128`,
 and `latency-monitor-threshold 0`. These are defaults, not a benchmark configuration.
@@ -424,7 +424,7 @@ balancing but has no role-split actuator.
 
 ## Layout and code boundaries
 
-The current source asserts these byte sizes: `Op` 336, `Client` 1984,
+The current source asserts these byte sizes: `Op` 384 (64-byte aligned), `Client` 1984,
 `ThreadCtx` 1408, `Shard` 1440, `FlatStore` 944, `Rob<64>` 192,
 `AtomicEntry` 144, and `Config` **624**. These assertions
 constrain object layout; optional state often

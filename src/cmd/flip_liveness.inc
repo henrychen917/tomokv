@@ -267,10 +267,16 @@ bool IoLoop::flip_client_drained(const Client* client, bool coordinator) const {
     // until FLIP finishes. Only a possible transfer must empty that WB map;
     // ClientInstall is past every transfer and keeps the installed IO owner.
     if (!(enabled && (post || stays || coordinator)) && !wb_.migration_ready(*client)) return false;
+    // Policy 2 retains a dormant lifetime pin while the sole FLIP slot is
+    // unfinished. There is no ready serve behind that pin: finish_flip_command
+    // wakes it after the ownership transition. Waiting for it here would wait
+    // for our own completion. A ready FIFO entry, socket send, or buffered
+    // output must still drain, and this exception never permits client moves.
     if (coordinator)
         return client->rob().in_flight() == 1 &&
                (stays || (post ? !client->flip_borrowed_output()
-                               : !client->send_inflight() && !client->serve_pending() &&
+                               : !client->send_inflight() &&
+                                     (!client->serve_pending() || client->wb_dormant()) &&
                                      client->nothing_to_write()));
     if (stays) return client->flip_stationary_idle();
     return post ? client->flip_execution_idle() : client->flip_drain_idle();

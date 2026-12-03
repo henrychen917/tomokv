@@ -79,6 +79,7 @@ class Server:
                 '--port', str(a.port), '--dir', str(self.directory.resolve()), '--save', '',
                 '--appendonly', appendonly, '--enable-debug-command', 'yes', '--shards', '16',
                 '--thread-mode', mode, '--net-io', engine, '--databases', str(databases),
+                '--net-incoming-cpu', '0',
                 '--hz', hz, '--dynamic-hz', 'no', '--key-lb', '0',
                 '--client-lb', '1' if lb else '0']
         if mode == '2s':
@@ -648,31 +649,61 @@ def case_control(a, leg):
         try:
             admin = s.admin
             ios = io_threads(admin, '2s')
-            groups = placed(s, {ios[0]: 2, ios[1]: 1})
-            selected, waker = groups[ios[0]]
-            destination = groups[ios[1]][0]
-            for _ in range(20):
-                for c in (selected, waker, destination):
-                    require(c.must('PING') == b'PONG', 'warm-up')
-            client_id = selected.must('CLIENT', 'ID')
-            before = stat(admin, 'tomokv_clientlb_moves', 'LB')
-            deadline = time.monotonic() + 30
-            while True:
-                reply = destination.cmd('DEBUG', 'CLIENT-LB', client_id)
-                if reply == b'OK':
-                    break
-                require(isinstance(reply, RespError) and 'no owner observation' in str(reply), f'{reply!r}')
-                require(time.monotonic() < deadline, 'client-LB owner observation never armed')
-                require(selected.must('PING') == b'PONG', 'observation traffic')
-                time.sleep(0.01)
-            t0 = time.monotonic_ns()
-            while stat(admin, 'tomokv_clientlb_moves', 'LB') == before:
-                require(time.monotonic_ns() - t0 < 10e9, 'directed client-LB move never completed')
-                time.sleep(0.0005)
-            out['debug_clientlb'] = summary([(time.monotonic_ns() - t0) / 1e6], a.deadline_ms)
-            require(io_thread(selected) == ios[1], 'the selected connection did not move')
-            for c in (selected, waker, destination):
-                c.close()
+            witnessed = False
+            attempts = []
+            # A DEBUG acceptance reserves a request, not a completed transfer.
+            # Ordinary LB can move either endpoint, or the source can refuse a
+            # busy lifetime fence. Re-arm on fresh connections, bounded; only
+            # this connection reaching the request's actual destination passes.
+            for attempt in range(8):
+                groups = placed(s, {ios[0]: 2, ios[1]: 1})
+                selected, waker = groups[ios[0]]
+                destination = groups[ios[1]][0]
+                try:
+                    for _ in range(20):
+                        for c in (selected, waker, destination):
+                            require(c.must('PING') == b'PONG', 'warm-up')
+                    client_id = selected.must('CLIENT', 'ID')
+                    before = info(admin, 'LB')
+                    deadline = time.monotonic() + 30
+                    while True:
+                        destination.raw(encode('DEBUG', 'CLIENT-LB', client_id) +
+                                        encode('DEBUG', 'IO-THREAD'))
+                        reply, target = destination.read(), destination.read()
+                        if reply == b'OK':
+                            break
+                        require(isinstance(reply, RespError) and any(reason in str(reply) for reason in
+                                ('no owner observation', 'different live IO owner', 'idle topology',
+                                 'previous move still has readers')), f'{reply!r}')
+                        require(time.monotonic() < deadline, 'client-LB owner observation never armed')
+                        if 'different live IO owner' in str(reply):
+                            break
+                        require(selected.must('PING') == b'PONG', 'observation traffic')
+                        time.sleep(0.01)
+                    if reply != b'OK':
+                        attempts.append(str(reply))
+                        continue
+                    t0 = time.monotonic_ns()
+                    while True:
+                        after = info(admin, 'LB')
+                        moved = int(after['tomokv_clientlb_moves']) > int(before['tomokv_clientlb_moves'])
+                        refused = int(after['tomokv_clientlb_refused']) > int(before['tomokv_clientlb_refused'])
+                        if moved or refused:
+                            break
+                        require(time.monotonic_ns() - t0 < 10e9, 'directed client-LB request never completed/refused')
+                        time.sleep(0.0005)
+                    elapsed = (time.monotonic_ns() - t0) / 1e6
+                    actual = io_thread(selected)
+                    attempts.append(dict(target=target, actual=actual, moved=moved, refused=refused))
+                    if moved and actual == target:
+                        out['debug_clientlb'] = summary([elapsed], a.deadline_ms)
+                        witnessed = True
+                        break
+                finally:
+                    for c in (selected, waker, destination):
+                        c.close()
+            leg['clientlb_attempts'] = attempts
+            require(witnessed, f'no selected client-LB transfer in eight fresh attempts: {attempts!r}')
         finally:
             finish(s, leg)
     for name, row in out.items():

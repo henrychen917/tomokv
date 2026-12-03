@@ -213,6 +213,7 @@ void IoLoop::shutdown_clients_after_join() {
         srv_->shard(shard).store().unborrow(ptr);
     };
     for (Client* c : clients) {
+        wb_group_detach(*c);
         c->set_serve_pending(false);
         c->release_all_segments(release);
         if (!c->dead()) {

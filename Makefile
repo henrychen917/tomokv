@@ -1,4 +1,3 @@
-# Release builds preserve the per-object compiler budgets and link order below.
 CXX      ?= g++
 JEDIR    ?= /home/user/Projects/refs/jemalloc/_install
 # jemalloc is optional: without it the tree still builds and runs, using the deterministic portable
@@ -54,6 +53,7 @@ SRC      += src/store/flush.cc
 SRC      += src/core/cfgfix.cc
 SRC      += src/core/eof.cc
 SRC      += src/net/uring_boot.cc
+SRC      += src/net/napi.cc
 # The entry wrapper belongs only to server links using --wrap=main.
 SERVER_ONLY_SRC := src/core/version.cc
 LDLIBS   += -lssl -lcrypto
@@ -92,6 +92,18 @@ ASSERT_SOURCES := $(shell find src third_party/lua/helpers -type f \( -name '*.h
 ASSERT_DIRS := $(shell find src third_party/lua/helpers -type d)
 
 all: $(BIN) $(ASSERT_MAP)
+
+$(BUILD_ROOT)/perpass-unit: tests/perpass_unit.cc $(wildcard src/*/*.h) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -I. $< -o $@ $(LDLIBS)
+.PHONY: perpass-units
+perpass-units: $(BUILD_ROOT)/perpass-unit
+	./$(BUILD_ROOT)/perpass-unit
+unit: perpass-units
+
+$(BUILD_ROOT)/napi-unit: tests/napi_unit.cc src/net/napi.cc src/net/napi.h src/core/config.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -I. tests/napi_unit.cc src/net/napi.cc -o $@
 
 # One formatter for the maintained first-party sources, independent of PATH.
 FORMAT_VENV := build/clang-format-18.1.8
@@ -228,7 +240,7 @@ $(BUILD_ROOT)/db0/src/cmd/t_string.o: override CXXFLAGS += --param large-unit-in
 $(BUILD_ROOT)/src/cmd/t_string_notify.o $(BUILD_ROOT)/db0/src/cmd/t_string_notify.o: src/cmd/t_string.cc
 $(BUILD_ROOT)/src/cmd/t_list.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=25633
 $(BUILD_ROOT)/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34338
-$(BUILD_ROOT)/db0/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34515 --param max-inline-insns-auto=16
+$(BUILD_ROOT)/db0/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34607 --param max-inline-insns-auto=16
 $(BUILD_ROOT)/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=38714
 $(BUILD_ROOT)/db0/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=40650
 $(BUILD_ROOT)/src/snapshot/snapshot.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16899
@@ -249,18 +261,18 @@ $(BUILD_ROOT)/db0/src/cmd/acl.o: override CXXFLAGS += --param inline-unit-growth
 # The isolated prebuild TU reuses the string parser text without emitting its public handlers.
 $(BUILD_ROOT)/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
-$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE --param inline-unit-growth=0 --param large-unit-insns=152850
-$(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=157785
+$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE --param inline-unit-growth=0 --param large-unit-insns=153038
+$(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=157888
 # Protofix late-listener bounds, subject to wave9 compile-only re-derivation.
 $(BUILD_ROOT)/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=49063
 $(BUILD_ROOT)/db0/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=48797
-$(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153118
+$(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153221
 # CC18/ST3 composition: smallest current hot-body delta; ccfix4 retains the search.
-$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=150834 --param max-inline-insns-auto=18
+$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=151038 --param max-inline-insns-auto=18
 $(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=169485 -Wa,--defsym,tomo_rlfence_text_pad=16
 # Keep PRE's first (rather than second) tombstone-compaction call inlined in the
 # R7 fused sweep; the cold miss body otherwise changes GCC's tied call ordering.
-$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153986 --param max-inline-insns-auto=14
+$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=154089 --param max-inline-insns-auto=14
 $(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
 # Separate C++ namespaces prevent accidental cross-variant inline/COMDAT binding.
@@ -404,7 +416,7 @@ unit: build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/reorder-unit build
 
 # Deterministic core regressions: the test TU instantiates the real executor/IO methods
 # with ASAN/UBSAN and test-only interleaving hooks. No server or ring is started.
-CORE_TEST_OBJ := $(filter-out build/src/main.o,$(OBJ))
+CORE_TEST_OBJ := $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ))
 build/tomo-assert-fail: tests/tomo_assert_fail.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
@@ -428,7 +440,7 @@ build/respresume-migration: tests/respresume_migration.cc tests/core_concurrency
 build/encodingfix-unit: build/tests/encodingfix_unit.o $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm
-DB0_TEST_OBJ := $(filter-out build/db0/src/main.o,$(DB0_OBJ))
+DB0_TEST_OBJ := $(filter-out $(BUILD_ROOT)/db0/src/main.o,$(DB0_OBJ))
 # Production owner code embedded so the commit/notification gap is deterministic.
 $(BUILD_ROOT)/wave15-stream-unit: tests/wave15_stream_unit.cc tests/atomic_survivors_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -835,7 +847,7 @@ build/db0/tests/%.o: tests/%.cc tests/netcmd_unit.h $(wildcard src/*/*.h) $(wild
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Wno-mismatched-new-delete -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. -c $< -o $@
 # Lua's C runtime is emitted only by the namespaced scripting object; the second library
 # supplies that shared runtime, as in multidb-unit, without crossing database state.
-build/netcmd-unit-db0: $(NETCMD_DB0_TEST_OBJ) $(patsubst build/%,build/db0/%,$(NETCMD_LIB_OBJ)) $(CORE_TEST_OBJ)
+build/netcmd-unit-db0: $(NETCMD_DB0_TEST_OBJ) $(patsubst build/src/%,build/db0/src/%,$(NETCMD_LIB_OBJ)) $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=mkstemp -Wl,--wrap=fopen
 
@@ -914,8 +926,9 @@ build/signalacct-core-unit: tests/core_concurrency_unit.cc tests/signalacct_core
 # Measured fused writeback rule, serverless production-path witnesses. Clause
 # mutants live only in build/ header overlays; no selector enters production.
 WB_RULE_POLICY_CONTROLS := scatter-exit fastpath staged-clause staged-source submitted done-bytes unit-clause large-clause spill direct borrow crlf no-sum floor whole hole marker code relaxed pre-read walk-tail
-WB_RULE_PHASE_CONTROLS := budget rotation head pin capture visit dead work split-policy split-budget split-ex parse split-aof
+WB_RULE_PHASE_CONTROLS := budget rotation head pin capture visit dead work deadline-park deadline-reset split-policy split-budget split-ex parse split-aof
 WB_RULE_CONTROL_DEPS := tests/wb_rule_checks.py tests/wb_rule_unit.cc tests/wb_rule_phase_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
+WB_RULE_CONTROL_DEPS += tests/wblat_checks.inc
 WB_RULE_WRAP := -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events
 build/wb-rule-unit: tests/wb_rule_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
@@ -944,15 +957,15 @@ build/wb-rule-units: build/wb-rule-unit build/wb-rule-db0-unit build/wb-rule-pha
 	@touch $@
 
 # Completion witnesses and clause-deletion controls share the existing wbland rows.
-WB_RULE_COMPLETION_CONTROLS := small-early small-late visits-early visits-late serve-reset knob-small-ignored knob-unbounded-ignored knob-unbounded-wrap
-WB_RULE_COMPLETION_DEPS := tests/wb_rule_completion_unit.cc tests/wb_rule_checks.py $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
+WB_RULE_COMPLETION_CONTROLS := group-fragment group-boundary group-drain group-slow group-first-hole group-busy group-bytes group-cursor group-owner-word small-early small-late visits-early visits-late serve-reset knob-small-ignored knob-unbounded-ignored knob-unbounded-wrap complete-units clock-restart cohort-old-done latency-resample deadline-round-down deadline-latest
+WB_RULE_COMPLETION_DEPS := tests/wblat_checks.inc tests/wb_rule_completion_unit.cc tests/wb_rule_checks.py $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
 WB_RULE_COMPLETION_UNITS := build/wb-rule-completion-unit build/wb-rule-db0-completion-unit $(foreach name,$(WB_RULE_COMPLETION_CONTROLS),build/wb-rule-completion-controls/$(name)/unit build/wb-rule-completion-controls/$(name)/db0-unit)
 build/wb-rule-completion-unit: $(WB_RULE_COMPLETION_DEPS)
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
 build/wb-rule-db0-completion-unit: $(WB_RULE_COMPLETION_DEPS)
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< -o $@ $(JELIBS)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
 $(addprefix build/wb-rule-completion-controls/,$(addsuffix /source/.emitted,$(WB_RULE_COMPLETION_CONTROLS))): build/wb-rule-completion-controls/%/source/.emitted: $(WB_RULE_COMPLETION_DEPS)
 	@mkdir -p $(dir $@)
 	python3 tests/wb_rule_checks.py emit $* build/wb-rule-completion-controls/$*/source
@@ -1578,12 +1591,12 @@ wb-bytes-io-units: build/wb-bytes-io-unit build/wb-bytes-db0-io-unit
 	./build/wb-bytes-db0-io-unit
 
 # Private mutant headers keep production free of negative-control conditionals.
-build/wb-bytes-no-cap.h: src/core/wb_rule.h
+build/wb-bytes-no-cap.h: src/core/wb_rule.h Makefile
 	@mkdir -p build
-	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's/std::min(raw, kWbReplyUnit)/raw/' $< > $@
-build/wb-bytes-no-large.h: src/core/wb_rule.h
+	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's@"wblat.h"@"src/core/wblat.h"@' -e 's/std::min(raw, kWbReplyUnit)/raw/' $< > $@
+build/wb-bytes-no-large.h: src/core/wb_rule.h Makefile
 	@mkdir -p build
-	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's/if (bytes >= kWbLargeBytes)/if (false)/' $< > $@
+	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's@"wblat.h"@"src/core/wblat.h"@' -e 's/if (bytes >= kWbLargeBytes)/if (false)/' $< > $@
 build/wb-bytes-large-negative-unit: $(WB_BYTES_DEPS) build/wb-bytes-no-large.h
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_WB_NO_LARGE -I. $< -o $@ $(JELIBS)
 build/wb-bytes-db0-large-negative-unit: $(WB_BYTES_DEPS) build/wb-bytes-no-large.h

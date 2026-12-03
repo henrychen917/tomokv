@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """SV1 MAINLINE live proof. Attach only to a disposable 1s boot with >64 IO owners.
 
-Default client balancing stays on. Owner geometry is witnessed, never assumed; fresh connections
-are retried at most 16 times if balancing moves an owner before the disarm window is established.
+Default client balancing stays off. With incoming-CPU placement enabled, run the client in an
+L3 domain without a server IO so hash fallback can reach both owner-mask words. Owner geometry
+is witnessed, never assumed; fresh connections are retried at most 16 times if an owner moves
+before the disarm window is established.
 """
 import argparse
 import uuid
@@ -96,9 +98,9 @@ def main():
     writer = Conn(args.host, args.port, timeout=5)
     try:
         row = info(writer, 'SERVER')
-        require(row['thread_mode'] == '1s' and int(row['io_threads']) > 64,
+        require(row['thread_mode'] == '1s' and int(row['fused_threads']) > 64,
                 'requires witnessed 1s geometry with more than 64 IO owners')
-        require(writer.must('CONFIG', 'GET', 'client-lb')[1] == b'1', 'default client balancing stays on')
+        require(writer.must('CONFIG', 'GET', 'client-lb')[1] == b'0', 'default client balancing stays off')
         for kind in ('write', 'flush', 'expiry'):
             witness(args, writer, kind)
     finally:

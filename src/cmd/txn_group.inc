@@ -564,6 +564,11 @@ void txn_group_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterAr
     previous.blocking_origin = nullptr;
     const uint64_t op_id = previous.commit_op_id;
     op.attach_scatter_state(next);
+    if (server.wb_group_thread(self.id())) {
+        op.wb_owners_lo = op.wb_owners_hi = 0;
+        for (uint32_t i = 0; i < next->nsub; ++i)
+            wblat::route(client, op, op_id, server.worker_of_shard(next->groups[i].shard), true);
+    }
     // The one outstanding client group/ROB claim spans both attempts. Do not
     // retire the resumed blocking command or expose a quiescent gap here.
     server.atomic_apply_open(self.id(), next->apply_open);

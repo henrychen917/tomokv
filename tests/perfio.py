@@ -146,7 +146,9 @@ def events(admin, peers, phase):
 
 
 def epoll_flip(args):
-    with boot(args, "epoll-flip") as (admin, p), ExitStack() as stack:
+    # The exact one-event-per-command oracle predates policy 2's intentional
+    # slow-owner wake events. Pin that policy and placement input explicitly.
+    with boot(args, "epoll-flip", ["--wb-policy", "1", "--net-incoming-cpu", "0"]) as (admin, p), ExitStack() as stack:
         peers = [stack.enter_context(closing(Conn("127.0.0.1", args.port))) for _ in range(200)]
         traffic(peers, 1)
         shape = dict(zip(*[iter(admin.must("FLIP"))]*2))
@@ -174,7 +176,7 @@ def epoll_lb(args):
     # refuse a move. They are not an arming mechanism for a transport regression.
     # DEBUG CLIENT-LB requests the normal source transfer from a destination whose
     # own IO has already reserved capacity; readiness/lifetime fences still apply.
-    with boot(args, "epoll-lb", ["--client-lb", "1"]) as (admin, p), ExitStack() as stack:
+    with boot(args, "epoll-lb", ["--client-lb", "1", "--wb-policy", "1", "--net-incoming-cpu", "0"]) as (admin, p), ExitStack() as stack:
         peers = [stack.enter_context(closing(Conn("127.0.0.1", args.port))) for _ in range(96)]
         traffic(peers, 1)
         registered = audit(p.pid, "lb-initial", len(peers)+1)

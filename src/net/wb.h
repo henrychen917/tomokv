@@ -27,6 +27,7 @@
 #include "tls.h"
 #include "uring.h"
 #include "../core/signal.h"
+#include "../core/wblat.h"
 
 namespace tomo {
 
@@ -342,6 +343,7 @@ private:
             }
         });
         draining_ = nullptr;
+        wblat::retired(c);
         if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);
         bool did = retired != 0;
         did |= flush_deferred_oob(conn);
@@ -396,6 +398,7 @@ public:
                 conn.set_send_requested(total);
                 conn.set_send_inflight(true);
                 stats_.sends_submitted++;
+                wblat::note_send(c);
                 if (has_borrow) stats_.zc_sends++;
                 return true;
             }
@@ -438,6 +441,7 @@ public:
                 conn.set_segmented_send(true);
                 conn.set_send_requested(total);
                 stats_.sends_submitted++;
+                wblat::note_send(c);
                 if (has_borrow) stats_.zc_sends++;
                 const ssize_t n =
                     ::sendmsg(conn.fd(), conn.send_msg(), MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -859,6 +863,7 @@ private:
         }                                                                                        \
     });                                                                                          \
     draining_ = nullptr;                                                                         \
+    wblat::retired(c);                                                                           \
     if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);                    \
     bool did = retired != 0;                                                                     \
     did |= flush_deferred_oob(conn);                                                             \
@@ -944,6 +949,7 @@ private:
             c.set_send_requested(static_cast<uint32_t>(request));
             c.set_send_inflight(true);
             stats_.sends_submitted++;
+                wblat::note_send(c);
             return true;
         }
     }
@@ -955,6 +961,7 @@ private:
         c.set_segmented_send(false);
         c.set_send_requested(static_cast<uint32_t>(request));
         stats_.sends_submitted++;
+                wblat::note_send(c);
         const ssize_t n =
             ::send(c.fd(), c.send_buf().data() + sent, request, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n <= 0) {
@@ -1002,6 +1009,7 @@ private:
             while (remaining) {
                 c.set_send_requested(remaining);
                 stats_.sends_submitted++;
+                wblat::note_send(c);
                 const ssize_t n = ::send(c.fd(), pending, remaining, MSG_NOSIGNAL | MSG_DONTWAIT);
                 if (n <= 0) {
                     note_send_stop(c, n);
@@ -1036,6 +1044,7 @@ private:
             c.set_send_requested(bytes);
             c.set_send_inflight(true);
             stats_.sends_submitted++;
+                wblat::note_send(c);
             return true;
         }
     }

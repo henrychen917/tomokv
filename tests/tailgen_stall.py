@@ -144,7 +144,7 @@ join_workers(){ echo JOIN; }
 taskset(){ :; }
 row_begin(){ echo ROW; }
 boot_fused(){
-  [ "$*" = 'unused --shards 256 --atomic 1' ] || exit 99
+  [ "$*" = 'unused --shards 256 --atomic 1 --client-lb 1' ] || exit 99
   return "$BOOT_RC"
 }
 py(){

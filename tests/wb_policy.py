@@ -57,7 +57,7 @@ def traces():
                                     text=True, capture_output=True, timeout=10)
             assert result.returncode == 1 and 'trace decision' in result.stderr, result
         print(f'PASS policy-zero always-defer control rejected ({suffix or "multi"}): trace decision')
-    print('PASS 22 exact states x 2 policies x 4 counts x 2 namespaces (serverless)')
+    print('PASS 22 exact states x 2 policies x 4 elapsed-time cuts x 2 namespaces (serverless)')
 
 
 def live(host, port, policy):
@@ -137,7 +137,7 @@ if __name__ == '__main__':
     parser.add_argument('--traces', action='store_true')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int)
-    parser.add_argument('--policy', type=int, choices=(0, 1))
+    parser.add_argument('--policy', type=int, choices=(0, 1, 2))
     parser.add_argument('--output', type=Path)
     parser.add_argument('--compare', type=Path)
     args = parser.parse_args()

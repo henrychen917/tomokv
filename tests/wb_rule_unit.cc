@@ -17,6 +17,10 @@ static void require(bool value, const char* message) {
 }
 // These policy-only fixtures never create a MULTI session.
 void tomo::multi_session_destroy(MultiSession* p) { require(!p, "unexpected MULTI session"); }
+static void stamp(Client& c, uint64_t now) {
+    for (unsigned i = 0; i < c.rob().in_flight(); ++i)
+        c.rob().at(c.rob().flush_id() + i).wb_dispatch_us = now;
+}
 static void fill(Client& c, unsigned n, unsigned prefix) {
     for (unsigned i = 0; i < n; ++i) {
         Op* op = c.rob().acquire<false>();
@@ -29,17 +33,18 @@ static void fraction() {
     // Every boundary/prefix/count, including odd ceil rounding and real 63 -> 0 wrap.
     for (unsigned n = 1; n <= 64; ++n)
         for (unsigned prefix = 0; prefix <= n; ++prefix)
-            for (unsigned waits = 0; waits <= wb_rule::kCompleteVisits; ++waits) {
+            for (uint64_t elapsed : {0ull, 3999ull, 4000ull, 4001ull}) {
                 Client c(-1);
                 fill(c, 61, 61);
                 c.rob().drain([](Op&) {});
                 fill(c, n, prefix);
-                c.wb_deferrals() = waits;
-                const unsigned need = n <= wb_rule::kSmallPipe && waits < wb_rule::kCompleteVisits
+                stamp(c, 1000);
+                wb_rule::PassClock clock{1000 + elapsed};
+                const unsigned need = n <= wb_rule::kSmallPipe && elapsed <= 4000
                                           ? n
                                           : n / 2 + n % 2;
                 const bool expected = n > 1 && prefix < need;
-                require(wb_rule::defer(c) == expected,
+                require(wb_rule::defer(c, {}, nullptr, clock) == expected,
                         "bounded hybrid for every n=1..64, prefix and count");
             }
 }
@@ -116,7 +121,7 @@ static void reply_bytes() {
         std::string pending(staged, 's'), reply(71, 'r');
         boundary.fill_buf().append(pending.data(), pending.size());
         boundary.rob().at(0).reply.append(reply.data(), reply.size());
-        require(wb_rule::defer(boundary) == (staged == 440), "Done prefix byte threshold");
+        require(wb_rule::defer(boundary, 1, 0) == (staged == 440), "Done prefix byte threshold");
     }
 }
 static void accumulation() {
@@ -125,7 +130,7 @@ static void accumulation() {
     std::string half(kWbufInline / 2, 'x');
     for (unsigned i = 0; i < 8; ++i)
         c.rob().at(i).reply.append(half.data(), half.size());
-    require(!wb_rule::defer(c), "Done prefix bytes accumulate across slots");
+    require(!wb_rule::defer(c, 1, 0), "Done prefix bytes accumulate across slots");
 }
 static void holes() {
     for (unsigned hole : {0u, 1u, 15u}) {
@@ -152,11 +157,12 @@ static void markers() {
         else
             require(wb_rule::defer(c), "other retire hooks keep the measured rule");
         for (unsigned i = 1; i < 4; ++i) c.rob().at(i).state.store(OpState::Done);
-        c.wb_deferrals() = 0;
+        c.wb_wait_clear();
         require(wb_rule::defer(c) == (marker != Op::kScatterStateMarker),
                 "four command slots wait for p8 completion before bound");
-        c.wb_deferrals() = wb_rule::kCompleteVisits;
-        require(!wb_rule::defer(c), "four command slots open p8 half at bound");
+        stamp(c, 1);
+        wb_rule::PassClock expired{4002};
+        require(!wb_rule::defer(c, {}, nullptr, expired), "four command slots open p8 half at bound");
     }
 }
 static void codes() {
@@ -188,6 +194,8 @@ struct Watched {
     }
 };
 struct ObservedOp {
+    uint64_t wb_dispatch_us = 0;
+    bool wb_latency_sample = false;
     mutable bool acquired = false;
     struct State {
         ObservedOp* op;
@@ -224,8 +232,10 @@ struct ObservedClient {
         }
     } ring;
     unsigned staged_reads = 0;
-    uint8_t deferrals = 0;
-    uint8_t& wb_deferrals() { return deferrals; }
+    bool pending = false;
+    bool wb_wait_active() const { return pending; }
+    void wb_wait_set(bool v) { pending = v; }
+    void wb_wait_clear() { pending = false; }
     auto& rob() { return ring; }
     bool send_inflight() {
         ++staged_reads;
@@ -249,7 +259,7 @@ static void acquire() {
         op.acquired = false;
         op.state.value = OpState::Done;
     }
-    require(!wb_rule::defer(c) && c.ring.probes == 16, "walk exits at successful fraction");
+    require(!wb_rule::defer(c, 1, 0) && c.ring.probes == 16, "walk exits at successful fraction");
 }
 static void fastpath() {
     for (unsigned n : {0u, 1u}) {

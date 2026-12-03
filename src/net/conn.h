@@ -414,7 +414,7 @@ public:
             hard_cap = std::min<size_t>(hard_cap, uint64_t(rpos_) + kProtoInlineMaxSize + 1);
         const size_t cap = (rpos_ == 0) ? hard_cap : std::min(hard_cap, kRbufSoftCap);
         if (avail < want && may_grow && rcap_ < cap) {
-            size_t ncap = rcap_ * 2;
+            size_t ncap = size_t(rcap_) * 2;
             while (ncap < rlen_ + want && ncap < cap) ncap *= 2;
             if constexpr (kFrontier) {
                 if (ncap > cap) ncap = cap;
@@ -759,11 +759,15 @@ public:
     // Membership in its io thread's active set, as a FLAG rather than a search; and whether this
     // conn's ready bit fired since io last served it. Plain bools — one thread.
     // IO-owned across the pending-serve FIFO lifetime, including tail rotations.
-    uint8_t& wb_deferrals() { return wb_deferrals_; }
-    static constexpr size_t wb_deferrals_offset();
+    bool wb_wait_active() const { return wb_wait_pending_; }
+    void wb_wait_set(bool pending) { wb_wait_pending_ = pending; }
+    void wb_wait_clear() { wb_wait_pending_ = false; }
+    uint16_t& wb_partial_send() { return wb_partial_send_; }
     static constexpr size_t wb_rob_offset();
     bool serve_pending() const { return serve_pending_; }
     void set_serve_pending(bool v) { serve_pending_ = v; }
+    bool wb_dormant() const { return serve_pending_ == 2; }
+    void set_wb_dormant() { serve_pending_ = 2; }
     // An in-flight all-shards scatter (FLUSHALL/FLUSHDB/CONFIG SET fan-out) is a parse barrier:
     // commands behind it on this conn must observe post-scatter state (ConnLocal readers like
     // DBSIZE/INFO execute at parse time, so without the barrier they snapshot early and a
@@ -953,7 +957,7 @@ private:
     uint32_t rpos_ = 0;                // bytes parsed
     uint32_t last_interaction_s_ = 0;  // monotonic whole seconds; occupies the rbuf_ alignment hole
     char* rbuf_ = nullptr;
-    size_t rcap_ = 0;
+    size_t rcap_ = 0;  // restored after removing the connection deferral timestamp
     // wsent_ accumulates across resubmits of one send buffer. Output limits may allow more than
     // 4 GiB of queued replies, so it is 64-bit: wrapping would make write_drained false and resend
     // an earlier offset. fill_ is a one-byte 0/1 index; offsets 32..47 hold the cursors/flags without
@@ -964,7 +968,7 @@ private:
     bool send_inflight_ = false;
     bool segmented_send_ = false;
     uint32_t send_requested_ = 0;
-    bool serve_pending_ = false;
+    uint8_t serve_pending_ = 0;  // 0: unpinned, 1: ready FIFO, 2: policy-2 dormant set
     bool in_active_ = false;
     bool closing_ = false;
     bool dead_ = false;
@@ -993,8 +997,9 @@ private:
     // line executors read on every completion.
     uint32_t atomic_groups_io_ = 0;  // 64..67
     Session session_;                // 68..71
-    uint8_t wb_deferrals_ = 0;       // 72: IO-only padding before ROB
+    bool wb_wait_pending_ = false;  // 72: this visit armed a finite complete-wait deadline
     uint8_t msr_streak_ = 0;         // 73: small single-shot receives in a row (padding)
+    uint16_t wb_partial_send_ = 0; // 74..75: partial group end (low byte) and reasons
     uint32_t inline_scanned_ = 0;    // 76..79: cursor relative to rpos_; IO-only padding
     // Consume eight reserved IO bytes, preserving all following offsets.
     uint64_t reorder_long_slots_ = 0;  // 80..87, travels with a migrated Client
@@ -1045,11 +1050,8 @@ private:
     uint32_t tls_slot_ = kNoTlsSlot;  // 1980: out-of-line TlsConn handle
 };
 
-constexpr size_t Client::wb_deferrals_offset() { return offsetof(Client, wb_deferrals_); }
 constexpr size_t Client::wb_rob_offset() { return offsetof(Client, rob_); }
-static_assert(Client::wb_deferrals_offset() == 72);
 static_assert(Client::wb_rob_offset() == 128);
-static_assert(Client::wb_deferrals_offset() / 64 == 1);
 constexpr size_t Client::acl_user_idx_offset() { return offsetof(Client, acl_user_idx_); }
 static_assert(Client::acl_user_idx_offset() + sizeof(uint32_t) <= sizeof(Client));
 constexpr size_t Client::connection_flags_offset() { return offsetof(Client, connection_flags_); }

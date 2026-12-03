@@ -172,7 +172,7 @@ def server(a, label, knob, extra=(), controllers=None, binary=None):
                '--bind', '127.0.0.1', '--protected-mode', 'no', '--save', '',
                '--appendonly', 'no', '--dir', str(directory), '--shards', '16',
                '--thread-mode', a.mode, '--net-io', a.net_io, '--enable-debug-command', 'yes',
-               '--accept-balance', str(knob)]
+               '--accept-balance', str(knob), '--net-incoming-cpu', '0']
     if controllers:
         # The shipped balancers on; split adds the automatic FLIP controller, fused the
         # reorder scheduler (fused refuses flip-auto 1).

@@ -4,7 +4,7 @@ import select
 import os
 from pathlib import Path
 import time
-from _iofix import arguments, Listener, emit, encode, cpu_times
+from _iofix import arguments, Listener, emit, encode, cpu_times, info
 
 
 def populate(c):
@@ -14,6 +14,11 @@ def populate(c):
 
 def run(args):
     payload = encode('PING') + encode('LPOS', 'iofix:list', 'absent') + encode('PING') * 3
+    busy_args = []
+    if args.net_busy_poll_us:
+        busy_args += ['--net-busy-poll-us', str(args.net_busy_poll_us)]
+    if args.net_prefer_busy_poll:
+        busy_args += ['--net-prefer-busy-poll', str(args.net_prefer_busy_poll)]
     with Listener(args, 'oracle', oracle=True) as oracle:
         c = oracle.connect()
         populate(c)
@@ -22,10 +27,10 @@ def run(args):
         assert expected == [b'PONG', None, b'PONG', b'PONG', b'PONG']
         emit(oracle_replies=expected)
     failures = []
-    for policy, small, visits in ((0, 16, 3), (1, 16, 3), (1, 0, 3), (1, 16, 0)):
+    for policy, small, visits in ((0, 16, 3), (1, 16, 3), (1, 0, 3), (1, 16, 0), (2, 64, 3)):
         name = f'policy-{policy}-S{small}-D{visits}'
         with Listener(args, name, extra=['--wb-policy', str(policy), '--wb-small-pipe', str(small),
-                                        '--wb-complete-visits', str(visits)]) as server:
+                                        '--wb-complete-visits', str(visits)] + busy_args) as server:
             c = server.connect()
             populate(c)
             owner = c.cmd('DEBUG', 'SHARDS', 'iofix:list')[0][1]
@@ -41,6 +46,7 @@ def run(args):
             for miss in misses:
                 miss.close()
             io_owner = c.cmd('DEBUG', 'IO-THREAD')
+            partial_before = int(info(c, 'WRITEBACK').get(b'wb_partial_slow_command', 0))
             before = cpu_times(server.process.pid)
             cores = sorted(os.sched_getaffinity(server.process.pid))
             def owner_tid(index):
@@ -63,15 +69,24 @@ def run(args):
             io_cpu = (after[io_tid] - before[io_tid]) / 1e9
             list_cpu = (after[list_tid] - before[list_tid]) / 1e9
             assert list_cpu > .10, ('LPOS window never opened', list_cpu)
-            if policy:
+            if policy == 1:
                 assert held > 0, 'no deferred prefix was witnessed'
+            if policy == 2:
+                deadline = time.monotonic() + 2
+                while int(info(c, 'WRITEBACK').get(b'wb_partial_slow_command', 0)) <= partial_before:
+                    assert time.monotonic() < deadline, 'no policy-2 slow-command partial send was witnessed'
+                    time.sleep(.001)
             emit(arm=name, io_owner=io_owner, list_owner=owner, holds=held, wall_seconds=wall,
                  top_cpu_seconds=cpu[:3], io_tid=io_tid, list_tid=list_tid,
                  io_cpu_seconds=io_cpu, list_cpu_seconds=list_cpu,
+                 busy_poll_us=args.net_busy_poll_us, prefer_busy_poll=args.net_prefer_busy_poll,
+                 io_cpu_fraction=io_cpu / wall,
                  second_busy_cpu_seconds=cpu[1][0])
             # Directly measure the proven connection owner. Retain the independent rank check:
             # LPOS's owner must be the only sustained CPU consumer in this isolated workload.
-            if io_cpu > wall * .15 or cpu[1][0] > wall * .15:
+            # Busy-poll ON reports CPU as information; OFF keeps the original
+            # strict parking check. Ordering/arming/liveness assertions apply to both.
+            if not args.net_busy_poll_us and (io_cpu > wall * .15 or cpu[1][0] > wall * .15):
                 failures.append((name, 'deferred IO busy-spun', io_cpu, cpu[1][0], wall))
             assert c.cmd('SET', 'iofix:after', name) == b'OK'
             assert c.cmd('GET', 'iofix:after') == name.encode()
@@ -80,6 +95,9 @@ def run(args):
 
 
 if __name__ == '__main__':
-    args = arguments(__doc__).parse_args()
+    parser = arguments(__doc__)
+    parser.add_argument('--net-busy-poll-us', type=int, default=0)
+    parser.add_argument('--net-prefer-busy-poll', type=int, choices=(0, 1), default=0)
+    args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     run(args)

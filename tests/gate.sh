@@ -1577,7 +1577,7 @@ fi
 pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $ASAN "$PWD/build/gate-cache/obj-asan" \
     "-std=c++20 -O1 -g -fsanitize=address -march=native -pthread -I." \
     "-luring -pthread -lssl -lcrypto" \
-    src/main.cc src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-asan-build.txt \
+    src/main.cc src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-asan-build.txt \
     && ok "ASAN build" || bad "ASAN build" "see $TMPDIR/gate-asan-build.txt"
 }
 
@@ -1595,7 +1595,7 @@ job_atomfix6_units(){
   pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/atomfix6.mk \
       -j"$BUILD_JOBS" build/atomfix6-park-asan >>"$TMPDIR/build.log" 2>&1 || park_sanitized=0
   local sources=()
-  for source in src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
+  for source in src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
     [ "$source" = src/core/version.cc ] || sources+=("$source")
   done
   pausable taskset -c "$BUILD_CORES" tests/parbuild.sh build/atomfix6-park-tsan \
@@ -4559,7 +4559,7 @@ job_exec1s(){
     for scenario in plain exec; do
       log="$TMPDIR/live-$scenario-$mode-$atomic.log"
       if "$boot_fn" "$CANDIDATE_BINARY" --atomic "$atomic" --net-io uring \
-          --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes; then
+          --key-lb 0 --client-lb 0 --flip-auto 0 --wb-policy 1 --enable-debug-command yes; then
         py tests/exec1s.py "$PORT" "$scenario" "${wb_args[@]}" >"$log" 2>&1 || passed=0
       else passed=0; fi
       stop
@@ -7022,7 +7022,10 @@ job_wb_mixed(){
     failed=0
     py tests/wb_mixed.py --self-test >"$TMPDIR/controls-$mode-$engine.log" 2>&1 || failed=1
     boot_fn=boot; [ "$mode" != 1s ] || boot_fn=boot_fused
-    for policy in 0 1; do for knobs in 0:0 2:0 2:1 64:255; do
+    for policy in 0 1 2; do for knobs in 0:0 2:0 2:1 64:255; do
+      # Policy 2 ignores the policy-1 knobs; one boot covers its continuation
+      # regressions on each engine/mode without adding a gate row.
+      [ "$policy" != 2 ] || [ "$knobs" = 0:0 ] || continue
       IFS=: read -r small visits <<< "$knobs"
       if "$boot_fn" "$CANDIDATE_BINARY" --net-io "$engine" --read-local 0 --enable-debug-command yes \
           --key-lb 0 --client-lb 0 --flip-auto 0 --zc-min 1024 \
@@ -7671,7 +7674,7 @@ row_begin "read-local ownership-invariant build"
 pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $RLDBG "$PWD/build/gate-cache/obj-rlcachedbg" \
     "-std=c++20 -O2 -g -march=native -pthread -DTOMO_JEMALLOC -DTOMO_RL_CACHE_DEBUG -I." \
     "-ljemalloc -luring -pthread -lssl -lcrypto -lm" \
-    src/main.cc src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-rlcachedbg-build.txt \
+    src/main.cc src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-rlcachedbg-build.txt \
     && ok "read-local ownership-invariant build" \
     || bad "read-local ownership-invariant build" "see $TMPDIR/gate-rlcachedbg-build.txt"
 }
@@ -7742,7 +7745,7 @@ job_core_tsan_build(){
   # Match the core unit's Makefile dependencies: reorder's fused boot selector
   # references run_fused_server in genthread.cc even in this serverless binary.
   local source sources=()
-  for source in src/net/tls.cc src/net/uring_boot.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
+  for source in src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
     # Match Makefile's SERVER_ONLY_SRC exclusion; this binary has its own main.
     [ "$source" = src/core/version.cc ] || sources+=("$source")
   done
@@ -8491,7 +8494,7 @@ export GATE_CORES="$CORES" GATE_LOAD_CORES="$LOAD_CORES"
 taskset -pc "$LOAD_CORES" "$BASHPID" >/dev/null
 row_begin "tailgen client-lb outstanding bound"
 if [ -f "$RUN_DIR/unit-ready/tailgen" ] &&
-    boot_fused "$CANDIDATE_BINARY" --shards 256 --atomic 1 &&
+    boot_fused "$CANDIDATE_BINARY" --shards 256 --atomic 1 --client-lb 1 &&
     py tests/tailgen_stall.py --port "$PORT" --cores "$LOAD_CORES" \
         --output "$TMPDIR/tailgen-stall" >"$TMPDIR/gate-tailgen-stall.txt" 2>&1; then
   ok "tailgen client-lb outstanding bound"

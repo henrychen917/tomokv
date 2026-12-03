@@ -8,10 +8,12 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1.5 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1.6 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.1.6 release notes](docs/RELEASE-1.1.6.md) cover group reply batching,
+NIC-core placement, lower per-pass costs, measurements and known limitations; the
 [1.1.5 release notes](docs/RELEASE-1.1.5.md) cover the automatic io_uring receive
 ring and loop pass budget and their measurements; the
 [1.1.4 release notes](docs/RELEASE-1.1.4.md) cover a fix for SCRIPT KILL during
@@ -75,16 +77,22 @@ separate arguments, such as `--port 7000`.
 
 | Option | Purpose |
 | --- | --- |
-| `--thread-mode 2s` / `1s` | Separate IO/executor roles or fused threads |
+| `--thread-mode 2s` / `1s` | Separate IO/executor roles (default) or fused threads; automatic ratio control is off by default |
 | `--ratio 2:2` | Initial IO/executor thread counts in split mode |
 | `--shards 16` | Shard count; `-1` derives it from executor count |
 | `--atomic 0` | Leave ordinary multi-shard commands ungrouped (default `1` since 1.1.2: grouped MVCC) |
 | `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
 | `--net-io uring` / `epoll` | Network backend |
+| `--wb-policy 2` | Default group reply batching; `0` flushes ready replies, `1` uses the composite completion/half-prefix rule |
+| `--wb-small-pipe 64` | Policy-1 completion threshold (default `64`; `0` uses the half-prefix rule) |
+| `--wb-complete-wait-us -1` | Policy-1 completion age: auto 1000..4000 µs (default), `0` unbounded, positive fixed; replaces visit counting |
+| `--net-incoming-cpu 1` | Default TCP/TLS placement on the incoming packet CPU, then same-L3 IO, then kernel hash fallback; requires pinning |
+| `--net-busy-poll-us 0` / `--net-prefer-busy-poll 0` | Optional kernel NAPI polling budget and preference; both off by default; inspect INFO NAPI |
+| `--client-lb 0` | Client migration off by default; `1` enables it. Key load balancing remains on |
 | `--uring-recv-ring -1` | io_uring receive buffer ring per IO thread: `-1` automatic (default since 1.1.5), `0` the 1.1.4 adaptive receive, `N` fixed buffers |
 | `--pass-requests -1` | io_uring loop: requests parsed per pass: `-1` automatic (default since 1.1.5), `0` unbounded, `N` fixed |
 | `--bind 127.0.0.1 --port 6379` | TCP listener |
-| `--accept-balance 0` | Leave new connections on the accepting IO thread (default `1`: least-loaded thread; boot-only) |
+| `--accept-balance 0` | Disable least-loaded accept placement (default `1`); applies to Unix sockets and, with `net-incoming-cpu 0`, plain TCP |
 | `--maxmemory 1gb` | Data budget for eviction; not a process RSS limit |
 | `--appendonly yes` | Enable native append-only persistence |
 
@@ -92,7 +100,8 @@ The process affinity mask must contain enough CPUs for the requested placement.
 Fused mode uses all allowed CPUs unless `--place` selects a subset; at most 128
 threads are supported. Split mode requires both IO and executor roles and
 refuses `read-local 1` and `reorder 1`. With no explicit `--net-io`, an
-unavailable io_uring backend falls back to epoll with a warning.
+unavailable io_uring backend falls back to epoll with a warning. Use
+`--net-incoming-cpu 0` when disabling worker pinning with `--no-pin`.
 Snapshots are scheduled by default; `--save ""` disables the periodic schedule.
 TomoKV snapshots and AOF files are not interchangeable with Redis persistence
 files. See [tomokv.conf](tomokv.conf) and the
@@ -120,7 +129,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1.5 release notes](docs/RELEASE-1.1.5.md), [1.1.4 release notes](docs/RELEASE-1.1.4.md),
+- [1.1.6 release notes](docs/RELEASE-1.1.6.md), [1.1.5 release notes](docs/RELEASE-1.1.5.md),
+  [1.1.4 release notes](docs/RELEASE-1.1.4.md),
   [1.1.3 release notes](docs/RELEASE-1.1.3.md),
   [1.1.2 release notes](docs/RELEASE-1.1.2.md),
   [1.1.1 release notes](docs/RELEASE-1.1.1.md),

@@ -247,6 +247,9 @@ bool xshard_tasks_share_key(const Task& older, Op& older_op, const Task& younger
 // than per-key.  Used only to attribute the ordering hold that keeps such a walker behind an
 // older same-connection task on the same shard.
 bool xshard_task_is_whole_owner(const Task& task);
+// IO-only policy-2 cold query. The caller proves the Op has an IO-attached scatter.
+// Only immutable routing and acquired fragment-completion bytes are inspected.
+bool xshard_wb_queued(const Op&, uint64_t owners_lo, uint64_t owners_hi);
 
 // Counts a completed owner and, for the last owner, either serializes the final reply, queues the
 // completed group for this executor pass's commit batch, or publishes a fully-preflighted second

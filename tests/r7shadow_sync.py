@@ -76,12 +76,12 @@ def envelopes():
     # walk and retirement cleanup. Uniform GET pays one word test per visit.
     wb = cpp.read(ROOT / 'src/core/wb_rule.h')
     phase = str(cpp.function(wb, 'serve'))
-    start = phase.index('            const uint8_t previous_deferrals')
+    start = phase.index('            Reason reason = Reason::Other;')
     end = phase.index('\n        }\n        work += served;', start)
     visit = phase[start:end].replace('continue;', 'return;')
-    visit = visit.replace('defer(*c, loop.wb_config_, &reason)',
-        '([&] { if constexpr (Marked) return held_defer(*c, loop.wb_config_, &reason); '
-        'else return defer(*c, loop.wb_config_, &reason); }())')
+    visit = visit.replace('defer(*c, loop.wb_config_, &reason, loop.wb_clock_)',
+        '([&] { if constexpr (Marked) return held_defer(*c, loop.wb_config_, &reason, loop.wb_clock_); '
+        'else return defer(*c, loop.wb_config_, &reason, loop.wb_clock_); }())')
     visit = '\n'.join('    ' + line for line in visit.splitlines())
     visit = '                [[maybe_unused]] auto cleanup = [&] { if constexpr (Marked) return HeldRetireMarks(*c); else return 0; }();\n' + visit
     phase = phase[:start] + ('            auto visit = [&]<bool Marked>() __attribute__((always_inline)) {\n' + visit +

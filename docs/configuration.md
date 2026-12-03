@@ -43,21 +43,61 @@ CONFIG SET also requires yes/no for these boolean settings.
 | `place` | T | Comma-separated `ifid@CPU` / `ex@CPU` | Derived from allowed CPUs | Boot | `thread_cpus` | Explicit placement; mutually exclusive with ratio within a source, CLI replaces file choice Source: `src/core/config.h:1800`. |
 | `shards` | T | `-1` or integer 1..256 | `-1` → min(8 × executors, 256) | Boot | `shards` | Initial migration units; resolved before recovery Source: `src/core/config.h:1504`. |
 | `shard-home` | T | Complete comma-separated `shard:executor_tid` map | Round-robin | Boot | `shard_home`; `shard_owners` (current) | Dense placement thread IDs, not CPU IDs; empty owners allowed Source: `src/core/config.h:1786`. |
-| `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning Source: `src/core/config.h:1788`. |
+| `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning; requires `net-incoming-cpu 0`. Source: `src/core/config.h:1788`. |
 | `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET on the parsing thread, `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
 | `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s scheduler for long reads (held admission; see [Long commands](ARCHITECTURE.md#long-commands)); `reorder 1` with 2s is refused at boot Source: `src/core/config.h:1513`. |
-| `wb-policy` | T | Literal `0` or `1` | `1` | Boot/GET | `wb_policy` (Writeback) | Flush-all, or the composite rule: small-pipeline completion, half prefix, 512 reply units (a reply counts at most 71 bytes) or 16,384 raw bytes Source: `src/core/config.h:1519`. |
-| `wb-small-pipe` | T | Canonical decimal 0..64 | `16` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule, no completion; measured default, ledger addendum 12; `src/core/config.h:842`. |
-| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | 0 = unbounded completion; measured default, ledger addendum 12; `src/core/config.h:844`. |
+| `wb-policy` | T | Literal `0`, `1` or `2` | `2` | Boot/GET | `wb_policy` (Writeback) | 0 flushes all; 1 retains the composite rule; 2 batches replies by the requests parsed together on each connection, with slow-command, busy-owner and byte escapes; see [reply batching](#reply-batching-in-116). Source: `src/core/config.h:1519`. |
+| `wb-small-pipe` | T | Canonical decimal 0..64 | `64` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule; default completes the whole ROB window; `src/core/config.h:845`. |
+| `wb-complete-wait-us` | T | Canonical decimal -1..2147483647 | `-1` | Boot/GET | `wb_complete_wait_us` (Writeback) | -1 = learned dispatch-to-Done latency, 1000..4000 us; 0 = unbounded; positive = incomplete-Op age in microseconds; `src/core/config.h:834`. |
+| `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | Superseded: 0 = unbounded, positive = auto; explicit complete-wait-us in the same or higher-priority source wins; `src/core/config.h:848`. |
 | `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership Source: `src/core/config.h:1538`. |
 | `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
-| `client-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `client_lb` | Census client demand and move connections between IO owners Source: `src/core/config.h:1548`. |
-| `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
+| `client-lb` | T | u32, 0 or 1 | `0` | Boot/GET | `client_lb` | Disabled by default in 1.1.6; 1 samples client demand and permits later moves between IO threads. Source: `src/core/config.h:1548`. |
+| `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP connection (only with `net-incoming-cpu 0`) or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
 | `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1 Source: `src/core/config.h:1553`. |
 | `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation Source: `src/core/config.h:1790`. |
 | `zc-min` | T | u32 bytes | `8192` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
 | `embed-budget` | T | u32 percent, 0..100 | `25` | Live | `embed_budget_shard_N` (Server); DEBUG EMBED-FIT STATE | Allocator-rounded extra allowance for newly built strings of 193..1024 bytes without maxmemory. Zero permits free embedding. Any memory limit forces new strings over 192 bytes external, including recovery. Existing objects retain layout until rebuilt; see string layout below. Source: `src/core/config.h:1765`. |
 | `atomic` | T | u32, 0 or 1 | `1` (1.1.1 and earlier: `0`) | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. Source: `src/core/config.h:1781`. |
+
+### Reply batching in 1.1.6
+
+Write-back controls when completed replies are sent, in connection order. It does
+not change command execution, atomicity or persistence guarantees. All three
+policies work in split and fused mode and are boot-only:
+
+| Policy | Behavior |
+| --- | --- |
+| `--wb-policy 0` | Flush every available in-order reply on each service visit, without a batching hold. Transport and persistence backpressure still apply. |
+| `--wb-policy 1` | Complete small pipelines before sending; otherwise send a contiguous prefix of at least half the outstanding requests, rounded up. The completion age limit and byte escapes below can permit an earlier partial send. |
+| `--wb-policy 2` (default) | Group the requests parsed together on one connection. Send complete groups; within an incomplete group, hold ready replies unless a slow command, busy owner or byte threshold permits a partial send. Later input never extends an earlier group's wait. |
+
+Policy 1 uses `wb-small-pipe` (now `64`, formerly `16`) as its small-pipeline
+threshold. `0` selects the half-prefix rule at all depths. A single outstanding
+request is served immediately when ready. At depths 2 through the threshold,
+completion waiting uses the age of the first unfinished request, measured from
+dispatch. `wb-complete-wait-us -1` (default) learns observed completion latency
+per IO thread and chooses a bound from 1,000 to 4,000 microseconds, initially
+4,000. `0` waits without an age bound; a positive value sets a fixed bound in
+microseconds, up to 2,147,483,647. Once the bound is exceeded, the half-prefix
+rule applies. Expiry does not guarantee a send if fewer than half are ready.
+
+Already staged output of at least 512 bytes or a ready prefix of at least
+16,384 bytes can release replies earlier. Outside completion waiting, the
+half-prefix rule also permits service at 512 reply units, with each reply
+contributing at most 71 bytes. The IO thread can sleep during a bounded wait;
+completion wakes it, and its timeout respects the remaining age bound and
+ordinary maintenance deadlines. These are batching bounds, not end-to-end
+latency guarantees.
+
+`wb-complete-visits` remains accepted for older configurations, but no longer
+counts loop passes: `0` requests unbounded completion waiting and `1..255`
+request automatic waiting. An explicit `wb-complete-wait-us` wins within the
+same source in either order; CLI settings override file settings. `CONFIG GET`
+and `INFO WRITEBACK` retain the legacy value and report the effective age
+setting separately. All three completion settings apply only to policy 1.
+See [group reply batching](#group-reply-batching-wb-policy-2) and
+[INFO fields](info.md#writeback) for policy 2 and its counters.
 
 `INFO stats`'s `atomic_window_stalls` counts failed **attempts** at
 `Server::atomic_try_admit` whose credit result is `Full`. It is neither elapsed
@@ -143,6 +183,9 @@ Unterminated inline requests have Redis's fixed 64 KiB `PROTO_INLINE_MAX_SIZE` b
 | `unixsocket` | R | Path string | Unset | Boot/GET | — | Optional Unix listener Source: `src/core/config.h:1265`. |
 | `unixsocketperm` | R | Octal mode 0..777 | `0` | Boot/GET | — | 0 preserves umask; otherwise chmod the socket Source: `src/core/config.h:1267`. |
 | `net-io` | T | `uring` or `epoll` (case-insensitive) | `uring` | Boot/GET | `net_io`, `multiplexing_api` | Network engine also selects uring/syscall persistence. CONFIG GET and CONFIG REWRITE report the configured engine; when an io_uring boot reservation failed and selected epoll, INFO's `net_io` and `uring_boot_fallback` show the effective one. Plain TCP uses multishot recv with an adaptive buffer ring by default; see [1.1.5 receive controls](#adaptive-receive-and-pass-budget-defaults-in-115). Source: `src/core/config.h:1690`. |
+| `net-incoming-cpu` | T | `0` or `1` | `1` | Boot/GET | `net_incoming_cpu` (NAPI) | CPU-directed reuseport admission; exact IO CPU, then an IO in the same L3, then kernel hash fallback. Requires pinning. Source: `src/core/config.h`. |
+| `net-busy-poll-us` | T | Integer `0..2147483647` | `0` | Boot/GET | `net_busy_poll_us` (NAPI) | NAPI polling budget in microseconds; zero performs no registration or dynamic NAPI allocation. Source: `src/core/config.h`. |
+| `net-prefer-busy-poll` | T | `0` or `1` | `0` | Boot/GET | `net_prefer_busy_poll` (NAPI) | Kernel polling preference; effective only with a nonzero polling budget. Source: `src/core/config.h`. |
 | `uring-recv-ring` | T | Canonical decimal -1, 0, or powers of two from 16 to 1024 | `-1` | Boot/GET | `recv_ring_thread_%u` (counters) | Auto starts with 64 buffers and grows to 128 under pressure; 0 preserves 1.1.4 receive policy, positive values fix the ring size. See [receive policy](#receive-ring). Source: `src/core/config.h:88`. |
 | `pass-requests` | T | Canonical decimal -1..2147483647 | `-1` | Boot/GET | `pass_requests_thread_%u` (counters) | Auto engages a 256-request cap after a pass exceeds 512 requests; 0 disables the cap, positive values fix it. See [request budget](#request-budget). Source: `src/core/config.h:87`. |
 | `maxclients` | R | Integer 1..4294967295 | `10000` | Live | — | Accept admission ceiling; concurrent acceptors reserve a shared slot atomically before adopting a client. Source: `src/core/config.h:1273`. |
@@ -503,7 +546,7 @@ shards 16
 read-local 0
 key-lb 1
 key-lb-damping -1
-client-lb 1
+client-lb 0
 reorder 0
 save 3600 1
 save 300 100
@@ -522,7 +565,7 @@ taskset -c 0-7 ./build/tomokv build/docs-example.conf --ratio 6:2 --dir "$DOCS_D
 From another terminal: `redis-cli -p 6399 PING`,
 `redis-cli -p 6399 CONFIG GET databases`, and `redis-cli -p 6399 INFO server`.
 Expect PONG, databases=16, thread_mode=2s, shards=16, read_local=0,
-key_lb=1, client_lb=1, reorder=0. Stop with `redis-cli -p 6399 SHUTDOWN NOSAVE`.
+key_lb=1, client_lb=0, reorder=0. Stop with `redis-cli -p 6399 SHUTDOWN NOSAVE`.
 The parser and serverless geometry check can validate this example without a
 listener; live boot and these replies are maintainer-run checks.
 
@@ -1054,3 +1097,65 @@ tomokv --uring-recv-ring 0 --pass-requests 0
 
 The flagless command uses both automatic controls. The last command restores
 1.1.4 receive and scheduling behavior.
+
+### Group reply batching (`wb-policy 2`)
+
+Policy 2, the default in 1.1.6, groups each connection's requests that are parsed
+and dispatched in one parser visit. Incomplete input, refused dispatches and a
+per-pass request cap leave remaining requests for a later group. Each service
+visit sends the ready, in-order prefix through its last complete group.
+
+Ready replies within the first incomplete group can be released early when an
+unfinished command in that group is classified as heavy, when an unfinished
+request is waiting on an owner running a heavy command, when at least 512 bytes
+are already staged, or when the ready reply prefix reaches 16,384 bytes. Heavy
+commands include variable-work commands, scripts/functions, transactions,
+blocking commands, scans and control commands. Ordinary GET/SET/MGET/MSET do
+not become heavy simply because local reads are enabled. A blocked command or
+admission barrier that needs earlier reply retirement also permits progress.
+Finished fragments of a multi-owner request do not trigger the busy-owner escape.
+
+A later group cannot extend the earlier group's hold. There is no policy-2
+batching timer, estimated delay or completion-wait setting. Held connections are
+revisited on relevant completion, input, owner-state or transport events. Idle
+IO threads can sleep until those events arrive; normal maintenance continues.
+Reply order, persistence fences, output limits and socket backpressure still
+apply, and already staged output and pub/sub retain normal transport progress.
+
+`INFO WRITEBACK` reports group sizes, send attempts, partial-send reasons,
+held replies and event-driven service counters. A send can include several
+groups, and partial output that joins its group's remainder before submission
+counts as a whole send. See the [field reference](info.md#writeback).
+
+### Incoming CPU placement and busy polling
+
+`--net-incoming-cpu 1` is the default in 1.1.6. A new TCP or TLS connection is
+served by the IO thread pinned to the core where the NIC delivers its packets.
+If that CPU has no IO thread (for example, it runs an executor in split mode),
+an IO thread in the same L3 cache domain is used when available. Otherwise
+placement falls back to the kernel's connection hash. Selector setup failures
+are logged and visible in `INFO NAPI`; inspect the placement counters to check
+the result on your machine.
+
+CPU placement bypasses `accept-balance` for TCP. Unix sockets still use
+`accept-balance`; with `net-incoming-cpu 0`, plain TCP also returns to that
+setting. `client-lb` now defaults to `0`; enabling it permits later connection
+migration. FLIP can also move established connections. Placement therefore
+applies at admission and is not a permanent affinity guarantee. CPU placement
+requires worker pinning: use `--net-incoming-cpu 0` with `--no-pin` (or `pin no`).
+
+`--net-busy-poll-us N` sets the per-IO network engine's NAPI busy-poll budget in
+microseconds (`0..2147483647`, default `0`). `--net-prefer-busy-poll 1` requests
+the kernel's busy-poll preference when the budget is nonzero (default `0`).
+Both io_uring and epoll attempt to configure the kernel facility; unsupported
+kernels or rejected settings log an error and continue with ordinary network
+service. Check `registered` and `errno` in `INFO NAPI` before assuming polling
+is active. Busy polling may consume CPU while waiting for packets; a successful
+registration alone does not establish a performance benefit.
+
+A zero budget performs no NAPI registration and allocates no dynamic polling
+state. With CPU placement also disabled, no selector vectors are allocated.
+Admission telemetry remains available with polling off. Loopback reports NAPI
+ID 0 and cannot demonstrate real NIC polling effectiveness; epoll tracks one
+current NAPI ID per instance. All three options are boot-only, appear in
+`CONFIG GET`/`CONFIG REWRITE`, and reject live `CONFIG SET` changes.

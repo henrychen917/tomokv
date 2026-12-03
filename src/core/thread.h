@@ -523,6 +523,7 @@ public:
         domain_ = topo.domain_of(cpu_);
     }
     uint32_t domain() const { return domain_; }
+    int cpu() const { return cpu_; }  // immutable after pinned-worker initialization
 
     // The owner is the only writer; INFO and its cron may read concurrently. Relaxed
     // load/store increments publish race-free counts without a lock-prefixed RMW or fence.
@@ -604,7 +605,7 @@ public:
         if (!pushed) return false;
         // Publish the bit FIRST, wake only if we are the producer that raised it. Order matters more
         // than it looks -- see Channel::push/wake.
-        if (task_notify_.publish(from)) task_in_->wake(my_ring, sig, ring());
+        if (task_notify_.publish(from)) wake_if_parked(my_ring, sig);
         return true;
     }
 
@@ -636,7 +637,7 @@ public:
     }
     bool post_iofused_task(uint32_t from, const Task& task, Ring& my_ring, LoopSignals& sig) {
         if (!post_iofused_task_quiet(from, task, sig)) return false;
-        if (task_notify_.publish(from)) task_in_->wake(my_ring, sig, ring());
+        if (task_notify_.publish(from)) wake_if_parked(my_ring, sig);
         return true;
     }
     bool post_iofused_tasks_quiet(uint32_t from, const Task* tasks, uint32_t count,
@@ -662,24 +663,30 @@ public:
             from, task, [&](Task& queued) { queued.enqueue_us_low = sig.next_age_stamp(); });
     }
     void flush_task_notify(uint32_t from, Ring& my_ring, LoopSignals& sig) {
-        if (task_notify_.publish(from)) task_in_->wake(my_ring, sig, ring());
+        if (task_notify_.publish(from)) wake_if_parked(my_ring, sig);
     }
     bool post_client(uint32_t from, Client* c, Ring& my_ring, LoopSignals& sig) {
-        if (!client_in_[from].push(c, sig)) return false;
+        if (!client_in_[from].push_prepared(c, sig, [&](auto&) {
+                client_pending_.fetch_add(1, std::memory_order_relaxed);
+            })) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (client_notify_.set(from)) client_in_[from].wake(my_ring, sig, ring());
+        if (client_notify_.set(from)) wake_if_parked(my_ring, sig);
         return true;
     }
     bool post_release(uint32_t from, const BorrowRelease& r, Ring& my_ring, LoopSignals& sig) {
-        if (!release_in_[from].push(r, sig)) return false;
-        if (release_notify_.set(from)) release_in_[from].wake(my_ring, sig, ring());
+        if (!release_in_[from].push_prepared(r, sig, [&](auto&) {
+                release_pending_.fetch_add(1, std::memory_order_relaxed);
+            })) return false;
+        if (release_notify_.set(from)) wake_if_parked(my_ring, sig);
         return true;
     }
     bool post_client_transfer(uint32_t from, const ClientTransfer& transfer, Ring& my_ring,
                               LoopSignals& sig) {
-        if (!transfer_in_[from].push(transfer, sig)) return false;
+        if (!transfer_in_[from].push_prepared(transfer, sig, [&](auto&) {
+                transfer_pending_.fetch_add(1, std::memory_order_relaxed);
+            })) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (transfer_notify_.set(from)) transfer_in_[from].wake(my_ring, sig, ring());
+        if (transfer_notify_.set(from)) wake_if_parked(my_ring, sig);
         return true;
     }
     uint32_t client_transfer_free_slots(uint32_t from) const {
@@ -796,6 +803,11 @@ public:
 
     template <bool IofusedPrivateQueue, uint32_t LaneCap, typename Fn>
     uint32_t drain_tasks_unmasked_capped(Fn&& fn, bool* hit_bound = nullptr) {
+        // Capture notifications before the independent audit, as on masked
+        // drains. Leaving them set would revisit the same empty lanes next pass.
+        // A racing publication after this take retains its bit for a later turn.
+        for (uint32_t word = 0; word < NotifyMask::kWords; ++word)
+            (void)task_notify_.take(word);
         static_assert(LaneCap != 0);
         uint32_t n = 0;
         Task t;
@@ -858,6 +870,8 @@ public:
         };
 
         if (unmasked) {
+            for (uint32_t word = 0; word < NotifyMask::kWords; ++word)
+                (void)task_notify_.take(word);
             for (uint32_t producer = 0; producer < nchan_; producer++) take_lane(producer);
             return n;
         }
@@ -909,6 +923,7 @@ public:
                 }
             }
         }
+        if (n) client_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
 
@@ -930,6 +945,7 @@ public:
                 }
             }
         }
+        if (n) release_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
 
@@ -951,6 +967,7 @@ public:
                 }
             }
         }
+        if (n) transfer_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
 
@@ -1005,14 +1022,14 @@ public:
         // repairs task notifications while it is busy too.
         const bool task_consumer = role() == Role::Ex || fused_executor_context_;
         const bool sample_inbox_age = sig_.age_sample_rate && task_consumer;
+        uint64_t task_bits[NotifyMask::kWords]{};
         for (uint32_t i = 0; i < nchan_; i++) {
             const uint32_t task_depth = task_in_->sample_depth(i);
-            d += task_depth + client_in_[i].depth() + release_in_[i].depth() +
-                 transfer_in_[i].depth();
+            d += task_depth;
             // The 100-microsecond sweep visits every producer: republish a missing summary
             // bit whenever its lane is nonempty. drain_tasks_unmasked before park supplies
             // a second mask-independent progress check.
-            if (task_consumer && task_depth) (void)task_notify_.set(i);
+            if (task_consumer && task_depth) task_bits[i >> 6] |= uint64_t{1} << (i & 63);
             // An empty lane has no age sample. Its retired slot may still carry the previous
             // low-32-bit stamp, so consulting newest_nonzero() here would feed stale/sentinel age
             // into the EWMA after the queue drained.
@@ -1028,6 +1045,21 @@ public:
                 }
             }
         }
+        if (task_consumer) {
+            for (uint32_t word = 0; word < NotifyMask::kWords; ++word) {
+                const auto missing = task_bits[word] & ~task_notify_.peek(word);
+                if (missing) task_notify_.restore(word, missing);
+            }
+        }
+        // Preserve the measured quantity: actual head/tail depths, including
+        // unnotified work. The independent occupancy guard proves an entire cold
+        // family empty; a nonzero count still samples every lane of that family.
+        if (client_pending_.load(std::memory_order_acquire))
+            for (uint32_t i = 0; i < nchan_; ++i) d += client_in_[i].depth();
+        if (release_pending_.load(std::memory_order_acquire))
+            for (uint32_t i = 0; i < nchan_; ++i) d += release_in_[i].depth();
+        if (transfer_pending_.load(std::memory_order_acquire))
+            for (uint32_t i = 0; i < nchan_; ++i) d += transfer_in_[i].depth();
         sig_.depth_sum += d;
         sig_.depth_samples++;
         if (sample_inbox_age) {
@@ -1039,17 +1071,12 @@ public:
         return true;
     }
 
-    // Arm/disarm every inbound channel around a block. Producers only pay a wake syscall while
-    // these are armed. ALWAYS re-check the channels after arming and before actually blocking:
+    // All inbound families share this physical worker's existing park word.
+    // Publish once instead of writing 3N channel flags. The queue-depth audits,
+    // notify publication and fence are unchanged. ALWAYS re-check after arming:
     // a producer that pushed just before the flag was set would not have woken us.
     void arm_blocked() {
         parked_.store(true, std::memory_order_release);
-        task_in_->arm_blocked();
-        for (uint32_t i = 0; i < nchan_; i++) {
-            client_in_[i].arm_blocked();
-            release_in_[i].arm_blocked();
-            transfer_in_[i].arm_blocked();
-        }
         // The other half of the Dekker pair: publishing blocked intent is a store, and
         // the role-specific inbound recheck is a load of a different location. Without
         // this fence, the load can precede the store, letting a producer see unblocked
@@ -1058,12 +1085,6 @@ public:
     }
     void clear_blocked() {
         parked_.store(false, std::memory_order_release);
-        task_in_->clear_blocked();
-        for (uint32_t i = 0; i < nchan_; i++) {
-            client_in_[i].clear_blocked();
-            release_in_[i].clear_blocked();
-            transfer_in_[i].clear_blocked();
-        }
     }
     bool parked() const { return parked_.load(std::memory_order_acquire); }
 
@@ -1156,6 +1177,11 @@ public:
     // summary hints from becoming the sole progress mechanism.
     template <bool IofusedPrivateQueue = false, typename Fn>
     uint32_t drain_tasks_unmasked(Fn&& fn) {
+        // Capture notifications before the independent audit, as on masked
+        // drains. Leaving them set would revisit the same empty lanes next pass.
+        // A racing publication after this take retains its bit for a later turn.
+        for (uint32_t word = 0; word < NotifyMask::kWords; ++word)
+            (void)task_notify_.take(word);
         uint32_t n = 0;
         Task t;
         for (uint32_t p = 0; p < nchan_; p++) {
@@ -1178,6 +1204,10 @@ public:
     }
     template <typename Fn>
     uint32_t drain_clients_unmasked(Fn&& fn) {
+        // Count reservations precede queue publication; retire removes them only
+        // after callbacks. Zero is an independent empty witness even if a notify
+        // hint was lost. An in-flight producer can only cause an extra scan.
+        if (!client_pending_.load(std::memory_order_acquire)) return 0;
         uint32_t n = 0;
         Client* c = nullptr;
         for (uint32_t p = 0; p < nchan_; p++)
@@ -1186,10 +1216,15 @@ public:
                 client_in_[p].retire();
                 n++;
             }
+        if (n) client_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
     template <typename Fn>
     uint32_t drain_releases_unmasked(Fn&& fn) {
+        // Count reservations precede queue publication; retire removes them only
+        // after callbacks. Zero is an independent empty witness even if a notify
+        // hint was lost. An in-flight producer can only cause an extra scan.
+        if (!release_pending_.load(std::memory_order_acquire)) return 0;
         uint32_t n = 0;
         BorrowRelease r;
         for (uint32_t p = 0; p < nchan_; p++)
@@ -1198,10 +1233,15 @@ public:
                 release_in_[p].retire();
                 n++;
             }
+        if (n) release_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
     template <typename Fn>
     uint32_t drain_client_transfers_unmasked(Fn&& fn) {
+        // Count reservations precede queue publication; retire removes them only
+        // after callbacks. Zero is an independent empty witness even if a notify
+        // hint was lost. An in-flight producer can only cause an extra scan.
+        if (!transfer_pending_.load(std::memory_order_acquire)) return 0;
         uint32_t n = 0;
         ClientTransfer transfer;
         for (uint32_t p = 0; p < nchan_; p++)
@@ -1210,6 +1250,7 @@ public:
                 transfer_in_[p].retire();
                 n++;
             }
+        if (n) transfer_pending_.fetch_sub(n, std::memory_order_release);
         return n;
     }
 
@@ -1226,6 +1267,7 @@ public:
         } else if (slots_.size() < ReadyMask::kSlots) {
             s = static_cast<uint32_t>(slots_.size());
             slots_.push_back(nullptr);
+            slot_words_ = static_cast<uint32_t>((slots_.size() + 63) / 64);
         } else
             return kNoWbSlot;  // table full: caller stays on the channel path
         slots_[s] = c;
@@ -1252,15 +1294,17 @@ public:
     // Exact sender-private high-water word. Assignment alone grows slots_; reserve changes
     // capacity, and release/reuse never shrink the high water. Thus even a late notification
     // for a released slot is drained, while no producer can name a word above this bound.
-    uint32_t wb_slot_words() const { return static_cast<uint32_t>((slots_.size() + 63) / 64); }
+    uint32_t wb_slot_words() const { return slot_words_; }
 
     ReadyMask& ready() { return ready_; }
 
-    // Producer side of the park protocol: called by whoever performed the empty->flagged transition
-    // on this thread's ready mask (that RMW is the fence the load below leans on).
+    // Producer side of the park protocol for ready and inbound-channel edges.
+    // The caller publishes the payload and notify bit before checking this word;
+    // arm_blocked's fence and full inbound recheck retain the original handshake.
     void wake_if_parked(Ring& my_ring, LoopSignals& sig) {
-        if (ring_ && parked_.load(std::memory_order_acquire)) {
-            my_ring.msg_to(*ring_, ur_tag(UrKind::Wake, nullptr));
+        Ring* peer = ring();
+        if (peer && parked_.load(std::memory_order_acquire)) {
+            my_ring.msg_to(*peer, ur_tag(UrKind::Wake, nullptr));
             sig.wakes_sent++;
         }
     }
@@ -1271,33 +1315,36 @@ public:
     bool any_io_inbound() const {
         if (ready_.any()) return true;
         if (client_notify_.any() || transfer_notify_.any()) return true;
-        for (uint32_t i = 0; i < nchan_; i++)
-            if (client_in_[i].depth() || transfer_in_[i].depth()) return true;
-        return false;
+        return cold_inbound_depth(client_pending_, client_in_) ||
+               cold_inbound_depth(transfer_pending_, transfer_in_);
     }
     // Quantum readiness needs actual debt: notification bits may be stale after
     // an unmasked sweep. Inspect lane depths without consuming or entering the kernel.
     bool long_yield_inbound_ready(bool fused = false) const {
         if (fused && ready_.any()) return true;
+        if (cold_inbound_depth(release_pending_, release_in_) ||
+            (fused && (cold_inbound_depth(client_pending_, client_in_) ||
+                       cold_inbound_depth(transfer_pending_, transfer_in_)))) return true;
         for (uint32_t i = 0; i < nchan_; ++i)
-            if (task_in_->depth(i) || release_in_[i].depth() ||
-                (fused && (client_in_[i].depth() || transfer_in_[i].depth()))) return true;
+            if (task_in_->depth(i)) return true;
         return false;
     }
     bool any_ex_inbound() const {
         if (task_notify_.any() || release_notify_.any()) return true;
+        if (cold_inbound_depth(release_pending_, release_in_)) return true;
         for (uint32_t i = 0; i < nchan_; i++)
-            if (task_in_->depth(i) || release_in_[i].depth()) return true;
+            if (task_in_->depth(i)) return true;
         return false;
     }
     bool any_fused_inbound() const {
         if (ready_.any() || task_notify_.any() || client_notify_.any() || release_notify_.any() ||
             transfer_notify_.any())
             return true;
+        if (cold_inbound_depth(client_pending_, client_in_) ||
+            cold_inbound_depth(release_pending_, release_in_) ||
+            cold_inbound_depth(transfer_pending_, transfer_in_)) return true;
         for (uint32_t i = 0; i < nchan_; i++)
-            if (task_in_->depth(i) || client_in_[i].depth() || release_in_[i].depth() ||
-                transfer_in_[i].depth())
-                return true;
+            if (task_in_->depth(i)) return true;
         return false;
     }
     bool ex_inbound_quiesced() const {
@@ -1320,6 +1367,16 @@ public:
     std::atomic<bool>& stop_flag() { return stop_; }
 
 private:
+    // A nonzero reservation still checks actual queue depths: it may precede the
+    // tail publication. Zero skips only a proven-empty cold channel family. The
+    // independent task audit and the post-arm fence/recheck remain mandatory.
+    template <typename Channels>
+    bool cold_inbound_depth(const std::atomic<uint32_t>& pending, const Channels& lanes) const {
+        if (!pending.load(std::memory_order_acquire)) return false;
+        for (uint32_t i = 0; i < nchan_; ++i)
+            if (lanes[i].depth()) return true;
+        return false;
+    }
     friend struct ThreadCtxLayoutLock;
     uint32_t id_ = 0;
     std::atomic<Role> role_{Role::Idle};
@@ -1363,6 +1420,9 @@ private:
     NotifyMask release_notify_;   // "which producers returned store borrows to me"
     NotifyMask transfer_notify_;  // "which IO producers handed connection ownership to me"
     uint32_t nchan_ = 0;
+    // Existing notification-line padding: borrowed GET replies can publish this
+    // on every request. Do not add their stores to the age-sampling/owner tail.
+    std::atomic<uint32_t> release_pending_{0};
     uint64_t depth_sample_next_us_ = 0;
 
     // IO-only cold path. A nullptr in client_in is the notification token; payload ownership
@@ -1374,6 +1434,8 @@ private:
     std::vector<Shard*> shards_;
     std::vector<Client*> clients_;
     std::atomic<uint32_t> client_count_{0};
+    // Former owner-private padding; keep cold-channel producer RMWs elsewhere.
+    uint32_t slot_words_ = 0;
     LoopSignals sig_;
     // Cold writeback-engine publication; keep it separate from the hot transport fields.
     std::atomic<WbEngine*> wb_engine_{nullptr};
@@ -1385,6 +1447,10 @@ private:
     // Optional read-local state uses one owning tail pointer; ThreadCtx stays 1408 bytes
     // regardless of whether read-local is enabled.
     std::unique_ptr<ReadLocalThreadState> read_local_state_;
+    // Cold channel occupancy uses former tail padding. Counts include accepted
+    // pushes not yet published and callbacks not yet retired; task traffic and
+    // ready-mask completions never modify this line.
+    std::atomic<uint32_t> client_pending_{0}, transfer_pending_{0};
 };
 
 struct ThreadCtxLayoutLock {
@@ -1392,6 +1458,8 @@ struct ThreadCtxLayoutLock {
     static constexpr size_t transfer_in_offset = offsetof(ThreadCtx, transfer_in_);
     static constexpr size_t scan_holds_offset = offsetof(ThreadCtx, atomic_scan_holds_);
     static constexpr size_t total_commands_offset = offsetof(ThreadCtx, total_commands_);
+    static constexpr size_t slot_words_offset = offsetof(ThreadCtx, slot_words_);
+    static constexpr size_t release_pending_offset = offsetof(ThreadCtx, release_pending_);
 };
 
 // Offset assertions lock transport/accounting cache-line separation as well as size.
@@ -1401,6 +1469,10 @@ static_assert(ThreadCtxLayoutLock::task_in_offset == 72);
 static_assert(ThreadCtxLayoutLock::transfer_in_offset == 96);
 static_assert(ThreadCtxLayoutLock::scan_holds_offset == 120);
 static_assert(ThreadCtxLayoutLock::total_commands_offset == 408);
+static_assert(ThreadCtxLayoutLock::slot_words_offset == 956);
+static_assert(ThreadCtxLayoutLock::release_pending_offset == 764);
+static_assert(ThreadCtxLayoutLock::slot_words_offset / 64 !=
+              ThreadCtxLayoutLock::release_pending_offset / 64);
 static_assert(sizeof(ThreadCtx) == 1408,
               "read-local state must stay out of the baseline ThreadCtx allocation");
 

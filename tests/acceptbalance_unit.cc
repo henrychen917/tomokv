@@ -79,6 +79,7 @@ struct CoreConcurrencyTest {
             cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
             cfg.protected_mode = 0;
             cfg.accept_balance = margin;
+            cfg.net_incoming_cpu = 0;  // Exercise accept balancing rather than CPU placement.
             cfg.save.clear();
             require(server.init(cfg), "server state init");
             require(bool(server.accept_inflight_) == (margin != 0), "allocation iff enabled");

@@ -382,6 +382,30 @@ try:
     expect(b.drain(0.4), b"", "TRACKING off stops BCAST")       # negative control
     checks += 6
 
+    # EXEC publishes expired TTLs before its IO owner retires the reply. The
+    # transaction's self-write stamp must precede the subsequent expiry stamp,
+    # otherwise NOLOOP can replace the expiry with an older, suppressed write.
+    # Every fresh transaction must deliver; a missing notification is a failure.
+    for attempt in range(24):
+        expiry = new()
+        receiver = new(resp3=True)
+        receiver_id = receiver.command("CLIENT", "ID")
+        expiry.command("CLIENT", "TRACKING", "ON", "BCAST", "NOLOOP",
+                       "REDIRECT", str(receiver_id))
+        key = f"bc:exec-expiry:{attempt}".encode()
+        expiry.command("MULTI")
+        expect(expiry.command("SET", key, "v", "PX", "1"), b"QUEUED", "queue TTL")
+        expect(expiry.command("SET", key + b":other", "v"), b"QUEUED", "queue other key")
+        expect(expiry.command("DEBUG", "SLEEP", "0.1"), b"QUEUED", "queue expiry window")
+        expect(expiry.command("GET", key), b"QUEUED", "queue frozen-cut read")
+        expect(expiry.command("EXEC"), [b"OK", b"OK", b"OK", b"v"],
+               "EXEC retains its read-time cut")
+        expect(receiver.raw_reply(), push(key), "NOLOOP retains post-commit expiry")
+        expect(admin.command("GET", key), None, "expiry actually removed the key")
+        expiry.close()
+        receiver.close()
+        checks += 1
+
     # ---- 5. OPTIN / OPTOUT -------------------------------------------------------------------
     o = new(resp3=True)
     expect(o.command("CLIENT", "TRACKING", "on", "OPTIN"), b"OK", "OPTIN on")

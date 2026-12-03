@@ -45,7 +45,7 @@ def inventory():
 
 # Deliberate existing lifetime/representation differences, exercised and recorded.
 IMMUTABLE = set('hll-sparse-max-bytes unixsocket unixsocketperm dir dbfilename '
-                'net-io thread-mode read-local zc-min-read-local reorder wb-policy wb-small-pipe wb-complete-visits '
+                'net-io net-incoming-cpu net-busy-poll-us net-prefer-busy-poll thread-mode read-local zc-min-read-local reorder wb-policy wb-small-pipe wb-complete-visits wb-complete-wait-us '
                 'key-lb key-lb-damping client-lb accept-balance flip-auto appendfilename appenddirname tls-port '
                 'tls-cert-file tls-key-file tls-ca-cert-file tls-ca-cert-dir '
                 'tls-protocols tls-ciphers tls-ciphersuites tls-prefer-server-ciphers '
@@ -61,8 +61,8 @@ LIFETIME_DIFFERENCES = set('hll-sparse-max-bytes '
                            'tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers '
                            'tls-ciphersuites tls-key-file tls-port tls-prefer-server-ciphers '
                            'tls-protocols tracking-table-max-keys'.split())
-NATIVE_IMMUTABLE = set('net-io thread-mode read-local reorder wb-policy wb-small-pipe '
-                       'wb-complete-visits key-lb key-lb-damping client-lb flip-auto accept-balance'.split())
+NATIVE_IMMUTABLE = set('net-io net-incoming-cpu net-busy-poll-us net-prefer-busy-poll thread-mode read-local reorder wb-policy wb-small-pipe '
+                       'wb-complete-visits wb-complete-wait-us key-lb key-lb-damping client-lb flip-auto accept-balance'.split())
 
 
 def probe(run, mode, label, extra):
@@ -82,7 +82,15 @@ def probe(run, mode, label, extra):
                 key = name + ':get-default'
                 run.rows[key] = old
                 if not run.oracle:
-                    run.check(label + ' oracle ' + key, old, run.reference[key])
+                    # RELEASE-1.1 / CONFIGURATION document these exact default
+                    # differences; keep them visible, excluded from parity.
+                    defaults = {'client-default-resp': b'2', 'req-res-logfile': b'',
+                                'shutdown-timeout': b'0'}
+                    if name in defaults:
+                        expect(old, run.reference[key], root='CONFIG-DOCUMENTED-DEFAULT / ' + name,
+                               known=[name.encode(), defaults[name]])
+                    else:
+                        run.check(label + ' oracle ' + key, old, run.reference[key])
             if not old:
                 run.check(label + ' oracle-only absence ' + name, run.oracle, True)
                 continue

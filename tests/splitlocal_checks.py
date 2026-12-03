@@ -66,7 +66,7 @@ def emit(root, output):
         loop = method(source, prefix + 'run_loop')
         polls = cpp.findall(r'\b' + prefix + r'epoll_pass<([^>]+)>\((0|wait_ms)\)', loop)
         assert len(polls) == 3 and [p[1] for p in polls] == ['0', 'wait_ms', 'wait_ms'], 'epoll callback inventory'
-        assert loop.count('const unsigned wait_ms = idle_timeout_ms();') == 1, 'both parks share the cron deadline'
+        assert loop.count('const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);') == 1, 'both parks share the cron deadline'
         code.append('template<bool U, bool T, bool F> consteval bool ' + prefix +
                     'epoll_pass(int) { return F; }\n'
                     'template<bool HasUnix, bool HasTls, bool Fused>\n'

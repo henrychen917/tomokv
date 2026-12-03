@@ -238,6 +238,7 @@
         io_uring_sqe* s = ring_.sqe();
         if (!s) {
             self_->sig().sqe_starved++;
+            receive_work_pending_ = true;
             return;
         }
         io_uring_prep_cancel64(s, ur_tag(UrKind::RecvMulti, c), 0);
@@ -282,6 +283,7 @@
         io_uring_sqe* s = ring_.sqe();
         if (!s) {
             self_->sig().sqe_starved++;
+            receive_work_pending_ = true;
             return false;  // retried from flush_ready next pass
         }
         io_uring_prep_recv_multishot(s, c->fd(), nullptr, 0, 0);

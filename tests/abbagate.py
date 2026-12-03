@@ -2797,7 +2797,15 @@ def self_test():
 
         def setUp(self):
             from _abba_test_fixtures import compact_json_fixture
+            from types import SimpleNamespace
             compact_json_fixture(self)
+            # The campaign is mocked; its disk input must be mocked as well.
+            # abba_binaries' dedicated boundary controls exercise the real
+            # low-space refusal, independent of the developer's build volume.
+            disk = mock.patch("abba_binaries.shutil.disk_usage",
+                              return_value=SimpleNamespace(free=1 << 50))
+            disk.start()
+            self.addCleanup(disk.stop)
             original_git = git
             patcher = mock.patch(__name__ + ".git", side_effect=lambda *args:
                                  self.fixture_git[args] if args in self.fixture_git else original_git(*args))

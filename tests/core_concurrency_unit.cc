@@ -81,6 +81,7 @@ struct CoreConcurrencyTest {
             require(server.placement_.reserve_runtime_roles(thread_count),
                     "reserve placement roles");
             Config config;
+            config.wb_policy = 1;  // State-only fixture: no kernel ring for policy-2 wakes.
             config.atomic = atomic;
             config.shards = shard_count;
             config.databases = databases;
@@ -402,7 +403,44 @@ struct CoreConcurrencyTest {
         // later census/shard walk in this tail now fails deterministically.
         ack_loop->self_->shards().assign(1, nullptr);
     }
+    template <bool Fused, bool Reorder = false>
+    static void dormant_continuation() {
+        Fixture<Fused> f(false);
+        unsigned empty_cq = 0;
+        if constexpr (Fused) {
+            f.io.fused_executor_ = &f.loops[f.io_id];
+            auto& cq = f.loops[f.io_id].ring_.raw()->cq;
+            cq.khead = cq.ktail = &empty_cq;
+        }
+        for (unsigned kind = 0; kind != 3; ++kind) {
+            Client client(-1);
+            f.client(client);
+            prepare(client, {Slice("GET"), Slice("continuation")}, f.server);
+            client.rob().publish();
+            client.set_recv_armed(true);
+            client.set_wb_dormant();
+            if (kind == 0) client.set_blocked(true);
+            if (kind == 1) client.barrier_acquire(BarrierOwner::Scatter);
+            f.io.mark_active(&client);
+            require(client.wb_dormant() && client.in_active() &&
+                        client.rob().at(0).state.load() != OpState::Done,
+                    "dormant continuation owns an unfinished IO retry");
+            if constexpr (Reorder)
+                f.io.template r7_flush_ready<false, true, Fused>();
+            else
+                f.io.template flush_ready<false, true, Fused>();
+            require(client.in_active() == (kind != 2) && f.io.active_.size() == (kind != 2),
+                    "WB dormancy retains blocked/barrier continuations, but parks ordinary waits");
+            client.set_serve_pending(false);
+            client.set_in_active(false);
+            f.io.active_.v.clear();
+        }
+    }
+
     static void drain_ack() {
+        dormant_continuation<false>();
+        dormant_continuation<true>();
+        dormant_continuation<true, true>();
         Fixture f;
         auto& loop = f.loops[f.source];
         loop.lb_sample_rate_ = f.server.lb_sample_rate();

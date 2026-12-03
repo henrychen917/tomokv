@@ -362,6 +362,7 @@ uint32_t long_yield_rotation(bool abandon = false, bool oldest = false) {
         if (srv_->worker_of_shard(p.task.shard) != self_->id()) std::abort();
         const uint64_t started = p.arm.latency_tracking ? latency_tracking_start() : 0;
         bool finished = abandon;
+        auto wb_slow = wb_slow_scope(!abandon);
         if (!abandon) {
             stats.resumptions.fetch_add(1, std::memory_order_relaxed);
             stats.slices.fetch_add(1, std::memory_order_relaxed);

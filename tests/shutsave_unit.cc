@@ -336,7 +336,7 @@ struct CoreConcurrencyTest {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(Op) == 336 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
     static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     require(argc >= 2,

@@ -280,6 +280,12 @@ if (!joined) {
             if (!state.decision.aborted.load(std::memory_order_acquire) &&
                 state.final_reply == MultiFinalReply::Exec) {
                 assemble_ownerless_replies<Tracked>(state, owner_thread_id);
+                // All owners joined their notification records. Stamp these
+                // writes before publishing the decision: maintenance can reap
+                // an elapsed TTL as soon as the transaction becomes visible.
+                // Sealing only at IO retirement would give the older self-write
+                // a newer stamp than that expiry, suppressing it under NOLOOP.
+                if (notify) notify_tracking_commit(*carrier);
                 const uint64_t ticket =
                     server.atomic_commit_group_cas(state.decision.epoch, [&](uint64_t shared) {
                         // Install a queued pause before publishing the read/GC

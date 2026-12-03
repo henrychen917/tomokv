@@ -1293,7 +1293,7 @@ int main(int argc, char** argv) {
         R::config();
     else if (mode == "config-knobs")
         R::config_knobs();
-    else if (mode == "wb-small-pipe" || mode == "wb-complete-visits")
+    else if (mode == "wb-small-pipe" || mode == "wb-complete-visits" || mode == "wb-complete-wait-us")
         R::writeback_knob(mode.c_str());
     else if (mode == "config-bounds")
         test_config_bounds(argc == 3 ? argv[2] : nullptr);

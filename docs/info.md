@@ -54,7 +54,8 @@ store on shard migration. See [the configuration reference](configuration.md#dbs
 | STATS | No | Existing shard/thread/network gauges; `wb_served_complete`, `wb_served_half`, `wb_served_units`, `wb_served_large`, `wb_served_single`, `wb_served_other` and `wb_visits_deferred` count, per write-back visit of a connection, which rule admitted the serve (the first that holds, in the order single, staged or reply units, large, complete or half) or that the visit was deferred; compare with `sends_submitted` |
 | COMMANDSTATS | No | Existing command call counters |
 | FLIPCTL | No | Controller report |
-| WRITEBACK | No | Writeback policy report |
+| WRITEBACK | No | Reply-batching configuration and group/send counters |
+| NAPI | No | NIC-core placement, busy-poll configuration and per-thread admission counters |
 | LB | No | Load-balancing signal snapshots |
 | CPU | No | Process/child/main-thread CPU usage |
 | LATENCYSTATS | No | Command execution histogram percentiles, when tracking is enabled |
@@ -196,7 +197,7 @@ this build: that candidate was reverted.
 | `long_yield_quanta_timed`, `long_yield_quanta_drained` | counters | Service calls ending at the elapsed budget / with no pending long commands. |
 | `long_yield_quantum_max_ns` | nanoseconds maximum | Largest observed service duration, max across threads; it can exceed a budget because a slice is cooperative. |
 | `long_yield_quantum_ns` | nanoseconds constant | Production quantum Q = 50000; not a latency promise. |
-| `idle_thread_%u` | per-thread counters | Physical thread N: parks, sent/received wake signals, empty passes, passes continuing to spin, and shortened spin episodes ending at the production limit; sampled independently. |
+| `idle_thread_%u` | per-thread counters | `parks`, `wakes_sent`, `wakes_recv`, `empty_passes`, `spin_passes`, `shortened` for physical thread N; see [idle and pass counters](#idle-and-pass-counters). |
 | `net_io_recv_multishot_threads` | count | Physical threads whose IO loop registered its provided-buffer ring (io_uring engine and the boot probe passed; in 2s every thread provisions a dormant IO loop). 0 means every plain TCP connection uses single-shot recv (epoll engine, or the kernel or ring registration refused multishot) and every `net_io_recv_*` field below stays 0. See [receive policy](configuration.md#receive-ring), automatic by default in 1.1.5. |
 | `net_io_recv_multishot_arms`, `net_io_recv_multishot_rearms` | counters | Multishot recv requests armed / of which re-arms after a completion without `IORING_CQE_F_MORE` (a connection's return from single-shot to multishot counts as an arm, not a re-arm). |
 | `net_io_recv_multishot_completions`, `net_io_recv_multishot_bytes` | counters | Completions carrying a provided buffer / bytes copied from provided buffers into connection read buffers. |
@@ -234,3 +235,97 @@ LATENCYSTATS uses `latency_percentiles_usec_<command>` with configured
 list defaults to `50 99 99.9`; an empty list emits no percentile values. The
 script latency-tracking repair reported by h3fix11 is absent from this base;
 see [release limitations](RELEASE-1.1.md#known-limitations).
+
+## Writeback
+
+`INFO WRITEBACK` is also included in the default/all reports. These settings are
+reported for every policy; completion-wait settings only affect policy 1.
+
+| Field | Meaning |
+| --- | --- |
+| `wb_policy` | `0`: flush ready replies; `1`: composite completion/half-prefix rule; `2` (default): parse-group reply batching. |
+| `wb_small_pipe` | Policy-1 small-pipeline threshold, now `64`; `0` selects the half-prefix rule. |
+| `wb_complete_visits` | Legacy configured value, default `3`; `0` requests unbounded waiting and positive values request auto, unless overridden by the new age setting. It no longer counts visits. |
+| `wb_complete_wait_us` | Effective configured age setting: `-1` automatic (default), `0` unbounded, positive microseconds. |
+| `wb_complete_wait_auto_floor_us`, `wb_complete_wait_auto_cap_us` | Automatic age bounds: `1000` and `4000` microseconds. The learned estimate is per IO thread and is not emitted here. |
+| `wb_complete_wait_basis` | Literal `oldest_incomplete_op_age`: age since dispatch of the first unfinished request. |
+
+Policy 2 additionally emits `wb_rule:ifid_groups`. Each counter below has both
+an aggregate `wb_` prefix and a physical-thread `wb_thread_N_` prefix. Counters
+are cumulative and sampled independently; CONFIG RESETSTAT does not rebase
+them. They are not a simultaneous process-wide snapshot.
+
+| Suffix | Meaning |
+| --- | --- |
+| `groups_formed`, `group_requests` | Groups sealed after parsing and requests included in those groups. |
+| `sends`, `partial_sends` | Kernel send attempts, and attempts carrying an incomplete group's prefix. These are not completed-send or request counts. |
+| `partial_slow_command`, `partial_owner_busy`, `partial_byte_escape` | Partial-send reasons: heavy/blocked command or admission needing earlier reply retirement, relevant busy owner, or byte escape. Reasons can overlap. |
+| `holds_started` | Transitions into holding a ready reply prefix for the rest of its group. |
+| `visits`, `held_visits` | Group-policy evaluations and evaluations holding ready replies. |
+| `prefix_ops_scanned` | Completed requests inspected while extending the cached ready prefix. |
+| `replies_held_pass_sum`, `passes` | Sum of held-reply samples across published IO passes and number of those passes. |
+| `held_reply_ns`, `elapsed_ns` | Held replies weighted by elapsed pass time, and elapsed time used for the weighting, in nanoseconds. |
+| `completion_news`, `input_news`, `owner_news`, `other_news` | Relevant completion, input, owner-state and other events (including rerouting, close and transport work). Events can coalesce; out-of-order completions need not cause a visit. |
+| `owner_checks`, `owner_changes` | Checks of owners referenced by held groups, and observed changes. |
+| `dormant_visits`, `dormant_starts` | Evaluations after a held connection is reactivated, and entries into dormancy. Unchanged dormant connections need no per-pass visit. |
+| `mean_group_size` | `group_requests / groups_formed`. |
+| `sends_per_group` | `sends / groups_formed`; a send may contain several groups. |
+| `replies_held_per_pass` | `replies_held_pass_sum / passes`. |
+| `replies_held_time_weighted` | `held_reply_ns / elapsed_ns`. |
+
+Ratios are printed to six decimal places, or zero when the denominator is zero.
+`wb_thread_N_running_slow` is `1` while that owner is executing a heavy
+command and `0` otherwise. Nested execution is represented by the same flag;
+it is not a count of commands or a total across threads.
+See [reply batching](configuration.md#reply-batching-in-116) for the rules.
+
+## NAPI
+
+`INFO NAPI` (case-insensitive) is included in INFO/default/all reports. NAPI is
+the Linux network packet polling facility. Placement and polling are separate:
+NIC-core placement defaults on; busy polling defaults off.
+
+| Field | Meaning |
+| --- | --- |
+| `net_incoming_cpu` | Configured CPU-directed admission switch (`1` by default). |
+| `net_busy_poll_us`, `net_prefer_busy_poll` | Requested polling budget in microseconds and preference switch (both default `0`). |
+| `net_incoming_cpu_selector_updates` | Successful reuseport selector installations, including temporary hash fallback during listener changes. |
+| `net_incoming_cpu_selector_failures` | Selector installation/allocation failures. |
+| `net_incoming_cpu_selector_errno` | Last selector error as a positive errno; cleared by a successful installation. |
+| `placed_same_cpu`, `placed_same_l3`, `placed_other` | Aggregate admission samples placed on the incoming CPU, on another CPU sharing its L3, or elsewhere/unknown. |
+| `net_napi_thread_N` | Comma-separated configuration and admission samples for physical thread N, including dormant IO roles. |
+
+Each `net_napi_thread_N` row contains:
+
+| Subfield | Meaning |
+| --- | --- |
+| `cpu`, `active` | Pinned worker CPU and whether this physical thread currently serves clients. |
+| `registered`, `errno` | Kernel polling setup accepted (`1`) or inactive/failed (`0`), and its positive error number (`0` on success or when polling was not requested). |
+| `busy_poll_us`, `prefer_busy_poll` | Requested per-thread budget and preference. |
+| `placed_same_cpu`, `placed_same_l3`, `placed_other` | The three mutually exclusive placement categories above, attributed to the selected serving thread. |
+| `incoming_cpu_errors`, `incoming_napi_errors` | Failed socket queries for the incoming CPU and NAPI ID. |
+| `with_napi` | TCP/TLS admission samples with a successfully read, nonzero NAPI ID. |
+| `last_incoming_cpu`, `last_napi_id` | Most recently sampled CPU (`-1` if unknown) and NAPI ID (`0` if absent). |
+
+Placement samples include refused TCP/TLS admissions; they are not a count of
+currently connected clients. Unix sockets do not contribute. Counts accumulate
+across role changes and are not RESETSTAT-rebased. Loopback has NAPI ID 0.
+`registered=1` verifies configuration, not actual NIC polling effectiveness or
+permanent connection affinity. See [network options](configuration.md#incoming-cpu-placement-and-busy-polling).
+
+## Idle and pass counters
+
+`INFO STATS` retains the per-thread `idle_thread_N` row. `parks` counts waits
+entered; `wakes_sent`/`wakes_recv` count wake signals, not commands. `empty_passes`
+counts loop passes with no work; `spin_passes` counts executor empty passes that
+continue spinning; `shortened` counts spin episodes ending at the production
+64-pass limit (the older limit was 2048). A park still requires the normal work
+recheck. These fields predate 1.1.6; their names have not changed.
+
+`recv_ring_thread_N` and `pass_requests_thread_N` also retain their 1.1.5 fields,
+including `passes`, `requests`, `capped`, `deferred`, `engages`, `disengages`,
+`active`, `peak`, `copies`, `copied_bytes` and `owned_bytes` in the latter.
+A deferred visit can count the same buffered request more than once.
+The new policy-2 `wb_*passes`, event and dormant-service counters are documented
+above. All these diagnostics are independently sampled, so compare intervals
+rather than expecting all fields to describe one instant.

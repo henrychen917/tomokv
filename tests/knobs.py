@@ -67,15 +67,17 @@ try:
     finally:
         conn.must("CONFIG", "SET", query_name, values[query_name.encode()])
     for name, expected in (("thread-mode", mode), ("net-io", engine), ("read-local", "0"),
-                           ("atomic", atomic), ("key-lb", "1"), ("client-lb", "1"),
-                           ("accept-balance", "1"),
+                           ("atomic", atomic), ("key-lb", "1"), ("client-lb", "0"),
+                           ("accept-balance", "1"), ("net-incoming-cpu", "1"),
+                           ("net-busy-poll-us", "0"), ("net-prefer-busy-poll", "0"),
                            ("flip-auto", "0"), ("reorder", "0"),
-                           ("wb-policy", "1"), ("wb-small-pipe", "16"),
-                           ("wb-complete-visits", "3"), ("key-lb-damping", "-1")):
+                           ("wb-policy", "2"), ("wb-small-pipe", "64"),
+                           ("wb-complete-visits", "3"), ("wb-complete-wait-us", "-1"), ("key-lb-damping", "-1")):
         if values.get(name.encode()) != expected.encode():
             raise AssertionError("CONFIG %s differs: %r" % (name, values.get(name.encode())))
     for name in ("read-local", "key-lb", "client-lb", "accept-balance", "key-lb-damping", "flip-auto", "net-io", "reorder", "wb-policy",
-                 "wb-small-pipe", "wb-complete-visits",
+                 "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us",
+                 "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll",
                  "hll-sparse-max-bytes", "unixsocketperm", "unixsocket",
                  "daemonize", "logfile", "syslog-enabled", "syslog-ident", "syslog-facility", "pidfile", "supervised"):
         result = conn.cmd("CONFIG", "SET", name, values[name.encode()])
@@ -97,13 +99,21 @@ try:
             raise AssertionError("AOF recovery policy did not change at runtime")
     conn.must("CONFIG", "SET", "aof-load-truncated", values[b"aof-load-truncated"])
     writeback = _lib.info(conn, "WRITEBACK")
-    for name, expected in (("wb_policy", "1"), ("wb_small_pipe", "16"), ("wb_complete_visits", "3")):
+    for name, expected in (("wb_policy", "2"), ("wb_small_pipe", "64"), ("wb_complete_visits", "3"), ("wb_complete_wait_us", "-1"),
+                           ("wb_complete_wait_auto_cap_us", "4000"),
+                           ("wb_complete_wait_auto_floor_us", "1000"),
+                           ("wb_complete_wait_basis", "oldest_incomplete_op_age")):
         if writeback.get(name) != expected:
             raise AssertionError("INFO WRITEBACK %s differs: %r" % (name, writeback))
+    napi = _lib.info(conn, "NAPI")
+    for name, expected in (("net_incoming_cpu", "1"), ("net_busy_poll_us", "0"),
+                           ("net_prefer_busy_poll", "0")):
+        if napi.get(name) != expected:
+            raise AssertionError("INFO NAPI %s differs: %r" % (name, napi.get(name)))
     server = _lib.info(conn, "server")
     for name, expected in (("thread_mode", mode), ("shards", "16"),
                            ("read_local", "0"), ("atomic", atomic), ("reorder", "0"),
-                           ("key_lb", "1"), ("client_lb", "1"), ("flip_auto", "0"),
+                           ("key_lb", "1"), ("client_lb", "0"), ("flip_auto", "0"),
                            ("flip_fingerprint_window", "0"), ("net_io", engine), ("hash", "mix64"),
                            ("zc_min", values[b"zc-min"].decode()),
                            ("multiplexing_api", "epoll" if engine == "epoll" else "io_uring")):
@@ -123,7 +133,7 @@ try:
             raise AssertionError("INFO %s names a non-executor" % field)
     lb = _lib.info(conn, "lb")
     if (lb.get("tomokv_keylb_enabled") != "1" or
-            lb.get("tomokv_clientlb_enabled") != "1" or "tomokv_lb_enabled" in lb):
+            lb.get("tomokv_clientlb_enabled") != "0" or "tomokv_lb_enabled" in lb):
         raise AssertionError("INFO LB does not report the independent switches")
     if mode == "1s":
         if not snapshot.threads or any(t.role != "fused" for t in snapshot.threads):

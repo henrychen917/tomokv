@@ -76,7 +76,7 @@ def config(cell, cpu_list, ratio):
                                          for sid in range(knobs['shards']))
     args = [part for k, v in knobs.items() for part in (f'--{k}', str(v))]
     if cell == 'fused-home-max-nopin':
-        args.append('--no-pin')
+        args += ['--no-pin', '--net-incoming-cpu', '0']
     return knobs, args
 
 

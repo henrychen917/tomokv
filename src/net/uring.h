@@ -208,6 +208,9 @@ public:
         return inited_ && (io_uring_cq_ready(&r_) ||
             (IO_URING_READ_ONCE(*r_.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)));
     }
+    bool buffered_completion_ready() const {
+        return !deferred_cqes_.empty() || long_yield_completion_ready();
+    }
 
     bool shutdown_complete() const { return !inited_ && wake_fd_ < 0; }
 

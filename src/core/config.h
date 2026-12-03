@@ -15,7 +15,7 @@
 //
 // Compile-time bounds live with their consumers: kRobWindow in net/rob.h,
 // kEmbedThreshold in store/kvobj.h, ValueSlot::kInline in cmd/scatter_engine.inc,
-// and kCommonBytes in cmd/xshard.h. Op and Client have fixed 336/1984-byte layouts.
+// and kCommonBytes in cmd/xshard.h. Op and Client have fixed 384/1984-byte layouts.
 
 #pragma once
 
@@ -680,8 +680,8 @@ struct Config {
     // Boot key-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
     // The shared controller is allocated only if either balancer is enabled.
     uint32_t key_lb = 1;
-    // Boot client-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
-    uint32_t client_lb = 1;
+    // Boot client-balancing switch; default 0, 0 disables its signals/windows, -1 invalid.
+    uint32_t client_lb = 0;
     // Boot automatic role-split switch; default 0/off, 1 enables, -1 invalid; unavailable
     // in 1s. Only its controller arms fingerprint sampling; trigger bands learn quiet jitter.
     uint32_t flip_auto = 0;
@@ -792,6 +792,11 @@ struct Config {
     uint64_t tracking_table_max_keys = 1000000;
     // Boot TLS port number; default 0 disables TLS (no SSL_CTX or BIO registry), -1 invalid.
     uint16_t tls_port = 0;
+    // Boot-only CPU placement defaults on; NAPI busy polling defaults off. Use the six pre-existing padding
+    // bytes before tls_cert_file so Config and all later offsets stay fixed.
+    uint8_t net_incoming_cpu = 1;
+    uint8_t net_prefer_busy_poll = 0;
+    uint32_t net_busy_poll_us = 0;
     // Boot certificate path; default null; required when TLS is enabled.
     const char* tls_cert_file = nullptr;
     // Boot private-key path; default null; required when TLS is enabled.
@@ -827,8 +832,11 @@ struct Config {
     bool latency_percentiles_explicit = false;
     // Borrowed boot configuration path; default null makes CONFIG REWRITE report no destination.
     const char* conf_path = nullptr;
-    // Boot writeback selector; default 1 (composite half rule), 0 flushes all, -1 invalid.
+    // Boot writeback selector; default 2 (IF/ID groups), 0 flushes all, 1 composite, -1 invalid.
     int32_t wb_policy = wb_rule::default_policy();
+    // Boot first-incomplete-Op age bound in microseconds; -1 learns ordinary
+    // dispatch-to-Done latency (1..4 ms), 0 unbounded, N > 0 fixed. In existing padding.
+    int32_t wb_complete_wait_us = -1;
     // Live query buffer bound in bytes; default 1 GiB, 0/-1 invalid; range 1 MiB..LONG_MAX.
     uint64_t client_query_buffer_limit = 1024ull * 1024 * 1024;
     // Live node roll-over budgets: default 4096 bytes and 100 entries.
@@ -837,10 +845,11 @@ struct Config {
     // Boot planner damping level; default -1 derives damping, 0 disables damping,
     // positive values set a level (dimensionless, up to INT32_MAX).
     int32_t key_lb_damping = -1;
-    // Boot small-pipeline threshold in operations; default 16, 0 uses the half rule,
+    // Boot small-pipeline threshold in operations; default 64, 0 uses the half rule,
     // -1 invalid; range 0..kRobWindow.
     uint32_t wb_small_pipe = wb_rule::kSmallPipe;
-    // Boot completion-visit bound; default 3, 0 unbounded, -1 invalid; range 0..255.
+    // Superseded boot spelling; default 3, 0 requests unbounded, 1..255 request auto.
+    // An explicit complete-wait-us in the same or higher-priority source takes precedence.
     uint32_t wb_complete_visits = wb_rule::kCompleteVisits;
     // Internal borrowed-password byte count; default 0 falls back to strlen for C-string callers.
     uint32_t requirepass_size = 0;
@@ -1091,6 +1100,7 @@ struct ConfigParseState {
     int ratio_source = 0;  // 0 = unset, 1 = conf, 2 = cli
     int place_source = 0;
     int save_source = 0;
+    int wb_wait_source = 0;  // explicit new knob: file=1, CLI=2; supersedes legacy visits
     bool quiet_compatibility_warnings = false;  // First image's database-selection parse only.
 };
 
@@ -1531,11 +1541,21 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
             }
         } else if (!std::strcmp(a, "--wb-policy")) {
             const char* value = next(nullptr);
-            if (!value || (std::strcmp(value, "0") && std::strcmp(value, "1"))) {
-                std::fprintf(diagnostics, "--wb-policy wants 0 or 1\n");
+            if (!value || (std::strcmp(value, "0") && std::strcmp(value, "1") && std::strcmp(value, "2"))) {
+                std::fprintf(diagnostics, "--wb-policy wants 0, 1 or 2\n");
                 return kConfigError;
             }
             cfg.wb_policy = std::atoi(value);
+        } else if (!std::strcmp(a, "--wb-complete-wait-us")) {
+            int32_t parsed;
+            if (!cfg_parse_key_lb_damping(next(nullptr), parsed)) {
+                std::fprintf(diagnostics, "--wb-complete-wait-us wants -1, 0 or a positive integer (max INT32_MAX)\n");
+                return kConfigError;
+            }
+            if (source >= st.wb_wait_source) {
+                cfg.wb_complete_wait_us = parsed;
+                st.wb_wait_source = source;
+            }
         } else if (!std::strcmp(a, "--wb-small-pipe") || !std::strcmp(a, "--wb-complete-visits")) {
             const bool small = !std::strcmp(a, "--wb-small-pipe");
             const char* value = next(nullptr);
@@ -1548,6 +1568,8 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 return kConfigError;
             }
             (small ? cfg.wb_small_pipe : cfg.wb_complete_visits) = parsed;
+            if (!small && source > st.wb_wait_source)
+                cfg.wb_complete_wait_us = parsed == 0 ? 0 : -1;
         } else if (!std::strcmp(a, "--key-lb")) {
             if (!cfg_parse_u32(next(nullptr), cfg.key_lb) || cfg.key_lb > 1) {
                 std::fprintf(diagnostics, "--key-lb wants 0 or 1\n");
@@ -1707,6 +1729,18 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--appendfsync wants always, everysec or no\n");
                 return kConfigError;
             }
+        } else if (!std::strcmp(a, "--net-incoming-cpu") ||
+                   !std::strcmp(a, "--net-prefer-busy-poll") ||
+                   !std::strcmp(a, "--net-busy-poll-us")) {
+            uint32_t value = 0;
+            const bool timeout = !std::strcmp(a, "--net-busy-poll-us");
+            if (!cfg_parse_u32(next(nullptr), value) || value > (timeout ? INT_MAX : 1u)) {
+                std::fprintf(diagnostics, "%s wants %s\n", a, timeout ? "0..2147483647" : "0 or 1");
+                return kConfigError;
+            }
+            if (timeout) cfg.net_busy_poll_us = value;
+            else if (!std::strcmp(a, "--net-incoming-cpu")) cfg.net_incoming_cpu = value;
+            else cfg.net_prefer_busy_poll = value;
         } else if (!std::strcmp(a, "--net-io")) {
             const char* value = next(nullptr);
             if (cfg_eq_icase(value, "uring"))
@@ -1839,15 +1873,16 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  threading: --thread-mode 2s|1s --read-local 0|1 (defaults 2s, 0)\n"
                 "             (split/fused are mode aliases)\n"
                 "    --reorder 0|1 (default 0) fused off/on shadow priority; 1 requires --thread-mode 1s\n"
-                "    --wb-policy 0|1 (default 1) flush-all|composite half\n"
-                "    --wb-small-pipe 0..64 (default 16; 0 = half rule)\n"
-                "    --wb-complete-visits 0..255 (default 3; 0 = unbounded)\n"
+                "    --wb-policy 0|1|2 (default 2) flush-all|composite half|IF/ID groups\n"
+                "    --wb-small-pipe 0..64 (default 64; 0 = half rule)\n"
+                "    --wb-complete-wait-us -1|0|N (default -1: auto op age, 1000..4000us; 0 = unbounded)\n"
+                "    --wb-complete-visits 0..255 (superseded; 0 = unbounded, positive = auto)\n"
                 "  placement (default derived from allowed CPUs):\n"
                 "    --ratio io:ex               global counts, split mode only\n"
                 "    --place role@cpu,...        explicit CPUs; roles are ifid, ex\n"
                 "    --shards -1|N               default auto: min(8*executors, 256)\n"
                 "    --shard-home shard:tid,...  complete shard-to-executor map; allows empty fillers\n"
-                "  load balancing: --key-lb 0|1 --client-lb 0|1 (both default 1)\n"
+                "  load balancing: --key-lb 0|1 --client-lb 0|1 (defaults 1 and 0)\n"
                 "  accept placement: --accept-balance 0..255 (boot-only, default 1, 0 = kernel spread)\n"
                 "  key planner: --key-lb-damping -1|0|N (default -1, 0 = PRE policy)\n"
                 "  flip controller: --flip-auto 0|1\n"
@@ -1860,6 +1895,8 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "          --tcp-backlog N --client-output-buffer-limit CLASS HARD SOFT SECONDS ...\n"
                 "          --unixsocket PATH --unixsocketperm OCTAL\n"
                 "  network engine: --net-io uring|epoll (boot-only; default uring)\n"
+                "  NIC placement: --net-incoming-cpu 0|1 (default 1; requires pinning)\n"
+                "  NAPI polling: --net-busy-poll-us N --net-prefer-busy-poll 0|1 (default 0)\n"
                 "    --uring-recv-ring -1|0|N (boot-only; default -1=auto; N=16..1024, power of two)\n"
                 "    --pass-requests -1|0|N (boot-only; default -1=auto; requests per IO pass)\n"
                 "  TLS: --tls-port N --tls-cert-file PATH --tls-key-file PATH\n"
@@ -1918,6 +1955,11 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
 // locale object, without publishing state. Returns Parsed or the first Error with a
 // stderr diagnostic; numeric field validation also relies on the individual parsers.
 inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cfg) {
+    if (cfg.net_incoming_cpu > 1 || cfg.net_prefer_busy_poll > 1 ||
+        cfg.net_busy_poll_us > INT_MAX || (cfg.net_incoming_cpu && !cfg.pin_threads)) {
+        std::fprintf(stderr, "invalid network polling settings; --net-incoming-cpu requires pinning\n");
+        return kConfigError;
+    }
     if (cfg.embed_budget > 100) {
         std::fprintf(stderr, "--embed-budget wants a percentage from 0 to 100\n");
         return kConfigError;
@@ -1926,8 +1968,12 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
         std::fprintf(stderr, "--wb-small-pipe wants 0..64; --wb-complete-visits wants 0..255\n");
         return kConfigError;
     }
-    if (cfg.wb_policy < 0 || cfg.wb_policy > 1) {
-        std::fprintf(stderr, "--wb-policy wants 0 or 1\n");
+    if (cfg.wb_complete_wait_us < -1) {
+        std::fprintf(stderr, "--wb-complete-wait-us wants -1, 0 or a positive integer\n");
+        return kConfigError;
+    }
+    if (cfg.wb_policy < 0 || cfg.wb_policy > 2) {
+        std::fprintf(stderr, "--wb-policy wants 0, 1 or 2\n");
         return kConfigError;
     }
     if (cfg.accept_balance > 255) {

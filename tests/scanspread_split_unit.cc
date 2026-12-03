@@ -41,6 +41,7 @@ struct CoreConcurrencyTest {
             require(server.placement_.build_even(server.topo_, 6, 2), "split placement");
             require(server.placement_.reserve_runtime_roles(8), "runtime roles");
             Config config;
+            config.wb_policy = 1;  // State-only fixture: no kernel ring for policy-2 wakes.
             config.atomic = 1;
             config.enable_debug_command = DebugCommandMode::Yes;
             config.shards = 16;

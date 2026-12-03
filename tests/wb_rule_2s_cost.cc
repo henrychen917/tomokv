@@ -44,10 +44,7 @@ int main(int argc, char** argv) {
         owned.push_back(std::move(c));
     }
     const unsigned result = wb_rule_2s_cost_walk(clients.data(), clients.size());
-    constexpr unsigned numerator = 1,
-                       denominator = 2;  // test expectation, patched only in the 3/4 overlay
-    const unsigned expected =
-        mget ? count : count / 4 * (numerator == 1 && denominator == 2 ? 3 : 2);
+    const unsigned expected = mget ? count : count / 4;
     if (result != expected) {
         std::fprintf(stderr, "FAIL cost selection %u != %u\n", result, expected);
         return 1;

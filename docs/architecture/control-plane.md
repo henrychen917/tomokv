@@ -6,7 +6,8 @@ the [configuration reference](../configuration.md) lists operator controls.
 
 ## Ownership and load balancing
 
-Each shard has one executor owner. `key-lb` and `client-lb` default to `1` and
+Each shard has one executor owner. `key-lb` defaults to `1` (shard balancing
+on); `client-lb` defaults to `0` (later connection migration off). The switches
 independently enable shard and connection balancing. The planner uses sustained
 work measurements to propose a move at a fixed IO/executor split. Ownership
 changes drain the affected participants before publication; stale dispatched

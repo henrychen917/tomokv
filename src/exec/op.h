@@ -8,7 +8,7 @@
 // the Op, others may read only state and parser-published immutable metadata
 // (see the immutable rank stamp in core/reorder.h); special completion protocols are described below.
 // The connection owner retires replies in order and sends them. Borrowed values and tagged state have separate cleanup
-// hooks; reset/destruction alone do not release those resources. sizeof(Op) is locked at 336 bytes.
+// hooks; reset/destruction alone do not release those resources. sizeof(Op) is locked at 384 bytes.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -36,7 +36,7 @@ inline constexpr uint32_t kInlineArgv = 8;
 
 // A GET reply for a 64-byte value is about 72 bytes, fitting the 96-byte inline buffer.
 // The inline capacity budgets room for direct-reply and borrowed-value descriptors within
-// the 336-byte Op stride. See docs/decisions/readability-a6.md for the footprint measurement.
+// the 384-byte Op stride. See docs/decisions/readability-a6.md for the footprint measurement.
 inline constexpr size_t kInlineReply = 96;
 
 // Coded replies carry a predetermined result or an executor-computed integer. For armed ROB
@@ -69,7 +69,7 @@ inline constexpr uint32_t kReplyCodeMax = 16;
 // SmallBuf. push_arg returns false on allocation failure; SmallBuf::grow does not check malloc's
 // result, so reply allocation failure is not handled. reset requires a reusable slot with all
 // external resources already released.
-class Op {
+class alignas(64) Op {
 public:
     static constexpr int32_t kScatterStateMarker = -2;
     static constexpr int32_t kLocalXshardMarker = -3;
@@ -107,6 +107,8 @@ public:
         zc_ptr = nullptr;
         zc_len = 0;
         zc_shard = -1;
+        wb_prefix.head = UINT64_MAX;
+        wb_group_valid = false;
         state.store(OpState::Free, std::memory_order_relaxed);
     }
 
@@ -194,7 +196,7 @@ public:
     // view because a stale update base can lose an intervening write.
     //
     // Only the low 32 bits are kept, filling the four-byte alignment hole after shard within
-    // the fixed 336-byte Op. read_cut() reconstructs the
+    // the fixed 384-byte Op. read_cut() reconstructs the
     // most recent congruent sequence at/before now; exact reconstruction requires less than
     // 2^32 intervening commits. This helper does not enforce that age bound or saturate older
     // stamps. A bound over the full dispatch-to-execution lifetime is not established here.
@@ -210,7 +212,7 @@ public:
     // IO knows whether this command was issued behind an unfinished cross-shard atomic group on
     // the same connection. Capture that fact before publish so executors can skip the owner-local
     // pending lookup without reading a remote Client cache line. The bit shares route_flags_
-    // before SmallBuf within the 336-byte footprint.
+    // before SmallBuf within the 384-byte footprint.
     void mark_atomic_hazard() { route_flags_ |= kAtomicHazard; }
     bool atomic_hazard() const { return route_flags_ & kAtomicHazard; }
     void mark_no_borrow() { route_flags_ |= kNoBorrow; }
@@ -254,7 +256,7 @@ public:
     uint8_t route_flags_ = 0;
 
     // The code shares the four-byte flag region before pointer-aligned SmallBuf, within the
-    // 336-byte stride. Nonzero selects a reply the connection owner formats at retirement.
+    // 384-byte stride. Nonzero selects a reply the connection owner formats at retirement.
     uint8_t reply_code_ = 0;
 
     // WHO MAY CARRY A CODE. Only an Op the ROB handed out, because only those retire through
@@ -503,17 +505,57 @@ private:
     // The hot pair is argc_ (reset/incremented by parsing, checked by execution) and argv_heap_
     // (tested by push_arg, every arg access, and oversized at retirement even when it is null).
     // The 16-byte argv header sits beside the first argument slots. At a 64-aligned base a GET's
-    // header and two slots occupy 192..239; Op itself is only 8-aligned, so cache-line placement
-    // depends on its address. argv_cap_ fills the header's four-byte alignment gap, keeping the
-    // inline Slice array and the complete Op within the 336-byte stride.
+    // header and two slots occupy 192..239. Every Op is cache-line aligned, so adjacent ROB
+    // slots never share a line even when different owners execute them. argv_cap_ fills the
+    // header's four-byte alignment gap; the 384-byte stride occupies six full cache lines.
     Slice* argv_heap_ = nullptr;
     uint32_t argv_cap_ = 0;
     uint32_t argc_ = 0;
     Slice argv_inline_[kInlineArgv];
+
+public:
+    // IO-only metadata in the former 48-byte tail padding (336..383). Stamped
+    // from the already sampled IO pass clock before publication, including local
+    // and scatter dispatch. Owners neither read nor write these fields. Reparse
+    // overwrites them; reset() on owner-side child Ops deliberately leaves them alone.
+    union {
+        uint64_t wb_dispatch_us = 0;  // policies 0/1, unchanged
+        uint64_t wb_owners_lo;       // policy 2, IO-owned routing snapshot
+    };
+    bool wb_latency_sample = false;  // consume at most once, after acquiring Done
+    uint8_t wb_class = 3;  // IO snapshot, independent of owner-mutated spec/retire hooks
+    uint16_t wb_group_end = 0;  // low 16 bits of the exclusive IF/ID group end
+    bool wb_group_valid = false;
+    uint8_t wb_key_range = 0;  // first:2, step:2, last:4 (0 last = argc-1)
+    uint16_t wb_route_shard = 0x7fff;  // low 15 bits: shard/unset; high bit: IO-attached scatter
+    // Policy 2's connection cache lives in its current ROB head. The full head
+    // generation validates it across retirement, slot reuse and connection moves.
+    // Only IO writes it, even before Done; it shares no line with another Op.
+    struct WbPrefix {
+        uint64_t head = UINT64_MAX;
+        uint64_t boundary = 0;  // last complete group end observed by this walk
+        uint32_t bytes = 0;
+        uint8_t count = 0;
+        bool holding = false;
+    };
+    struct WbGroup {
+        uint64_t owners[2];
+        uint64_t slow;  // ROB slot bits, pruned only after acquiring Done
+    };
+    // The tail retains group metadata until its retirement. A held prefix uses
+    // its head's cache, which cannot be this unfinished tail. Owners never touch
+    // either structure; group formation happens after dispatch, before WB.
+    union {
+        WbPrefix wb_prefix{};
+        WbGroup wb_group;
+    };
+    uint64_t wb_owners_hi = 0;
+
 };
 
-// Layout contract: the ROB uses a 336-byte Op stride. New fields must fit that budget.
+// Layout contract: the ROB uses a 64-aligned, 384-byte Op stride. New fields must fit that budget.
 // Historical footprint evidence is archived in docs/decisions/readability-a6.md.
-static_assert(sizeof(Op) == 336, "Op grew: pay for it inside the struct or re-run the 64c A/B");
+static_assert(alignof(Op) == 64, "Op must keep neighbouring ROB slots on separate cache lines");
+static_assert(sizeof(Op) == 384, "Op grew: pay for it inside the struct or re-run the 64c A/B");
 
 }  // namespace tomo

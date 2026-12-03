@@ -47,6 +47,7 @@ struct CoreConcurrencyTest {
                     "place fixture");
             require(server.placement_.reserve_runtime_roles(8), "reserve fixture roles");
             Config config;
+            config.wb_policy = 1;  // State-only owner fixture has no submission ring.
             config.databases = 1;
             config.thread_mode = mode;
             config.shards = 16;

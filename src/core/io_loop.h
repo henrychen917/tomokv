@@ -43,6 +43,7 @@
 #include "../net/recv_ring_control.h"
 #include "pass_requests.h"
 #include "../net/epoll.h"
+#include "../net/napi.h"
 #include "../net/wb.h"
 #include "../net/tls.h"
 #include "../cmd/command.h"
@@ -144,6 +145,8 @@ public:
         msr_init();  // multishot receive: provided-buffer ring, registered on this issuer
         if (!srv_->databases().watch_wake(self_->id(), ring_)) return false;
         if (epoll_ && !init_epoll()) return false;
+        napi_init_io(self_->id(), self_->cpu(), epoll_ ? ep_.fd() : ring_.raw()->ring_fd,
+                     epoll_, srv_->cfg().net_busy_poll_us, srv_->cfg().net_prefer_busy_poll);
         wb_.bind(
             &ring_, this,
             [](void* ctx, int32_t shard, const char* ptr) {
@@ -172,6 +175,7 @@ public:
                     notifications = notify_take_batch(op);
                     latency_blocking_retire(*loop->srv_, client, op, *loop->self_);
                 } else if (op.has_multi_state()) {
+                    auto wb_slow = loop->wb_slow_scope(true);
                     notifications = notify_take_batch(op);
                     loop->tracking_finish_multi(
                         client, *static_cast<MultiExecState*>(op.multi_state()), notifications);
@@ -211,8 +215,8 @@ public:
     ~IoLoop() {
         if (self_) pubsub_shutdown_events();
         fliplisten_shutdown();
-        if (listen_fd_ >= 0) ::close(listen_fd_);
-        if (tls_listen_fd_ >= 0) ::close(tls_listen_fd_);
+        if (listen_fd_ >= 0) close_listener(listen_fd_);
+        if (tls_listen_fd_ >= 0) close_listener(tls_listen_fd_);
         if (unix_listen_fd_ >= 0) ::close(unix_listen_fd_);
         multi_shutdown_entry(*this);
         shutdown_clients_after_join();
@@ -234,7 +238,7 @@ public:
     };
 
     static int make_reuseport_listener(const char* addr, uint16_t port, uint32_t backlog = 511,
-                                       bool defer_accept = false) {
+                                       bool defer_accept = false, int incoming_cpu = -1) {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return -1;
         int one = 1;
@@ -252,11 +256,17 @@ public:
             ::close(fd);
             return -1;
         }
-        if (::listen(fd, static_cast<int>(backlog)) != 0) {
+        if ((incoming_cpu < 0 ? ::listen(fd, static_cast<int>(backlog))
+                              : napi_listen(fd, static_cast<int>(backlog), incoming_cpu)) != 0) {
             ::close(fd);
             return -1;
         }
         return fd;
+    }
+
+    void close_listener(int fd) {
+        if (srv_ && srv_->cfg().net_incoming_cpu) napi_close_listener(fd);
+        else ::close(fd);
     }
 
     Ring& ring() { return ring_; }
@@ -319,11 +329,11 @@ public:
         if (accepts_paused()) return fliplisten_prepare_activation();
         auto fail = [&]() {
             if (listen_fd_ >= 0) {
-                ::close(listen_fd_);
+                close_listener(listen_fd_);
                 listen_fd_ = -1;
             }
             if (tls_listen_fd_ >= 0) {
-                ::close(tls_listen_fd_);
+                close_listener(tls_listen_fd_);
                 tls_listen_fd_ = -1;
             }
             prepared_role_ = false;
@@ -332,12 +342,14 @@ public:
         accept_generation_++;
         if (configured_port_ && listen_fd_ < 0) {
             listen_fd_ = make_reuseport_listener(srv_->cfg().bind_addr, configured_port_,
-                                                 srv_->cfg().tcp_backlog);
+                                                 srv_->cfg().tcp_backlog, false,
+                                                 srv_->cfg().net_incoming_cpu ? self_->cpu() : -1);
             if (listen_fd_ < 0) return fail();
         }
         if (tls_context_ && tls_listen_fd_ < 0) {
             tls_listen_fd_ = make_reuseport_listener(srv_->cfg().bind_addr, srv_->cfg().tls_port,
-                                                     srv_->cfg().tcp_backlog, true);
+                                                     srv_->cfg().tcp_backlog, true,
+                                                     srv_->cfg().net_incoming_cpu ? self_->cpu() : -1);
             if (tls_listen_fd_ < 0) return fail();
         }
         if (epoll_ && !register_epoll_listeners()) return fail();
@@ -558,8 +570,11 @@ public:
 
     void fused_executor_completion(Client* client) {
         if (!client || client->dead()) return;
-        enqueue_serve(client);
+        // A completion notice also drives blocked/scatter continuations. WB's
+        // prefix filter must never suppress that scheduling edge.
         mark_active(client);
+        if (wblat::local && !wblat::local->news(*client, wblat::CompletionNews)) return;
+        enqueue_serve(client);
     }
 
     void run_fused();
@@ -668,6 +683,10 @@ private:
         // both boundaries rather than rediscovering it through the executor.
         const auto* const owner_bell = &fused_owner_bells[self_->id()];
         wb_rule::IdleWindow wb_idle;
+        wb_rule::LatencyWindow wb_latency;
+        auto* const wb_groups = srv_->wb_group_thread(self_->id());
+        wblat::Binding wb_binding(wb_groups);
+        wb_group_bind();
         Server::DebugSleepWorker sleep_worker(srv_->debug_sleep_coordinator(), self_->id());
         if constexpr (Fused) {
             if (srv_->read_local_enabled()) {
@@ -694,6 +713,9 @@ private:
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
             const uint64_t pass_ns = tenure.pass();
+            if (wb_groups) wb_groups->pass(pass_ns);
+            wb_clock_ = {pass_ns / 1000, wb_groups ? uint16_t{0} : wb_latency.bound_us(), false, UINT32_MAX,
+                         wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 ? &wb_latency : nullptr};
             Server::DatabaseWorkScope database_work(*srv_, self_->id());
 #ifdef TOMO_MDBQSBR_TEST
             if (DatabaseMapTestHooks::loop_pass) {
@@ -846,9 +868,9 @@ private:
                     save_cron_beat_ms_ = cached_now_ms_ + 1000;
                 }
             }
+            if (wb_config_.policy == 1) wb_idle.observe(pass_ns, wb_clock_.completed);
             if constexpr (!Fused) {
-                if (wb_config_.policy) wb_idle.observe(pass_ns, wb_completions != 0);
-                if (!did && wb_config_.policy && !pending_serve_.empty() && wb_idle.active(pass_ns))
+                if (!did && wb_config_.policy == 1 && !pending_serve_.empty() && wb_idle.active(pass_ns))
                     did = 1;
             }
             // Phase 5: submit useful work, or sweep all clients before considering a park.
@@ -891,15 +913,17 @@ private:
             // Idle accounting includes publication, inbound recheck,
             // epoll callbacks, the wait, and resume/clear.
             Span idle(sig.idle_ns);
-            if constexpr (!Fused) {
-                if (wb_config_.policy) wb_idle.park();
-            }
-            const unsigned wait_ms = idle_timeout_ms();
+            if (wb_config_.policy == 1) wb_idle.park();
+            const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);
             if constexpr (Fused) {
                 if (__builtin_expect(srv_->read_local_enabled(), false))
                     self_->publish_read_local_parked(srv_->read_local_epoch());
             }
             self_->arm_blocked();
+            // Paired with SlowScope's seq_cst publication before its parked
+            // check. Either this recheck sees a changed owner or its wake sees us.
+            const bool wb_busy_ready = wb_groups && wb_groups->busy_changed();
+            const bool local_io_ready = receive_work_pending_ || ring_.buffered_completion_ready();
             // Credit-doorbell waiter: retired window credit has no inbound-channel entry.
             // Publish this IO after arm_blocked(), then recheck; a retirement's
             // Server::atomic_credit_doorbell() rings it so credit need not wait for the park timeout.
@@ -924,7 +948,8 @@ private:
                 // flag is only re-read at the top of the loop, so an unbounded block would make
                 // shutdown depend on a connection arriving.
                 if constexpr (Fused) {
-                    if (!credit_room && !blocking_owed && !retry_ready &&
+                    if (!wb_busy_ready && !local_io_ready && !credit_room && !blocking_owed && !retry_ready &&
+                        !fused_executor_->fused_owner_ready() &&
                         !self_->any_fused_inbound() &&
                         !fused_executor_->long_yield_park_pending()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
@@ -935,7 +960,7 @@ private:
                         epoll_pass<HasUnix, HasTls, Fused>(wait_ms);
                         database_work.resume();
                     }
-                } else if (!credit_room && !retry_ready && !self_->any_io_inbound()) {
+                } else if (!wb_busy_ready && !local_io_ready && !credit_room && !retry_ready && !self_->any_io_inbound()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                     tenure.park();
 #endif
@@ -946,7 +971,8 @@ private:
                 }
             } else {
                 if constexpr (Fused) {
-                    if (!credit_room && !blocking_owed && !retry_ready &&
+                    if (!wb_busy_ready && !local_io_ready && !credit_room && !blocking_owed && !retry_ready &&
+                        !fused_executor_->fused_owner_ready() &&
                         !self_->any_fused_inbound() &&
                         !fused_executor_->long_yield_park_pending()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
@@ -959,7 +985,7 @@ private:
                     } else
                         ring_.submit_and_reap();
                 } else {
-                    if (!credit_room && !retry_ready && !self_->any_io_inbound()) {
+                    if (!wb_busy_ready && !local_io_ready && !credit_room && !retry_ready && !self_->any_io_inbound()) {
 #ifdef TOMO_SIGNALACCT_WITNESS
                         tenure.park();
 #endif
@@ -1016,6 +1042,7 @@ private:
         // steps so TlsConn/SSL/BIO ownership is released before shutdown accounting is printed.
         reap_dead();
         reap_dead();
+        wb_clock_.latency = nullptr;  // stack estimator ends with this IO tenure
     }
 
     // ---- submission -----------------------------------------------------------------------------
@@ -1108,6 +1135,7 @@ private:
         io_uring_sqe* s = ring_.sqe();
         if (!s) {
             self_->sig().sqe_starved++;
+            receive_work_pending_ = true;
             return;
         }  // retried from flush_ready next pass
         io_uring_prep_recv(s, c->fd(), dst, avail, 0);
@@ -1209,6 +1237,7 @@ private:
             if (!s) {
                 tls->abandon_input();
                 self_->sig().sqe_starved++;
+                receive_work_pending_ = true;
                 return;
             }
             io_uring_prep_recv(s, c->fd(), dst, static_cast<unsigned>(avail), 0);
@@ -1235,6 +1264,7 @@ private:
             io_uring_sqe* s = ring_.sqe();
             if (!s) {
                 self_->sig().sqe_starved++;
+                receive_work_pending_ = true;
                 return;
             }
             const unsigned mask =
@@ -1637,9 +1667,10 @@ private:
     /* TOMO_TOOL_FUNCTION admit_retained_fd */
     template <bool kEp, bool Fused = false>
     __attribute__((always_inline)) void /* TOMO_TOOL_BIND admit_retained_fd */ admit_retained_fd(
-        int fd, UrKind kind) {
+        int fd, UrKind kind, const NapiIncoming* retained = nullptr) {
         const bool unix_socket = kind == UrKind::UnixAccept;
         const bool tls_socket = kind == UrKind::TlsAccept;
+        NapiAccept placement(fd, self_->id(), !unix_socket, retained);
         self_->sig().accepts++;
         if (tls_socket)
             self_->sig().tls_accepts++;
@@ -1701,8 +1732,10 @@ private:
         c->set_authenticated(!srv_->requirepass_enabled());
         c->set_acl_user_idx(kAclDefaultUser);
         c->set_id(srv_->next_client_id().fetch_add(1, std::memory_order_relaxed));
-        if (__builtin_expect(accept_balance_ != 0, false) && !tls_socket) {
+        if (__builtin_expect(accept_balance_ != 0, false) && !tls_socket &&
+            (unix_socket || !srv_->cfg().net_incoming_cpu)) {
             const uint32_t target = accept_balance_target();
+            placement.owner(target);
             c->set_ifid_thread(target);
             if (target == self_->id())
                 adopt_client<kEp, Fused>(c, unix_socket);
@@ -2041,6 +2074,7 @@ private:
         // failure: attempting rollback would make ownership ambiguous.
         const uint64_t client_id = client->id();
         if (flip_transfer) flip_output_detach(client);
+        wb_group_detach(*client);
         self_->release_wb_slot(client->wb_slot());
         // Destination epoll readiness may arrive as soon as the owner store publishes. This
         // sentinel keeps those events inert until the pre-reserved client/catalog/WB install.
@@ -2141,6 +2175,7 @@ private:
                 std::abort();
             }
             client->set_wb_slot(self_->assign_wb_slot(client));
+            wb_group_attach(*client);
             flip_output_adopt(client);
             // Epoll's actual registration was installed during reversible preflight. io_uring
             // needs no registration; arm_recv below retries harmless SQ starvation.
@@ -2913,6 +2948,7 @@ private:
                 self_->sig().accept_err++;
                 self_->add_client(c);
                 c->set_wb_slot(self_->assign_wb_slot(c));
+                wb_group_attach(*c);
                 close_client(c);
                 return;
             }
@@ -2940,6 +2976,7 @@ private:
         c->rob().set_read_local_arm_stats(self_->read_local_arm_stats_or_null());
         // The ready-mask slot is assigned immediately: WE are the sender, for life.
         c->set_wb_slot(self_->assign_wb_slot(c));
+        wb_group_attach(*c);
         self_->add_client(c);
         const std::string addr = socket_address(c->fd(), unix_socket, true);
         const std::string laddr = socket_address(c->fd(), unix_socket, false);
@@ -3605,6 +3642,7 @@ private:
             bool completed_locally = false;
             for (uint32_t i = 0; i < count_; i++) {
                 Op& op = rob.at(storage_->ids[i]);
+                if (loop_->wb_group_policy()) op.wb_owners_lo = op.wb_owners_hi = 0;
                 if (storage_->kinds[i] == ReadKind::Error) {
                     rob.complete_pending_read_local(storage_->ids[i]);
                     op.state.store(OpState::Done, std::memory_order_release);
@@ -3623,6 +3661,7 @@ private:
                     for (uint32_t task = 0; task < dispatch.nshards; task++) {
                         const int32_t shard = xshard_dispatch_shard(dispatch, task);
                         const uint32_t worker = loop_->srv_->worker_of_shard(shard);
+                        if (loop_->wb_group_policy()) wblat::route(*client_, op, storage_->ids[i], worker, true);
                         loop_->srv_->thread(worker).post_task_reserved_quiet(
                             loop_->self_->id(), Task{client_, storage_->ids[i], shard, state},
                             loop_->self_->sig());
@@ -3631,6 +3670,7 @@ private:
                     }
                 } else {
                     const uint32_t worker = loop_->srv_->worker_of_shard(op.shard);
+                    if (loop_->wb_group_policy()) wblat::route(*client_, op, storage_->ids[i], worker);
                     loop_->srv_->thread(worker).post_task_reserved_quiet(
                         loop_->self_->id(), Task{client_, storage_->ids[i], -1, nullptr},
                         loop_->self_->sig());
@@ -3676,6 +3716,8 @@ private:
 
         void post_current(const Task& task, uint32_t worker) {
             if (!loop_ || reserved_current_worker_ != static_cast<int32_t>(worker)) std::abort();
+            if (loop_->wb_group_policy())
+                wblat::route(*client_, client_->rob().at(task.op_id), task.op_id, worker, task.scatter != nullptr);
             loop_->srv_->thread(worker).post_task_reserved_quiet(loop_->self_->id(), task,
                                                                  loop_->self_->sig());
             consume(worker);
@@ -3825,6 +3867,9 @@ private:
             static_cast<uint32_t*>(__builtin_alloca(sizeof(uint32_t) * nparticipants));
         const uint64_t op_id = c->rob().dispatch_id();
         op.attach_scatter_state(dispatch.state);
+        if (wb_group_policy())
+            for (uint32_t p = 0; p < nparticipants; ++p)
+                wblat::route(*c, op, op_id, participants[p], true);
         c->atomic_group_started();
         c->rob().publish();
         uint32_t cursor = 0;
@@ -3910,6 +3955,7 @@ private:
             if (read_local_enabled && !fused_executor_->read_local_parse_slice())
                 return DispatchResult::Progress;
         Rob<kRobWindow>& rob = c->rob();
+        wblat::GroupScope wb_group(*c, wb_group_policy());
         LoopSignals& sig = self_->sig();
         const uint32_t pass_rpos = conn.rpos();
         const char* const pass_rbuf = conn.rbuf();
@@ -3917,6 +3963,7 @@ private:
         const uint32_t self_id = self_->id();
         auto task_free_slots = [&](ThreadCtx& owner) { return owner.task_free_slots(self_id); };
         auto post_task_quiet = [&](ThreadCtx& owner, const Task& task) {
+            if (wb_group_policy()) wblat::route(*c, rob.at(task.op_id), task.op_id, owner.id(), task.scatter != nullptr);
             return owner.post_task_quiet(self_id, task, sig);
         };
         DispatchResult result = DispatchResult::Progress;
@@ -4001,6 +4048,11 @@ private:
                 op = rob.acquire<false>(conn.op_route_flags());  // 2s keeps the byte path
             }
             if (!op) [[unlikely]] break;  // window full: backpressure; let replies drain first
+            if (wb_group_policy()) wblat::prepare(*op);
+            else {
+                op->wb_dispatch_us = wb_clock_.now_us;
+                op->wb_latency_sample = false;
+            }
             using DemotionPlan =
                 std::conditional_t<Fused, ReadLocalDemotionPlan, EmptyReadLocalDemotionPlan>;
             [[maybe_unused]] std::optional<DemotionPlan> read_local_demotion;
@@ -4185,6 +4237,7 @@ private:
                 if constexpr (NoBorrow) spec = command_tls_variant(spec);
                 op->spec = spec;
             }
+            if (wb_group_policy()) wblat::command(*op, *spec);
             // One immutable map for ALL keys, before any route/hash/RYOW work.
             // The separately compiled DB-0 runtime emits none of this lane.
             if constexpr (!kSingleDatabase) {
@@ -4507,10 +4560,13 @@ private:
                 const bool acl_command = __builtin_expect(op->cmd_name().eq_icase("acl"), false);
                 const uint64_t slow_started =
                     __builtin_expect(slowlog_armed_, false) ? now_ns() : 0;
-                if (acl_command)
-                    acl_command_entry(*this, conn, *op);
-                else
-                    spec->handler(srv_->shard(0), *op);
+                {
+                    auto wb_slow = wb_slow_scope(spec->wb_class == wblat::Heavy);
+                    if (acl_command)
+                        acl_command_entry(*this, conn, *op);
+                    else
+                        spec->handler(srv_->shard(0), *op);
+                }
                 if (__builtin_expect(slowlog_armed_, false)) {
                     timespec wall{};
                     ::clock_gettime(CLOCK_REALTIME, &wall);
@@ -4836,6 +4892,7 @@ private:
                             }
                         }
                         const uint64_t op_id = rob.dispatch_id();
+                        if (wb_group_policy()) wblat::route(*c, *op, op_id, self_id);
                         op->mark_read_local();
                         // Every hash read_local_command_touches_hash(*op, .) can match must enter
                         // the pending filter here (GET: op->hash; MGET: the keys hashed above).
@@ -4892,6 +4949,9 @@ private:
                     op->direct_cap = static_cast<uint32_t>(fb.cap());
                 }
             }
+            if (!wb_group_policy())
+            op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
+                command_length_class(*spec) != CommandLengthClass::Long;
             Task t{c, rob.dispatch_id(), -1, nullptr};
             rob.publish();
             bool posted = false;
@@ -4901,7 +4961,14 @@ private:
                     posted = true;
                 }
             }
-            if (!posted && !post_task_quiet(worker, t)) {
+            if (!posted) {
+                // Fresh ordinary dispatch has no earlier owner or formed group.
+                // Reuse the live Op/worker id instead of resolving the ROB again
+                // through the scatter/retry routing wrapper.
+                if (wb_group_policy()) wblat::route_first(*op, worker_id);
+                posted = worker.post_task_quiet(self_id, t, sig);
+            }
+            if (!posted) {
                 rob.unpublish();  // a refused push must leave NO trace -- including in the ROB
                 if constexpr (Fused) l4prebuild_discard_set(*op);
                 // A refused push leaves both the ROB publication frontier and parse cursor untouched.
@@ -5138,6 +5205,11 @@ private:
                     return;
                 }
             c->retire_queued().store(false, std::memory_order_release);
+            if (c->dead()) return;
+            if (wblat::local && !wblat::local->news(*c, wblat::CompletionNews)) {
+                mark_active(c);
+                return;
+            }
             enqueue_serve(c);  // a posted client is a serve request
             mark_active(c);
         };
@@ -5159,12 +5231,15 @@ private:
                 bits &= bits - 1;
                 Client* c = self_->wb_slot_client(w * 64 + b);
                 if (c && !c->dead()) {
-                    enqueue_serve(c);
                     mark_active(c);
+                    if (!wblat::local || wblat::local->news(*c, wblat::CompletionNews)) {
+                        enqueue_serve(c);
+                    }
                     n++;
                 }
             }
         }
+        if (n) wb_clock_.completed = true;
         return n + pubsub_work;
     }
 
@@ -5184,6 +5259,7 @@ private:
     uint32_t /* TOMO_TOOL_BIND flush_ready */ flush_ready() {
         script_busy_replay_ends();
         uint32_t work = 0;
+        receive_work_pending_ = false;
         backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
         if (backstop_pass_) flush_tick_ = 0;
 
@@ -5356,15 +5432,28 @@ private:
             const bool more_input =
                 conn.rpos() < conn.rlen() && dispatch_result != DispatchResult::NeedInput;
             const bool tls_output = tls && (tls->output_pending() || c->send_inflight());
+            receive_work_pending_ |= more_input && !c->closing() && !c->rob().full() &&
+                !c->scatter_barrier() && !c->parse_backpressure() &&
+                !climon_pause_armed() && !flip_dispatch_paused();
             const bool done = c->rob().quiesced() && !more_input && !stuck && !c->serve_pending() &&
                               c->nothing_to_write() && !tls_output;
+            // Completion/input/output notifications restore active membership.
+            // A full ROB's buffered suffix cannot run until a completion; an
+            // armed quiet receive likewise needs no parser visit each pass.
+            // A blocked/barrier continuation can refuse its first resume (for
+            // example, full task lanes). It still owes an IO retry even when
+            // no additional owner notification will arrive.
+            const bool dormant_idle = c->wb_dormant() && !c->closing() && !tls_output &&
+                c->nothing_to_write() && (conn.recv_armed() || c->rob().full()) &&
+                (!more_input || c->rob().full()) && !c->parse_backpressure() &&
+                !c->blocked() && !c->scatter_barrier();
             // A close reached from inside the body (drive_tls, and under epoll the read/send
             // paths) may already have removed this client from the set and swapped an unvisited
             // one into its slot. Re-check identity before deciding, and do not advance past a slot
             // whose occupant changed -- the loop bound shrinks with every removal, so this
             // terminates.
             if (idx >= active_.size() || active_.at(idx) != c) continue;
-            if (done && !c->closing()) {
+            if ((done || dormant_idle) && !c->closing()) {
                 c->set_in_active(false);
                 active_.erase_at(idx);
             } else if (c->closing() && !tls_output && closing_client_ready(c)) {
@@ -5418,6 +5507,7 @@ private:
         if (__builtin_expect(pubsub_pass_pending_, false)) work += pubsub_pass_flush();
 
         // Phase 5: honor the AOF reply fence, then serve the captured FIFO once.
+        if (wblat::local) wb_group_poll();
         if (!pending_serve_.empty()) {
             AofManager& aof = srv_->aof();
             if (__builtin_expect(aof.configured(), false)) {
@@ -5435,6 +5525,11 @@ private:
     }
 
     void enqueue_serve(Client* c) {
+        if (c->wb_dormant()) {
+            srv_->wb_group_thread(self_->id())->wake(*c);
+            pending_serve_.push_back(c);
+            return;
+        }
         if (c->serve_pending()) return;  // already queued
         c->set_serve_pending(true);
         pending_serve_.push_back(c);
@@ -5729,8 +5824,8 @@ private:
         sqe->user_data = ur_tag(UrKind::MigrateCancel, nullptr);
     }
 
-    unsigned idle_timeout_ms() const {
-        const uint64_t now_ms = now_ns() / 1000000ull;
+    unsigned idle_timeout_ms(uint64_t now_us = now_ns() / 1000ull) const {
+        const uint64_t now_ms = now_us / 1000;
         uint64_t deadline = now_ms + kParkNetMs;  // park_net.h: the missed-wake safety net
 #ifndef TOMO_CLOSEFENCE_NEGATIVE
         // Epoch progress has no completion/wakeup producer. A fence-only close is deliberately
@@ -5754,7 +5849,9 @@ private:
                 // Owner acknowledgements publish a mailbox word, not an IO
                 // completion. Only this cold control wait needs a short poll.
                 deadline = std::min(deadline, now_ms + 1);
-        return deadline > now_ms ? static_cast<unsigned>(deadline - now_ms) : 0;
+        return wb_clock_.park_timeout_ms(
+            deadline > now_ms ? static_cast<unsigned>(deadline - now_ms) : 0,
+            now_us - wb_clock_.now_us);
     }
 
     uint32_t client_cron_pass(uint32_t hz) {
@@ -5938,6 +6035,7 @@ private:
         receive_eof_forget(c);
         command_client_closing(c);
         climon_unpark_paused(c);
+        if (c->wb_dormant()) enqueue_serve(c);
         if (!c->closing()) {
 #ifdef TOMO_CONNRESET_TRACE
             connreset::note(*c, self_->id(), "close_begin", site);
@@ -6009,6 +6107,7 @@ private:
         climon_untrack_client(c);
         command_client_disconnected(c);
         srv_->aof().forget_client(c->id());
+        wb_group_detach(*c);
         self_->release_wb_slot(c->wb_slot());
         c->set_wb_slot(Client::kNoWbSlot);
         wb_.teardown(*c);
@@ -6112,10 +6211,55 @@ private:
         auto& counter = srv_->wb_byte_row(self_->id()).reasons[static_cast<unsigned>(reason)];
         counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
+    void wb_group_routes() {
+        auto* row = wblat::local;
+        if (!row) return;
+        const auto version = row->threads[0].routes.value.load(std::memory_order_acquire);
+        if (version == row->seen_routes) return;
+        for (Client* c : self_->clients())
+            if (!c->dead()) {
+                wblat::remap(*c, self_->id(),
+                [&](Slice key) { return srv_->router().shard_of(FlatStore::hash_key(key)); },
+                [&](unsigned shard) { return srv_->worker_of_shard(shard); });
+                if (c->wb_dormant()) row->news(*c, wblat::OtherNews);
+            }
+        row->seen_routes = version;
+    }
+    void wb_group_bind() {
+        if (auto* row = srv_->wb_group_thread(self_->id())) {
+            row->notify_context = this;
+            row->notify = [](void* context, Client* c) {
+                auto& loop = *static_cast<IoLoop*>(context);
+                loop.enqueue_serve(c);
+                loop.mark_active(c);
+            };
+        }
+    }
+    void wb_group_attach(Client& c) {
+        if (auto* row = srv_->wb_group_thread(self_->id())) row->attach(c, ReadyMask::kSlots);
+    }
+    void wb_group_detach(Client& c) {
+        if (auto* row = srv_->wb_group_thread(self_->id())) row->detach(c);
+    }
+    void wb_group_poll() {
+        wb_group_routes();
+        if (wblat::local) wblat::local->poll();
+    }
+    void wb_group_begin(Client& c) { if (wblat::local && !c.dead()) wblat::local->begin_visit(c); }
+    void wb_group_end(Client& c) { if (wblat::local && !c.dead()) wblat::local->end_visit(c); }
+    void wb_group_hold(Client& c) { wblat::local->hold(c); }
+    wblat::SlowScope wb_slow_scope(bool heavy) {
+        return wblat::SlowScope(heavy && wb_group_policy() ? srv_->wb_group_thread(self_->id()) : nullptr, heavy, [&] {
+            for (unsigned i = 0; i < srv_->nthreads(); ++i)
+                if (i != self_->id()) srv_->thread(i).wake_if_parked(ring_, self_->sig());
+            ring_.submit_and_reap();
+        });
+    }
+    bool wb_group_policy() const { return wb_config_.policy == 2; }
     void cache_writeback_config() {
         wb_config_ = {static_cast<uint8_t>(srv_->cfg().wb_policy),
                       static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
-                      static_cast<uint8_t>(srv_->cfg().wb_complete_visits)};
+                      srv_->cfg().wb_complete_wait_us};
     }
 
     Server* srv_ = nullptr;
@@ -6146,7 +6290,9 @@ private:
     ScatterArenaPool scatter_pool_;  // touched only by this connection-owning IO thread
     uint32_t flush_tick_ = 0;
     bool backstop_pass_ = false;
-    wb_rule::Settings wb_config_;  // three padding bytes; settings are fixed for this IO lifetime
+    bool receive_work_pending_ = false;  // existing padding before wb_config_
+    wb_rule::Settings wb_config_;  // fixed for this IO lifetime
+    wb_rule::PassClock wb_clock_;  // existing pass-clock cut; no per-connection clock reads
     static constexpr uint32_t kClientCronMinVisits = 5;
     uint64_t client_cron_beat_ms_ = 0;
     uint64_t lb_client_signal_beat_ms_ = 0;
@@ -6343,7 +6489,7 @@ public:
         void  r7_admit_fd(int fd, UrKind kind);
     template <bool kEp, bool Fused = false>
         __attribute__((always_inline)) void  r7_admit_retained_fd(
-            int fd, UrKind kind);
+            int fd, UrKind kind, const NapiIncoming* retained = nullptr);
     template <bool kEp, bool Fused = false>
         void  r7_adopt_client(Client* c, bool unix_socket,
                                                             bool tls_socket = false);

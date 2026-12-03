@@ -11,6 +11,7 @@
 #include "auth.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
+#include "../core/wblat.h"
 
 #include <cstdio>
 #include <cstring>
@@ -196,6 +197,7 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
                 if (const auto* metadata = command_metadata_lookup(Slice(copy.name));
                     metadata && command_metadata_is_container(*metadata))
                     copy.flags |= CmdFlags::ClientCommandName;
+                copy.wb_class = wblat::classify(copy, command_length_class_for(copy, false));
                 copy.length_class =
                     static_cast<uint8_t>(command_length_class_for(copy, read_local_armed));
                 if (fused_mode && !std::strcmp(copy.name, "FLIP")) {

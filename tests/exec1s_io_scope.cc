@@ -11,8 +11,9 @@
 #define EXEC1S_NSM "4tomo"
 #endif
 // Call the body selected by the production link, never an inlined fixture copy.
-extern "C" bool production_wb_defer(tomo::Client&, const tomo::wb_rule::Settings&) asm(
-    "_ZN" EXEC1S_NSM "7wb_rule5deferINS_6ClientEEEbRT_RKNS0_8SettingsE");
+extern "C" bool production_wb_defer(tomo::Client&, const tomo::wb_rule::Settings&,
+                                     tomo::wb_rule::Reason*, const tomo::wb_rule::PassClock&) asm(
+    "_ZN" EXEC1S_NSM "7wb_rule5deferINS_6ClientEEEbRT_RKNS0_8SettingsEPNS0_6ReasonERKNS0_9PassClockE");
 [[gnu::noinline]] void scope_begin() { asm volatile("" ::: "memory"); }
 [[gnu::noinline]] void scope_end() { asm volatile("" ::: "memory"); }
 namespace tomo {
@@ -103,12 +104,14 @@ struct CoreConcurrencyTest {
         need(op->has_multi_state());
         if (wb) {
             need(client.rob().in_flight() == 4 && op->state.load() != OpState::Done);
-            client.wb_deferrals() = wb_rule::kCompleteVisits;
+            for (unsigned i = 0; i < client.rob().in_flight(); ++i)
+                client.rob().at(client.rob().flush_id() + i).wb_dispatch_us = 1;
+            const wb_rule::PassClock clock{4002};
             const wb_rule::Settings settings{};
             scope_begin();
-            const bool held = production_wb_defer(client, settings);
+            const bool held = production_wb_defer(client, settings, nullptr, clock);
             scope_end();
-            need(held == expect_hold && client.wb_deferrals() == wb_rule::kCompleteVisits);
+            need(held == expect_hold && client.rob().at(client.rob().flush_id()).wb_dispatch_us == 1);
         }
         auto* state = static_cast<MultiExecState*>(op->multi_state());
         need(multi_dispatch_count(state) == 2);

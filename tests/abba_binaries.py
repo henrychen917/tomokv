@@ -221,6 +221,13 @@ def self_test():
 
     class Controls(unittest.TestCase):
         def setUp(self):
+            # These identity fixtures stage a few bytes, not a campaign. Keep
+            # their disk input deterministic; the disk-boundary controls below
+            # override this value and still exercise the real refusal path.
+            disk = mock.patch.object(shutil, "disk_usage",
+                                     return_value=SimpleNamespace(free=1 << 50))
+            disk.start()
+            self.addCleanup(disk.stop)
             root = Path(__file__).resolve().parents[1] / "build"
             root.mkdir(exist_ok=True)
             temporary = tempfile.TemporaryDirectory(dir=root)

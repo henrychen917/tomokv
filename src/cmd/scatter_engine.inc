@@ -180,8 +180,11 @@ struct ShardGroup {
     uint64_t scan_cursor = 0;
     bool swap_ready = false;
     WorkError error = WorkError::None;
+    uint8_t wb_done = 0;  // former padding: policy-2 per-fragment release/acquire via atomic_ref
     GroupAux* aux = nullptr;  // KEYS / capture-safe FLUSH only
 };
+static_assert(sizeof(ShardGroup) == 56 && offsetof(ShardGroup, aux) == 48);
+static_assert(std::atomic_ref<uint8_t>::is_always_lock_free);
 
 struct KeyRef {
     uint64_t hash = 0;
@@ -4576,6 +4579,11 @@ template <bool IofusedPrivateQueue>
 ScatterFinish xshard_complete_impl(Server& server, ThreadCtx& self, Ring& ring, const Task& task,
                                    Op& op) {
     ScatterState& state = *task.scatter;
+    // Normal multi-key commands have one owner wave per attempt. Publish each
+    // fragment before the next slow-command start can expose this owner as busy.
+    // Retries get fresh groups and re-arm their IO-owned route masks before post.
+    if (op.spec->wb_class != wblat::Heavy && server.wb_group_thread(self.id()))
+        std::atomic_ref<uint8_t>(group_for(state, task.shard)->wb_done).store(1, std::memory_order_release);
     if (state.kind == Kind::Script) {
         if (state.script_phase == ScriptPhase::Apply && !state.script_resume_post &&
             !complete_owner_record_wave(state, self.id()))
@@ -4716,6 +4724,21 @@ ScatterFinish xshard_complete_impl(Server& server, ThreadCtx& self, Ring& ring, 
     if (publish_phase2<IofusedPrivateQueue>(server, self, ring, task, op, state))
         return ScatterFinish::Waiting;
     return final();
+}
+
+// The IO attached zc_ptr and alone changes it at retry/retirement. Do not read
+// zc_shard: an owner can publish the final reply marker before Done. Non-heavy
+// multi-key commands keep groups/routing immutable throughout this one wave.
+bool xshard_wb_queued(const Op& op, uint64_t owners_lo, uint64_t owners_hi) {
+    const auto* state = reinterpret_cast<const ScatterState*>(op.zc_ptr);
+    for (uint32_t i = 0; i < state->nsub; ++i) {
+        auto& group = state->groups[i];
+        const auto owner = state->server->worker_of_shard(group.shard);
+        const auto mask = owner < 64 ? owners_lo : owners_hi;
+        if ((mask & (uint64_t{1} << (owner & 63))) &&
+            !std::atomic_ref<uint8_t>(group.wb_done).load(std::memory_order_acquire)) return true;
+    }
+    return false;
 }
 
 ScatterFinish xshard_complete(Server& server, ThreadCtx& self, Ring& ring, const Task& task,

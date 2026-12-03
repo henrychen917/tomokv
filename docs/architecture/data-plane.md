@@ -45,6 +45,15 @@ registered read cut selects visible versions; commit and abort cleanup retain
 objects until no relevant reader can use them. See
 [ordering and atomicity](../ARCHITECTURE.md#ordering-and-atomicity).
 
+## Request records
+
+Each request record is 64-byte aligned with a 384-byte stride in 1.1.6. A
+connection's 64-slot reorder buffer allocates eight-record chunks as needed:
+3,072 bytes per chunk, up to 24,576 bytes of records before allocator overhead.
+Slots are reused in sequence, so even a depth-one connection can eventually
+allocate all eight chunks. Buffered reply bytes have a separate lifetime and
+are subject to the configured output limits.
+
 ## Three completion boundaries
 
 1. **Execution completes.** An owner publishes an operation's result. Operations

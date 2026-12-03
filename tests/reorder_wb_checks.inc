@@ -5,6 +5,7 @@ struct HeldWbFixture {
     struct ServerFlags { static constexpr unsigned kClimonReply = 1, kClimonTracking = 2; };
     ServerFlags* srv_ = nullptr;
     wb_rule::Settings wb_config_{};
+    wb_rule::PassClock wb_clock_{};
     unsigned climon_armed_cached_ = 0;
     std::deque<Client*> pending_serve_;
     wb_rule::Reason last = wb_rule::Reason::Other;
@@ -23,9 +24,9 @@ struct HeldWbFixture {
     bool climon_reply_suppressed(Client*) { return false; }
     unsigned climon_serve_suppressed(Client*) { std::abort(); }
     void enqueue(Client& c) { c.set_serve_pending(true); pending_serve_.push_back(&c); }
-    void visit(bool ordinary = false) {
-        if (ordinary) wb_rule::Phase2::serve<false, false, HeldWbFixture>(*this);
-        else wb_rule::HeldPhase2::serve<false, false, HeldWbFixture>(*this);
+    unsigned visit(bool ordinary = false) {
+        if (ordinary) return wb_rule::Phase2::serve<false, false, HeldWbFixture>(*this);
+        return wb_rule::HeldPhase2::serve<false, false, HeldWbFixture>(*this);
     }
 };
 inline void held_wb_checks() {
@@ -45,10 +46,11 @@ inline void held_wb_checks() {
         if (scenario == 3) c.reorder_mark_long(4); // A later hole has no effect.
         if (scenario == 4) c.reorder_mark_long(0); // No Done prefix: no effect.
         if (scenario == 4) c.rob().at(0).state.store(OpState::Issued);
-        f.enqueue(c); f.visit(scenario == 5);
+        f.enqueue(c); const unsigned work = f.visit(scenario == 5);
         if (scenario == 0) {
             T::require(f.last == wb_rule::Reason::Held && c.rob().flush_id() == 3 &&
-                       c.wb_deferrals() == 0 && f.wb_.sends == 1,
+                       !c.wb_wait_active() && f.wb_.sends == 1 &&
+                       f.wb_clock_.park_timeout_ms(50) == 50,
                        "held WB serves first prefix with Held reason");
             T::require(c.reorder_long_slots() == (uint64_t{1} << 3), "unretired mark remains");
             for (unsigned i = 3; i < 8; ++i) c.rob().at(i).state.store(OpState::Done);
@@ -69,8 +71,16 @@ inline void held_wb_checks() {
             f.enqueue(c); f.visit();
             T::require(f.last == wb_rule::Reason::Deferred && c.rob().flush_id() == 64,
                        "held WB reused slot has no stale mark");
-        } else T::require(f.last == wb_rule::Reason::Deferred && !f.wb_.sends &&
-                          c.wb_deferrals() == 1, "held WB no first-hole hint defers");
+        } else {
+            T::require(f.last == wb_rule::Reason::Deferred && !f.wb_.sends &&
+                       c.wb_wait_active(), "held WB no first-hole hint defers");
+            T::require(!work && f.wb_clock_.park_timeout_ms(50) == 4,
+                       "held WB finite deferral parks with a deadline");
+            f.wb_clock_.now_us = 4001;
+            T::require(f.visit(scenario == 5) == 0 &&
+                       f.wb_clock_.park_timeout_ms(50) == 50,
+                       "held WB expired insufficient prefix parks without deadline");
+        }
     }
     // Clearing wraps through slot 63 and handles a full 64-slot retirement.
     Client c(-1);

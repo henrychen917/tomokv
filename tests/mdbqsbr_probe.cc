@@ -11,6 +11,6 @@ extern "C" __attribute__((noipa)) void mdbqsbr_scope(Server& server, uint32_t ti
     Server::DatabaseWorkScope scope(server, tid);
 }
 #endif
-static_assert(sizeof(Op) == 336 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
 static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
 static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624 && sizeof(DatabaseMap) == 120);

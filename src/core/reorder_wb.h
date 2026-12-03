@@ -22,7 +22,10 @@ struct HeldRetireMarks {
 #ifdef TOMO_HELD_UNIT
 inline bool held_wb_remove = false;
 #endif
-inline bool held_defer(Client& c, const Settings& cfg, Reason* reason) {
+inline bool held_defer(Client& c, const Settings& cfg, Reason* reason, const PassClock& clock = {}) {
+    // Policy 2 checks the first-hole hint in its incremental walk. Do not
+    // re-walk an already acquired prefix in the generated marked envelope.
+    if (cfg.policy == 2) return defer(c, cfg, reason, clock);
 #ifdef TOMO_HELD_UNIT
     if (!held_wb_remove) {
 #endif
@@ -46,6 +49,6 @@ inline bool held_defer(Client& c, const Settings& cfg, Reason* reason) {
 #ifdef TOMO_HELD_UNIT
     }
 #endif
-    return defer(c, cfg, reason);
+    return defer(c, cfg, reason, clock);
 }
 }  // namespace tomo::wb_rule

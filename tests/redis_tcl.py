@@ -113,6 +113,17 @@ def stop(process):
     try: os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError: pass
 
+def slot_port_probe(source):
+    # Upstream also reserves port+10000 for a cluster bus. External single-node
+    # tests have no cluster bus; probing it escapes the gate's three-port slot
+    # and collides with unrelated ephemeral connections in the 24000 range.
+    paired = ('[catch {set fd1 [socket -server dummy_accept -myaddr 127.0.0.1 $port]}] ||\n'
+              '            [catch {set fd2 [socket -server dummy_accept -myaddr 127.0.0.1 [expr $port+10000]]}]')
+    single = '[catch {set fd1 [socket -server dummy_accept -myaddr 127.0.0.1 $port]}]'
+    assert source.count(paired) == 1 and source.count('            close $fd2\n') == 1, 'upstream port probe changed'
+    return source.replace(paired, single).replace('            close $fd2\n', '')
+
+
 def prepare(source, dest, *, controller_port=None):
     if dest.exists(): shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -132,6 +143,8 @@ def prepare(source, dest, *, controller_port=None):
         # The gate owns a three-port slot. Do not scan into another job's slot.
         text = text.replace('find_available_port [expr {$::baseport - 32}] 32',
                             f'find_available_port {controller_port} 1', 1)
+        util = dest/'tests/support/util.tcl'
+        util.write_text(slot_port_probe(util.read_text()))
     helper.write_text(text.replace(marker,HOOK+'\n'+marker,1))
     (dest/'tests/tmp').mkdir(exist_ok=True)
 

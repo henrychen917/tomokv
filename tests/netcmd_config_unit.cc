@@ -136,9 +136,14 @@ void knob_matrix() {
     for (const auto& [name, value] : {std::pair{"hll-sparse-max-bytes", "1024"},
                                       {"unixsocketperm", "600"},
                                       {"unixsocket", "build/unused-knob-matrix.sock"},
-                                      {"wb-policy", "1"},
-                                      {"wb-small-pipe", "16"},
+                                      {"wb-policy", "2"},
+                                      {"client-lb", "0"},
+                                      {"net-incoming-cpu", "1"},
+                                      {"net-busy-poll-us", "0"},
+                                      {"net-prefer-busy-poll", "0"},
+                                      {"wb-small-pipe", "64"},
                                       {"wb-complete-visits", "3"},
+                                      {"wb-complete-wait-us", "-1"},
                                       {"daemonize", "yes"},
                                       {"logfile", "build/unused-knob-matrix.log"},
                                       {"syslog-enabled", "yes"},
@@ -216,7 +221,7 @@ void knob_matrix() {
     }
     for (const char* policy : {"0", "1", "-1", "2"}) {
         set({"CONFIG", "SET", "wb-policy", policy}, false);
-        get("wb-policy", "1");
+        get("wb-policy", "2");
     }
     const struct {
         const char* name;
@@ -403,7 +408,8 @@ void test_config_rewrite() {
           "key-load-delay 0\n", "tls-auth-clients optional\n"})
         check(body.find(directive) != std::string::npos,
               "boot binding survived rewrite with actual value");
-    for (const char* line : {"wb-policy 1\n", "wb-small-pipe 16\n", "wb-complete-visits 3\n"})
+    for (const char* line : {"wb-policy 2\n", "client-lb 0\n", "net-incoming-cpu 1\n",
+                             "net-busy-poll-us 0\n", "net-prefer-busy-poll 0\n", "wb-small-pipe 64\n", "wb-complete-visits 3\n", "wb-complete-wait-us -1\n"})
         check(body.find(line) != std::string::npos, "writeback boot knobs survive rewrite");
     std::vector<std::string> loaded;
     check(tomo::load_conf_file(path, loaded), "rewritten config loads");
@@ -433,17 +439,18 @@ void test_config_rewrite() {
 }
 
 void test_writeback_knob(const char* name, tomo::Config& cfg) {
+    const bool timed = !std::strcmp(name, "wb-complete-wait-us");
     const bool small = !std::strcmp(name, "wb-small-pipe");
     const std::string flag = std::string("--") + name;
-    const std::string info_name = small ? "wb_small_pipe" : "wb_complete_visits";
-    const unsigned maximum = small ? tomo::kRobWindow : UINT8_MAX;
-    const unsigned measured = small ? 16 : 3;
+    const std::string info_name = timed ? "wb_complete_wait_us" : small ? "wb_small_pipe" : "wb_complete_visits";
+    const int64_t maximum = timed ? INT32_MAX : small ? tomo::kRobWindow : UINT8_MAX;
+    const int64_t measured = timed ? -1 : small ? 64 : 3;
     auto value = [&](const tomo::Config& c) {
-        return small ? c.wb_small_pipe : c.wb_complete_visits;
+        return timed ? int64_t(c.wb_complete_wait_us) : small ? int64_t(c.wb_small_pipe) : int64_t(c.wb_complete_visits);
     };
     check(value(cfg) == measured, "writeback measured default");
     tomo::Shard shard;
-    auto observe = [&](unsigned expected) {
+    auto observe = [&](int64_t expected) {
         const std::string number = std::to_string(expected);
         const std::string wire = "*2\r\n$" + std::to_string(std::strlen(name)) + "\r\n" + name +
                                  "\r\n$" + std::to_string(number.size()) + "\r\n" + number + "\r\n";
@@ -454,7 +461,7 @@ void test_writeback_knob(const char* name, tomo::Config& cfg) {
               "writeback INFO actual boot value");
     };
     observe(measured);
-    for (unsigned boot : {0u, 1u, measured, maximum}) {
+    for (int64_t boot : {int64_t{0}, int64_t{1}, measured, maximum}) {
         tomo::ConfigParseState state;
         const std::string number = std::to_string(boot);
         check(tomo::parse_config_args({flag.c_str(), number.c_str()}, cfg, state, 1, "conf") ==
@@ -501,7 +508,7 @@ void test_writeback_knob(const char* name, tomo::Config& cfg) {
               "writeback REWRITE reboots actual value");
     }
     for (const std::string& input : std::vector<std::string>{
-             "-1", "-0", "+1", "01", "00", "1x", "1.0", "1kb", "", " 1", "1 ", "4294967296",
+             timed ? "-2" : "-1", "-0", "+1", "01", "00", "1x", "1.0", "1kb", "", " 1", "1 ", "4294967296",
              "18446744073709551616", std::to_string(maximum + 1)}) {
         tomo::Config candidate;
         tomo::ConfigParseState state;
@@ -515,7 +522,14 @@ void test_writeback_knob(const char* name, tomo::Config& cfg) {
     check(
         tomo::parse_config_args({flag.c_str()}, invalid, state, 2, "missing") == tomo::kConfigError,
         "writeback missing argument rejected");
-    (small ? invalid.wb_small_pipe : invalid.wb_complete_visits) = maximum + 1;
+    if (timed) invalid.wb_complete_wait_us = -2;
+    else (small ? invalid.wb_small_pipe : invalid.wb_complete_visits) = maximum + 1;
     check(tomo::validate_config(invalid) == tomo::kConfigError,
           "writeback direct Config range validated");
+    // Preserve the existing gate row while covering the replacement knob's full surface.
+    if (!small && !timed) {
+        cfg.wb_complete_wait_us = -1;
+        tomo::command_bind_server(tomo::command_server());
+        test_writeback_knob("wb-complete-wait-us", cfg);
+    }
 }

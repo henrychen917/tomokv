@@ -47,6 +47,9 @@ struct CoreConcurrencyTest {
                     "place fixture");
             require(server.placement_.reserve_runtime_roles(8), "reserve fixture roles");
             Config config;
+            // This owner-only scheduler fixture has no transport rings. Policy
+            // 2's slow-command wake publishes through real IO rings.
+            config.wb_policy = 1;
             config.databases = databases;
             config.thread_mode = mode;
             config.shards = 16;

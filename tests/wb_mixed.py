@@ -70,6 +70,15 @@ def run(args):
         # commands are parser barriers and cannot establish a two-slot WB window.
         admin.must("SET", key, "tiny")
         admin.must("CONFIG", "SET", "atomic", "1")
+        if args.policy == 2:
+            # Unlike policy 1, TCP co-delivery alone does not prove that both
+            # requests joined one IF/ID group. Use the witnessed, bounded
+            # fresh-group arming before testing the continuation regressions.
+            from wblat_groups import normal_tail, continuation_wakes
+            normal_tail(admin, args.port)
+            continuation_wakes(admin, args.port)
+            print("PASS WB mixed policy=2; borrowed sends, SKIP, held groups and continuations")
+            return
         left, right, _, _ = _lib.cross_owner_pair(admin, "wb-mixed:hold")
         with closing(_lib.Conn("127.0.0.1", args.port, timeout=5)) as conn:
             assert admin.must("DEBUG", "ATOMIC-COMMIT-HOLD", "1") == b"OK"

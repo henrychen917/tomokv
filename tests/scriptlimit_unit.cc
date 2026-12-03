@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     alarm(8);
     require(command_registry_init(false), "registry");
     Config cfg;
+    cfg.wb_policy = 1;  // The serverless workbench uses an unopened callback ring.
     cfg.databases = 1;
     cfg.shards = 16;
     cfg.even_ifid = cfg.even_ex = 2;
@@ -35,7 +36,7 @@ int main(int argc, char** argv) {
     command_bind_server(&server);
     // Exercise the real CONFIG publication and both names, including disabled values.
     for (const auto& setting : {std::pair{"busy-reply-threshold", "0"},
-                                std::pair{"lua-time-limit", "-1"},
+                                std::pair{"lua-time-limit", "0"},
                                 std::pair{"busy-reply-threshold", "50"}}) {
         Request update({"CONFIG", "SET", setting.first, setting.second});
         require(command_validate_config_set(update.op), "runtime limit validates");
@@ -50,6 +51,11 @@ int main(int argc, char** argv) {
             require(get.reply().ends_with(std::string(setting.second) + "\r\n"),
                     "runtime aliases report the same value");
         }
+    }
+    for (const char* alias : {"busy-reply-threshold", "lua-time-limit"}) {
+        Request invalid({"CONFIG", "SET", alias, "-1"});
+        require(!command_validate_config_set(invalid.op), "negative runtime threshold is rejected");
+        require(server.script_time_limit(0) == 50, "rejected threshold leaves the value unchanged");
     }
     std::string error;
     require(acl_initialize(server, cfg, error), "ACL");

@@ -54,6 +54,7 @@
 #endif
 
 namespace tomo {
+bool xshard_wb_queued(const Op&, uint64_t owners_lo, uint64_t owners_hi);
 struct alignas(64) WbByteRow {
     std::atomic<uint64_t> reasons[static_cast<unsigned>(wb_rule::Reason::Count)]{};
 };
@@ -421,6 +422,14 @@ public:
             return false;
         }
         cfg_ = cfg;
+        if (cfg.wb_policy == 2) {
+            wblat_threads_ = std::make_unique<wblat::Thread[]>(kMaxThreads);
+            for (unsigned i = 0; i < kMaxThreads; ++i) {
+                wblat_threads_[i].threads = wblat_threads_.get();
+                wblat_threads_[i].nthreads = placement_.total_threads();
+                wblat_threads_[i].scatter_queued = xshard_wb_queued;
+            }
+        }
         script_time_state_ = std::make_unique<ScriptTimeState>();
         set_script_time_limit(std::strtoll(cfg_process_value(cfg,
             cfg_process_find(Slice("busy-reply-threshold"))), nullptr, 10));
@@ -821,8 +830,11 @@ public:
         }
     }
     void wb_policy_info(std::string& body) const {
-        wb_rule::info(body, cfg_.wb_policy, cfg_.wb_small_pipe, cfg_.wb_complete_visits);
+        wb_rule::info(body, cfg_.wb_policy, cfg_.wb_small_pipe, cfg_.wb_complete_visits,
+                      cfg_.wb_complete_wait_us);
+        wblat::info(body, wblat_threads_.get(), nthreads());
     }
+    wblat::Thread* wb_group_thread(unsigned tid) { return wblat_threads_ ? &wblat_threads_[tid] : nullptr; }
     const char* thread_mode_name() const {
         return cfg_.thread_mode == ThreadMode::Fused ? "1s" : "2s";
     }
@@ -2459,6 +2471,7 @@ public:
         Shard& sh = *shards_[static_cast<uint32_t>(shard_id)];
         router_.set_initial_owner(sh.bucket_begin(), sh.bucket_end(), thread_id);
         shard_owner_[shard_id].store(thread_id, std::memory_order_release);
+        if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
     }
 
     // Rebind the borrowed retire sink inside the quiesced ownership critical section.
@@ -2584,6 +2597,7 @@ public:
         for (Shard* shard : moving)
             shard_owner_[shard->id()].store(destination, std::memory_order_release);
         router_.finish_transfer();
+        if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
         for (Shard* shard : moving) shard->note_migration(placement_.domain_of_thread(destination));
         return true;
     }
@@ -2612,6 +2626,7 @@ public:
         router_.commit_transfer();  // THE single bucket ownership edge
         shard_owner_[shard_id].store(destination, std::memory_order_release);
         router_.finish_transfer();
+        if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
         shard.note_migration(placement_.domain_of_thread(destination));
         return true;
     }
@@ -3287,17 +3302,26 @@ public:
     // channel without a ready-mask slot, keep retire_queued claimed so the Client can
     // be neither released nor migrated, and repost on later owner passes counted as
     // work. Dropping the claim leaves progress to the IO's periodic serve backstop.
-    // If retry-vector allocation fails, defer_completion_notice releases the claim
-    // with release ordering and relies on that backstop.
+    // If retry-vector allocation fails, policies 0/1 retain that backstop. Policy
+    // 2 publishes a cold recovery event: dormant clients are not scanned per pass.
     std::vector<Client*>& notify_retries(uint32_t tid) { return notify_retries_[tid]; }
     void defer_completion_notice(uint32_t tid, Client* client) {
         try {
             notify_retries_[tid].push_back(client);
         } catch (const std::bad_alloc&) {
+            const auto io = client->ifid_thread();
+            auto* groups = wb_group_thread(io);
             client->retire_queued().store(
                 false,
                 std::
-                    memory_order_release);  // Allocation failure falls back to periodic IO service.
+                    memory_order_release);
+            // Do not touch client after dropping its lifetime claim. The IO
+            // sidecar belongs to the physical thread and survives migration.
+            if (groups) {
+                groups->routes.missed_notice.store(true, std::memory_order_seq_cst);
+                if (auto* producer = thread(tid).ring())
+                    thread(io).wake_if_parked(*producer, thread(tid).sig());
+            }
         }
     }
     bool txn_retry_held(const void* = nullptr) const {
@@ -4385,6 +4409,7 @@ private:
     std::atomic<uint64_t> atomic_window_stalls_{0};
     std::atomic<uint32_t> debug_atomic_direct_defer_{0};
     WbByteRow wb_byte_rows_[kMaxThreads];
+    std::unique_ptr<wblat::Thread[]> wblat_threads_;  // policy 2 only, boot allocation
     RlDrainCounters rl_drain_counters_[kMaxThreads];
     std::atomic<uint32_t> debug_read_local_lane_cap_{0};  // 0 = derive (kInboxSlots)
     std::atomic<uint32_t> debug_hop_delay_{0};

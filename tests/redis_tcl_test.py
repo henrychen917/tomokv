@@ -11,6 +11,43 @@ from redis_tcl import counts, load_manifest, sha, validate_passing, ROOT
 
 
 class Controls(unittest.TestCase):
+    def test_external_port_probe_stays_in_slot_and_still_refuses_busy_port(self):
+        from redis_tcl import slot_port_probe
+        upstream = r'''
+proc find_available_port {port} {
+    set fd1 -1
+    if {[catch {set fd1 [socket -server dummy_accept -myaddr 127.0.0.1 $port]}] ||
+            [catch {set fd2 [socket -server dummy_accept -myaddr 127.0.0.1 [expr $port+10000]]}]} {
+        error busy
+    } else {
+            close $fd1
+            close $fd2
+        return $port
+    }
+}
+'''
+        stub = r'''
+set ::probes {}
+proc socket {args} {
+    set port [lindex $args end]
+    lappend ::probes $port
+    if {$port == $::busy} {error occupied}
+    return fixture
+}
+proc close {fd} {}
+'''
+        for source, busy, success, probes in (
+                (upstream, 34008, False, '24008 34008'),
+                (slot_port_probe(upstream), 34008, True, '24008'),
+                (slot_port_probe(upstream), 24008, False, '24008')):
+            check = f'''
+set ::busy {busy}
+set failed [catch {{find_available_port 24008}} result]
+if {{$failed != {int(not success)} || $::probes ne "{probes}"}} {{exit 1}}
+'''
+            run = subprocess.run(['tclsh'], input=stub + source + check, text=True, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_pubsub_assertion_cannot_pass_without_its_fence_receipt(self):
         name = 'PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl'
         row = dict(file='unit/pubsub', events=[dict(status='ok', test=name)],

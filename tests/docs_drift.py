@@ -69,13 +69,21 @@ def regenerate_writeback(source, document):
     source = cpp.Source(source)
     rule = cpp.read(ROOT / "src/core/wb_rule.h")
     rows = []
-    for name, field, constant, maximum, zero in (
-            ("wb-small-pipe", "wb_small_pipe", "kSmallPipe", "64", "half rule, no completion"),
-            ("wb-complete-visits", "wb_complete_visits", "kCompleteVisits", "255", "unbounded completion")):
-        initial = cpp.search(r'uint32_t ' + field + r' = ([^;]+);', source)[1]
-        default = cpp.search(r'unsigned ' + constant + r' = (\d+);', rule)[1] if initial == 'wb_rule::' + constant else initial
-        line = source[:source.index('uint32_t ' + field)].count('\n') + 1
-        rows.append(f"| `{name}` | T | Canonical decimal 0..{maximum} | `{default}` | Boot/GET | `{field}` (Writeback) | 0 = {zero}; measured default, ledger addendum 12; `src/core/config.h:{line}`. |")
+    entries = (
+        ("wb-small-pipe", "wb_small_pipe", "uint32_t", "Canonical decimal 0..64",
+         "0 = half rule; default completes the whole ROB window"),
+        ("wb-complete-wait-us", "wb_complete_wait_us", "int32_t", "Canonical decimal -1..2147483647",
+         "-1 = learned dispatch-to-Done latency, 1000..4000 us; 0 = unbounded; positive = incomplete-Op age in microseconds"),
+        ("wb-complete-visits", "wb_complete_visits", "uint32_t", "Canonical decimal 0..255",
+         "Superseded: 0 = unbounded, positive = auto; explicit complete-wait-us in the same or higher-priority source wins"))
+    for name, field, kind, grammar, meaning in entries:
+        default = cpp.search(kind + r' ' + field + r' = ([^;]+);', source)[1]
+        if default.startswith('wb_rule::'):
+            default = cpp.search(r'unsigned ' + default.split('::')[1] + r' = ([^;]+);', rule)[1]
+        if default == 'kRobWindow':
+            default = cpp.search(r'uint32_t kRobWindow = (\d+);', cpp.read(ROOT / 'src/net/rob.h'))[1]
+        line = source[:source.index(kind + ' ' + field)].count('\n') + 1
+        rows.append(f"| `{name}` | T | {grammar} | `{default}` | Boot/GET | `{field}` (Writeback) | {meaning}; `src/core/config.h:{line}`. |")
         document = re.sub(r'^\| `' + name + r'` \|.*\n', '', document, flags=re.M)
     return re.sub(r'(^\| `wb-policy` \|.*\n)', lambda m: m[1] + '\n'.join(rows) + '\n', document, flags=re.M)
 
@@ -195,7 +203,7 @@ def self_test(header, document):
              markdown.replace("raw / embstr / embstr", "raw / raw / raw", 1),
              "encoding rows/defaults drifted"),
             ("writeback default drift", source,
-             re.sub(r'(^\| `wb-small-pipe` \|.*?)`16`', r'\g<1>`8`', markdown, flags=re.M),
+             re.sub(r'(^\| `wb-small-pipe` \|.*?)`64`', r'\g<1>`8`', markdown, flags=re.M),
              "encoding rows/defaults drifted"),
             ("empty document", source, "", "no documented knob rows"),
         ]

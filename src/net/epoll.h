@@ -95,6 +95,7 @@ public:
         return n > 0 ? n : 0;
     }
     const epoll_event& event(int i) const { return events_[i]; }
+    int fd() const { return fd_; }  // cold, issuer-only NAPI registration
 
 private:
     int fd_ = -1;

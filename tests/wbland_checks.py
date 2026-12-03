@@ -46,29 +46,41 @@ BACKSTOP = 'if (backstop_pass_ && !c->serve_pending()) enqueue_serve(c);'
 IDLE = '''const bool done = c->rob().quiesced() && !more_input && !stuck &&
                         !c->serve_pending() && c->nothing_to_write() && !tls_output;'''
 BUFFER = 'SmallBuf<kWbufInline>& fb = c->fill_buf();'
-IDLE_GRACE = '''if constexpr (!Fused) {
-    if (wb_config_.policy) wb_idle.observe(pass_ns, wb_completions != 0);
-    if (!did && wb_config_.policy && !pending_serve_.empty() && wb_idle.active(pass_ns)) did = 1;
+IDLE_GRACE = '''if (wb_config_.policy == 1) wb_idle.observe(pass_ns, wb_clock_.completed);
+if constexpr (!Fused) {
+    if (!did && wb_config_.policy == 1 && !pending_serve_.empty() && wb_idle.active(pass_ns)) did = 1;
 }'''
-IDLE_PARK = 'if constexpr (!Fused) { if (wb_config_.policy) wb_idle.park(); }'
+IDLE_PARK = 'if (wb_config_.policy == 1) wb_idle.park();'
 # Every other occurrence of a watched name is existing non-policy plumbing.
 # Scope each small fragment to its owning method and require its exact count;
 # never exempt an entire method from the remaining-reference scan.
 PLUMBING = (
     ('run_loop', 'wb_rule::IdleWindow wb_idle;', 1),
+    ('run_loop', 'wb_rule::LatencyWindow wb_latency;', 1),
+    ('run_loop', 'wb_clock_.latency = nullptr;', 1),
+    ('run_loop', 'const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);', 1),
     ('run_loop', IDLE_GRACE, 1),
-    ('run_loop', IDLE_PARK, 1),
+    ('run_loop', 'Span idle(sig.idle_ns);' + IDLE_PARK, 1),
     ('', 'friend struct wb_rule::Phase2;', 1),
     ('', 'friend struct wb_rule::HeldPhase2;', 1),
     ('', 'wb_rule::Settings wb_config_;', 1),
+    ('', 'wb_rule::PassClock wb_clock_;', 1),
+    ('run_loop', '''wb_clock_ = {pass_ns / 1000, wb_groups ? uint16_t{0} : wb_latency.bound_us(), false, UINT32_MAX,
+                         wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 ? &wb_latency : nullptr};''', 1),
+    ('idle_timeout_ms', '''return wb_clock_.park_timeout_ms(
+            deadline > now_ms ? static_cast<unsigned>(deadline - now_ms) : 0,
+            now_us - wb_clock_.now_us);''', 1),
+    ('collect_retire_work', 'if (n) wb_clock_.completed = true;', 1),
     ('init', 'cache_writeback_config();', 1),
     ('', 'void cache_writeback_config() {', 1),
+    ('', 'bool wb_group_policy() const { return wb_config_.policy == 2; }', 1),
+    ('run_loop', 'const bool wb_busy_ready = wb_groups && wb_groups->busy_changed();', 1),
     ('', 'void wb_note_reason(wb_rule::Reason reason) {', 1),
     ('wb_note_reason', '''auto& counter = srv_->wb_byte_row(self_->id()).reasons[static_cast<unsigned>(reason)];
         counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);''', 1),
     ('cache_writeback_config', '''wb_config_ = {static_cast<uint8_t>(srv_->cfg().wb_policy),
                       static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
-                      static_cast<uint8_t>(srv_->cfg().wb_complete_visits)};''', 1),
+                      srv_->cfg().wb_complete_wait_us};''', 1),
     ('', 'std::deque<Client*> pending_serve_;', 1),
     ('flip_io_drained', '''if (!pending_serve_.empty() || !pending_releases_.empty() ||
         !pending_handoffs_.empty() || !flip_timers_drained() ||
@@ -78,7 +90,13 @@ PLUMBING = (
         !pubsub_notification_chains_.empty() || !self_->io_inbound_quiesced() ||
         srv_->pubsub_inflight() != 0 || srv_->pubsub_pending() != 0) return false;''', 1),
     ('parse_and_dispatch', BUFFER, 2),
+    ('parse_and_dispatch', 'op->wb_dispatch_us = wb_clock_.now_us; op->wb_latency_sample = false;', 1),
+    ('parse_and_dispatch', '''op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
+                command_length_class(*spec) != CommandLengthClass::Long;''', 1),
     ('flush_ready', BACKSTOP, 1), ('flush_ready', IDLE, 1),
+    ('enqueue_serve', '''if (c->wb_dormant()) {
+        srv_->wb_group_thread(self_->id())->wake(*c);
+        pending_serve_.push_back(c); return; }''', 1),
     ('enqueue_serve', '''if (c->serve_pending()) return;
         c->set_serve_pending(true); pending_serve_.push_back(c);''', 1),
     ('reap_dead', '''if (c->serve_pending() || c->send_inflight() || c->recv_armed()) {
@@ -86,9 +104,18 @@ PLUMBING = (
 )
 R7_PLUMBING = (
     ('r7_run_loop', 'wb_rule::IdleWindow wb_idle;', 1),
+    ('r7_run_loop', 'wb_rule::LatencyWindow wb_latency;', 1),
+    ('r7_run_loop', 'wb_clock_.latency = nullptr;', 1),
+    ('r7_run_loop', 'const bool wb_busy_ready = wb_groups && wb_groups->busy_changed();', 1),
+    ('r7_run_loop', 'const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);', 1),
+    ('r7_run_loop', '''wb_clock_ = {pass_ns / 1000, wb_groups ? uint16_t{0} : wb_latency.bound_us(), false, UINT32_MAX,
+                         wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 ? &wb_latency : nullptr};''', 1),
     ('r7_run_loop', IDLE_GRACE, 1),
-    ('r7_run_loop', IDLE_PARK, 1),
+    ('r7_run_loop', 'Span idle(sig.idle_ns);' + IDLE_PARK, 1),
     ('r7_parse_and_dispatch', BUFFER, 2),
+    ('r7_parse_and_dispatch', 'op->wb_dispatch_us = wb_clock_.now_us; op->wb_latency_sample = false;', 1),
+    ('r7_parse_and_dispatch', '''op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
+                command_length_class(*spec) != CommandLengthClass::Long;''', 1),
     ('r7_flush_ready', BACKSTOP, 1), ('r7_flush_ready', IDLE, 1),
 )
 # FLIP's cold helper owns the existing serve pin while a socket may move.
@@ -105,7 +132,8 @@ FLIP_PLUMBING = (
     ('flip_client_drained', '''if (coordinator)
         return client->rob().in_flight() == 1 &&
                (stays || (post ? !client->flip_borrowed_output() :
-                !client->send_inflight() && !client->serve_pending() && client->nothing_to_write()));''', 1),
+                !client->send_inflight() && (!client->serve_pending() || client->wb_dormant()) &&
+                client->nothing_to_write()));''', 1),
 )
 
 
@@ -174,7 +202,7 @@ def envelope(path, expected_calls, plumbing, guarded):
     for method, guard in guarded: claim(method, guard, tail=True)
     for method, fragment, count in plumbing: claim(method, fragment, count)
     for i, token in enumerate(code):
-        watched = (any(name in token for name in ('pending_serve_', 'serve_pending', 'kWbufInline', 'kPolicyFraction', 'wb_config_', 'wb_small_pipe', 'wb_complete_visits', 'cache_writeback_config'))
+        watched = (any(name in token for name in ('pending_serve_', 'serve_pending', 'kWbufInline', 'kPolicyFraction', 'wb_config_', 'wb_small_pipe', 'wb_complete_wait_us', 'wb_clock_', 'wb_latency', 'wb_dispatch_us', 'wb_latency_sample', 'cache_writeback_config'))
                    if re.fullmatch(r'\w+', token) else False)
         watched |= code[i:i+2] in (('wb_rule', '::'), ('defer', '('))
         assert not watched or i in covered, f'{path}: unanchored writeback reference {token}'
@@ -197,7 +225,7 @@ MUTANTS = {
                     'if (bytes >= kWbLargeBytes) return verdict(Reason::Large);',
                     '/* removed large escape */'),
     'byte-limit': ('exits', '512 bytes open half pipe',
-                   'if (units >= kWbufInline) return verdict(Reason::Units);', '/* removed unit escape */'),
+                   'if (!complete && units >= kWbufInline) return verdict(Reason::Units);', '/* removed unit escape */'),
 }
 
 
@@ -228,6 +256,10 @@ def source():
 # A positive unrelated edit must still run R7 parity. No source tree under test
 # (in particular --root pointing at another lane) is modified.
 SOURCE_CONTROLS = {
+    'io-deadline-park': (IO, 'now_us - wb_clock_.now_us);', '0);',
+                         f'{IO}: idle_timeout_ms anchored writeback site'),
+    'r7-deadline-park': (R7, 'const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);', 'const unsigned wait_ms = 50;',
+                         f'{R7}: r7_run_loop anchored writeback site'),
     'flip-hold-send-fence': (FLIP,
         'if (client->send_inflight() || client->serve_pending()) std::abort();',
         'if (client->serve_pending()) std::abort();',
@@ -235,27 +267,33 @@ SOURCE_CONTROLS = {
     'flip-adopt-pin': (FLIP, 'if (!client->serve_pending()) return;', '',
         f'{FLIP}: flip_output_adopt anchored writeback site'),
     'flip-coordinator-fence': (FLIP,
-        '!client->send_inflight() && !client->serve_pending() && client->nothing_to_write()',
+        '!client->send_inflight() && (!client->serve_pending() || client->wb_dormant()) && client->nothing_to_write()',
         '!client->send_inflight() && client->nothing_to_write()',
         f'{FLIP}: flip_client_drained anchored writeback site'),
     'flip-stray-rule': (FLIP, 'void IoLoop::flip_output_release() {',
         'void IoLoop::flip_output_release() { wb_rule::defer(*flip_client_);',
         f'{FLIP}: unanchored writeback reference wb_rule'),
-    'io-grace-disabled': (IO, 'if (wb_config_.policy) wb_idle.observe', 'wb_idle.observe',
+    'io-dispatch-stamp': (IO, 'op->wb_dispatch_us = wb_clock_.now_us;', '',
+                          f'{IO}: parse_and_dispatch anchored writeback site'),
+    'r7-dispatch-stamp': (R7, 'op->wb_dispatch_us = wb_clock_.now_us;', '',
+                          f'{R7}: r7_parse_and_dispatch anchored writeback site'),
+    'io-latency-class': (IO, 'command_length_class(*spec) != CommandLengthClass::Long;', 'true;',
+                         f'{IO}: parse_and_dispatch anchored writeback site'),
+    'io-grace-disabled': (IO, 'if (wb_config_.policy == 1) wb_idle.observe', 'wb_idle.observe',
                           f'{IO}: run_loop anchored writeback site'),
-    'io-grace-disabled-active': (IO, '!did && wb_config_.policy && !pending_serve_.empty()',
+    'io-grace-disabled-active': (IO, '!did && wb_config_.policy == 1 && !pending_serve_.empty()',
                                  '!did && !pending_serve_.empty()',
                                  f'{IO}: run_loop anchored writeback site'),
     'io-park-disabled': (IO, IDLE_PARK,
                          'if constexpr (!Fused) wb_idle.park();',
                          f'{IO}: run_loop anchored writeback site'),
-    'io-park-fused': (IO, IDLE_PARK, 'if (wb_config_.policy) wb_idle.park();',
+    'io-park-fused': (IO, IDLE_PARK, 'if constexpr (!Fused) { if (wb_config_.policy == 1) wb_idle.park(); }',
                       f'{IO}: run_loop anchored writeback site'),
-    'r7-grace-disabled': (R7, 'if (wb_config_.policy) wb_idle.observe', 'wb_idle.observe',
+    'r7-grace-disabled': (R7, 'if (wb_config_.policy == 1) wb_idle.observe', 'wb_idle.observe',
                           f'{R7}: r7_run_loop anchored writeback site'),
     'io-grace-unbounded': (IO, 'wb_idle.active(pass_ns)', 'true',
                            f'{IO}: run_loop anchored writeback site'),
-    'io-grace-false-completion': (IO, 'wb_idle.observe(pass_ns, wb_completions != 0);',
+    'io-grace-false-completion': (IO, 'wb_idle.observe(pass_ns, wb_clock_.completed);',
                                  'wb_idle.observe(pass_ns, true);',
                                  f'{IO}: run_loop anchored writeback site'),
     'io-grace-park': (IO, 'wb_idle.park();', '/* park boundary removed */',
@@ -279,7 +317,7 @@ SOURCE_CONTROLS = {
                       f'{IO}: unanchored writeback reference wb_rule'),
     'rule-clock': (POLICY, 'if (policy == 0) return verdict(Reason::Other);',
                    '(void)now_ns(); if (policy == 0) return false;', f'{POLICY}: banned token now_ns('),
-    'rule-allocation': (POLICY, 'char line[128];', 'char line[128]; (void)new char;',
+    'rule-allocation': (POLICY, 'char line[384];', 'char line[384]; (void)new char;',
                         f'{POLICY}: banned token new'),
     'io-clock': (IO, 'uint32_t flush_ready() {', 'uint32_t flush_ready() { (void)now_ns();',
                  f'{IO}:flush_ready: banned token now_ns('),
@@ -355,7 +393,7 @@ def check(group, build, proofs=None):
                 for case in ('wbland-split',):
                     run(binary, case, extra=extra, prefix='wb-rule')
     for name, (kind, _, _, _, case, assertion) in legacy.MUTANTS.items():
-        if kind == 'completion' and (case in ('table', 'knobs')) == (group == 'clauses'):
+        if kind == 'completion' and (case in ('table', 'knobs', 'exits')) == (group == 'clauses'):
             for ns in ('', 'db0-'):
                 run(build/'wb-rule-completion-controls'/name/f'{ns}unit',
                     case, assertion, prefix='wb-completion')

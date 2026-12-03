@@ -12,6 +12,10 @@ static void require(bool ok, const char* why) {
     }
 }
 void tomo::multi_session_destroy(MultiSession* p) { require(!p, "unexpected MULTI session"); }
+static void stamp(Client& c, uint64_t now) {
+    for (unsigned i = 0; i < c.rob().in_flight(); ++i)
+        c.rob().at(c.rob().flush_id() + i).wb_dispatch_us = now;
+}
 static void fill(Client& c, unsigned n, unsigned done) {
     for (unsigned i = 0; i < n; ++i) {
         auto* op = c.rob().acquire<false>();
@@ -23,15 +27,16 @@ static void fill(Client& c, unsigned n, unsigned done) {
 static void endpoints() {
     for (unsigned n = 0; n <= 64; ++n)
         for (unsigned done = 0; done <= n; ++done)
-            for (unsigned waits = 0; waits <= wb_rule::kCompleteVisits; ++waits) {
+            for (uint64_t elapsed : {0ull, 4000ull, 4001ull}) {
                 Client c(-1);
                 fill(c, n, done);
-                c.wb_deferrals() = waits;
+                stamp(c, 1000);
+                wb_rule::PassClock clock{1000 + elapsed};
                 require(!wb_rule::defer(c, 0), "zero serves every prefix");
-                require(c.wb_deferrals() == waits, "zero bypass leaves count alone");
+                require(!c.wb_wait_active(), "zero bypass clears revisit flag");
                 const unsigned need =
-                    n <= wb_rule::kSmallPipe && waits < wb_rule::kCompleteVisits ? n : (n + 1) / 2;
-                require(wb_rule::defer(c, 1) == (n > 1 && done < need),
+                    n <= wb_rule::kSmallPipe && elapsed <= 4000 ? n : (n + 1) / 2;
+                require(wb_rule::defer(c, 1, 64, -1, clock) == (n > 1 && done < need),
                         "policy one is exact bounded hybrid");
             }
 }
@@ -54,7 +59,7 @@ static void exits() {
     std::string small(64, 'u');
     for (unsigned i = 0; i < 8; ++i)
         units.rob().at(i).reply.append(small.data(), small.size());
-    require(!wb_rule::defer(units, 1), "512 bytes open half pipe");
+    require(!wb_rule::defer(units, 1, 0), "512 bytes open half pipe");
     std::string bytes(wb_rule::kWbLargeBytes - 1, 'x');
     op.reply.append(bytes.data(), bytes.size());
     require(wb_rule::defer(c, 1), "below large escape does not open half pipe");
@@ -62,8 +67,8 @@ static void exits() {
     require(!wb_rule::defer(c, 1), "16384 bytes open half pipe");
 }
 static void grammar() {
-    require(Config{}.wb_policy == 1 && sizeof(Config) == 624, "default and footprint");
-    for (const char* p : {"0", "1"}) {
+    require(Config{}.wb_policy == 2 && sizeof(Config) == 624, "default and footprint");
+    for (const char* p : {"0", "1", "2"}) {
         Config c;
         ConfigParseState st;
         require(parse_config_args({"--wb-policy", p}, c, st, 1, "conf") == kConfigParsed &&
@@ -73,7 +78,7 @@ static void grammar() {
                     c.wb_policy == 0,
                 "CLI overrides file");
     }
-    for (const char* p : {"-2", "-1", "2", "3", "auto", "1x", "", "+1", "01", "0.5"}) {
+    for (const char* p : {"-2", "-1", "3", "auto", "1x", "", "+1", "01", "0.5"}) {
         Config c;
         ConfigParseState st;
         require(parse_config_args({"--wb-policy", p}, c, st, 2, "test") == kConfigError,
@@ -83,7 +88,7 @@ static void grammar() {
     ConfigParseState st;
     require(parse_config_args({"--wb-policy"}, c, st, 2, "test") == kConfigError,
             "missing policy rejected");
-    for (int policy : {-1, 2}) {
+    for (int policy : {-1, 3}) {
         c.wb_policy = policy;
         require(validate_config(c) == kConfigError, "invalid direct Config rejected");
     }
@@ -93,7 +98,9 @@ static void info() {
         std::string output;
         wb_rule::info(output, policy, 16, 3);
         require(output == "# Writeback\r\nwb_policy:" + std::to_string(policy) +
-                              "\r\nwb_small_pipe:16\r\nwb_complete_visits:3\r\n",
+                              "\r\nwb_small_pipe:16\r\nwb_complete_visits:3\r\n"
+                              "wb_complete_wait_us:-1\r\nwb_complete_wait_auto_floor_us:1000\r\n"
+                              "wb_complete_wait_auto_cap_us:4000\r\nwb_complete_wait_basis:oldest_incomplete_op_age\r\n",
                 "INFO contains exactly the selected boot policy and bounds");
     }
 }

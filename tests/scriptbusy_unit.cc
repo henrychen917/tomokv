@@ -216,7 +216,11 @@ struct ScriptBusyTest {
             io.script_busy_active_ = true;
             io.script_busy_client_ = &script;
             append(killer, frame({"PING"}) + frame({"PING"}));
+            io.wb_clock_.now_us = 123456;
             io.script_busy_parse(&killer);
+            for (auto id = killer.rob().flush_id(); id != killer.rob().dispatch_id(); ++id)
+                check(killer.rob().at(id).wb_dispatch_us == 123456 &&
+                      !killer.rob().at(id).wb_latency_sample, "busy parser stamps unsampled local replies");
             check(killer.rob().at(killer.rob().flush_id()).reply_skip() &&
                   !killer.rob().at(killer.rob().flush_id() + 1).reply_skip(),
                   "busy reparse restores SKIP receipt exactly once");

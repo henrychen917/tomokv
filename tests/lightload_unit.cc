@@ -60,9 +60,27 @@ static void schedule(bool fused) {
     require(owner.post_task(0, task, io_ring, io.sig()), "awake arrival");
     require(io.sig().wakes_sent == 1, "awake owner not woken");
     require(owner.drain_tasks([](const Task&) {}) == 1, "awake task drained");
+    // All cold channel families share the same parked worker, and a quiet task
+    // published before its delayed notify remains visible to the full recheck.
+    owner.arm_blocked();
+    require(owner.post_task_quiet(0, task, io.sig()), "quiet arrival before notify");
+    require(owner.any_ex_inbound(), "unnotified task survives the park recheck");
+    require(owner.drain_tasks_unmasked([](const Task&) {}) == 1, "independent task audit");
+    owner.flush_task_notify(0, io_ring, io.sig());
+    require(owner.post_release(0, {7, nullptr}, io_ring, io.sig()), "parked release arrival");
+    require(owner.post_client(0, nullptr, io_ring, io.sig()), "parked client arrival");
+    require(owner.post_client_transfer(0, {}, io_ring, io.sig()), "parked transfer arrival");
+    require(io.sig().wakes_sent == 5, "one edge wake per inbound family");
+    require(owner_ring.for_each_cqe([](io_uring_cqe*) {}) == 4, "all family wake tags received");
+    owner.clear_blocked();
+    require(!owner.drain_tasks([](const Task&) {}) &&
+            owner.drain_releases([](const BorrowRelease&) {}) == 1 &&
+            owner.drain_clients([](Client*) {}) == 1 &&
+            owner.drain_client_transfers([](const ClientTransfer&) {}) == 1,
+            "drain all family arrivals and the stale quiet-task hint");
     empty = 0;  // productive production passes reset the consecutive-empty run
     require(idle_spin_again(empty, stats) == (expected > 1), "next idle run");
-    std::printf("PASS lightload %s IDLE-SPIN=%u: %u empty passes, 2 remote wakes\n",
+    std::printf("PASS lightload %s IDLE-SPIN=%u: %u empty passes, 6 remote wakes\n",
                 fused ? "1s" : "2s", 64u, expected);
 }
 int main() {

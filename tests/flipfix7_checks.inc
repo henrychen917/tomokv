@@ -261,6 +261,23 @@ static void flipfix7_coordinator(unsigned databases) {
         "WB deferral really armed");
     f.server.flip_stage_.store(FlipStage::IoDrain);
     require(f.io.flip_io_drained(), "coordinator retains deferred push at initial drain");
+    // Policy 2 can park the sole unfinished FLIP slot after a preceding send
+    // completes. Its dormant pin is not queued output; FLIP itself supplies the
+    // completion that wakes it. Exercise the actual hold/wake transitions.
+    wblat::Thread groups;
+    groups.attach(client, 64);
+    groups.hold(client);
+    require(client.wb_dormant() && client.serve_pending() && groups.dormant == 1,
+            "coordinator WB dormancy really armed");
+    require(f.io.flip_io_drained(), "dormant coordinator cannot wait for its own FLIP reply");
+    require(!f.io.flip_client_drained(&client, false),
+            "dormancy does not waive a movable connection drain");
+    groups.wake(client);
+    require(!client.wb_dormant() && client.serve_pending() && groups.dormant == 0,
+            "wake transfers the lifetime pin back to the ready FIFO");
+    require(!f.io.flip_io_drained(), "ready coordinator still owes its serve visit");
+    client.set_serve_pending(false);
+    groups.detach(client);
     f.server.flip_stage_.store(FlipStage::ClientInstall);
     require(f.io.flip_io_drained(), "deferred push cannot deadlock its own FLIP reply");
     // Ordinary movable state still owes the WB-map fence before commitment.

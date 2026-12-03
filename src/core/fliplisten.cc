@@ -41,6 +41,7 @@ struct FlipListenerState {
     struct Pending {
         int next;
         UrKind kind;
+        NapiIncoming incoming;
     };
     // Contract: home is the dense IO id whose native descriptor this record wraps; its stable
     // slot is 3*home plus the TCP/TLS/UNIX index. owner selects the current issuer and target the
@@ -124,17 +125,17 @@ struct FlipListenerState {
         listener.armed = true;
         return true;
     }
-    void admit(IoLoop& io, int fd, UrKind kind) {
+    void admit(IoLoop& io, int fd, UrKind kind, const NapiIncoming* incoming = nullptr) {
         if (io.epoll_) {
             if (io.srv_->read_local_enabled())
-                io.admit_retained_fd<true, true>(fd, kind);
+                io.admit_retained_fd<true, true>(fd, kind, incoming);
             else
-                io.admit_retained_fd<true, false>(fd, kind);
+                io.admit_retained_fd<true, false>(fd, kind, incoming);
         } else {
             if (io.srv_->read_local_enabled())
-                io.admit_retained_fd<false, true>(fd, kind);
+                io.admit_retained_fd<false, true>(fd, kind, incoming);
             else
-                io.admit_retained_fd<false, false>(fd, kind);
+                io.admit_retained_fd<false, false>(fd, kind, incoming);
         }
     }
 
@@ -173,7 +174,10 @@ struct FlipListenerState {
         }
         ~Rebind() {
             for (int fd : next)
-                if (fd >= 0) ::close(fd);
+                if (fd >= 0) {
+                    if (server.cfg().net_incoming_cpu) napi_close_listener(fd);
+                    else ::close(fd);
+                }
         }
         bool all_okay() {
             join.arrive_and_wait();
@@ -355,7 +359,10 @@ struct FlipListenerState {
             for (unsigned i = 0; i < kListeners; ++i) {
                 auto& listener = state.listeners[i];
                 if (listener.kind == UrKind::UnixAccept) continue;
-                if (listener.fd >= 0) ::close(listener.fd);
+                if (listener.fd >= 0) {
+                    if (plan.server.cfg().net_incoming_cpu) napi_close_listener(listener.fd);
+                    else ::close(listener.fd);
+                }
                 listener.fd = std::exchange(plan.next[i], -1);
                 listener.armed = listener.cancel_pending = listener.cancel_submitted = false;
             }
@@ -558,7 +565,9 @@ bool cfgfix_rebind(Server& server, uint32_t caller, uint16_t port, const std::st
         // A zero-port -> live-port transition starts one listener per active IO.
         if (listener.fd < 0) listener.owner = listener.home;
         plan.next[i] = IoLoop::make_reuseport_listener(bind.c_str(), next_port,
-                                                       server.cfg().tcp_backlog, !tcp);
+                                                       server.cfg().tcp_backlog, !tcp,
+                                                       server.cfg().net_incoming_cpu
+                                                           ? server.thread(listener.owner).cpu() : -1);
         if (plan.next[i] < 0) {
             error = std::strerror(errno);
             return false;
@@ -622,17 +631,18 @@ bool fliplisten_reserve(Server& srv, std::string& error) {
 }
 
 void IoLoop::fliplisten_retain(int fd, UrKind kind) {
+    const auto incoming = napi_incoming(fd, kind != UrKind::UnixAccept);
     auto& state = *srv_->flip_listeners_;
     // Planning has not frozen any Client set. Invalid/no-op requests may leave
     // Planning directly, so they must not strand an accepted fd in a drain list.
     if (srv_->flip_stage() <= FlipStage::Planning ||
         state.admission.load(std::memory_order_acquire) == srv_->flip_epoch()) {
-        state.admit(*this, fd, kind);
+        state.admit(*this, fd, kind, &incoming);
         return;
     }
     if (fd < 0 || static_cast<size_t>(fd) >= state.descriptor_limit) std::abort();
     auto& own = state.local[self_->id()];
-    state.pending[fd] = {-1, kind};
+    state.pending[fd] = {-1, kind, incoming};
     if (own.tail < 0)
         own.head = fd;
     else
@@ -799,7 +809,9 @@ bool IoLoop::fliplisten_plan() {
             if (okay)
                 okay = inet_pton(AF_INET, srv_->cfg().bind_addr, &address.sin_addr) == 1 &&
                        bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
-                       listen(fd, static_cast<int>(srv_->cfg().tcp_backlog)) == 0;
+                       (srv_->cfg().net_incoming_cpu
+                            ? napi_listen(fd, static_cast<int>(srv_->cfg().tcp_backlog), self_->cpu())
+                            : listen(fd, static_cast<int>(srv_->cfg().tcp_backlog))) == 0;
             if (!okay) {
                 if (state.local[self_->id()].registered[index]) {
                     if (epoll_)
@@ -862,6 +874,14 @@ void IoLoop::fliplisten_commit() {
     // publication. No ring can still produce a completion naming the old owner.
     for (auto& listener : state.listeners)
         if (listener.fd >= 0) listener.owner = listener.target;
+    if (srv_->cfg().net_incoming_cpu) {
+        std::array<NapiListenerOwner, kListeners> owners;
+        size_t count = 0;
+        for (const auto& listener : state.listeners)
+            if (listener.fd >= 0 && listener.kind != UrKind::UnixAccept)
+                owners[count++] = {listener.fd, srv_->thread(listener.owner).cpu()};
+        napi_reassign_listeners(std::span(owners.data(), count));
+    }
     for (uint32_t tid = 0; tid < srv_->nthreads(); ++tid) {
         auto& source = state.local[tid];
         if (source.head < 0 || srv_->flip_final_role(tid) == Role::Ifid) continue;
@@ -922,7 +942,7 @@ void IoLoop::fliplisten_resume() {
         const auto pending = state.pending[fd];
         own.head = pending.next;
         if (own.head < 0) own.tail = -1;
-        state.admit(*this, fd, pending.kind);
+        state.admit(*this, fd, pending.kind, &pending.incoming);
     }
     accept_quiescing_ = false;
     if (!epoll_) {
@@ -992,7 +1012,7 @@ void IoLoop::fliplisten_shutdown() {
     own.tail = -1;
     for (auto& listener : state.listeners) {
         if (listener.fd < 0 || listener.owner != self_->id()) continue;
-        if (listener.home != self_->id()) close(listener.fd);
+        if (listener.home != self_->id()) close_listener(listener.fd);
         listener.fd = -1;  // IoLoop destruction closes native descriptors
     }
 }

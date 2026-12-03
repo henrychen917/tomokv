@@ -356,6 +356,7 @@ void optimistic_cancel(Server& server) {
 int main(int argc, char** argv) {
     require(command_registry_init(false), "registry");
     Config cfg;
+    cfg.wb_policy = 1;  // State-only schedule: the callback ring is intentionally unopened.
     cfg.databases = 1;
     cfg.shards = 16;
     cfg.even_ifid = 2; cfg.even_ex = 2;

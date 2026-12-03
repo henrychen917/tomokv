@@ -275,7 +275,9 @@ public:
     void advance(size_t n) { len_ += n; }
 
 private:
-    void grow(size_t need) {
+    // Keep allocation/copy/free register pressure out of the ordinary append.
+    // The integrated IO body otherwise outlines even its already-sized copies.
+    [[gnu::cold, gnu::noinline]] void grow(size_t need) {
         size_t ncap = cap_ * 2;
         while (ncap < need) ncap *= 2;
         char* nd = static_cast<char*>(std::malloc(ncap));

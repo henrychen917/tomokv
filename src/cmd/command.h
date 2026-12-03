@@ -146,6 +146,7 @@ struct CommandSpec {
     // Boot-stamped script allow set, in existing alignment padding.
     bool script_allowed = false;
     bool script_extended = false;  // same registry padding; newly admitted by the rule
+    uint8_t wb_class = 3;  // policy-2 command class, final padding byte before handler
     CmdHandler handler;
 
     // Key range within argv: [first_key, last_key] stepping by key_step.

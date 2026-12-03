@@ -2082,13 +2082,21 @@ private:
         if (shards.empty() || !budget) return 0;
         // Preserve the cutoff-before-floor handshake once for this owner pass, then reuse the exact
         // pair for every owned shard. A stale-low floor is safe; reversing these loads is not.
-        const uint64_t cleanup_cutoff = srv_->atomic_snapshot();
-        const uint64_t floor = srv_->atomic_read_floor();
+        uint64_t cleanup_cutoff = 0, floor = 0;
+        bool sampled = false;
         uint32_t work = 0;
         for (size_t visited = 0; visited < shards.size(); visited++) {
             if (atomic_cleanup_cursor_ >= shards.size()) atomic_cleanup_cursor_ = 0;
             Shard* shard = shards[atomic_cleanup_cursor_++];
             if (!shard->store().atomic_has_records()) continue;
+            // No atomic records means no floor consumer. Avoid the all-thread
+            // publication scan on ordinary GET/SET idle passes. Shard ownership
+            // is fixed for this scope; the cutoff-before-floor order is unchanged.
+            if (!sampled) {
+                cleanup_cutoff = srv_->atomic_snapshot();
+                floor = srv_->atomic_read_floor();
+                sampled = true;
+            }
             shard->set_cached_now_ms(cached_now_ms_, cached_lru_clock_);
             work += xshard_cleanup_shard_at(*shard, floor, cleanup_cutoff, budget - work);
             if (work >= budget) break;
@@ -2941,6 +2949,15 @@ private:
         exec_batch_prefetched<IofusedPrivateQueue>(batch, n);
     }
 
+    wblat::SlowScope wb_slow_scope(bool heavy) {
+        return wblat::SlowScope(heavy ? srv_->wb_group_thread(self_->id()) : nullptr, heavy, [&] {
+            flush_notify_batch();
+            for (unsigned i = 0; i < srv_->nthreads(); ++i)
+                if (i != self_->id()) srv_->thread(i).wake_if_parked(handoff_ring(), self_->sig());
+            handoff_ring().submit_and_reap();
+        });
+    }
+
     // Execute/transfer one Task on its current owner; see ex_execute.inc for the full contract
     // and phases. true includes queued/parked work; false requires caller-owned retry and suffix
     // ordering. The ordinary specialization has no timing instrumentation; Done uses release.
@@ -3041,6 +3058,7 @@ private:
 
     [[gnu::cold]] [[gnu::noinline]] MultiTaskResult execute_multi_unit(
         const Task& task, Shard& shard, void (*promote)(void*, MultiOwnerRetryNode&)) {
+        auto wb_slow = wb_slow_scope(true);
         AofOwnerContext context{self_->id(), &ring_, &self_->sig()};
         const MultiRetryPromoter promoter{
             this, promote, [](void* loop, const void* token, int32_t sid) {

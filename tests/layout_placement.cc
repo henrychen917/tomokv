@@ -21,24 +21,44 @@ static void adjacent(const char* name) {
     }
     check(!overlaps, name, overlaps);
 }
-int main() {
-    adjacent<IoLoop>("IoLoop vector");
-    adjacent<ExLoop>("ExLoop vector");
-    adjacent<FusedExLoop>("FusedExLoop vector");
-    std::vector<std::unique_ptr<StoreSizeState>> states;
-    unsigned overlaps = 0;
-    for (unsigned i = 0; i < 16; ++i) states.push_back(std::make_unique<StoreSizeState>());
-    for (unsigned i = 0; i < states.size(); ++i)
-        for (unsigned j = i + 1; j < states.size(); ++j) {
-            auto a = reinterpret_cast<uintptr_t>(states[i].get());
-            auto b = reinterpret_cast<uintptr_t>(states[j].get());
-            overlaps += a / 64 == b / 64;
-        }
-    check(!overlaps, "StoreSizeState heap", overlaps);
+int main(int argc, char** argv) {
+    const bool op_only = argc == 2 && std::strcmp(argv[1], "op") == 0;
+    if (argc > 1 && !op_only) return 2;
+    if (!op_only) {
+        adjacent<IoLoop>("IoLoop vector");
+        adjacent<ExLoop>("ExLoop vector");
+        adjacent<FusedExLoop>("FusedExLoop vector");
+        std::vector<std::unique_ptr<StoreSizeState>> states;
+        unsigned overlaps = 0;
+        for (unsigned i = 0; i < 16; ++i) states.push_back(std::make_unique<StoreSizeState>());
+        for (unsigned i = 0; i < states.size(); ++i)
+            for (unsigned j = i + 1; j < states.size(); ++j) {
+                auto a = reinterpret_cast<uintptr_t>(states[i].get());
+                auto b = reinterpret_cast<uintptr_t>(states[j].get());
+                overlaps += a / 64 == b / 64;
+            }
+        check(!overlaps, "StoreSizeState heap", overlaps);
+    }
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(Config) == 624);
+    adjacent<Op>("Op vector");
+    auto heap_op = std::make_unique<Op>();
+    Op stack_op;
+    check(reinterpret_cast<uintptr_t>(heap_op.get()) % 64 == 0 &&
+          reinterpret_cast<uintptr_t>(&stack_op) % 64 == 0, "Op heap/stack alignment", 0);
+    const auto op_base = reinterpret_cast<uintptr_t>(&stack_op);
+    check(reinterpret_cast<uintptr_t>(&stack_op.wb_dispatch_us) - op_base == 336 &&
+          reinterpret_cast<uintptr_t>(&stack_op.wb_latency_sample) - op_base == 344,
+          "IO timestamps occupy former Op tail padding", 0);
     Rob<64> rob;
+    unsigned slot_overlaps = 0;
+    uintptr_t previous_end = 0;
     unsigned straddles = 0;
     for (unsigned i = 0; i < 64; ++i) {
         Op* op = rob.acquire();
+        auto start = reinterpret_cast<uintptr_t>(op);
+        if (start % 64 || (i && start / 64 == previous_end / 64)) ++slot_overlaps;
+        if (i % 8 && start != previous_end + 1) ++slot_overlaps;
+        previous_end = start + sizeof(Op) - 1;
         // Find the stored public push_arg values in the real Op representation;
         // no private-offset assumption or duplicated layout struct.
         static const char payload[] = "layout-placement-slices";
@@ -57,6 +77,7 @@ int main() {
         }
         rob.publish();
     }
+    check(!slot_overlaps, "ROB aligned chunks and 384-byte stride", slot_overlaps);
     check(!straddles, "ROB inline argv slices", straddles);
     return failures ? 1 : 0;
 }

@@ -16,9 +16,10 @@
 // retirement is strictly in order, the oldest live op is always slot(flush_id) — so every byte
 // before that op's rbuf_off is dead. No refcounting, no generation numbers.
 //
-// Slots materialize in contiguous chunks of eight on first acquisition. At 336 bytes per Op,
-// a 64-slot window is 21 KiB if fully materialized; a depth-one connection needs one chunk and
-// depth 32 needs four. The drain traverses contiguous storage within each chunk. Retirement marks
+// Slots materialize in contiguous chunks of eight on first acquisition. At 384 bytes per Op,
+// a 64-slot window is 24 KiB if fully materialized. A fresh depth-one connection allocates one
+// chunk, but advancing slot IDs eventually materialize all eight even at depth one. The drain
+// traverses contiguous storage within each chunk. Retirement marks
 // slots Free for reuse, and the destructor releases chunks; oversized Op buffers may shrink
 // during retirement. This bounds resident slot storage without scattering one allocation per Op.
 #pragma once
@@ -57,6 +58,14 @@ asm(R"(
 #endif
 
 namespace tomo {
+
+// IO-stack-scoped policy-2 retirement cut. Default drains retain their dispatch
+// frontier. No per-operation branch and no Client/ROB layout growth.
+struct RobDrainCut {
+    const void* rob = nullptr;
+    uint64_t end = UINT64_MAX;
+};
+inline thread_local RobDrainCut rob_drain_cut;
 
 // THE ROB WINDOW: the maximum number of ops one connection may have in flight. It lives here,
 // in the ROB's own header, because it is the ROB's bound and because the read-local write ring
@@ -702,7 +711,8 @@ public:
     // The sink may release command state/stage output; it must not retain an Op across reuse.
     template <typename Sink>
     uint32_t drain(Sink&& sink) {
-        const uint64_t d = dispatch_.load(std::memory_order_acquire);
+        const uint64_t dispatched = dispatch_.load(std::memory_order_acquire);
+        const uint64_t d = rob_drain_cut.rob == this ? std::min(dispatched, rob_drain_cut.end) : dispatched;
         uint64_t f = flush_.load(std::memory_order_relaxed);
         uint32_t n = 0;
         while (f != d) {
@@ -759,6 +769,7 @@ private:
     // an already materialized chunk and the publication that made its pointer visible.
     __attribute__((always_inline)) Op* slot(uint32_t idx, bool may_grow) {
         Op*& ch = chunks_[idx / kChunkOps];
+        // C++17 aligned array new preserves Op's 64-byte alignment (including its cookie).
         if (!ch && may_grow) ch = new Op[kChunkOps];
         return &ch[idx % kChunkOps];
     }
