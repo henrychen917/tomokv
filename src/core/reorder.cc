@@ -1529,11 +1529,6 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
                 if (unix_listen_fd_ >= 0) arm_accept(UrKind::UnixAccept);
         }
         while (!self_->stop_flag().load(std::memory_order_relaxed) && self_->role() == Role::Ifid) {
-            // An index (never a saved Client*) rotates first service after a capped pass.
-            // Active-set order has no per-connection meaning; bounded work must not starve
-            // later clients behind an indefinitely replenished first pipeline.
-            if (pass_requests_local && pass_requests_local->capped && !active_.v.empty())
-                std::swap(active_.v.front(), active_.v[++pass_requests_local->cursor % active_.v.size()]);
             PassRequestWindow request_window;
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
@@ -1891,20 +1886,13 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
         return work;
     }
 
-template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
-              bool SweepPass>
-    uint32_t  IoLoop::r7_flush_ready() {
+template <bool HasTls, bool kEp, bool Fused>
+    __attribute__((noinline)) uint32_t IoLoop::/* TOMO_TOOL_BIND r7_visit_active_rotating */r7_visit_active_rotating() {
     TOMO_R7_PATH();
-        script_busy_replay_ends();
         uint32_t work = 0;
-        receive_work_pending_ = false;
-        backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
-        if (backstop_pass_) flush_tick_ = 0;
-
-        // Phase 1: rearm and parse active connections before serving their replies.
-        // Receive arming precedes send work so reply backlogs do not leave drained sockets
-        // without a receive. Indexed traversal tolerates close/retry mutations of active_.
-        for (size_t idx = 0; idx < active_.size();) {
+        PassRequestTraversal<true> scan(pass_requests_local, active_.size());
+        for (size_t idx = scan.start(); scan.valid(idx, active_.size());) {
+            const uint64_t charged_before = scan.before(active_.size());
             Client* c = active_.at(idx);
             Client& conn = *c;
             DispatchResult dispatch_result = DispatchResult::Progress;
@@ -2090,10 +2078,16 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
             // one into its slot. Re-check identity before deciding, and do not advance past a slot
             // whose occupant changed -- the loop bound shrinks with every removal, so this
             // terminates.
-            if (idx >= active_.size() || active_.at(idx) != c) continue;
+            const bool still_here = idx < active_.size() && active_.at(idx) == c;
+            scan.charged(idx, charged_before, still_here);
+            if (!still_here) {
+                scan.erased(idx, active_.size());
+                continue;
+            }
             if ((done || dormant_idle) && !c->closing()) {
                 c->set_in_active(false);
                 active_.erase_at(idx);
+                scan.erased(idx, active_.size());
             } else if (c->closing() && !tls_output && closing_client_ready(c)) {
                 // Both teardown fences need other workers to finish their current passes.
                 // Defer in place: close_client's erase+reinsert retry would revisit this client
@@ -2105,12 +2099,241 @@ template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
                 } else {
                     c->set_in_active(false);
                     active_.erase_at(idx);
+                    scan.erased(idx, active_.size());
                     close_client(c);
                 }
             } else {
                 if (c->closing() && !tls_output) note_close_fence_wait(c);
                 idx++;
             }
+        }
+        return work;
+    }
+
+template <bool HasTls, bool kEp, bool Fused, bool HasUnix,
+              bool SweepPass>
+    uint32_t  IoLoop::r7_flush_ready() {
+    TOMO_R7_PATH();
+        script_busy_replay_ends();
+        uint32_t work = 0;
+        receive_work_pending_ = false;
+        backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
+        if (backstop_pass_) flush_tick_ = 0;
+
+        // Phase 1: rearm and parse active connections before serving their replies.
+        // Receive arming precedes send work so reply backlogs do not leave drained sockets
+        // without a receive. Indexed traversal tolerates close/retry mutations of active_.
+        if (kEp || !pass_requests_local || !pass_requests_local->rotating) {
+            for (size_t idx = 0; idx < active_.size();) {
+                Client* c = active_.at(idx);
+                Client& conn = *c;
+                DispatchResult dispatch_result = DispatchResult::Progress;
+                TlsConn* tls = nullptr;
+                if constexpr (HasTls) tls = tls_engine(c);
+                if (backstop_pass_ && !c->serve_pending()) enqueue_serve(c);
+
+                if constexpr (HasTls) {
+                    if (tls) {
+                        // BIO_nwrite0 pins the input-ring frontier until the recv CQE commits it.
+                        // SSL_write and opposite-direction BIO reads are proven safe while pinned,
+                        // but SSL_read/SSL_accept consume the same direction and can move that
+                        // frontier. Only the recv completion may drive inbound TLS while armed.
+                        if (!c->closing() && !c->recv_armed())
+                            (void)r7_drive_tls<kEp, Fused>(c);
+                        else if (tls->userspace()) {
+                            // A synchronous transport (socket-userspace SSL_write, epoll memory BIO)
+                            // sends one plaintext unit per call and completes no CQE. Progress is work,
+                            // or the loop parks with units left until the idle timeout.
+                            if (wb_.pump_tls<kEp>(*c, *tls)) work++;
+                            if (tls->socket_userspace() && tls->has_pinned_plain())
+                                arm_tls_socket_poll<kEp>(c, tls->wanted());
+                        }
+                        // A successful fd handshake can switch transport under r7_drive_tls().
+                        tls = tls_engine(c);
+                        if constexpr (kEp)
+                            if (wb_.take_send_failure()) epoll_request_close(c);
+                    }
+                }
+
+                // Reset only when the ROB is quiescent AND no recv is outstanding — see conn.h. Then
+                // re-arm, in that order.
+                if (c->scatter_barrier()) {
+                    if (c->blocked() && blocking_resume_move(*srv_, *self_, ring_, *c, scatter_pool_)) {
+                        enqueue_serve(c);
+                        work++;
+                    }
+                    // TEST HOOK (DEBUG BARRIER-HOLD) release, BEFORE the quiescence backstop so a
+                    // cleared latch and the backstop can both land in the same pass. Guarded on the
+                    // connection's own bit first, so production pays one byte test inside an arm that
+                    // already only runs when a barrier is set -- the server-wide load never happens.
+                    if (__builtin_expect(c->barrier_held_by(BarrierOwner::Debug), false) &&
+                        !srv_->debug_barrier_hold_armed())
+                        c->barrier_release(BarrierOwner::Debug);
+                    // With nothing in flight every production owner has completed by definition, so
+                    // this releases all of them at once. It is the backstop for the four owners
+                    // (WAIT, EXEC, pub/sub, CLIENT fan-out) that have no owner-scoped release site.
+                    if (c->rob().quiesced()) c->barrier_release_quiesced();
+                }
+                if (c->atomic_backpressure())
+                    script_window_resume(*srv_, scatter_pool_, self_->id(), *c);
+                // Success, pre-commit rollback, and synchronous validation refusal all end by publishing
+                // Idle. The flag travels with a migrated Client, so this runs on whichever IO owns it
+                // after the FLIP and retries the still-unconsumed frame in the re-parse below.
+                if (c->flip_backpressure() &&
+                    (!flip_dispatch_paused() ||
+                     (!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))))
+                    c->set_flip_backpressure(false);
+                // Under epoll the second half of this guard is vacuous and would be actively
+                // harmful: recv_armed_ means "an edge is owed", not "the kernel holds a pointer into
+                // this buffer" (nothing ever does under this engine), so testing it would make the
+                // steady state -- armed and quiet -- the one state in which the append-only read
+                // buffer never resets, and a long-lived connection would grow to the soft cap and
+                // stall there. Quiescence alone is the real precondition, and it still holds.
+                // An armed multishot recv (recv_multishot.inc) receives into provided buffers,
+                // never into rbuf, so it does not pin the read buffer either.
+                if (c->rob().quiesced() &&
+                    (kEp || !conn.recv_armed() || (__builtin_expect(msr_on_, false) && conn.msr_armed())))
+                    conn.reset_rbuf_at_quiescence();
+                // Multishot bytes parked while the read buffer was full: deliver what fits now, before
+                // the re-parse below, so they are parsed in the pass that freed the room.
+                if constexpr (!kEp)
+                    if (__builtin_expect(msr_on_, false) && conn.msr_held() && !c->closing())
+                        msr_deliver_visit(c);
+                // Fill from the socket BEFORE the re-parse below, so bytes that arrived while the ROB
+                // window was full are parsed in the same pass that freed the slots.
+                if constexpr (kEp) {
+                    // A closing epoll connection owes no readiness edge. Clear recv_armed_ here because
+                    // there is no receive CQE to clear it; leaving it set prevents safe_to_release forever.
+                    // CLIENT KILL on itself uses mark_closing() to send its reply before teardown, so it
+                    // also needs this cleanup even when close_client() has not initiated the close.
+                    // io_uring needs no clear: arm_recv refuses closing clients, and the outstanding
+                    // receive CQE clears the flag. Cover: tests/climon.py "KILL self close-after-reply".
+                    if (c->closing()) c->set_recv_armed(false);
+                    if (!c->closing()) {
+                        if constexpr (HasTls) {
+                            if (tls)
+                                r7_arm_tls_recv<kEp, Fused>(c);
+                            else
+                                arm_recv<kEp>(c);
+                        } else {
+                            arm_recv<kEp>(c);
+                        }
+                        if constexpr (HasTls)
+                            if (tls) {
+                                (void)r7_drive_tls<kEp, Fused>(c);
+                                tls = tls_engine(c);
+                            }
+                        if (wb_.take_send_failure()) epoll_request_close(c);
+                    }
+                }
+
+                // Re-parse the buffered remainder. parse_and_dispatch stops when the ROB window fills
+                // and is otherwise only driven by recv completions, so a client that sent a whole
+                // pipeline in ONE write would get `window` replies and then hang. Retiring frees slots,
+                // which is what makes the rest parseable.
+                if (!c->closing() && conn.rpos() < conn.rlen() && !c->scatter_barrier() &&
+                    !c->parse_backpressure()) {
+                    // CLIENT PAUSE leaves the parsed frame at rpos. Count progress only when the cursor
+                    // moves while paused, so a held frame does not spin until its deadline. Select the
+                    // parser using c->is_tls(): that transport property survives a kTLS handoff even when
+                    // the userspace TLS slot is no longer the active engine.
+                    if (__builtin_expect(climon_pause_armed(), false)) {
+                        const uint32_t rpos_before = conn.rpos();
+                        if constexpr (HasTls) {
+                            if (c->is_tls())
+                                dispatch_result = r7_parse_and_dispatch < true,
+                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                            else
+                                dispatch_result = r7_parse_and_dispatch < false,
+                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                        } else {
+                            dispatch_result = r7_parse_and_dispatch < false,
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                        }
+                        if (conn.rpos() != rpos_before) work++;
+                    } else {
+                        if constexpr (HasTls) {
+                            if (c->is_tls())
+                                dispatch_result = r7_parse_and_dispatch < true,
+                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                            else
+                                dispatch_result = r7_parse_and_dispatch < false,
+                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                        } else {
+                            dispatch_result = r7_parse_and_dispatch < false,
+                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                        }
+                        if (__builtin_expect(dispatch_result != DispatchResult::NeedInput, true))
+                            work++;
+                    }
+                }
+
+                if constexpr (!kEp) {
+                    if constexpr (HasTls) {
+                        if (tls && tls->memory_bio())
+                            r7_arm_tls_recv<kEp, Fused>(c);
+                        else if (!tls)
+                            arm_recv<kEp>(c);
+                    } else {
+                        arm_recv<kEp>(c);
+                    }
+                }
+
+                // Progress marker: a full window with unparsed bytes (or an unarmed recv) means this
+                // conn must stay active so later passes retry once retiring frees slots. We are our own
+                // sender, so no poke protocol is needed -- the flush_ready pass IS the retry.
+                const bool stuck = (conn.rpos() < conn.rlen() && c->rob().full()) ||
+                                   (!conn.recv_armed() && !c->closing());
+
+                // NeedInput parks only the read side: the partial bytes stay buffered and a recv is
+                // already armed. Unresolved local reads never hold parsing; conflicts reroute them.
+                const bool more_input =
+                    conn.rpos() < conn.rlen() && dispatch_result != DispatchResult::NeedInput;
+                const bool tls_output = tls && (tls->output_pending() || c->send_inflight());
+                receive_work_pending_ |= more_input && !c->closing() && !c->rob().full() &&
+                    !c->scatter_barrier() && !c->parse_backpressure() &&
+                    !climon_pause_armed() && !flip_dispatch_paused();
+                const bool done = c->rob().quiesced() && !more_input && !stuck && !c->serve_pending() &&
+                                  c->nothing_to_write() && !tls_output;
+                // Completion/input/output notifications restore active membership.
+                // A full ROB's buffered suffix cannot run until a completion; an
+                // armed quiet receive likewise needs no parser visit each pass.
+                // A blocked/barrier continuation can refuse its first resume (for
+                // example, full task lanes). It still owes an IO retry even when
+                // no additional owner notification will arrive.
+                const bool dormant_idle = c->wb_dormant() && !c->closing() && !tls_output &&
+                    c->nothing_to_write() && (conn.recv_armed() || c->rob().full()) &&
+                    (!more_input || c->rob().full()) && !c->parse_backpressure() &&
+                    !c->blocked() && !c->scatter_barrier();
+                // A close reached from inside the body (drive_tls, and under epoll the read/send
+                // paths) may already have removed this client from the set and swapped an unvisited
+                // one into its slot. Re-check identity before deciding, and do not advance past a slot
+                // whose occupant changed -- the loop bound shrinks with every removal, so this
+                // terminates.
+                if (idx >= active_.size() || active_.at(idx) != c) continue;
+                if ((done || dormant_idle) && !c->closing()) {
+                    c->set_in_active(false);
+                    active_.erase_at(idx);
+                } else if (c->closing() && !tls_output && closing_client_ready(c)) {
+                    // Both teardown fences need other workers to finish their current passes.
+                    // Defer in place: close_client's erase+reinsert retry would revisit this client
+                    // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
+                    // so two closing IOs could each prevent the other's captured epoch from ending.
+                    if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
+                        note_close_fence_wait(c);
+                        idx++;
+                    } else {
+                        c->set_in_active(false);
+                        active_.erase_at(idx);
+                        close_client(c);
+                    }
+                } else {
+                    if (c->closing() && !tls_output) note_close_fence_wait(c);
+                    idx++;
+                }
+            }
+        } else {
+            if constexpr (!kEp) work += r7_visit_active_rotating<HasTls, kEp, Fused>();
         }
         // Phase 2: process deferred closes outside the active-set traversal.
         // The epoll engine's deferred closes. A synchronous recv/send discovers a dead peer several

@@ -1,6 +1,6 @@
 # Redis compatibility
 
-TomoKV v1.1.6 targets Redis 7.4 command semantics on a single node and supports
+TomoKV v1.1.7 targets Redis 7.4 command semantics on a single node and supports
 RESP2 and RESP3, including `HELLO 3`. Use Redis client libraries or `redis-cli`
 to connect. A supported command name does not imply support for every Redis
 subcommand, option, encoding, or operational feature.

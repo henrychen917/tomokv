@@ -36,7 +36,7 @@ SRC      += src/cmd/multidb.cc
 SRC      += src/cmd/storesize.cc
 SRC      += src/cmd/multi_admin.cc
 # Preserve mainline weak-symbol selection; isolated R7 bodies link last.
-SRC      += src/core/reorder.cc
+SRC      += src/core/reorder.cc src/core/pass_requests.cc
 SRC      += src/cmd/geo_store.cc
 # Cold DEBUG observer links after existing objects to preserve weak-symbol selection.
 SRC      += src/persist/aof_frame_debug.cc
@@ -85,6 +85,10 @@ OBJ      += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
 DB0_OBJ  := $(SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
 SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/%.o)
 DB0_SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
+# Split capped traversal calls parsers emitted by main.cc, excluded from unit links.
+SERVER_ONLY_OBJ += $(BUILD_ROOT)/src/core/pass_requests_split.o
+DB0_SERVER_ONLY_OBJ += $(BUILD_ROOT)/db0/src/core/pass_requests_split.o
+
 
 ASSERT_MAP := $(BUILD_ROOT)/tomokv.asserts.tsv
 ASSERT_SOURCES := $(shell find src third_party/lua/helpers -type f \( -name '*.h' -o -name '*.cc' -o -name '*.inc' -o -name '*.c' -o -name '*.def' \))
@@ -92,6 +96,15 @@ ASSERT_SOURCES := $(shell find src third_party/lua/helpers -type f \( -name '*.h
 ASSERT_DIRS := $(shell find src third_party/lua/helpers -type d)
 
 all: $(BIN) $(ASSERT_MAP)
+
+$(BUILD_ROOT)/src/core/pass_requests.o $(BUILD_ROOT)/db0/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
+
+$(BUILD_ROOT)/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -I. -c $< -o $@
+$(BUILD_ROOT)/db0/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. -c $< -o $@
 
 $(BUILD_ROOT)/perpass-unit: tests/perpass_unit.cc $(wildcard src/*/*.h) Makefile
 	@mkdir -p $(dir $@)
@@ -267,12 +280,11 @@ $(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-gro
 $(BUILD_ROOT)/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=49063
 $(BUILD_ROOT)/db0/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=48797
 $(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153221
-# CC18/ST3 composition: smallest current hot-body delta; ccfix4 retains the search.
-$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=151038 --param max-inline-insns-auto=18
+$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=150938 --param max-inline-insns-auto=18
 $(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=169485 -Wa,--defsym,tomo_rlfence_text_pad=16
 # Keep PRE's first (rather than second) tombstone-compaction call inlined in the
 # R7 fused sweep; the cold miss body otherwise changes GCC's tied call ordering.
-$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=154089 --param max-inline-insns-auto=14
+$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=154639 --param max-inline-insns-auto=14
 $(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
 # Separate C++ namespaces prevent accidental cross-variant inline/COMDAT binding.
@@ -647,6 +659,8 @@ build/core-concurrency-unit: build/core-concurrency-mdbqsbr-asan
 PUBLISHFIX_OBJ := $(patsubst %.cc,$(BUILD_ROOT)/publishfix-unit-objects/%.o,$(filter-out src/main.cc,$(SRC)))
 # Helpers contain no TOMO_PUBLISHFIX_TEST code; use the same C objects as release.
 PUBLISHFIX_OBJ += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
+# This private object set excludes main.cc, just like CORE_TEST_OBJ.
+$(BUILD_ROOT)/publishfix-unit-objects/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
 $(BUILD_ROOT)/publishfix-unit-objects/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 $(BUILD_ROOT)/publishfix-unit-objects/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)

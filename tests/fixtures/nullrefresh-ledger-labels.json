@@ -112,6 +112,7 @@
     "flushfix2 namespace FLUSHDB ASYNC (databases 1)",
     "flushfix2-unit ranges and rollback",
     "flushfix2-db0-unit ranges and rollback",
+    "passrot capped parse fairness (1s FIFO/reorder, 2s FIFO; uring/epoll)",
     "iofix WB4.1 deferred IO parks",
     "iofix IO4.9 Redis hz cron",
     "iofix IO4.10 global DEBUG SLEEP",

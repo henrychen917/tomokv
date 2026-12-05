@@ -1095,11 +1095,11 @@ struct NetcmdRegression {
             cfg.shards = 16;
             cfg.thread_mode = mode;
             cfg.key_lb = cfg.client_lb = 0;
-            check(cfg.zc_min == 8192, "default zc-min is 8192");
-            if (section == "zc-default-negative") cfg.zc_min = 16384;
+            check(cfg.zc_min == 2048, "default zc-min is 2048");
+            if (section == "zc-default-negative") cfg.zc_min = 8192;
             check(server.prepare_boot(cfg) && server.init(cfg), "serverless zero-copy topology");
             // Use the boot-installed cutover: restoring the old default must fail this test.
-            for (uint32_t length : {8191u, 8192u, 8193u}) {
+            for (uint32_t length : {2047u, 2048u, 2049u}) {
                 Shard& shard = server.shard(0);
                 const std::string value(length, 'b');
                 check(execute(shard, {"SET", "zc-default", value.c_str()}) == "+OK\r\n",
@@ -1107,9 +1107,9 @@ struct NetcmdRegression {
                 Op get;
                 args(get, {"GET", "zc-default"});
                 get.spec->handler(shard, get);
-                check((get.zc_ptr != nullptr) == (length >= 8192),
-                      "boot default copies 8191 and borrows 8192");
-                check(get.zc_len == (length >= 8192 ? length : 0), "default borrow length");
+                check((get.zc_ptr != nullptr) == (length >= 2048),
+                      "boot default copies 2047 and borrows 2048");
+                check(get.zc_len == (length >= 2048 ? length : 0), "default borrow length");
                 if (get.zc_ptr) {
                     shard.store().unborrow(get.zc_ptr);
                     get.zc_ptr = nullptr;
@@ -1123,12 +1123,13 @@ struct NetcmdRegression {
                 if (sid < 2) keys[sid] = key;
             }
             check(!keys[0].empty() && !keys[1].empty(), "two distinct gather shards found");
-            for (uint32_t cutover : {0u, 256u, 1024u}) {
+            for (uint32_t cutover : {0u, 256u, 1024u, 2048u, 8192u}) {
                 if (section == "zc-boundary" && !cutover) continue;
                 if (section == "zc-off" && cutover) continue;
                 for (uint32_t length : {0u, 1u, 255u, 256u, 257u, 1023u, 1024u, 1025u, 16384u}) {
                     const std::string value(length, 'v');
                     const bool borrow = cutover && length >= cutover;
+                    const bool gather_borrow = cutover && length >= std::min(cutover, ValueSlot::kInline);
                     for (int sid = 0; sid < 2; ++sid) {
                         Shard& shard = server.shard(sid);
                         shard.set_zc_min(cutover ? cutover : UINT32_MAX);
@@ -1165,13 +1166,13 @@ struct NetcmdRegression {
                     }
                     for (uint32_t i = 0; i < state.key_count; ++i) {
                         auto& slot = state.values[i];
-                        check((slot.kind == ValueKind::Borrow) == borrow,
-                              "GET and MGET agree at the exact cutover and when disabled");
+                        check((slot.kind == ValueKind::Borrow) == gather_borrow,
+                              "MGET uses min(zc-min, inline capacity) and zero disables");
                         const char* data = slot.kind == ValueKind::Inline ? slot.small : slot.ptr;
                         check(slot.len == length && std::string(data, slot.len) == value,
                               "gather bytes intact");
                     }
-                    if (!borrow) {
+                    if (!gather_borrow) {
                         // A disabled gather owns its bytes even after a later owner overwrite.
                         for (int sid = 0; sid < 2; ++sid)
                             check(execute(server.shard(sid),

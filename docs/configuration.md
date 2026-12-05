@@ -56,7 +56,7 @@ CONFIG SET also requires yes/no for these boolean settings.
 | `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP connection (only with `net-incoming-cpu 0`) or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
 | `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1 Source: `src/core/config.h:1553`. |
 | `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation Source: `src/core/config.h:1790`. |
-| `zc-min` | T | u32 bytes | `8192` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
+| `zc-min` | T | u32 bytes | `2048` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
 | `embed-budget` | T | u32 percent, 0..100 | `25` | Live | `embed_budget_shard_N` (Server); DEBUG EMBED-FIT STATE | Allocator-rounded extra allowance for newly built strings of 193..1024 bytes without maxmemory. Zero permits free embedding. Any memory limit forces new strings over 192 bytes external, including recovery. Existing objects retain layout until rebuilt; see string layout below. Source: `src/core/config.h:1765`. |
 | `atomic` | T | u32, 0 or 1 | `1` (1.1.1 and earlier: `0`) | Live | `atomic` | Enable grouping for ordinary multi-key mutations. EXEC and cross-shard scripts use the shared admission window at either setting; see `Server::atomic_try_admit` and `src/cmd/scatter_engine.inc`. Source: `src/core/config.h:1781`. |
 
@@ -518,11 +518,14 @@ values (`:653`, `:723`). It writes save clauses separately and skips the fixed
 AOF preamble declaration (`:643`, `:707`). This is not an export of CLI-only
 placement overrides. See [configuration round-tripping](redis-compatibility.md#configuration-round-tripping).
 
-`CONFIG GET zc-min*` reports the live owner threshold (`zc-min`) and the
+`CONFIG GET zc-min*` reports the live owner threshold (`zc-min`, default `2048` bytes) and the
 read-only lane capability (`zc-min-read-local`, always `0`). Owner-served GETs,
 including fallbacks from an armed lane, borrow at value length >= `zc-min`;
 0 disables borrowing. Scatter gather uses `min(zc-min, ValueSlot::kInline)`
-when enabled and also copies when disabled. Userspace TLS copies replies.
+when enabled and also copies when disabled. `ValueSlot::kInline` is 1,024 bytes,
+so the default gather threshold stays at 1,024 bytes in 1.1.7. Owner-served GETs
+of 1,024 bytes still copy; values of 2,048 bytes or more can borrow. Userspace TLS
+copies replies.
 
 Lane-served GET/MGET replies always copy the value before completing the read.
 Their immutable capture is protected by QSBR only through the current reader
@@ -1049,9 +1052,13 @@ streak. This is a pass-count policy, not a wall-clock timeout.
 Receive completions are always drained by the ordinary loop. While a cap is
 engaged, receive handlers copy input and mark clients active; parsing runs in the
 active-client walk. Unparsed input and reply order stay with each connection, and
-the active set retries it on the next pass. After a capped pass, the next pass
-swaps a rotating active-set index into first position to prevent a replenished
-pipeline from permanently taking precedence over the remaining clients.
+the active set retries it on the next pass. Starting in 1.1.7, each capped pass
+starts after the last connection it served, wrapping around to the beginning.
+This applies to the automatic cap as well as a fixed positive cap. Every busy
+connection that is eligible to dispatch receives service within a bounded
+number of passes, instead of the same few connections repeatedly going first.
+Connections held by backpressure or an ordering barrier still wait for that
+condition to clear. The cap and its engage/disengage thresholds are unchanged.
 
 If parsed arguments still pin the read buffer, input that cannot fit is copied
 into owned FIFO storage and its provided buffer is immediately returned. Owned

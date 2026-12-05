@@ -94,6 +94,7 @@ PLUMBING = (
     ('parse_and_dispatch', '''op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
                 command_length_class(*spec) != CommandLengthClass::Long;''', 1),
     ('flush_ready', BACKSTOP, 1), ('flush_ready', IDLE, 1),
+    ('visit_active_rotating', BACKSTOP, 1), ('visit_active_rotating', IDLE, 1),
     ('enqueue_serve', '''if (c->wb_dormant()) {
         srv_->wb_group_thread(self_->id())->wake(*c);
         pending_serve_.push_back(c); return; }''', 1),
@@ -117,6 +118,7 @@ R7_PLUMBING = (
     ('r7_parse_and_dispatch', '''op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
                 command_length_class(*spec) != CommandLengthClass::Long;''', 1),
     ('r7_flush_ready', BACKSTOP, 1), ('r7_flush_ready', IDLE, 1),
+    ('r7_visit_active_rotating', BACKSTOP, 1), ('r7_visit_active_rotating', IDLE, 1),
 )
 # FLIP's cold helper owns the existing serve pin while a socket may move.
 # Keep every occurrence anchored, including the coordinator's pre-commit fence;
@@ -208,7 +210,8 @@ def envelope(path, expected_calls, plumbing, guarded):
         assert not watched or i in covered, f'{path}: unanchored writeback reference {token}'
     # IO has legitimate clocks/allocation in accept, TLS, slowlog and timers.
     # Ban them throughout the WB methods, not those unrelated owner duties.
-    methods = ('flush_ready', 'enqueue_serve') if path == IO else ('r7_flush_ready',) if path == R7 else ()
+    methods = ('flush_ready', 'visit_active_rotating', 'enqueue_serve') if path == IO else (
+        'r7_flush_ready', 'r7_visit_active_rotating') if path == R7 else ()
     for method in methods:
         start, end = method_span(code, method)
         no_tokens(f'{path}:{method}', ' '.join(code[start:end]), RULE_TOKENS)

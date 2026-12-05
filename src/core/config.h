@@ -763,9 +763,9 @@ struct Config {
     // Live request bulk bound in bytes; default 512 MiB, 0/-1 invalid; range 1 MiB..LONG_MAX.
     // The independent 32-bit Slice/receive-cursor representation still bounds actual frames.
     uint64_t proto_max_bulk_len = 512ull * 1024 * 1024;
-    // Live owner-GET borrow threshold in bytes; default 8192, 0 disables, -1 invalid.
+    // Live owner-GET borrow threshold in bytes; default 2048, 0 disables, -1 invalid.
     // Multi-key gather uses min(zc-min, ValueSlot::kInline); local-read replies always copy.
-    uint32_t zc_min = 8192;
+    uint32_t zc_min = 2048;
     // Live eviction budget in bytes; default 0 disables eviction-path work, -1 invalid.
     uint64_t maxmemory = 0;
     // Live eviction-policy enum; default noeviction; parse_maxmemory_policy lists accepted names.
@@ -1829,7 +1829,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
             if (!cfg_parse_u32(v, cfg.zc_min)) {
                 std::fprintf(
                     diagnostics,
-                    "--zc-min wants a uint32 byte count (0 disables; 8192 suggested when enabled)\n");
+                    "--zc-min wants a uint32 byte count (0 disables; 2048 suggested when enabled)\n");
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--atomic")) {

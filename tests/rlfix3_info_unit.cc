@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
         assert(std::string(op.reply.data(), op.reply.size()) == "+OK\r\n");
         std::ifstream file(config_file);
         const std::string body((std::istreambuf_iterator<char>(file)), {});
-        assert(body.find("zc-min 8192\n") != std::string::npos);
+        assert(body.find("zc-min 2048\n") != std::string::npos);
         assert(body.find("zc-min-read-local") == std::string::npos);
         file.close();
         assert(unlink(config_file.c_str()) == 0);

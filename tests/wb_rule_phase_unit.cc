@@ -12,6 +12,10 @@
 #include <sched.h>
 #include "src/core/io_loop.h"
 
+// Split parsers are emitted by this serverless fixture, so instantiate its
+// capped caller here too, including the isolated clause-deletion builds.
+template uint32_t tomo::IoLoop::visit_active_rotating<false, false, false>();
+
 static const char* selected;
 static unsigned submissions = 0, submitted_sends = 0;
 static bool refuse_submission = false;

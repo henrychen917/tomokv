@@ -374,8 +374,8 @@ python3 tests/gate_history.py prepare --history "$ROW_HISTORY" "${HISTORY_ARGS[@
 # before the quick exit: DQ=+9, DF=+9.
 # rlxshard: job_rlxshard_units, one serverless row collected before the quick exit: DQ=+1, DF=+1.
 # Maintainer, 27 November 2026: 1343/1360 -> 1344/1361 and the label added to the label fixture.
-EXPECT_QUICK=1344
-EXPECT_FULL=1361                 # ABBA reports only; self-test remains counted.
+EXPECT_QUICK=1345
+EXPECT_FULL=1362                 # ABBA reports only; self-test remains counted.
 # txnfix/txnfix2: four txniso, four txn_nx, two txngroup rows before the quick exit:
 # DQ=10, DF=10; maintainer update required: 625+10=635 quick, 642+10=652 full.
 # txnorder: four rows before the quick exit, DQ=4, DF=4; cumulative +14/+14.
@@ -1279,7 +1279,7 @@ plan_jobs(){
       JOB_NAMES+=("multidb-$mode-$FR-$atomic"); done; done
   done
   JOB_NAMES+=(wave15_stream wave15_flip_eof wave15_rebind wave15_idle wave15_errorstats wave15_aof_participants wave15_aof_large blockfix4 blockfix2 blockrace blockfix_structure blockfix_registry blockfix_mkstream persistfix2_lastsave persistfix2_shutdown persistfix2_commands persistfix2_errors aof-epoll aof-uring snapshot-epoll snapshot-uring snapfix_shutdown snapfix_bgsave_script snapfix_bgsave_exec snapfix2_tables debug-0 debug-1
-              iofix-deferred iofix-hz iofix-sleep iofix-signal wb_policy netio-1s netio-2s perfio_stream lb-stationary-1s lb-stationary-2s
+              passrot iofix-deferred iofix-hz iofix-sleep iofix-signal wb_policy netio-1s netio-2s perfio_stream lb-stationary-1s lb-stationary-2s
               reorder_sync reorder_engagement reorder_identity
               stallfix_cuts stallfix_units atomfix5_watch atomfix5_accounting core_units flipfix_units flipfix5_units flipfix6_units flipfix7_units climonfix clientfix racefix_counters racefix_climon persistfix_units perfex_units perfex_live ntnew4_live lbplanner_units exbatch_units exbatch_live wb_rule_units wbland_units splitlocal_units atomic_units netcmd_units netcap netfix_query_stats netfix_unix netfix_config netfix_tls netfix_idle_buffers respcompat crlffix boot_grammar dbdefault wait_units readonly
               release_batteries atomic_batteries moverfix hexpread compat2 compat3 streamfix datafix2_notouch datafix2_encoding datafix2_subkeys datafix2_watch datafix2_idle dispatch_arity dispatch_errors dispatch_children acl_subcommands router_uniform bplus rlfix3_zc rlfix3_info acl_recheck aclfix sort script_bounds scriptfix scriptfix2 lualibs
@@ -2871,6 +2871,32 @@ job_inline_quoted(){
   done; done
 }
 
+
+# One row before quick exit: fused FIFO/reorder and split FIFO, both engines.
+# EXPECT_QUICK/FULL remain maintainer-owned (+1/+1).
+job_passrot(){
+  local label='passrot capped parse fairness (1s FIFO/reorder, 2s FIFO; uring/epoll)'
+  local mode engine reorder failed=0
+  row_begin "$label"
+  taskset -c "$CORES" g++ -std=c++20 -O2 -I. tests/passrot_unit.cc -o "$TMPDIR/passrot-unit" \
+      >"$TMPDIR/unit-build.log" 2>&1 &&
+      taskset -c "$CORES" "$TMPDIR/passrot-unit" >"$TMPDIR/unit.log" 2>&1 || failed=1
+  if [ -x "$TMPDIR/passrot-unit" ]; then
+    taskset -c "$CORES" "$TMPDIR/passrot-unit" --old >"$TMPDIR/old-control.log" 2>&1
+    [ "$?" = 1 ] && grep -q 'pending connection exceeded a complete budget rotation' \
+        "$TMPDIR/old-control.log" || failed=1
+  fi
+  for mode in 1s 2s; do for engine in uring epoll; do
+    for reorder in 0 1; do
+      [ "$mode:$reorder" != 2s:1 ] || continue
+      py tests/passrot.py --binary "$CANDIDATE_BINARY" --port "$PORT" \
+          --cores "$CORES" --ratio "$GATE_RATIO" --mode "$mode" --net-io "$engine" \
+          --reorder "$reorder" --output "$TMPDIR/$mode-$engine-r$reorder" \
+          >"$TMPDIR/$mode-$engine-r$reorder.log" 2>&1 || failed=1
+    done
+  done; done
+  [ "$failed" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/*.log"
+}
 
 job_iofix_deferred(){
   row_begin "iofix WB4.1 deferred IO parks"
@@ -8060,6 +8086,7 @@ collect_job flushfix2
 collect_job flushfix2_units
 # iofix rows are collected before the quick-tier exit; EXPECT remains owner-maintained.
 # iofix3: restore WB4.1 before quick exit (DQ=+1, DF=+1).
+collect_job passrot
 collect_job iofix-deferred
 collect_job iofix-hz
 collect_job iofix-sleep

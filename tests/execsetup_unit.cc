@@ -169,7 +169,7 @@ int TOMO_EXECSETUP_MAIN(int argc, char** argv) {
     cfg.databases = 1; cfg.shards = 16; cfg.thread_mode = ThreadMode::Fused;
     cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear();
     // This fixture reads replies from op.reply. Its arena-growth case stores 8,192-byte values,
-    // which the default zc-min (8192 since lane zcmin) would send by reference, leaving only the
+    // which the default zc-min (2048 bytes) would send by reference, leaving only the
     // header there. The unit's subject is the EXEC argument arena, so borrowing is off here.
     cfg.zc_min = 0;
     Server server;

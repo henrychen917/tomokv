@@ -1,6 +1,7 @@
 // Boot-only parse/dispatch budget. CQ draining is NEVER budgeted. Sidecar storage
 // exists only when enabled; owned copies let parked input return provided buffers.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -13,7 +14,7 @@
 namespace tomo {
 struct PassRequests {
     int setting = 0;
-    bool engaged = false, capped = false;
+    bool engaged = false, capped = false, rotating = false;
     uint64_t used = 0, cursor = 0;
     unsigned low_passes = 0;
     std::atomic<uint64_t> passes{0}, requests{0}, caps{0}, deferred{0}, engages{0}, disengages{0};
@@ -68,8 +69,58 @@ inline std::array<std::unique_ptr<PassRequests>, 128> pass_request_states;
 inline thread_local PassRequests* pass_requests_local = nullptr;
 struct PassRequestWindow {
     PassRequests* state = pass_requests_local;
-    explicit PassRequestWindow() { if (state) { state->used = 0; state->capped = false; } }
+    explicit PassRequestWindow() {
+        if (state) {
+            // Only transitions write the latch; the ordinary uncapped path adds no store.
+            if (state->rotating != state->capped) state->rotating = state->capped;
+            state->used = 0;
+            state->capped = false;
+        }
+    }
     ~PassRequestWindow() { if (state) state->finish(); }
+};
+// The ordinary specialization is the original indexed walk: no cursor loads,
+// accounting, or wrap tests in its per-client body. Only a previously capped
+// pass selects the rotating specialization. The first such pass starts at zero;
+// subsequent passes resume after the last connection that actually spent budget.
+template <bool Rotate> struct PassRequestTraversal {
+    PassRequestTraversal(PassRequests*, size_t) {}
+    size_t start() const { return 0; }
+    bool valid(size_t& idx, size_t size) { return idx < size; }
+    uint64_t before(size_t) const { return 0; }
+    void charged(size_t, uint64_t, bool) {}
+    void erased(size_t&, size_t) {}
+};
+template <> struct PassRequestTraversal<true> {
+    PassRequests& state;
+    size_t split, suffix_end = SIZE_MAX, before_size = 0;
+    bool prefix = false;
+    PassRequestTraversal(PassRequests* s, size_t size)
+        : state(*s), split(size ? s->cursor % size : 0) {}
+    size_t start() const { return split; }
+    bool valid(size_t& idx, size_t size) {
+        if (idx < size && idx < (prefix ? split : suffix_end)) return true;
+        if (prefix) return false;
+        prefix = true;
+        idx = 0;
+        return idx < size && idx < split;
+    }
+    uint64_t before(size_t size) { before_size = size; return state.used; }
+    void charged(size_t idx, uint64_t before, bool still_here) {
+        // Deferring the unserved suffix must NOT overwrite this boundary.
+        if (state.used != before) state.cursor = idx + still_here;
+    }
+    void erased(size_t& idx, size_t) {
+        if (state.cursor == idx + 1) state.cursor = idx;
+        // Use the pre-visit tail, not the net size: close_client may remove
+        // this client and append it again, leaving the size unchanged. Retried
+        // clients belong to the visited tail. Keep that tail out of both walks,
+        // including when a later erase swaps it back into the current slot.
+        size_t& end = prefix ? split : suffix_end;
+        const bool visited_tail = before_size > end;
+        end = std::min(end, before_size - 1);
+        if (visited_tail) ++idx;
+    }
 };
 // The restricted busy-script service must always receive SCRIPT/FUNCTION KILL.
 // Its bounded service is outside the ordinary pass budget; restore on return.

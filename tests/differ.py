@@ -2270,8 +2270,8 @@ def gen_edgeenc(rng):
             ops += [["SADD", k, "m%d%s" % (i, "s" * 28)], ["SMEMBERS", k]]
         ops += [["SADD", k, "S" * 200], ["SMEMBERS", k], ["OBJECT", "ENCODING", k], ["DEL", k]]
 
-    # the reply-path cutovers: zero-copy borrow (default 8192, legacy 16384) and the multi-key gather slot (1024)
-    for n in (1020, 1023, 1024, 1025, 1030, 8191, 8192, 8193, 16380, 16383, 16384, 16385, 16390):
+    # the reply-path cutovers: zero-copy borrow (default 2048, previous 8192, legacy 16384) and the multi-key gather slot (1024)
+    for n in (1020, 1023, 1024, 1025, 1030, 2047, 2048, 2049, 8191, 8192, 8193, 16380, 16383, 16384, 16385, 16390):
         k = "edge:zc:%d" % n
         body = ("Q" * n)[:n]
         ops += [["SET", k, body], ["GET", k], ["STRLEN", k],
@@ -6421,7 +6421,7 @@ def infofields_server_versions(target, oracle):
     required = INFOFIELDS_REQUIRED[b"Server"]
     assert required <= target.keys() and required <= oracle.keys(), "INFO Server field names"
     assert list(target)[:3] == [b"redis_version", b"tomokv_version", b"redis_mode"], "INFO version field order"
-    assert target[b"tomokv_version"] == b"1.1.6-cpp", target[b"tomokv_version"]
+    assert target[b"tomokv_version"] == b"1.1.7-cpp", target[b"tomokv_version"]
     assert target[b"redis_version"] == b"7.4.10", target[b"redis_version"]
     assert infofields_version(target[b"redis_version"]) == (7, 4, 10)
     assert infofields_version(oracle[b"redis_version"])[:2] == (7, 4), "requires Redis 7.4 oracle"
@@ -6466,7 +6466,7 @@ def run_infofields_properties(peers):
             assert selected[b"Server"][b"redis_version"] == version, side
             print("  versionstr %s HELLO %d / INFO redis_version=%s" % (side, protocol, version.decode()))
             art = parse_reply(issue(peer, ["LOLWUT"]))
-            footer = (b"TomoKV ver. 1.1.6-cpp\n" if side == "target"
+            footer = (b"TomoKV ver. 1.1.7-cpp\n" if side == "target"
                       else b"Redis ver. " + version + b"\n")
             assert isinstance(art, bytes) and art.endswith(footer), (side, "LOLWUT footer", art)
             print("  versionstr %s RESP%d LOLWUT footer=%s" % (side, protocol, footer.decode().strip()))

@@ -141,6 +141,7 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
             }
     };
     auto lane = [&] { return read_local ? reader.drain_local_reads() : 0u; };
+    uint32_t borrowed_replies = 0;
     auto retire = [&](Client& c) {
         std::vector<std::string> replies;
         c.rob().drain([&](Op& op) {
@@ -153,6 +154,17 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
             if (op.reply_code_) {
                 char b[64];
                 s.append(b, format_reply_code(b, op.reply_code_, op.reply_ival_));
+            }
+            // Owner-served GET can carry only its bulk header in direct/reply. Mirror
+            // write-back's borrowed payload and terminator before releasing the store pin.
+            // In particular, a demoted 4 KiB GET borrows at the default 2048-byte cutover.
+            if (op.zc_ptr) {
+                require(op.zc_shard >= 0, "rlorder borrowed reply names its shard");
+                s.append(op.zc_ptr, op.zc_len);
+                s.append("\r\n");
+                f.server.shard(op.zc_shard).store().unborrow(op.zc_ptr);
+                op.zc_ptr = nullptr;
+                ++borrowed_replies;
             }
             replies.push_back(s);
         });
@@ -266,11 +278,11 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     const int first = decode(replies[first_index], first_read_key);
     const int second = decode(replies[second_index], second_read_key);
     const uint64_t local_hits = hits() - hits_before;
-    std::printf("ARMED rlorder %s: first read %s=%s, second read %s=%s, local hits %llu\n",
+    std::printf("ARMED rlorder %s: first read %s=%s, second read %s=%s, local hits %llu, borrowed replies %u\n",
                 variant.c_str(), first_read_key.c_str(),
                 first < 0 ? "?" : first ? "new" : "old", second_read_key.c_str(),
                 second < 0 ? "?" : second ? "new" : "old",
-                static_cast<unsigned long long>(local_hits));
+                static_cast<unsigned long long>(local_hits), borrowed_replies);
     require(first >= 0 && second >= 0, "rlorder replies carry the old or the new value");
     if (klass == "control-other-key" && read_local)
         require(local_hits == 2, "rlorder a write of another key leaves both GETs local");
@@ -296,6 +308,9 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     require(!(first == 1 && second == 0),
             "rlorder a younger read observed an older state than an earlier read of the same "
             "connection");
+    for (uint32_t shard = 0; shard < f.server.nshards(); ++shard)
+        require(f.server.shard(shard).store().outstanding_borrows() == 0,
+                "rlorder retirement released every borrowed reply");
 
     for (auto& c : clients) script_window_forget(f.server, f.io_id, *c);
     if (read_local)

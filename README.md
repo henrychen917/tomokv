@@ -8,11 +8,13 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1.6 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.1.7 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
-[1.1.6 release notes](docs/RELEASE-1.1.6.md) cover group reply batching,
+[1.1.7 release notes](docs/RELEASE-1.1.7.md) cover fair service under the
+io_uring request cap, the 2 KiB GET borrow default, measurements and known
+limitations; the [1.1.6 release notes](docs/RELEASE-1.1.6.md) cover group reply batching,
 NIC-core placement, lower per-pass costs, measurements and known limitations; the
 [1.1.5 release notes](docs/RELEASE-1.1.5.md) cover the automatic io_uring receive
 ring and loop pass budget and their measurements; the
@@ -83,6 +85,7 @@ separate arguments, such as `--port 7000`.
 | `--atomic 0` | Leave ordinary multi-shard commands ungrouped (default `1` since 1.1.2: grouped MVCC) |
 | `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
 | `--net-io uring` / `epoll` | Network backend |
+| `--zc-min 2048` | Default owner GET borrow threshold in bytes; `0` disables, TLS and read-local replies copy |
 | `--wb-policy 2` | Default group reply batching; `0` flushes ready replies, `1` uses the composite completion/half-prefix rule |
 | `--wb-small-pipe 64` | Policy-1 completion threshold (default `64`; `0` uses the half-prefix rule) |
 | `--wb-complete-wait-us -1` | Policy-1 completion age: auto 1000..4000 µs (default), `0` unbounded, positive fixed; replaces visit counting |
@@ -129,7 +132,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1.6 release notes](docs/RELEASE-1.1.6.md), [1.1.5 release notes](docs/RELEASE-1.1.5.md),
+- [1.1.7 release notes](docs/RELEASE-1.1.7.md), [1.1.6 release notes](docs/RELEASE-1.1.6.md),
+  [1.1.5 release notes](docs/RELEASE-1.1.5.md),
   [1.1.4 release notes](docs/RELEASE-1.1.4.md),
   [1.1.3 release notes](docs/RELEASE-1.1.3.md),
   [1.1.2 release notes](docs/RELEASE-1.1.2.md),
