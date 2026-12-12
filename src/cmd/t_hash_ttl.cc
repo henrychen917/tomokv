@@ -1,3 +1,4 @@
+#include "t_hash_readlocal.h"
 // t_hash_ttl.cc — HEXPIRE / HPEXPIRE / HEXPIREAT / HPEXPIREAT / HTTL / HPTTL / HEXPIRETIME /
 // HPEXPIRETIME / HPERSIST: per-field deadlines on a hash (Redis 7.4).
 //
@@ -444,6 +445,25 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"HPERSIST", 5, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_hpersist)},
 };
 
+#define TOMO_RLH_READ_PAIR(fn) rl_hash_read_row<fn<false>>, 1, 1, 1, rl_hash_read_row<notify_handler<fn<true>>>
+#define TOMO_RLH_WRITE_PAIR(fn) rl_hash_write_row<fn<false>>, 1, 1, 1, rl_hash_write_row<notify_handler<fn<true>>>
+
+static const CommandSpec kReadLocalTable[] = {
+    // name          min max flags                                handler
+    {"HEXPIRE", 6, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hexpire)},
+    {"HPEXPIRE", 6, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hpexpire)},
+    {"HEXPIREAT", 6, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hexpireat)},
+    {"HPEXPIREAT", 6, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hpexpireat)},
+    {"HTTL", 5, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_httl)},
+    {"HPTTL", 5, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hpttl)},
+    {"HEXPIRETIME", 5, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hexpiretime)},
+    {"HPEXPIRETIME", 5, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hpexpiretime)},
+    {"HPERSIST", 5, -1, CmdFlags::Write, TOMO_RLH_WRITE_PAIR(cmd_hpersist)},
+};
+
+#undef TOMO_RLH_READ_PAIR
+#undef TOMO_RLH_WRITE_PAIR
+
 #undef TOMO_HANDLER_PAIR
 
 }  // namespace
@@ -487,6 +507,10 @@ bool hash_ttl_active_reap(FlatStore& store, KvObj* object, int64_t now_ms, uint3
 }
 
 bool hash_ttl_on_access(Shard& shard, Op& op, KvObj*& object, bool notify) {
+#if TOMO_STRICT_BUILD
+    if ((op.spec->flags & CmdFlags::Readonly) && shard.store().strict_expiry_pinned())
+        return !hash_capture_reply(shard, op, object);
+#endif
     if (op.spec->flags & CmdFlags::Readonly) {
         // A read can resolve an immutable predecessor underneath an undecided group. Reaping that
         // object changes another version; erasing by key would delete the group's physical
@@ -551,6 +575,9 @@ void hash_ttl_clear_field(Shard& shard, KvObj* object, Slice field) {
 }
 
 CommandTable hash_ttl_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }
+CommandTable hash_ttl_command_table_read_local() {
+    return {kReadLocalTable, sizeof(kReadLocalTable) / sizeof(kReadLocalTable[0])};
+}
 
 // The read-only half of hash_ttl_on_access(), for SORT's BY/GET dereference: report whether ONE
 // field has already lapsed, without reaping it, without touching the object's size accounting, and

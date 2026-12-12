@@ -136,20 +136,26 @@
     [[gnu::cold]] [[gnu::noinline]] DispatchResult script_busy_parse(Client* c) {
         if (!script_busy_eligible(c)) return DispatchResult::Progress;
         auto& rob = c->rob();
+        bool remote_busy_wait = false;
         if (script_busy_active_) {
             script_busy_first_.try_emplace(c, rob.dispatch_id());
         } else {
-            // H1 candidate: another thread's script is busy and this thread has no busy pass.
-            // Redis protects the script caller's own client: a client with unfinished work keeps
-            // its input for the ordinary parser, which reparses it once that work retires.
-            for (auto id = rob.flush_id(); id != rob.dispatch_id(); ++id)
-                if (rob.at(id).state.load(std::memory_order_acquire) != OpState::Done)
+            // A remote busy script can also own an older ordinary task. Inspect
+            // the next frame before waiting, so its connection can still kill it.
+            // The script caller itself (including an EXEC body) stays protected.
+            for (auto id = rob.flush_id(); id != rob.dispatch_id(); ++id) {
+                const Op& older = rob.at(id);
+                if (older.state.load(std::memory_order_acquire) == OpState::Done) continue;
+                if (older.spec && ((older.spec->flags & CmdFlags::ScriptRoute) ||
+                                   Slice(older.spec->name) == Slice("EXEC")))
                     return DispatchResult::NeedInput;
+                remote_busy_wait = true;
+            }
             const uint64_t busy = script_busy_global_->load(std::memory_order_relaxed);
             script_busy_function_ = (busy >> 32) != 0 && (busy & 0xffffffffu) == 0;
         }
         // Existing barriers/blocked state retain their normal input ownership.
-        if (c->scatter_barrier() || c->parse_backpressure() || c->blocked())
+        if (c->busy_service_barrier() || c->parse_backpressure() || c->blocked())
             return DispatchResult::Progress;
         if (query_buffer_exceeded(*c)) {
             close_client(c);
@@ -202,14 +208,23 @@
                 return DispatchResult::Error;
             }
             const uint32_t consumed = pos - c->rpos();
+            const CommandSpec* spec = command_lookup(op->cmd_name());
+            op->spec = spec;
+            const bool busy_escape = command_is_busy_escape(*op);
+            if (remote_busy_wait && !busy_escape) return DispatchResult::NeedInput;
+#ifndef TOMO_BROAD_ORDER_NEGATIVE_CONTROL
+            // AUTH/HELLO and other broad session work still join the prefix.
+            // KILL/NOSAVE must escape: owner tasks and local reads cannot drain
+            // inside this hook. Their effects cross clients; replies stay in ROB order.
+            if ((!strict_order_ || kStrictBuild) && !busy_escape && spec && command_is_broad_route(*op) && !broad_all_finished(rob))
+                return DispatchResult::Progress;
+#endif
             // Consume only reply suppression state. The ordinary armed gate can
             // feed MONITOR, track keys or pause commands and is not re-entrant.
             const auto* receipt = climon_conn_find(c->id());
             if (receipt && receipt->gate_op_id == rob.dispatch_id()) {
                 if (receipt->gate_reply_skip) op->mark_reply_skip();
             } else climon_mark_reply(c, *op);
-            const CommandSpec* spec = command_lookup(op->cmd_name());
-            op->spec = spec;
             if (!spec) {
                 multi_mark_queue_error(*c);
                 reply_err(op->sink(), "ERR unknown command");
@@ -274,6 +289,9 @@
                 snapshot_bind_io(saved_snapshot.thread, saved_snapshot.ring);
                 command_set_local_context(saved_client, saved_thread);
             }
+            if (strict_order_ && !kStrictBuild && busy_escape && !broad_all_finished(rob) &&
+                !c->barrier_held_by(BarrierOwner::BusyEscape))
+                barrier_arm(c, BarrierOwner::BusyEscape);
             c->advance_parse(consumed);
             script_busy_finish(c, *op);
             if (c->closing() || self_->stop_flag().load(std::memory_order_relaxed)) break;
@@ -284,7 +302,7 @@
     // All Done + all plain makes the scan stable: no asynchronous completion can
     // extend drain into a special retire callback after validation. Unsafe older
     // work waits for the ordinary loop. No op is cancelled or marked Done here.
-    [[gnu::cold]] [[gnu::noinline]] bool script_busy_can_serve(Client* c) const {
+    [[gnu::cold]] [[gnu::noinline]] bool script_busy_can_serve(Client* c) {
         auto& rob = c->rob();
         if (rob.plain_hold().live() || wb_.retiring(*c)) return false;
         const auto first = script_busy_first_.find(c);
@@ -297,6 +315,10 @@
                 return false; // older tracked reads need ordinary retirement; BUSY is not a read
 
         }
+        // This pass requires the entire ROB to be Done, so the acquired prefix
+        // cannot grow during its direct WB drain. Apply the ordinary strict ack
+        // ceiling before allowing that drain, including suppressed/TLS replies.
+        if (srv_->cfg().strict_order && strict_retire_limit(*c) != rob.dispatch_id()) return false;
         // Newly answered errors/local controls create no persistence obligation.
         // Older completed commands retain the ordinary gate. Already-staged bytes
         // crossed that gate before they were staged by the ordinary serving phase.
@@ -381,14 +403,14 @@
         for (Client* c : clients) {
             if (!script_busy_eligible(c)) continue;
             TlsConn* tls = tls_engine(c);
-            if (!c->rob().full() && !c->blocked() && !c->scatter_barrier() && !c->parse_backpressure()) {
+            if (!c->rob().full() && !c->blocked() && !c->busy_service_barrier() && !c->parse_backpressure()) {
                 if (tls) {
                     if (kEp || !c->recv_armed() || tls->socket_userspace())
                         (void)drive_tls<kEp, false>(c);
                 } else if constexpr (kEp) {
                     if (!c->recv_armed()) arm_recv<true>(c);
                 }
-                if (!c->closing() && c->rpos() < c->rlen()) script_busy_parse(c);
+                if (!c->closing() && c->rpos() < c->rlen()) script_busy_parse_entry(c);
             }
             if (!script_busy_eligible(c) && !c->closing()) continue;
             if (script_busy_can_serve(c)) {
@@ -406,7 +428,7 @@
                 else wb_.serve<kEp, false, true>(*c);
                 if (wb_.take_send_failure()) close_client(c);
             }
-            if (script_busy_eligible(c) && !c->rob().full() && !c->blocked() && !c->scatter_barrier()) {
+            if (script_busy_eligible(c) && !c->rob().full() && !c->blocked() && !c->busy_service_barrier()) {
                 if (c->rob().quiesced() && (kEp || !c->recv_armed())) c->reset_rbuf_at_quiescence();
                 // Multishot bytes parked behind a full read buffer: the next busy pass parses
                 // them, as it would a single-shot recv armed here.

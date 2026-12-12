@@ -7,6 +7,7 @@ iterations.  Usage: pipeorder.py PORT [ITERS]"""
 import socket, sys, time, select
 from contextlib import closing
 import _lib
+import exec_dispatch
 PORT = int(sys.argv[1]); N = int(sys.argv[2]) if len(sys.argv) > 2 else 400
 def enc(args):
     out = b"*%d\r\n" % len(args)
@@ -36,16 +37,17 @@ with closing(_lib.Conn("127.0.0.1", PORT)) as admin:
     a, x, y = first[:3]
     m, z, k = second[:3]
     assert admin.cmd("MSET", k, "v", a, "42", m, "hello") == b"OK"
-    before = int(_lib.info(admin, "stats")["atomic_exec_order_holds"])
+    exec_dispatch.control('127.0.0.1', PORT)
+    exec_before = exec_dispatch.calls(admin.cmd)
     with _lib.armed(admin, "ATOMIC-COMMIT-HOLD", 1):
         burst = [["DEL", a, x, y, z, m], ["MULTI"], ["TYPE", m],
                  ["APPEND", a, "v"], ["EXEC"]]
         s.sendall(b"".join(enc(o) for o in burst))
         deadline = time.monotonic() + 10
-        while int(_lib.info(admin, "stats")["atomic_exec_order_holds"]) == before:
-            assert time.monotonic() < deadline, "EXEC never met the held DEL"
+        while int(_lib.info(admin, "stats")["atomic_pending_entries"]) == 0:
+            assert time.monotonic() < deadline, "DEL never entered commit hold"
             time.sleep(.005)
-        assert int(_lib.info(admin, "stats")["atomic_pending_entries"]) > 0
+        exec_dispatch.require_held(admin.cmd, s, exec_before)
         assert not select.select([s], [], [], 0)[0], "DEL escaped commit hold"
     replies = [rr(f) for _ in burst]
     assert replies == [b":2\r\n", b"+OK\r\n", b"+QUEUED\r\n", b"+QUEUED\r\n",

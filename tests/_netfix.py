@@ -84,6 +84,8 @@ def server(a, label, *, oracle=False, mode='2s', engine='uring', certs=None, ext
                 '--tls-key-file', str(certs / 'server.key'), '--tls-ca-cert-file',
                 str(certs / 'ca.crt'), '--tls-auth-clients', 'no']
     cmd += list(extra)
+    from splitroute import route
+    cmd = route(cmd)
     (directory / 'command.json').write_text(json.dumps(cmd))
     with (directory / 'server.log').open('w') as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)

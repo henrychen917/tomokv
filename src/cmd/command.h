@@ -126,6 +126,13 @@ struct CmdFlags {
     static constexpr uint32_t PreserveCaching = 1u << 29;
     // Owner continuations are implemented only for BITCOUNT and SCAN.
     static constexpr uint32_t YieldEligible = 1u << 30;
+    // Internal, boot-selected hash view readers. Never implies the GET identity (RLE).
+    static constexpr uint32_t ReadLocalHash = 1u << 31;
+    // Admission metadata, stamped once before publishing the registry. BroadRoute
+    // covers only arity-valid frames; missing-key error frames never reach admission.
+    static constexpr uint64_t BroadRoute = 1ull << 37;
+    static constexpr uint64_t AlwaysBroad = 1ull << 38;
+    static constexpr uint64_t Publish = 1ull << 39;
 };
 
 using CmdHandler = void (*)(Shard&, Op&);
@@ -140,13 +147,18 @@ struct CommandSpec {
     // bounds in the row avoids type handlers growing their own subtly different arity parsers.
     int32_t min_arity;
     int32_t max_arity;
-    uint32_t flags;
-    // Boot-stamped scheduler metadata in the existing alignment hole before handler.
-    uint8_t length_class = 0;
-    // Boot-stamped script allow set, in existing alignment padding.
-    bool script_allowed = false;
-    bool script_extended = false;  // same registry padding; newly admitted by the rule
-    uint8_t wb_class = 3;  // policy-2 command class, final padding byte before handler
+    // The high word retains the old metadata bytes; its spare scheduler bits
+    // carry broad admission. A full word (rather than a C++ bitfield) lets the
+    // compiler test one bit without masking the entire field on every access.
+    uint64_t flags;
+    uint8_t length_class() const { return static_cast<uint8_t>(flags >> 32) & 31; }
+    bool script_allowed() const { return flags & (1ull << 40); }
+    bool script_extended() const { return flags & (1ull << 48); }
+    uint8_t wb_class() const { return static_cast<uint8_t>(flags >> 56); }
+    void set_length_class(uint8_t value) { flags = (flags & ~(31ull << 32)) | (uint64_t(value) << 32); }
+    void set_script_allowed(bool value) { flags = (flags & ~(1ull << 40)) | (uint64_t(value) << 40); }
+    void set_script_extended(bool value) { flags = (flags & ~(1ull << 48)) | (uint64_t(value) << 48); }
+    void set_wb_class(uint8_t value) { flags = (flags & ~(255ull << 56)) | (uint64_t(value) << 56); }
     CmdHandler handler;
 
     // Key range within argv: [first_key, last_key] stepping by key_step.
@@ -170,8 +182,7 @@ struct CommandSpec {
         : name(name_),
           min_arity(min_arity_),
           max_arity(max_arity_),
-          flags(flags_),
-          length_class(0),
+          flags(flags_ | (3ull << 56)),
           handler(handler_),
           first_key(first_key_),
           last_key(last_key_),
@@ -184,14 +195,25 @@ struct CommandSpec {
 // 48 = the ACL audit's measured 40 plus the notify v2 handler_notify tail pointer. Registry rows
 // are cold read-only data; the lock exists to catch accidental growth, not to forbid deliberate.
 static_assert(sizeof(CommandSpec) == 48);
+static_assert(offsetof(CommandSpec, handler) == 24);
+static_assert(offsetof(CommandSpec, first_key) == 32);
+
+// Cold argument-dependent half of broad admission (containers and zero-key scripts).
+bool command_broad_arguments(const Op& op);
 
 inline CommandLengthClass command_length_class(const CommandSpec& spec) {
-    return static_cast<CommandLengthClass>(spec.length_class);
+    return static_cast<CommandLengthClass>(spec.length_class());
 }
 
 inline bool command_is_read_local_mget(const CommandSpec& spec) {
     constexpr uint32_t kMgetClass = CmdFlags::ReadLocalEligible | CmdFlags::MultiShard;
     return (spec.flags & kMgetClass) == kMgetClass;
+}
+
+inline bool command_is_read_local_special(const CommandSpec& spec) {
+    constexpr uint32_t mask = CmdFlags::ReadLocalEligible | CmdFlags::MultiShard |
+                              CmdFlags::ReadLocalHash;
+    return (spec.flags & mask) != CmdFlags::ReadLocalEligible;
 }
 
 struct CommandTable {
@@ -238,6 +260,8 @@ bool command_reply_container_outer_arity(Op& op, const CommandSpec& spec, bool u
 CommandTable string_command_table();
 CommandTable hash_command_table();
 CommandTable hash_ttl_command_table();
+CommandTable hash_command_table_read_local();
+CommandTable hash_ttl_command_table_read_local();
 CommandTable list_command_table();
 CommandTable set_command_table();
 CommandTable zset_command_table();
@@ -464,4 +488,77 @@ void scripting_bind_server(Server* server);
 
 // Registry placeholder for commands whose implementation is the multi-shard lowering itself.
 // Reaching it as an ordinary single-shard handler is an internal routing error.
+#if TOMO_STRICT_BUILD
+// STRICT4MK: multi-key reader rows, flagged once at registry init by registry id.
+// The parser's per-command cost for every other row is one table load.
+// Keyed readers name all their keys in their arguments (key-scoped hold, item 4);
+// Whole readers observe the whole keyspace or a cursor (connection hold).
+enum class StrictReaderClass : uint8_t { None = 0, Keyed, Whole, Sort, Xread, Routed };
+inline StrictReaderClass strict_reader_classes[256] = {};
+inline bool strict_reader_name_eq(const char* a, const char* b) {
+    for (; *a && *b; ++a, ++b)
+        if ((*a | 0x20) != (*b | 0x20)) return false;
+    return !*a && !*b;
+}
+// STRICT4FIX item 3: strict-order row bits, computed once per registry row so publication,
+// the retirement check and the read contexts test a flag instead of comparing names. A row
+// answers only for a spec carrying the name pointer it recorded (the registry entry and its
+// notify/TLS copies); any other spec takes the original comparisons. No semantic change.
+enum : uint8_t { kStrictRowNbWrite = 1, kStrictRowPfcount = 2 };
+struct StrictOrderRow {
+    const char* name = nullptr;
+    uint8_t bits = 0;
+};
+inline StrictOrderRow strict_order_rows[256] = {};
+// MKOPT: argument shape of the simple multi-key rows whose keys the key-overlap hold compares
+// exactly: 1 = every argument is a key (MGET, EXISTS, TOUCH, DEL, UNLINK), 2 = key/value pairs
+// (MSET, MSETNX). 0: any other row (the hold's earlier rules decide). MGET, EXISTS and TOUCH,
+// the Keyed readers of shape 1, take the lean optimistic path.
+inline uint8_t strict_lean_shapes[256] = {};
+inline uint8_t strict_row_bits_slow(const CommandSpec& spec) {
+    const bool pfcount = !std::strcmp(spec.name, "PFCOUNT");
+    bool nb = false;  // the NB class: a Write, or a ScriptRoute that is not *_RO (N11: not PFCOUNT)
+    if (!pfcount) {
+        if (spec.flags & CmdFlags::ScriptRoute)
+            nb = std::strcmp(spec.name, "EVAL_RO") && std::strcmp(spec.name, "EVALSHA_RO") &&
+                 std::strcmp(spec.name, "FCALL_RO");
+        else
+            nb = spec.flags & CmdFlags::Write;
+    }
+    return uint8_t((nb ? kStrictRowNbWrite : 0) | (pfcount ? kStrictRowPfcount : 0));
+}
+inline uint8_t strict_row_bits(const CommandSpec& spec) {
+    if (spec.id < 256) {
+        const StrictOrderRow& row = strict_order_rows[spec.id];
+        if (row.name == spec.name) return row.bits;
+    }
+    return strict_row_bits_slow(spec);
+}
+inline void strict_reader_classes_build(const CommandSpec* entries, size_t count) {
+    static constexpr const char* keyed[] = {
+        "mget", "exists", "touch", "sunion", "sinter", "sdiff", "sintercard", "zunion", "zinter",
+        "zdiff", "zintercard", "lcs", "pfcount"};
+    static constexpr const char* whole[] = {"keys", "dbsize", "randomkey", "sort_ro", "scan"};
+    for (size_t i = 0; i < count; ++i) {
+        const CommandSpec& entry = entries[i];
+        if (entry.id >= 256) continue;
+        StrictReaderClass cls = StrictReaderClass::None;
+        for (const char* name : keyed)
+            if (strict_reader_name_eq(entry.name, name)) cls = StrictReaderClass::Keyed;
+        for (const char* name : whole)
+            if (strict_reader_name_eq(entry.name, name)) cls = StrictReaderClass::Whole;
+        if (strict_reader_name_eq(entry.name, "sort")) cls = StrictReaderClass::Sort;
+        if (strict_reader_name_eq(entry.name, "xread")) cls = StrictReaderClass::Xread;
+        if (strict_reader_name_eq(entry.name, "info")) cls = StrictReaderClass::Routed;
+        strict_reader_classes[entry.id] = cls;
+        strict_order_rows[entry.id] = {entry.name, strict_row_bits_slow(entry)};
+        uint8_t shape = 0;
+        for (const char* name : {"mget", "exists", "touch", "del", "unlink"})
+            if (strict_reader_name_eq(entry.name, name)) shape = 1;
+        for (const char* name : {"mset", "msetnx"})
+            if (strict_reader_name_eq(entry.name, name)) shape = 2;
+        strict_lean_shapes[entry.id] = shape;
+    }
+}
+#endif
 }  // namespace tomo

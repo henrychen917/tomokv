@@ -94,13 +94,18 @@ class Server:
                      '--atomic', str(atomic), '--read-local', str(read_local), '--key-lb', '0',
                      '--client-lb', '0', '--flip-auto', '0']
             argv += ['--ratio', a.ratio] if mode == '2s' else ['--thread-mode', 'fused']
-        self.argv = ['taskset', '-c', a.cores] + argv
+        from splitroute import route
+        self.argv = route(['taskset', '-c', a.cores] + argv)
+        self.binary = Path(self.argv[3])
         self.proc = None
 
     def __enter__(self):
         with self.log.open('w') as log:
             self.proc = subprocess.Popen(self.argv, stdout=log, stderr=subprocess.STDOUT,
                                          env=dict(os.environ, LC_ALL='C'))
+        (self.dir / 'boot.json').write_text(json.dumps(dict(
+            argv=self.argv, pid=self.proc.pid, binary=str(self.binary),
+            binary_sha256=hashlib.sha256(self.binary.read_bytes()).hexdigest()), indent=2) + '\n')
         try:
             wait_ready('127.0.0.1', self.port, timeout=60, process=self.proc).close()
         except BaseException:

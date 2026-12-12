@@ -17,6 +17,10 @@ import subprocess
 import tarfile
 
 
+MAKEFILE_TOOLS = ('tools/assert_map.py', 'tools/strictorder_tools.mk',
+                  'tools/strict_engine_ldscript.py', 'tools/strict_engine_layout.py',
+                  'tools/strict_boot_link.py', 'tools/lbstall_artifacts.py')
+
 STATE = r'''
 namespace {
 thread_local std::unordered_map<std::string, PubSubEvent> trackfix_held;
@@ -109,6 +113,7 @@ def main():
     parser.add_argument('--objects', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--ref')
+    parser.add_argument('--split', action='store_true', help='instrument the split test image')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     output, objects = args.output.resolve(), args.objects.resolve()
@@ -117,7 +122,7 @@ def main():
     source.mkdir(parents=True, exist_ok=True)
     if args.ref:
         extras = subprocess.check_output(['git', 'ls-tree', '--name-only', args.ref,
-                                          'tools/assert_map.py'], cwd=root, text=True).splitlines()
+                                          *MAKEFILE_TOOLS], cwd=root, text=True).splitlines()
         archive = subprocess.check_output(['git', 'archive', args.ref, 'src', 'third_party', 'Makefile', *extras], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             tar.extractall(source, filter='data')
@@ -126,7 +131,8 @@ def main():
             shutil.copytree(root / name, source / name, dirs_exist_ok=True)
         shutil.copy2(root / 'Makefile', source / 'Makefile')
         (source / 'tools').mkdir(exist_ok=True)
-        shutil.copy2(root / 'tools/assert_map.py', source / 'tools/assert_map.py')
+        for name in MAKEFILE_TOOLS:
+            shutil.copy2(root / name, source / name)
     path = source / 'src/cmd/tracking.cc'
     text = cpp.read(path)
     patches = [('namespace tomo {', 'namespace tomo {\n' + STATE + SERVE),
@@ -168,16 +174,24 @@ def main():
     if args.prepare_only:
         print('source hooks prepared:', source)
         return
-    dry = subprocess.check_output(['make', '-n', '-B', f'BUILD_ROOT={objects}', str(objects / 'tomokv')], cwd=source, text=True)
+    image = objects / ('tomokv-split' if args.split else 'tomokv')
+    dry = subprocess.check_output(['make', '-n', '-B', f'BUILD_ROOT={objects}',
+                                   f'TOMO_SPLIT_BUILD={int(args.split)}', str(image)],
+                                  cwd=source, text=True)
     commands = [shlex.split(line) for line in dry.splitlines() if line.startswith(('g++ ', 'c++ ', 'clang++ '))]
-    compiles = [cmd for cmd in commands if '-c' in cmd and any(p in cmd for p in ('src/cmd/tracking.cc', 'src/cmd/climon.cc'))]
+    # These legs exercise the default engine. Keep the linked strict engine
+    # untouched and instrument the normal/db0 objects selected by this image.
+    compiles = [cmd for cmd in commands if '-c' in cmd
+                and 'strict-engine' not in Path(cmd[cmd.index('-o') + 1]).parts
+                and any(p in cmd for p in ('src/cmd/tracking.cc', 'src/cmd/climon.cc'))]
     assert len(compiles) == 4
     replacements = {}
     for index, cmd in enumerate(compiles):
         pos = cmd.index('-o') + 1
         replacements[cmd[pos]] = str(output / f'tracking-{index}.o')
         cmd[pos] = replacements[cmd[pos]]
-    link, = [cmd for cmd in commands if '-c' not in cmd]
+    link, = [cmd for cmd in commands if '-c' not in cmd
+             and cmd[cmd.index('-o') + 1] == str(image)]
     link = [replacements.get(arg, arg) for arg in link]
     link[link.index('-o') + 1] = str(output / 'tomokv')
     def run(pair):
@@ -189,7 +203,7 @@ def main():
     with (output / 'link.log').open('w') as log:
         subprocess.run(link, cwd=source, stdout=log, stderr=subprocess.STDOUT, check=True)
     (output / 'commands.json').write_text(json.dumps(dict(
-        ref=args.ref, affinity=sorted(os.sched_getaffinity(0)), compile=compiles, link=link), indent=2) + '\n')
+        ref=args.ref, split=args.split, image=str(image), affinity=sorted(os.sched_getaffinity(0)), compile=compiles, link=link), indent=2) + '\n')
 
 
 if __name__ == '__main__':

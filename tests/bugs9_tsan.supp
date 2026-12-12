@@ -1,0 +1,8 @@
+# bugs9: the documented benign LB-sampling counter race, plus rlhash_tsan.supp's INFO line.
+# Server::lb_fold_signals (LB controller, main thread) samples owner-written monotone counters
+# with relaxed loads. bugs9 made the per-pass/per-park writers (IoTenure::account, Span, the EX
+# pass accounting) and Shard::note_lb_sample relaxed stores; the one writer left plain is
+# Shard::note_execution's stats_.ops (every command's execution path, often inlined into
+# ExLoopT::execute), documented in src/core/shard.h. Always report the unsuppressed run alongside.
+race:^cmd_info$
+race:Server::lb_fold_signals

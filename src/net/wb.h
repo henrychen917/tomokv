@@ -29,6 +29,12 @@
 #include "../core/signal.h"
 #include "../core/wblat.h"
 
+#if TOMO_STRICT_BUILD
+#define TOMO_WB_POST_DRAIN(c) (plain_hold_fn_ != nullptr)
+#else
+#define TOMO_WB_POST_DRAIN(c) (c.rob().plain_hold().live())
+#endif
+
 namespace tomo {
 
 // Coded replies use two staging shapes. With no segment queue or borrow, render into the fill
@@ -344,7 +350,7 @@ private:
         });
         draining_ = nullptr;
         wblat::retired(c);
-        if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);
+        if (retired && TOMO_WB_POST_DRAIN(c)) plain_hold_fn_(retire_ctx_, c);
         bool did = retired != 0;
         did |= flush_deferred_oob(conn);
         if ((track_output || (limit_refresh && output_limit_armed(c))) && limit_fn_(limit_ctx_, c)) {
@@ -864,7 +870,7 @@ private:
     });                                                                                          \
     draining_ = nullptr;                                                                         \
     wblat::retired(c);                                                                           \
-    if (retired && c.rob().plain_hold().live()) plain_hold_fn_(retire_ctx_, c);                    \
+    if (retired && TOMO_WB_POST_DRAIN(c)) plain_hold_fn_(retire_ctx_, c);                    \
     bool did = retired != 0;                                                                     \
     did |= flush_deferred_oob(conn);                                                             \
     if (TrackOutput || (limit_refresh && output_limit_armed(c))) {                               \

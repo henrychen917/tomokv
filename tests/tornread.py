@@ -25,9 +25,10 @@ command is atomic, so the values one connection reads from one group, in reply o
 explainable by ONE serial order of the writes. The sound check kept per (connection, group):
   * per writer, observed n never decreases (one writer's commands are serial);
   * once a different value was observed, an earlier writer's latest value never reappears.
-With one writer per group this reduces to "values never go backwards". A violation between the
-two GETs of one pair is reported as TORN-PAIR: e.g. GET a -> W:n and then GET b -> W:m with m < n,
-which is a torn view of one atomic MSET. A violation across pairs or bursts is SESSION-BACKWARDS.
+With one writer per group this reduces to "values never go backwards" for each key.
+Pipelined reads of different keys may execute out of order in relaxed mode.
+Round trips in every mode retain the cross-key check; IOP permits pipelined cross-key skew. Every individual
+MGET still requires one complete generation, including the MGET in GET/MGET mode.
 
 Geometry: on TomoKV with --enable-debug-command yes, DEBUG SHARDS proves that every "a" key and
 every "b" key live on two different owner threads. Without DEBUG (Redis) keys are plain names.
@@ -253,6 +254,7 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
         depth = cfg["depth"]
         order_cfg = cfg["order"]
         trackers = [Tracker() for _ in groups]
+        per_key = {key: Tracker() for group in groups for key in group}
         reported = 0
         burst = 0
         t0 = cfg["t0"]
@@ -334,14 +336,20 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
                     events.put(("error", "reader %d error reply %s" % (rid, raw)))
                     stop.set()
                     return
+                if cfg.get("key_order"):
+                    observed_key = groups[gi][idx % stride] if mode == "getmget" else (first if idx % 2 == 0 else second)
+                    tracker = per_key[observed_key]
+                    changes_before = tracker.changes
                 why = tracker.observe(raw)
+                if cfg.get("key_order"):
+                    _bump(counters, slot, F_CHANGES, tracker.changes - changes_before)
                 if why is None:
                     continue
                 if why in ("missing-value", "unparsable-value"):
                     _bump(counters, slot, F_ERR)
                     events.put(("error", "reader %d %s %r" % (rid, why, raw)))
                     continue
-                torn = (idx % stride) != 0
+                torn = (idx % stride) != 0 and not cfg.get("key_order")
                 _bump(counters, slot, F_VIOL)
                 if torn:
                     _bump(counters, slot, F_TORN)
@@ -361,7 +369,8 @@ def reader_proc(slot, rid, cfg, groups, stop, counters, events):
                         "replies": [v.decode() if isinstance(v, bytes) else v for v in values],
                         "tracker_before_burst": before,
                     }))
-            _bump(counters, slot, F_CHANGES, tracker.changes - changes_before)
+            if not cfg.get("key_order"):
+                _bump(counters, slot, F_CHANGES, tracker.changes - changes_before)
             _bump(counters, slot, F_OPS, depth)
             _bump(counters, slot, F_BURSTS)
             burst += 1
@@ -542,6 +551,16 @@ def choose_geometry(admin, args, prefix):
                 raise SystemExit("geometry: MGET needs two distinct shards outside GET's owner")
             used.add(c)
             groups.append((a, b, c))
+    if args.key_geometry == "inside":
+        pools = {}
+        for k, (sid, owner) in placement.items(): pools.setdefault(sid, []).append(k)
+        width = 3 if args.read_mode == "getmget" else 2
+        pool = next(v for v in pools.values() if len(v) >= args.groups * width + need_noise + 1)
+        groups = [tuple(pool[i * width:(i + 1) * width]) for i in range(args.groups)]
+        noise_list = pool[args.groups * width]
+        noise_keys = pool[args.groups * width + 1:args.groups * width + 1 + need_noise]
+        x = y = placement[pool[0]][1]
+        assert all(len({placement[k][0] for k in g}) == 1 for g in groups)
     geo = {
         "proven": True,
         "owner_a": x,
@@ -578,6 +597,10 @@ def recheck_geometry(admin, geo, groups):
 # ------------------------------------------------------------------------------------------------
 
 
+def key_order_for_shape(strict, mode, getmget_sequential=False, iop=False):
+    return (not strict or iop) and mode != 'seq' and not (mode == 'getmget' and getmget_sequential)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--host", default="127.0.0.1")
@@ -605,6 +628,7 @@ def main():
     p.add_argument("--mget-pipeline", type=int, default=4)
     p.add_argument("--read-delay-us", type=int, default=0,
                    help="TomoKV: DEBUG ATOMIC-READ-DELAY for the run, reset to 0 afterwards")
+    p.add_argument("--key-geometry", choices=("cross", "inside"), default="cross")
     p.add_argument("--geometry", choices=("auto", "debug", "none"), default="auto")
     p.add_argument("--require-atomic", type=int, choices=(0, 1), default=None,
                    help="fail setup unless CONFIG GET atomic returns this (TomoKV)")
@@ -720,6 +744,11 @@ def main():
 
     t0 = time.time()
     cfg = {
+        # A reply/send boundary orders observations in both modes. IOP restores
+        # per-key monotonicity for separate pipelined reads of different keys.
+        "key_order": key_order_for_shape(server.get("strict_order") == "1",
+                                         args.read_mode, args.getmget_sequential,
+                                         "strict_gate_checks" in server),
         "host": args.host, "port": args.port, "read_mode": args.read_mode, "depth": args.depth,
         "order": args.order, "writer_kind": args.writer_kind,
         "getmget_sequential": args.getmget_sequential, "xread_pair": args.xread_pair,
@@ -843,7 +872,7 @@ def main():
         vacuous.append("no writes completed")
     if pairs and writes and not changes:
         vacuous.append("readers never saw a value change (reads not concurrent with writes)")
-    if product == "tomokv" and atomic == "1" and args.writer_kind == "mset" and \
+    if product == "tomokv" and atomic == "1" and args.writer_kind == "mset" and args.key_geometry != "inside" and \
             not deltas.get("atomic_groups"):
         vacuous.append("atomic_groups did not advance: MSET never ran as a cross-shard group")
     if not geometry_stable:
@@ -854,6 +883,7 @@ def main():
         "effective_configuration": effective,
         "port": args.port, "elapsed_s": round(elapsed, 1), "stop_reason": stop_reason,
         "read_mode": args.read_mode, "depth": args.depth, "order": args.order,
+        "key_order": cfg["key_order"],
         "getmget_sequential": args.getmget_sequential, "xread_pair": args.xread_pair,
         "readers": args.readers, "writers": args.writers, "writer_kind": args.writer_kind,
         "groups": len(groups), "lag_noise": args.lag_noise, "lag_kind": noise["kind"],
@@ -887,5 +917,9 @@ def main():
     return 0
 
 
+# Hash shapes share the standalone paper oracle; the existing string modes are unchanged.
 if __name__ == "__main__":
+    if "--hash" in sys.argv:
+        from hash_torn import main as hash_main
+        raise SystemExit(hash_main([a for a in sys.argv[1:] if a != "--hash"]))
     sys.exit(main())

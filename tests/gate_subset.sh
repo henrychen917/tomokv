@@ -56,6 +56,8 @@ partial_gate(){
       bad "$(job_label "$name")" "prerequisite did not complete; see $dir"
     fi
   done
+  # The same bytes/metadata guard covers candidate and link inputs in every tier.
+  candidate_identity
   phase end
   cleanup || cleanup_rc=$?
   echo "GATE(PARTIAL): $PASS ok, $FAIL FAIL; no EXPECT tally, ABBA, NIC or receipt; ledger: $LEDGER"

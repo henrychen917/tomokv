@@ -22,8 +22,27 @@ round-robin to executors.
 
 | Mode | Mechanism | Entry points |
 | --- | --- | --- |
-| `2s` / `split` | IO threads receive, parse, route, retire, and send. Executor threads own shards and execute tasks. Each selected thread has one active role. | [main.cc](../src/main.cc), [io_loop.h](../src/core/io_loop.h), [ex_loop.h](../src/core/ex_loop.h) |
-| `1s` / `fused` | Every selected thread has IO and executor loop objects. A rotation does connection work, bounded executor work, and reply work. Ordinary commands, including commands for self-owned shards, enter task lanes. | [genthread.cc](../src/core/genthread.cc), `FusedExLoop` in [ex_loop.h](../src/core/ex_loop.h) |
+| `1s` / `fused` (`tomokv`) | Every selected thread has IO and executor loop objects. A rotation does connection work, bounded executor work, and reply work. Ordinary commands, including commands for self-owned shards, enter task lanes. | [genthread.cc](../src/core/genthread.cc), `FusedExLoop` in [ex_loop.h](../src/core/ex_loop.h) |
+| `2s` / `split` (`tomokv-split` only) | IO threads receive, parse, route, retire, and send. Executor threads own shards and execute tasks. Each selected thread has one active role. | [main.cc](../src/main.cc), [io_loop.h](../src/core/io_loop.h), [ex_loop.h](../src/core/ex_loop.h) |
+
+**Split mode and FLIP live in the `tomokv-split` test build.** `TOMO_SPLIT_BUILD=1`
+(`make tomokv-split`: `build/split/tomokv-split`, default engine only, never installed)
+compiles split mode and the FLIP role controller in; the default build compiles them out.
+`tomokv` is therefore fused only: `kSplitBuild` and `Server::thread_mode()` are compile-time
+constants there, so every split-mode branch folds away; main's split runtime, the split IO
+and executor loops, the split parse traversal (`pass_requests_split`), the FLIP controller
+(`flipctl.cc`), the parse-pass workload fingerprints, the FLIP maneuver (planning, admission,
+stage actions, output holds, session and liveness helpers, FLIP-stage listener hooks), the
+FLIP report, `DEBUG FLIPCTL`/`FLIP-STAGE-HOLD`, the split drain statistics and the FLIP INFO
+counters are `#if TOMO_SPLIT_BUILD` (INFO keeps the fused boot's constant FLIP witnesses). The FLIP-only members of `Server`, `IoLoop` and
+`ThreadCtx` become inert padding of exactly their size, so every other member keeps its
+offset. Two FLIP-named mechanisms stay in both builds because fused mode uses them: the stage
+protocol (`flip_stage_`, `flip_epoch_`, `flip_ack_`, `flip_stage_owed`) that database
+boundaries (SWAPDB) and the LB drains use, and the listener records (`FlipListenerState`,
+`fliplisten.cc`) that `CONFIG SET port/bind/appendonly` rebinds use. The linked strict engine
+is fused-only and compiles split mode and FLIP out the same way. `tomokv` refuses
+`--thread-mode 2s` and `--flip-auto 1` at boot naming `tomokv-split`; `FLIP` replies with the
+same refusal.
 
 `1s` has no IO/executor ratio to change, so it rejects `--ratio`, `--flip-auto 1`,
 and runtime `FLIP`. Both modes retain cross-thread owner dispatch. The optional
@@ -31,7 +50,7 @@ local-read lane exists in `1s` only: `--read-local 1` with `2s` is refused at bo
 executors are FIFO, and `--reorder 1` with `2s` is refused at boot. See
 [configuration.md](configuration.md#threads-placement-and-execution).
 
-The shipped posture is `thread-mode 2s`, `read-local 0`,
+The shipped posture is `thread-mode 1s` (`tomokv`'s only mode), `read-local 0`,
 `key-lb 1`, `client-lb 0`, `wb-policy 2`, `net-incoming-cpu 1`, and `reorder 0`. Periodic snapshots use Redis's three clauses,
 `save 3600 1`, `save 300 100`, `save 60 10000`.
 Slowlog is armed: `slowlog-log-slower-than 10000`, `slowlog-max-len 128`,
@@ -209,6 +228,30 @@ store pointer in socket work.
 
 ## Ordering and atomicity
 
+By default (`--strict-order 0`), commands on the same key keep their order and
+connections read their own writes unless another client changes the key. This
+applies across the server, including owner execution with read-local disabled.
+Pipelined commands on different keys can take effect out of order, as in
+Dragonfly; Redis preserves connection order. Whole-keyspace and session commands
+keep their place: DBSIZE, KEYS, SCAN, FLUSH*, SWAPDB, SELECT, MULTI/EXEC, PUBLISH,
+WAIT, zero-key scripts and other broad routes wait for preceding commands.
+PUBLISH allows consecutive publications to overlap, then holds the following
+non-publication command until every outstanding publication completes. Different
+channel homes can deliver consecutive publications in either order. This costs
+throughput when pipelines mix writes and PUBLISH while subscribers exist.
+
+With `--strict-order 1` the server runs its strict engine, selected inside the
+same `tomokv` executable at boot: the same engine built with strict ordering, so
+each connection's writes take effect in the order they were sent and multi-key
+reads observe one instant. See [Strict order](#strict-order) at the end of this
+section.
+
+In both modes, an observer's IO appends asynchronous RESP3 pushes (tracking
+invalidations, keyspace events and pub/sub) when it drains its inbox. A reply
+reflecting a later write can arrive before the push of an earlier write. This is
+a documented limitation; Redis appends pushes synchronously. Cross-shard commands at `atomic 0` retain their documented
+per-command atomicity limits (strict order requires `atomic 1`).
+
 Reply order and execution visibility are separate mechanisms. The per-connection
 ROB has a 64-operation window and allocates `Op` storage in chunks of eight.
 `dispatch_id == flush_id` is its quiescence test. Ordered retirement also keeps
@@ -295,12 +338,243 @@ notification order against a rival script writer and SLOWLOG ordering around a
 woken BLPOP remain limitations. Internal blocked-move continuations also prune
 stale cut-window FIFO membership before retrying admission.
 
+### Strict order
+
+`--strict-order 1` selects the strict engine at boot (fused mode and `atomic 1`
+only; start-up and requirements are in
+[session ordering](configuration.md#session-ordering)). The strict engine is the
+same source compiled with strict ordering (`TOMO_STRICT_BUILD`) and linked into
+the one `tomokv` executable beside the default engine, in its own namespaces
+(`tomo_strict`, `tomo_strict_db0`). Selection happens once, in-process, right
+after the configuration file and command line are resolved and before any
+thread, listener or table exists; only one engine ever runs in a process. It
+runs the same engine design: the same owners, pipelines, read-local lane and
+atomic groups. It adds one constraint on writes and makes multi-key reads
+instantaneous. Below, a *write*
+is any command that may modify keys (SET, INCR, MSET, DEL, a writing EXEC or
+script, ...), a *read* only reads keys, `;` separates pipelined commands, `⇒`
+means that the client waits for the reply before it sends the next command, and
+`‖` separates connections.
+
+1. **A connection's writes are performed in order.** A write takes effect for
+   every client only after the connection's previous write has taken effect for
+   every client, so no client sees a later write of a pipeline without the
+   earlier ones. A write's reply means that the write is visible to every
+   client, not merely applied by its shard owner.
+2. **Reads are relaxed.** Pipelined reads of different keys may execute, and
+   observe values, in any order. A read pipelined after a write to another key
+   may run before that write takes effect, and a write pipelined after a read of
+   another key may take effect before that read runs. Waiting for a reply orders
+   everything sent afterwards after that command. A connection always reads its
+   own writes, including unacknowledged ones earlier in the same pipeline.
+3. **Writes are multi-copy atomic, and causality is transitive.** A write
+   becomes visible to all clients at one instant, so two clients never disagree
+   about which of two writes became visible first. Order established by waiting
+   for a reply carries across connections, clients and channels outside the
+   server: if a client sees a value (or a write's reply) and only then tells
+   another client, on another connection, through pub/sub or out of band, that
+   client also sees the value and every write ordered before it.
+4. **Coherence counts overwrites.** Each key behaves as sequentially consistent
+   memory: no client sees a key return to an older value. Replacing another
+   connection's value orders like reading it: a write that overwrote a value is
+   ordered after that value's write and after every write that connection made
+   before it.
+
+Every command is one atomic event, including MSET, multi-key DEL and UNLINK,
+MULTI/EXEC and scripts. Commands that read several keys read all of them at one
+instant: MGET; EXISTS and TOUCH; SUNION, SINTER, SDIFF and SINTERCARD; ZUNION,
+ZINTER, ZDIFF and ZINTERCARD (the forms without STORE); LCS; PFCOUNT; SORT
+without STORE and SORT_RO, including their BY and GET keys; XREAD, also when a
+blocked XREAD is served; read-only MULTI/EXEC; EVAL_RO, EVALSHA_RO and
+FCALL_RO; and the whole-keyspace reads KEYS, DBSIZE, RANDOMKEY and the keyspace
+section of INFO. Such a read never returns part of an atomic command, and never
+returns a connection's later write together with an older value of a key that
+connection wrote earlier. Each SCAN call is one instant; a complete cursor
+traversal is not a snapshot. An EXEC aborted by WATCH replies only after the
+write that aborted it is visible to every client. PUBLISH and SPUBLISH start
+only after the connection's earlier writes are visible to every client, so a
+subscriber that reads after receiving the message sees them.
+
+In hardware terms this is the other-multi-copy-atomic model of ARMv8 with a
+store barrier between consecutive writes of a connection and a full barrier plus
+dependency at every reply wait, extended to atomic multi-key commands.
+Formally: on each key, program order on that key, reads-from, coherence order
+and from-read are acyclic; the read and write of a read-modify-write are
+adjacent in coherence order and no command is observed in part; write-to-write
+program order, reply waits and the reads-from, coherence and from-read edges
+between different connections are acyclic together; and each multi-key read is
+a single instantaneous event.
+
+The litmus tests below name connections A to D; keys start empty (read as 0)
+and live on different shards. "Default" is `--strict-order 0` with `atomic 1`.
+
+| Test | Program | Outcome | Strict | Default |
+|---|---|---|---|---|
+| MP | A: `SET a 1; SET b 1` ‖ B: `GET b ⇒ GET a` | b=1, a=0 | Forbidden (rule 1) | Possible when a's owner runs late |
+| MP with overwrite | A: `SET a 1; SET b 1` ‖ B: `SET b 2`, replacing A's b ‖ C: `GET b ⇒ GET a` | b=2, a=0 | Forbidden (rule 4) | Possible |
+| WRC | A: `SET x 1` ‖ B: `GET x ⇒ SET y 1` ‖ C: `GET y ⇒ GET x` | B reads x=1; C reads y=1, x=0 | Forbidden (rule 3) | Forbidden for plain writes; possible when B's step is a read-modify-write such as INCR while another atomic commit holds visibility back |
+| ISA2 | A: `SET x 1; SET y 1` ‖ B: `GET y ⇒ SET z 1` ‖ C: `GET z ⇒ GET x` | y=1, z=1, x=0 | Forbidden (rules 1, 3) | Possible |
+| Hand-off | A: `SET a 1` ⇒ tells B by any channel ‖ B: `GET a` | a=0 | Forbidden (a reply means visible) | Possible only while another atomic commit holds visibility back |
+| Read your writes on another connection | A: `SET a 1` ⇒ second connection: `GET a` | a=0 | Forbidden | Possible only while another atomic commit holds visibility back |
+| Coherence across connections | A: `GET a` returns 1 ⇒ second connection: `GET a` | a=0 | Forbidden (rule 4) | Forbidden |
+| SB with waits | A: `SET x 1 ⇒ GET y` ‖ B: `SET y 1 ⇒ GET x` | both 0 | Forbidden (rules 1, 3) | Possible only while another atomic commit holds visibility back |
+| IRIW with waits | A: `SET x 1` ‖ B: `SET y 1` ‖ C: `GET x ⇒ GET y` ‖ D: `GET y ⇒ GET x` | C: x=1, y=0; D: y=1, x=0 | Forbidden (rule 3) | Forbidden |
+| 2+2W | A: `SET x 1; SET y 2` ‖ B: `SET y 1; SET x 2` | final x=1, y=1 | Forbidden (rules 1, 4) | Possible |
+| R | A: `SET x 1; SET y 1` ‖ B: `SET y 2 ⇒ GET x`, B's write replacing A's | x=0 | Forbidden (rules 1, 4) | Possible |
+| S | A: `SET x 2; SET y 1` ‖ B: `GET y ⇒ SET x 1`, B reading y=1 | final x=2 | Forbidden (rules 1, 4) | Possible |
+| INCR reveal | A: `SET x 1; SET y 1` ‖ B: `INCR y ⇒ GET x` | INCR returns 2, x=0 | Forbidden (rules 1, 4) | Possible |
+| MP, pipelined reader | A: `SET a 1; SET b 1` ‖ B: `GET b; GET a` | b=1, a=0 | Allowed (rule 2) | Allowed |
+| SB, pipelined | A: `SET x 1; GET y` ‖ B: `SET y 1; GET x` | both 0 | Allowed (rule 2) | Allowed |
+| LB, pipelined | A: `GET x; SET y 1` ‖ B: `GET y; SET x 1` | both 1 | Allowed (rule 2) | Allowed |
+| MGET of ordered writes | A: `SET a 1; SET b 1` ‖ B: `MGET b a` | b=1, a=0 | Forbidden (one instant) | Possible |
+| Torn atomic group | A: `MSET a 1 b 1` ‖ B: `MGET a b` | a=1, b=0 | Forbidden | Forbidden |
+
+The allowed rows stay allowed when the keys hold versions left by atomic
+commands such as MSET. With `read-local 1`, one connection's local GETs run in
+its program order, so the pipelined-reader outcome needs its first read to go
+to an owner (for example, because that key holds versions).
+
+| | Default (`--strict-order 0`) | Strict (`--strict-order 1`) |
+|---|---|---|
+| Same-key commands of a connection | In order | In order |
+| Writes to different keys in one pipeline | May take effect in any order | Take effect in the order sent |
+| A write's reply means | Applied by its owner; snapshot readers can miss it while another atomic commit is in flight | Visible to every client |
+| Reads of different keys in one pipeline | Any order | Any order |
+| Multi-key reads | Never split an atomic command; may pair a newer write of a pipeline with an older value of a key it wrote earlier | One instant |
+| Modes | `1s` (`2s` only in `tomokv-split`), `atomic` 0 or 1 | `1s`, `atomic 1` |
+
+**Costs.** These are design expectations; measured costs are in the
+[1.2 release notes](RELEASE-1.2.md#strict-mode). Single-key reads take the same path as in default mode, with slightly
+larger per-command bookkeeping. A write that is pipelined behind an unfinished
+write of its connection waits, before it changes anything, until that write is
+performed, so consecutive writes to different shards form a chain that costs
+about one owner hop and one wake-up per link. Pipelined write-heavy traffic and
+MSET pipelines therefore lose much of their overlap. Writes sent one at a time,
+each after the previous reply, pay almost nothing extra. A write's reply also
+waits until the committed prefix of atomic tickets covers the write; this
+matters only for writes that create versions (atomic groups, writes to keys
+that hold versions) while older atomic commits are still in flight. A multi-key read collects
+its keys, then checks that none of the keys it returned has changed; only a
+change to one of those keys (or a FLUSH, SWAPDB or DEBUG RELOAD of its shard)
+makes it retry. Commits to other keys, other readers, owner maintenance and TTL
+keys elsewhere on the shard do not. After two failed checks it reads under read
+claims, like a transaction; those claims hold expiry back only for the claimed
+keys (eviction on a shard pauses while any claim there is held, and a reader of
+the whole keyspace still holds its shards entirely). A read whose keys all live
+on one shard and that finishes in one owner step needs no check. A read-only
+multi-key read draws no commit ticket once the server has committed its first
+atomic ticket. In a pipeline, MGET, EXISTS, TOUCH, SUNION, SINTER, SDIFF,
+SINTERCARD, ZUNION, ZINTER, ZDIFF, ZINTERCARD, LCS and PFCOUNT wait only for the
+connection's earlier commands that may touch one of their keys (including
+earlier local GETs still pending), and hold back only later commands that may
+touch one of their keys: a later single-key command on another key, or a
+keyless command that writes nothing, proceeds at once. Later multi-key,
+script, transaction, blocking and whole-keyspace commands wait. KEYS, DBSIZE,
+RANDOMKEY, SCAN, SORT, SORT_RO, XREAD and keyspace INFO wait for all earlier
+commands of the connection to finish, and all its later commands wait for
+them. With `read-local 1`, GET and the hash reads keep the local lane; MGET
+goes to the owners.
+
+**How it works.** When a write is parsed, the connection records its previous
+unfinished write. Before the shard owner installs anything for the new write (no
+value, version, claim or ticket), it checks that this predecessor is performed:
+applied by its owner and covered by the committed prefix of atomic tickets. If
+not, the task is deferred on that owner, in a queue per connection that writes
+nothing shared. On every pass the owner checks the head of each such queue (one
+progress word per connection, published by the owner that applies the
+predecessor) and runs the tasks that became ready in the same batched path as its
+other work; no message is sent to a busy owner. An owner about to sleep with
+deferred tasks registers on those connections (and on the committed prefix), so
+the predecessor's completion, its IO thread's retirement pass or the advancing
+prefix wakes it. Later same-key commands of that connection wait behind it. A write's reply
+retires only once the prefix covers its own ticket. Owner reads of keys with
+versions resolve them against the prefix current at execution, and the
+read-local lane refuses such keys. A multi-key read records, for every key, the
+key's change mark (a per-owner counter per hash bucket, advanced by every
+physical change of a key: write, in-place edit, delete, expiry or eviction,
+TTL change, version install or collapse, and by every owner lookup that is not
+a declared read), the object it returned and that version's commit ticket. It
+then validates every key on its owner: same mark, same shard epoch (advanced by
+FLUSH, SWAPDB and DEBUG RELOAD), the same object and ticket when resolved at
+the prefix current at validation, and no crossing of the key's own deadline;
+every owner also checks that the database map it was routed with is still the
+published one (a SWAPDB in between makes it retry with the new map).
+Readers of the whole keyspace (KEYS, DBSIZE, RANDOMKEY, keyspace INFO) instead
+check a per-owner membership counter (creation, deletion, expiry, eviction, TTL
+changes), an unchanged prefix unless the owner holds no versions, and no TTL
+population when time moved. All samples precede all validations, so equal
+marks and tickets mean every returned value was current at one common instant.
+An owner that reports a key as expired
+publishes an expiry watermark, and the read-local lane refuses TTL keys below
+that watermark or within 2 ms of their deadline, so once any read has seen a key
+expire no later read returns it.
+
+**Outside the contract.** RESP3 pushes keep the timing described above. Expiry
+and eviction are deletions made by the server at times set by clocks and memory,
+outside every connection's order. Server state (CONFIG, SCRIPT, FUNCTION, ACL,
+CLIENT, DEBUG) is not part of the key-value model, and MONITOR shows commands
+when they are parsed. A SCAN traversal over several calls is not a snapshot.
+
+**One executable, two engines.** `tomokv` holds the default engine (namespaces
+`tomo`, `tomo_db0`: the multi- and single-database images) and the strict engine
+(`tomo_strict`, `tomo_strict_db0`: the same sources compiled by a recursion of the
+Makefile with `TOMO_STRICT_BUILD=1` and compiler-default inline budgets). Default
+objects compile with unchanged commands and are linked first, so every shared
+template instance keeps its default copy. The default `main`'s existing
+`validate_config` call is redirected at the object relocation boundary to the
+boot selector ([strict_boot.cc](../src/core/strict_boot.cc), wrapped by
+`tools/strict_boot_link.py`, compiler code bytes unchanged): in default mode it
+validates, tests `strict_order` and returns. With `--strict-order 1` and
+`--atomic 1` it reads the original argv from `/proc/self/cmdline` (process-title
+setup comes later), runs the strict engine's static initializers and calls the
+strict engine's `main` (renamed `tomokv_strict_main` in its object, otherwise
+compiled unchanged), then exits with its status. The strict `main` repeats the
+configuration parse with the strict engine's parser and keeps every strict boot
+refusal (`atomic 1`, fused mode only), with the same messages.
+
+The link script (the toolchain's default script, patched by
+`tools/strict_engine_ldscript.py`) keeps strict-off unchanged at the layout
+level: strict code, constants, writable data and `.bss` follow the default
+output sections, and each strict block that precedes default data is a whole
+number of pages; the strict thread-locals are a 4 KiB prefix of the TLS block,
+so every default TP-relative (`%fs`) offset is the same; strict static
+initializers are kept out of `.init_array`; the GOT slots only the strict engine
+needs are absorbed by its RELRO block (measured by a default-only reference link
+of the same objects). `tools/strict_engine_layout.py` checks at build time that
+every default section and symbol keeps its size and page offset, every default
+TP offset, and identical dynamic symbols, PLT relocations and constructors. The
+only default-mode costs are the selector's `strict_order` test at boot, the
+4 KiB static-TLS prefix in each thread (initialized by the C library at thread
+creation, never touched by default code) and the file size. The Lua VM and its
+helpers, the allocator, logging and signal handling have one owner: the default
+objects (the strict engine shares the Lua VM; each engine installs its own
+handlers only when it runs). In default mode the strict engine allocates nothing
+and starts no thread; in strict mode the default engine has run only its static
+initializers and the configuration parse, and starts no thread.
+
 ## Local reads
+
+`read-local 1` enables eligible string GET/MGET and immutable hash reads in fused
+mode. The hash commands are `HGET`, `HMGET`, `HGETALL`, `HKEYS`, `HVALS`,
+`HEXISTS`, `HLEN` and `HSTRLEN`. Views are limited to 128 fields and 4 KiB
+including their header, field index, RESP encoding and allocation rounding;
+hashes with field-expiry state use the owner. There are 256 cache slots per shard. Read-local 0 allocates none
+of that state and uses the original owner command rows. There are no separate
+hash-view or read-order switches.
+
+Read-your-writes and per-key monotonic reads hold. An earlier unfinished command
+orders a younger local read when their keys overlap; broad routes conservatively
+conflict with every key. Reads of different keys on one connection may execute
+out of order, as in Dragonfly. Replies still retire in request
+order. A single MGET, MULTI/EXEC, script or atomic group retains its per-operation
+atomicity under the configured atomicity contract. The MGET admission fence, F1
+single-shard MSET protection, atomic cuts and write ring remain in place; two
+separate GETs do not form an atomic multi-key observation.
 
 Admission, outstanding-write tracking, and demotion are in
 [io_loop.h](../src/core/io_loop.h), [rob.h](../src/net/rob.h), and
 [read_local.h](../src/core/read_local.h). Execution is in
-[ex_loop.h](../src/core/ex_loop.h). Only eligible GET/MGET commands enter this
+[ex_loop.h](../src/core/ex_loop.h). Eligible GET/MGET and hash commands enter this
 lane, and only in 1s. Connection
 state, outstanding overlapping writes, broad owner routes, and notification or
 store-safety requirements can send them to ordinary owner tasks. **Capacity pressure defers, never demotes.** Quota
@@ -381,7 +655,12 @@ a manifest. [aof_stream_owner.h](../src/persist/aof_stream_owner.h) prevents
 physical control records from interleaving inside a large record. Reply
 eligibility observes the AOF policy's required write/durable frontiers, with a
 known gap: `appendfsync always` does not delay EXEC replies containing
-PUBLISH/SUBSCRIBE or FUNCTION changes until those effects are durable.
+PUBLISH/SUBSCRIBE or FUNCTION changes until those effects are durable. Owners
+hold a write's completion for the durable frontier under `always` in both
+engines; under `everysec` and `no` the strict engine also holds it until the
+record's write(2) (the written frontier), while the default engine does not, so
+a process crash can lose an acknowledged default-mode write
+([appendfsync](configuration.md#persistence-databases-and-memory)).
 `net-io` selects uring or syscall file operations. These persistence formats are
 independent of the Redis value codec in [serialize.cc](../src/cmd/serialize.cc).
 
@@ -405,7 +684,7 @@ The continuous balancer and the role controller have different jobs:
   sampling rates, jitter bands, move caps, and cooldowns. The controller in
   [server.h](../src/core/server.h) requires sustained evidence and coordinates
   owner or connection drains before moving work.
-- `FLIP` changes the role split of existing physical threads in `2s`.
+- `FLIP` (`tomokv-split` only) changes the role split of existing physical threads in `2s`.
   [flipctl.cc](../src/core/flipctl.cc), enabled by `flip-auto 1`, invokes the same
   actuator after observing workload fingerprints and capacity/cost evidence.
   [flip_policy.h](../src/core/flip_policy.h) supplies the policy calculations.
@@ -420,13 +699,15 @@ quiescence, and installs executor queue geometry before resuming dispatch.
 Precommit failures can roll back; after connection commit the installation must
 finish. Pinned services such as the AOF writer and Unix listener constrain which
 threads can change roles. SMT siblings move together. Fused mode retains load
-balancing but has no role-split actuator.
+balancing but has no role-split actuator; the FLIP actuator and controller are compiled
+only into the `tomokv-split` test build.
 
 ## Layout and code boundaries
 
 The current source asserts these byte sizes: `Op` 384 (64-byte aligned), `Client` 1984,
 `ThreadCtx` 1408, `Shard` 1440, `FlatStore` 944, `Rob<64>` 192,
-`AtomicEntry` 144, and `Config` **624**. These assertions
+`AtomicEntry` 144, and `Config` **624**; the default build keeps `Server`, `IoLoop` and
+`ThreadCtx` at their split-build sizes by padding the compiled-out FLIP members. These assertions
 constrain object layout; optional state often
 lives behind owner-managed sidecars.
 

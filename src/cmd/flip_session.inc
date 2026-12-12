@@ -4,6 +4,7 @@
 // attempt still owns admission on its source IO. Only FLIP's ClientPrepare stage, after
 // IoDrain/ExDrain, may use the session-preserving migration exception (prepare_client_transfer
 // sets hold_for_commit); LB transfers never do. safe_to_release still requires zero pins.
+#if TOMO_SPLIT_BUILD  // FLIP session readiness (tomokv-split); closing_client_ready below is shared
 bool Client::flip_session_pending() const { return multi_session_ && multi_session_->pending; }
 
 // This cold predicate serves the offline behaviour twin and the
@@ -34,6 +35,7 @@ bool IoLoop::flip_session_close_held() {
     srv_->flip_note_session_refusal(false);
     return true;
 }
+#endif
 
 // The active close retry revisits idempotent WATCH cleanup before the zero-pin lifetime check.
 // Both IO engines call it in their already-closing branch; ordinary GET/SET dispatch does not.

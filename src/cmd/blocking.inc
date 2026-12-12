@@ -590,7 +590,32 @@ void blocking_task_done(BlockingState& state, ThreadCtx& self, Ring& ring) {
     }
 }
 
+#if TOMO_STRICT_BUILD
+void blocking_strict_m_defer(Shard& shard, Server& server, uint64_t cut);
+#endif
 BlockingProbe blocking_probe_key(Shard& shard, BlockingState& state, BlockingKey& key) {
+#if TOMO_STRICT_BUILD
+    struct ProbeCut {
+        FlatStore& store;
+        uint64_t epoch, origin;
+        ProbeCut(Shard& shard, BlockingState& state, BlockingKey& key) : store(shard.store()), epoch(store.atomic_read_epoch()),
+                                                     origin(store.atomic_read_origin_conn_id()) {
+            // Write serves must observe the same newest committed image as
+            // their pop. Their own larger X and rule R order the reply. Only
+            // XREAD is a read at M; a push must retain blocked-writer priority.
+#ifdef TOMO_STRICT3FIX_OLD_BLOCKING_PROBE
+            const bool read = true; // negative-control
+#else
+            const bool read = state.kind == BlockingKind::Xread;
+#endif
+            const auto snapshot = read ? state.server->atomic_snapshot() : UINT64_MAX;
+            store.atomic_set_read_context(snapshot, state.client->id());
+            if (read && store.atomic_has_record(key.hash, blocking_key_slice(key)))
+                blocking_strict_m_defer(shard, *state.server, snapshot);
+        }
+        ~ProbeCut() { store.atomic_set_read_context(epoch, origin); }
+    } cut(shard, state, key);
+#endif
     KvObj* object = shard.notify_carrier()
                         ? shard.store_find<true>(key.hash, blocking_key_slice(key))
                         : shard.store().find(key.hash, blocking_key_slice(key));
@@ -809,6 +834,11 @@ bool blocking_run_direct(BlockingState& state, Shard& shard, ThreadCtx& self, Ri
     BlockingKey& key = state.keys[state.selected];
     const Slice key_slice = blocking_key_slice(key);
     Op& op = state.client->rob().at(state.op_id);
+#if TOMO_STRICT_BUILD
+    // A resumed pop can run in its producer's handler or in owner cron. Its
+    // commit ranks belong to this blocked command, never to that producer.
+    order::ExecutionScope ord_blocking_scope(self.id(), &op);
+#endif
     // A wake served inside the producer's command records the pop's events in the producer's
     // notification context. A deferred wake (after EXEC, a cross-owner script, the owner's
     // blocking cycle) runs with none, and the pop's lpop/rpop/zpop*/del events were dropped
@@ -860,10 +890,16 @@ bool blocking_run_direct(BlockingState& state, Shard& shard, ThreadCtx& self, Ri
             return false;
         }
         AofOwnerContext context{self.id(), &ring, &self.sig(), state.client->id()};
+#if TOMO_STRICT_BUILD
+        shard.store().aof().begin_unit();  // strict13aof: this shard's records replay whole
+#endif
         for (const auto& stream : state.keys)
             if (stream.shard == shard.id())
                 (void)shard.store().aof().record_post_image(shard.store(), stream.hash,
                                                             blocking_key_slice(stream), context);
+#if TOMO_STRICT_BUILD
+        (void)shard.store().aof().end_unit(&context);
+#endif
         blocking_publish_completion(state, self, ring);
         return true;
     }
@@ -958,6 +994,20 @@ bool blocking_dispatch_selected(BlockingState& state, Shard& shard, ThreadCtx& s
 
 class BlockingRegistry {
 public:
+#if TOMO_STRICT_BUILD
+    // Registry follows its shard through the existing ownership handoff.
+    uint64_t strict_m_target = 0;
+    bool strict_m_ready(Shard& shard) {
+        if (!strict_m_target) return false;
+        // MWaiters consumes the earliest target for the entire physical
+        // thread. Every registry must renew its own outstanding target,
+        // including after another consumer consumed a wake midway through a pass.
+        if (shard.server()->strict_m_wait(shard.server()->worker_of_shard(shard.id()),
+                                         strict_m_target)) return false;
+        strict_m_target = 0;
+        return true;
+    }
+#endif
     ~BlockingRegistry() {
         for (auto& [key, queue] : queues_)
             while (!queue.waiters.empty()) {
@@ -1359,6 +1409,23 @@ void blocking_key_counts(const Server& server, uint64_t& keys, uint64_t& on_noke
     for (const auto& [key, missing] : distinct) on_nokey += missing;
 }
 
+#if TOMO_STRICT_BUILD
+namespace {
+void blocking_strict_m_defer(Shard& shard, Server& server, uint64_t cut) {
+    if (server.atomic_commit_drawn() <= cut) return;
+    if (auto* registry = blocking_registry_get(shard, false)) {
+        const auto target = cut + 1;
+        if (!registry->strict_m_target || target < registry->strict_m_target)
+            registry->strict_m_target = target;
+        // A visible version can arrive solely through M, without a second key
+        // mutation. Retain a registry reprobe and use the ordinary M doorbell.
+        if (!server.strict_m_wait(server.worker_of_shard(shard.id()), target))
+            shard.set_blocking_dirty();
+    }
+}
+}
+#endif
+
 Shard::~Shard() { blocking_registry_destroy(static_cast<BlockingRegistry*>(blocking_registry_)); }
 
 void blocking_bind_executor(Server* server, ThreadCtx* self, Ring* ring) {
@@ -1713,7 +1780,11 @@ uint32_t blocking_owner_cycle(Server&, ThreadCtx& self, Ring& ring, int64_t now_
         if (!shard->has_blocking_waiters()) continue;
         BlockingRegistry* registry = blocking_registry_get(*shard, false);
         if (!registry) continue;
-        const bool dirty = shard->take_blocking_dirty();
+        const bool dirty = shard->take_blocking_dirty()
+#if TOMO_STRICT_BUILD
+                           | registry->strict_m_ready(*shard)
+#endif
+                           ;
         if (dirty || timeout_beat) work += registry->sweep(*shard, now_ms, dirty, self, ring);
     }
     return work;
@@ -1770,6 +1841,10 @@ void blocking_scatter_mutation_published(const Task& task, Shard& shard, Op& op)
     return true;
 }
 
+#if TOMO_STRICT_BUILD
+bool strict_blocking_read_dispatch(Server&, ThreadCtx&, Ring&, Client&, Op&, uint64_t,
+                                  BlockingState&, ScatterArenaPool&);
+#endif
 template <bool IofusedPrivateQueue>
 bool blocking_resume_move_impl(Server& server, ThreadCtx& self, Ring& ring, Client& client,
                                ScatterArenaPool& pool) {
@@ -1872,9 +1947,17 @@ bool blocking_resume_move_impl(Server& server, ThreadCtx& self, Ring& ring, Clie
             op.state.store(OpState::Done, std::memory_order_release);
             return true;
         }
+#if TOMO_STRICT_BUILD
+        if (block->kind == BlockingKind::Xread)
+            return strict_blocking_read_dispatch(server, self, ring, client, op, id, *block, pool);
+#endif
         ScatterDispatch dispatch;
+        // BUGS9: the full-window waiver tests this connection (atomic_window_waiver). INT10A: in
+        // the lean strict engine too (its resumed moves had no waiver: blockwake f8 there).
+        self.atomic_admission_state().waiver_client = &client;
         const ScatterPrepare prepared =
             xshard_prepare(server, op, pool, self.id(), client.id(), dispatch);
+        self.atomic_admission_state().waiver_client = nullptr;
         if (prepared == ScatterPrepare::Backpressure) {
             // F8: a resumed BLMOVE/BRPOPLPUSH the global atomic window refused leaves this frame
             // unconsumed, and nothing else may wake this IO. Arm the credit doorbell exactly as
@@ -1932,7 +2015,9 @@ bool blocking_resume_move_impl(Server& server, ThreadCtx& self, Ring& ring, Clie
 
 bool blocking_resume_move(Server& server, ThreadCtx& self, Ring& ring, Client& client,
                           ScatterArenaPool& pool) {
+#if TOMO_SPLIT_BUILD  // no FLIP drain in the default build: always allowed
     if (!server.flip_blocked_dispatch_allowed(self.id())) return false;
+#endif
     return blocking_resume_move_impl<false>(server, self, ring, client, pool);
 }
 

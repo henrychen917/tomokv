@@ -34,6 +34,8 @@
 #   --candidate-binary bypasses only the release build; instrumented source builds still run.
 #   Such external binaries remain valid perf/iteration diagnostics but cannot earn a source receipt.
 #   GATE_ONLY_JOBS='debug-0 debug-1' selects whole jobs plus build prerequisites.
+#   GATE_RL12_PREBUILT_UNITS=1 lets selected rl12 jobs use make -q-verified fresh units;
+#   this is partial-run diagnostics only and cannot produce a release receipt.
 #   GATE_NET_IO=epoll selects the engine for ordinary boots, including ASAN;
 #   explicitly parameterized engine-matrix legs retain their own selection.
 #   GATE_DIFFER_ORACLE_CORES reserves an explicit oracle CPU mask (default: slot servers).
@@ -118,6 +120,15 @@ CORES=${SLOT_CORES[0]}; LOAD_CORES=${SLOT_LOAD_CORES[0]}; PORT=${SLOT_PORTS[0]}
 # must not derive or override its io/ex shape after that geometry was validated.
 NCORES=8
 export GATE_CANDIDATE_BINARY="$CANDIDATE_BINARY"
+# splitout: split mode (2s) and FLIP live only in the tomokv-split TEST executable
+# (make tomokv-split: build/split/tomokv-split, default engine only, never installed). Every
+# server boot whose arguments select split mode or FLIP runs it directly (split_image below);
+# rows booting fused mode keep the default tomokv. The split_release job builds it, or a
+# partial diagnostic run may name an external one with GATE_SPLIT_BINARY.
+SPLIT_EXTERNAL=${GATE_SPLIT_BINARY:+1}
+SPLIT_BINARY="${GATE_SPLIT_BINARY:-$PWD/build/split/tomokv-split}"
+SPLIT_ASAN="${GATE_SPLIT_ASAN_BINARY:-$PWD/build/tomokv-split-asan}"
+export GATE_SPLIT_BINARY="$SPLIT_BINARY" GATE_SPLIT_ASAN_BINARY="$SPLIT_ASAN"
 # Pin the coordinator so every otherwise unpinned Python/CLI child inherits the load allocation.
 # Server boot helpers explicitly replace this affinity with their eight physical server cores.
 set_slot(){
@@ -374,8 +385,28 @@ python3 tests/gate_history.py prepare --history "$ROW_HISTORY" "${HISTORY_ARGS[@
 # before the quick exit: DQ=+9, DF=+9.
 # rlxshard: job_rlxshard_units, one serverless row collected before the quick exit: DQ=+1, DF=+1.
 # Maintainer, 27 November 2026: 1343/1360 -> 1344/1361 and the label added to the label fixture.
-EXPECT_QUICK=1345
-EXPECT_FULL=1362                 # ABBA reports only; self-test remains counted.
+# rlhash (7 Dec 2026, brief asks the lane to update the counts): job_rlhash_units (five rows)
+# and eight job_rlhash cells (G1-G3 each), all collected before the quick exit: DQ=+29, DF=+29.
+# 1345/1362 -> 1374/1391, equal to tests/gateplan.py --json row_inventory.
+# rlrelax: one U-K row and eight L-K rows, collected before the quick-tier exit.
+# DQ=DF=+9. Maintainer changes required counts: 1374/1391 -> 1383/1400.
+# rlint: the WIP key-order unit + eight live rows below precede the quick exit: +9/+9.
+# rl12tests item 3 authorizes the source-count reconciliation: +23 existing strict
+# rows and +10 new rows, all collected before the quick exit: 1383/1400 -> 1416/1433.
+# STRICTORDER3: L2a +1 (strict3gate_live), L2b +2 (strict3mget_units, strict3mget_live) and
+# L3 +9 (strict3live_liveness, eight strict3live-litmus-* configurations), all collected before
+# the quick exit. The strict3live lane brief authorizes this update: 1424/1441 -> 1436/1453,
+# equal to tests/gateplan.py --json row_inventory.
+# strict4val: six rows collected before the quick exit (+6/+6): strict4gate_forced,
+# strict4mk_forced, strict4fix_forced and strict4mk_hold-{release,asan,tsan}. The strict4val brief
+# authorizes this update: 1436/1453 -> 1442/1459, equal to tests/gateplan.py --json row_inventory.
+# strict5adopt: two rows collected before the quick exit (+2/+2): strict5poll_forced and
+# strict5poll_idle_chain. The strict5adopt brief authorizes this update: 1442/1459 -> 1444/1461,
+# equal to tests/gateplan.py --json row_inventory.
+# gatefix23: candidate_identity is collected before the quick-tier exit and
+# after the full collection: one new row in each tier, 1448/1465 -> 1449/1466.
+EXPECT_QUICK=1449
+EXPECT_FULL=1466                 # ABBA reports only; self-test remains counted.
 # txnfix/txnfix2: four txniso, four txn_nx, two txngroup rows before the quick exit:
 # DQ=10, DF=10; maintainer update required: 625+10=635 quick, 642+10=652 full.
 # txnorder: four rows before the quick exit, DQ=4, DF=4; cumulative +14/+14.
@@ -560,6 +591,74 @@ row_begin(){
   if [ "$ROW_ID" = 'tailgen client-lb outstanding bound' ]; then
     ROW_TIMEOUT=90; ROW_BASIS=tailgen-populate-3s-warmup-20s-window
   fi
+  if [ "$ROW_ID" = 'strictfix: every seeded defect fails its exact negative-control witness' ]; then
+    # Nine serial negative-control images, then 51 witnesses. strict3live gate-strict-1/-2
+    # (gate-run.YLEJJ7, gate-run.QVETk3): the eight release strictorder-unit images took 677s and
+    # 697s (75-95s each) and all 50 release witnesses passed (<=0.008s each) before the ninth image,
+    # ASAN core-concurrency-mdbqsbr-asan for f3, hit the 900s fallback 223s/203s into its compile.
+    # strict4gate harness, slot build geometry (10 physical cores, --jobs 24): that ASAN image
+    # alone 293.52s on a quiet box; the whole row (tests/rl12strictfix.py --case negative) passed
+    # 51/51 in 1113.87s while two other lanes loaded the box (release images 94-104s, ASAN 321s).
+    # Budget: the larger measured runtime +40%, rounded up to a minute (the ABBA self-test rule
+    # above): 1113.87s x 1.4 = 1559.4s -> 1560s.
+    ROW_TIMEOUT=1560; ROW_BASIS=strictfix-negative-1113.87s-end-to-end-plus-40pct-rounded
+  fi
+  # strict4val rows: each row's exact gate command measured end to end in one release-gate slot's
+  # geometry (8 server cores, build cores = server + load = 10 CPUs) on 9 Dec 2026 while the live
+  # litmus campaign loaded cores 0-63 (docs/strict4val/budget/). Cold: the strict4mk and strict4fix
+  # negative-control trees did not exist yet (later runs only check make freshness). Same rule as
+  # above: the measured runtime +40%, rounded up to a minute. The sanitizer strict-server builds of
+  # the hold rows run before row_begin as a hidden build dependency (900 s mechanism floor; cold on
+  # 10 CPUs: ASAN 555.37s, TSAN 179.67s).
+  case "$ROW_ID" in
+    'strict4gate forced: gate fast path, R6 followers, deferral, unrung busy owner, multi-owner polls, chain table and F8 (release ASAN TSAN) and its negative-control')
+      ROW_TIMEOUT=60; ROW_BASIS=strict4gate-forced-8.65s-cold-slot-plus-40pct-rounded;;
+    'strict4mk forced: precise multi-key validation schedules (release ASAN TSAN) and five negative-controls')
+      # 33 fixture checks, then five whole release fixture trees (95-100 s each, cold) and witnesses.
+      ROW_TIMEOUT=720; ROW_BASIS=strict4mk-forced-493.53s-cold-slot-plus-40pct-rounded;;
+    'strict4fix forced: hold-released frames re-admitted ahead of cut-pool refills (release ASAN TSAN) and the CUT_GATE negative-control')
+      ROW_TIMEOUT=180; ROW_BASIS=strict4fix-forced-110.73s-cold-slot-plus-40pct-rounded;;
+    'strict4mk key-scoped hold: younger other-key write runs, same-key write held (release, read-local/reorder 00 and 11)')
+      ROW_TIMEOUT=60; ROW_BASIS=strict4mk-hold-release-4.27s-slot-plus-40pct-rounded;;
+    'strict4mk key-scoped hold: younger other-key write runs, same-key write held (asan, read-local/reorder 00 and 11)')
+      ROW_TIMEOUT=60; ROW_BASIS=strict4mk-hold-asan-5.02s-slot-plus-40pct-rounded;;
+    'strict4mk key-scoped hold: younger other-key write runs, same-key write held (tsan, read-local/reorder 00 and 11)')
+      ROW_TIMEOUT=60; ROW_BASIS=strict4mk-hold-tsan-4.38s-slot-plus-40pct-rounded;;
+    # strict5adopt rows, same rule and slot geometry, measured on 10 Dec 2026 while the live litmus
+    # campaign loaded cores 0-63 (docs/strict5adopt/budget/): the forced row with both cold
+    # negative-control trees (build/strict5poll/nc did not exist yet), the idle chain idle.
+    'strict5poll forced: head-only poll, chain order, sorted insertion, hold walk, sleep rule and late progress (release ASAN TSAN) and two negative-controls')
+      ROW_TIMEOUT=360; ROW_BASIS=strict5poll-forced-223.40s-cold-slot-plus-40pct-rounded;;
+    'strict liveness: idle-server chain, 64 cross-owner writes wake sleeping owners (20 ms per write)')
+      ROW_TIMEOUT=60; ROW_BASIS=strict5poll-idle-chain-0.89s-slot-plus-40pct-rounded;;
+  esac
+  # gatefix28: re-derive release-gate budgets from the larger full-gate measurement
+  # on 12 Dec 2026, plus 40%, rounded up to a whole minute. Gates: 19:07 rel12
+  # 5f7be975fc (archive/gate-rel12-5f7be975fc-20261212), 22:12 rel12 e4fb1d17ab
+  # (cx-rel12/build/gate-run.cWMPpH). Mark censored timeout observations explicitly.
+  case "$ROW_ID" in
+    'ASAN build')
+      # Since gatefix23 B6 this row also builds the split ASAN image. 898.94s x 1.4
+      # = 1258.516s -> 1260s, overriding the 900s cached-build floor. The 22:12
+      # e4fb1d17ab run timed out at 900.11s; that is not a completed build timing.
+      ROW_TIMEOUT=1260; ROW_BASIS=gatefix28-rel12-5f7be975fc-2026-12-12-1907-898.94s-plus-40pct-rounded-includes-split-asan-since-gatefix23-B6;;
+    'ACLKEYS3 last-owner-task wake')
+      # 710.85s x 1.4 = 995.19s -> 1020s.
+      ROW_TIMEOUT=1020; ROW_BASIS=gatefix28-rel12-5f7be975fc-2026-12-12-1907-710.85s-plus-40pct-rounded;;
+    'strict default: function diff to the pre-split default 504a9967e1 (every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO')
+      # 694.32s x 1.4 = 972.048s -> 1020s.
+      ROW_TIMEOUT=1020; ROW_BASIS=gatefix28-rel12-5f7be975fc-2026-12-12-1907-694.32s-plus-40pct-rounded;;
+    'build dependency: make build/rl12strictfix/negative-build')
+      # The 22:12 gate exhausted the hidden build's 900s floor before its witnesses.
+      # Its 900.12s timeout is only a lower bound; both earlier full gates refused
+      # this build for disk, so neither measured it. The consumer row's documented
+      # 1113.87s end-to-end measurement includes this prerequisite:
+      # 1113.87s x 1.4 = 1559.418s -> 1560s. The 13 Dec 2026 selected proof gate
+      # gate-run.mr4JRj started without build/rl12strictfix and built all nine images
+      # in 960.87s (0-7,84-85; 10 build jobs); all 51 witnesses then passed.
+      # 960.87s x 1.4 = 1345.218s -> 1380s; max(1560s, 1380s) retains 1560s.
+      ROW_TIMEOUT=1560; ROW_BASIS=gatefix28-proof-2026-12-13-gate-run.mr4JRj-960.87s-cold-build-plus-40pct-rounded-1380s-max-consumer-1113.87s-end-to-end-1560s-floor;;
+  esac
   if [ "$ROW_ID" = 'ABBA comparison + saturation negative controls' ]; then
     # Landing worktrees have no history: cx-compat2 measured 851.44s and wave4
     # exhausted the 900s default. The serial wave4c breakdown is 541.90s; its
@@ -569,11 +668,15 @@ row_begin(){
     # so the basis became the wave-6 landing: 1128.59s x 1.4, rounded up = 1620s.
     # wave7b then removed the contention pathologies (fingerprint path filtering,
     # bounded scheduler fixtures) and the wave-7 landing measured 442.80s
-    # (cx-final build/gate-ledger-iteration.txt, 2026-10-26). Same rule, newest
+    # (cx-final build/gate-ledger-iteration.txt, 2026-10-26). Same rule, then newest
     # landing: 442.80s x 1.4 = 619.92s, rounded up to a minute = 660s.
+    # gatefix26 remeasured the expanded row alone on an otherwise idle box on
+    # 2026-12-12: 589.78s (cx-gatefix25 build/gate-run.JJbmpO/ledger.partial,
+    # GATE_ONLY_JOBS=abba_selftest, server cores 0-83, load cores 84-111).
+    # Same rule: 589.78s x 1.4 = 825.692s, rounded up to a minute = 840s.
     # Timing receipts and per-test breakdown: `git show v1.0:docs/wave4c/timing/README.md` and
     # `git show v1.0:MEASURE-REQUEST-harness5.md` (harness5 before/after, landing-like geometry).
-    ROW_TIMEOUT=660; ROW_BASIS=abba-selftest-wave7-landing-442.80s-plus-40pct-rounded
+    ROW_TIMEOUT=840; ROW_BASIS=abba-selftest-gatefix26-2026-12-12-589.78s-plus-40pct-rounded
   fi
   ROW_MARKER="$TMPDIR/row-timeout-$BASHPID.json"
   rm -f "$ROW_MARKER"
@@ -777,7 +880,9 @@ pausable_body(){ # run "$@" to completion; pause/resume its owned descendant PID
 py(){ # All callers belong to an explicit whole-row watchdog scope.
   local rc
   quiet_wait
-  python3 "$@"; rc=$?
+  # splitout: tests/splitroute.py runs the driver with its split/FLIP server boots routed to
+  # tomokv-split (the split_image rule of launch); fused boots keep the default tomokv.
+  python3 tests/splitroute.py "$@"; rc=$?
   [ "$rc" != 3 ] || echo 'GATE: battery SKIPPED ITSELF: a gate row must run, not skip' >&2
   return "$rc"
 }
@@ -838,8 +943,42 @@ settle(){ # after a server is gone: wait for $PORT to stop accepting, then a sho
   for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null || break; sleep 0.1; done
   sleep "${GATE_STOP_SETTLE:-1}"
 }
+# splitout: a boot selects split mode or FLIP by its own arguments: --thread-mode 2s|split,
+# --ratio (split-only), or --flip-auto 1. The gate never relies on the default mode for split.
+boot_selects_split(){ # args... -> 0 when this boot runs split mode (2s) or FLIP
+  local previous= arg
+  # A strict boot targets tomokv (its strict engine refuses split mode): never routed.
+  for arg in "$@"; do
+    case "$previous:$arg" in --strict-order:1) return 1;; esac
+    [ "$arg" != --strict-order=1 ] || return 1
+    previous=$arg
+  done
+  previous=
+  for arg in "$@"; do
+    case "$previous:$arg" in
+      --thread-mode:2s|--thread-mode:split|--flip-auto:1) return 0;;
+    esac
+    case "$arg" in --ratio|--ratio=*|--thread-mode=2s|--thread-mode=split|--flip-auto=1) return 0;; esac
+    previous=$arg
+  done
+  return 1
+}
+split_image(){ # binary args... -> the executable this boot runs: the candidate's tomokv-split
+  local bin=$1; shift          # counterpart for split/FLIP boots, otherwise the binary itself
+  if boot_selects_split "$@"; then
+    case "$bin" in
+      "$CANDIDATE_BINARY") printf '%s\n' "$SPLIT_BINARY"; return;;
+      "$ASAN") printf '%s\n' "$SPLIT_ASAN"; return;;
+    esac
+  fi
+  printf '%s\n' "$bin"
+}
+mode_binary(){ # 1s|2s|fused|split|flip -> the candidate executable for that mode
+  case "$1" in 2s|split|flip) printf '%s\n' "$SPLIT_BINARY";; *) printf '%s\n' "$CANDIDATE_BINARY";; esac
+}
 launch(){ # logtag binary args... -> pid in $SRV, log in $SRVLOG; waits up to 30 s for the port
   local tag=$1 bin=$2 arg; shift 2
+  bin=$(split_image "$bin" "$@")
   local engine_args=()
   if [ -n "${GATE_NET_IO:-}" ]; then
     case "$GATE_NET_IO" in epoll|uring) engine_args=(--net-io "$GATE_NET_IO");;
@@ -1055,7 +1194,27 @@ job_body(){
     rootcompat) job_rootcompat all;;
     rootcompat-*) job_rootcompat "${name#rootcompat-}";;
     tornread-*) job_tornread "$name";;
+    rl12_torn_shapes) job_rl12_torn_shapes;;
+    rl12_broad) job_rl12_broad;;
+    rl12_observe) job_rl12_observe;;
+    rl12_multidb) job_rl12_multidb;;
+    rl12_partial) job_rl12_partial;;
+    rl12_sensitivity) job_rl12_sensitivity;;
+    rl12_identity) job_rl12_identity;;
+    rl12_migration) job_rl12_migration;;
+    rl12_flip) job_rl12_flip;;
+    rl12_ack) job_rl12_ack;;
+    rl12strictfix_units) job_rl12strictfix_units;;
+    rl12strictfix_negative) job_rl12strictfix_negative;;
+    rl12strictfix_live) job_rl12strictfix_live;;
+    strictorder_units) job_strictorder_units;;
+    strictorder-control) job_strictorder_control;;
+    strictorder-nc) job_strictorder_nc;;
+    strictorder-*) job_strictorder "$name";;
     rlorder-*) job_rlorder "$name";;
+    rlrelax-*) job_rlrelax "$name";;
+    rlhash_units) job_rlhash_units;;
+    rlhash-*) job_rlhash "$name";;
     tornhold-progress-*) job_tornhold_progress "$name";;
     tornhold-wait-*) job_tornhold_progress "$name";;
     tornhold-flip-*) job_tornhold_progress "$name";;
@@ -1096,9 +1255,13 @@ job_body(){
       export GATE_DIFFER_PART="${name#differ-}" GATE_DIFFER_PLAN="$RUN_DIR/differ-plan.json"
       [[ "$name" != differ-armed-* ]] || export GATE_DIFFER_GEOMETRY=armed-fused
       row_begin "$label"
+      # splitout: differ_gate.sh boots its target itself; the split geometry (--ratio) is a
+      # tomokv-split boot, the armed-fused geometry stays on the default tomokv.
+      local differ_target=$CANDIDATE_BINARY
+      [ "$GATE_DIFFER_GEOMETRY" != split ] || differ_target=$(mode_binary split)
       # Private rows retain their watchdog and verdict evidence. Only the two complete folds
       # below are scored publicly; all atomic lifetimes and every equivalence stream are required.
-      if tests/differ_gate.sh "$CANDIDATE_BINARY" "$PORT" "$((PORT+1))" "$CORES" "$GATE_RATIO"; then
+      if tests/differ_gate.sh "$differ_target" "$PORT" "$((PORT+1))" "$CORES" "$GATE_RATIO"; then
         say "$label" ok; ledger ok "$label" 0
       else
         say "$label" FAIL; ledger FAIL "$label" 0
@@ -1125,6 +1288,8 @@ job_body(){
       python3 tests/flipctl.py --host 127.0.0.1 --port "$PORT" --stable-seconds 30 \
           >"$TMPDIR/battery.log" 2>&1 && ok "$label" || bad "$label" "see $TMPDIR/battery.log"
       stop;;
+    strict3live-litmus-*) job_strict3live_litmus "$name";;
+    strict4mk_hold-*) job_strict4mk_hold "$name";;
     *) "job_$name";;
   esac
 }
@@ -1211,7 +1376,7 @@ plan_jobs(){
   # Correctness traffic is modest and stays on each slot's two or more physical load cores.
   # Compilers use that slot's server+load cores. The release build alone unlocks release jobs;
   # ASAN and standalone units do not delay boots, and full-only builds start immediately too.
-  JOB_NAMES=(release asan core_tsan_build waits_tsan_build racefix_tsan_build tailgen_build pubtrackfix maxmemrace storefix5)
+  JOB_NAMES=(release split_release splitout_boot asan core_tsan_build waits_tsan_build racefix_tsan_build tailgen_build pubtrackfix maxmemrace storefix5)
   JOB_NAMES+=(s1pair)
   JOB_NAMES+=(txnfix4-oom txnfix4-watch txnfix4-crash txnfix4-hash txnfix4-placement)
   for TR_SHAPE in 2s-0 1s-0 1s-1; do for TR_ENGINE in uring epoll; do
@@ -1305,6 +1470,41 @@ plan_jobs(){
   JOB_NAMES+=(collapse11_units)  # collapse11: MVCC cleanup by two owners after a shard transfer (unit, ASAN+TSAN)
   JOB_NAMES+=(hot8hang11_units)  # hot8hang11: same-connection MSET cycle after a boundary service (unit, ASAN+TSAN)
   JOB_NAMES+=(hang12_units)  # hang12: read-local lowering vs the plain-cut FIFO (unit, ASAN+TSAN)
+  JOB_NAMES+=(rlhash_units)
+  for RH_ENGINE in uring epoll; do for RH_ATOMIC in 0 1; do for RH_REORDER in 0 1; do
+    JOB_NAMES+=("rlhash-$RH_ENGINE-$RH_ATOMIC-$RH_REORDER")
+  done; done; done
+  JOB_NAMES+=(rlrelax_units)
+  for RK_ENGINE in uring epoll; do for RK_ATOMIC in 0 1; do for RK_REORDER in 0 1; do
+    JOB_NAMES+=("rlrelax-$RK_ENGINE-$RK_ATOMIC-$RK_REORDER")
+  done; done; done
+  JOB_NAMES+=(rl12_broad)
+  JOB_NAMES+=(rl12_observe)
+  JOB_NAMES+=(rl12_multidb)
+  JOB_NAMES+=(rl12_partial)
+  JOB_NAMES+=(rl12_sensitivity)
+  JOB_NAMES+=(rl12_identity)
+  JOB_NAMES+=(rl12_migration)
+  JOB_NAMES+=(rl12_flip)
+  JOB_NAMES+=(strictorder_units strictorder-control strictorder-nc rl12_ack rl12_torn_shapes)
+  JOB_NAMES+=(strictv_boot strictv_identity strictv_plumbing strictplumb_units strictplumb_live strict3gate_live strict3mget_units strict3mget_live)
+  # strict3live (STRICTORDER3 L3): liveness under load and the eight-configuration live litmus rows.
+  JOB_NAMES+=(strict3live_liveness)
+  for SL_RL in 0 1; do for SL_RO in 0 1; do for SL_NET in uring epoll; do
+    JOB_NAMES+=("strict3live-litmus-rl$SL_RL-ro$SL_RO-$SL_NET")
+  done; done; done
+  # strict4val: the strict4gate/strict4mk/strict4fix forced rows and the key-scoped hold witness.
+  JOB_NAMES+=(strict4mk_forced strict4fix_forced strict4gate_forced)
+  for S4_FLAVOR in asan tsan release; do JOB_NAMES+=("strict4mk_hold-$S4_FLAVOR"); done
+  # strict5adopt: the polling gate's forced rows and negative-controls, and the idle-server chain.
+  JOB_NAMES+=(strict5poll_forced strict5poll_idle_chain)
+  JOB_NAMES+=(rl12strictfix_units rl12strictfix_negative rl12strictfix_live)
+  for SO_MODE in 1s 2s; do for SO_RL in 0 1; do for SO_RO in 0 1; do
+    [ "$SO_MODE" = 1s ] || { [ "$SO_RL" = 0 ] && [ "$SO_RO" = 0 ]; } || continue
+    for SO_AT in 0 1; do for SO_NET in uring epoll; do
+      JOB_NAMES+=("strictorder-$SO_MODE-rl$SO_RL-ro$SO_RO-at$SO_AT-$SO_NET")
+    done; done
+  done; done; done
   JOB_NAMES+=(rlorder_units)  # rlorder: one connection's read order with local reads on (unit, ASAN+TSAN)
   JOB_NAMES+=(rlxshard_units)  # rlxshard: forced cross-shard read-local schedule vs one atomic MSET (unit, ASAN+TSAN)
   for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
@@ -1349,6 +1549,14 @@ start_workers(){
         --repeats "${GATE_DIFFER_MULTI_REPEATS:-4}" || true
   fi
   local slot name selected pending queue_fd wide_job=
+  # The selected dependency graph is fixed for this run. Resolve each list
+  # once before forking workers; readiness still reads live done markers.
+  # Re-evaluating shell substitutions under queue.lock on every pending scan
+  # serialized the expanded 1.2 scheduler inventory and its complete controls.
+  declare -gA JOB_DEPENDENCIES=()
+  for name in "${JOB_NAMES[@]}"; do
+    JOB_DEPENDENCIES["$name"]=$(job_dependencies "$name") || exit 2
+  done
   mkdir -p "$RUN_DIR/claimed"
   # txnorder FIFO live fairness drives 64 EXEC clients and four plain writers from one
   # driver process per load CPU; its FIFO share is only meaningful when those drivers
@@ -1503,6 +1711,7 @@ stop_workers(){ reap_children; }
 # Correctness-only historical reproductions may supply a matching instrumented arm.
 # Complete gates always build their own source-bound ASAN binary.
 ASAN="${GATE_ASAN_BINARY:-$PWD/build/gate-cache/tomokv-asan}"
+export GATE_ASAN_BINARY_ROUTE="$ASAN"  # splitout: tests/splitroute.py routes its split boots
 if [ -n "${GATE_ASAN_BINARY:-}" ] && [ "$GATE_PARTIAL" != 1 ]; then
   echo 'GATE_ASAN_BINARY is only supported with GATE_ONLY_JOBS' >&2
   exit 2
@@ -1518,7 +1727,8 @@ reject_boot(){
   # lifetime must still obey this slot. Config-file paths remain first, as the parser requires.
   if [[ "$1" != --* ]]; then conf=("$1"); shift; fi
   directory=$(mktemp -d "$TMPDIR/reject-boot.XXXXXX") || return 1
-  timeout --kill-after=5 10 taskset -c "$CORES" "$CANDIDATE_BINARY" "${conf[@]}" \
+  # splitout: these rejection probes keep their split boot shape, so they run tomokv-split.
+  timeout --kill-after=5 10 taskset -c "$CORES" "$SPLIT_BINARY" "${conf[@]}" \
       --port "$PORT" --bind 127.0.0.1 --databases 1 --shards 16 --ratio "$GATE_RATIO" --dir "$directory" --save '' "$@"
 }
 
@@ -1536,7 +1746,51 @@ store_build(){
       "$PWD/build/store-regression${variant:+-$variant}" \
       "$PWD/build/gate-cache/store${variant:+-$variant}-objects" \
       "$flags" '-Wl,--gc-sections' \
-      tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_ttl.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc
+      tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_ttl.cc src/cmd/t_hash_readlocal.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc
+}
+
+candidate_identity_snapshot(){
+  python3 - "$CANDIDATE_BINARY" "$BUILD_CANDIDATE" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+candidate = Path(sys.argv[1]).absolute()
+paths = [candidate]
+# External diagnostic images have no known local link inputs. A local product,
+# including an explicitly selected build/tomokv, must have every build artifact.
+if sys.argv[2] == '1' or candidate == Path('build/tomokv').absolute():
+    paths += [Path('build') / name for name in (
+        'strict_engine.ld', 'tomokv.default-layout', 'tomokv.default-got.ld',
+        'tomokv.layout.json')]
+
+def metadata(info):
+    return dict(inode=info.st_ino, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+
+snapshot = {}
+for path in paths:
+    with path.open('rb') as source:
+        before = metadata(os.fstat(source.fileno()))
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+    if metadata(path.stat()) != before:
+        raise RuntimeError(f'candidate input changed during identity capture: {path}')
+    snapshot[str(path.absolute())] = dict(sha256=digest, **before)
+print(json.dumps(snapshot, indent=2, sort_keys=True))
+PY
+}
+candidate_identity_capture(){
+  candidate_identity_snapshot >"$RUN_DIR/candidate-start.json"
+}
+candidate_identity(){
+  local label="candidate image unchanged during gate"
+  row_begin "$label"
+  if [ -s "$RUN_DIR/candidate-start.json" ] &&
+      candidate_identity_snapshot >"$RUN_DIR/candidate-end.json" 2>"$RUN_DIR/candidate-end.log" &&
+      diff -u "$RUN_DIR/candidate-start.json" "$RUN_DIR/candidate-end.json" >>"$RUN_DIR/candidate-end.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $RUN_DIR/candidate-{start.json,end.json,end.log}"; fi
 }
 
 job_release(){
@@ -1548,6 +1802,9 @@ else
   row_begin "release build (+footprint locks)" external-candidate
   [ -x "$CANDIDATE_BINARY" ] && ok "release build (+footprint locks)" \
       || bad "release build" "candidate is not executable: $CANDIDATE_BINARY"
+fi
+if [ "$FAIL" = 0 ]; then
+  candidate_identity_capture || bad "candidate identity capture"
 fi
 if [ "$FAIL" = 0 ] && [ -n "$RECEIPT_START" ]; then
   # Publish the binary binding before this worker's done marker unlocks release batteries.
@@ -1565,6 +1822,41 @@ if [ "$FAIL" = 0 ] && [ -n "$RECEIPT_START" ]; then
 fi
 }
 
+# splitout: the split-mode/FLIP test executable. Every split or FLIP boot waits for this row.
+job_split_release(){
+row_begin "tomokv-split build (split mode and FLIP test executable)"
+if [ -z "${SPLIT_EXTERNAL:-}" ]; then
+  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" tomokv-split >$TMPDIR/gate-split-build.txt 2>&1 \
+    && [ -x "$SPLIT_BINARY" ] && ok "tomokv-split build (split mode and FLIP test executable)" \
+    || bad "tomokv-split build (split mode and FLIP test executable)" "see $TMPDIR/gate-split-build.txt"
+else
+  # A partial diagnostic run may name an external split executable (GATE_SPLIT_BINARY).
+  [ -x "$SPLIT_BINARY" ] && ok "tomokv-split build (split mode and FLIP test executable)" \
+      || bad "tomokv-split build (split mode and FLIP test executable)" "not executable: $SPLIT_BINARY"
+fi
+}
+
+# splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split and accepts
+# the off values; tomokv-split boots split mode and FLIP; make install installs tomokv only.
+job_splitout_boot(){
+  splitout_boot_case(){ # case -> 0 on PASS
+    python3 tests/splitout_boot.py --binary "$CANDIDATE_BINARY" --split-binary "$SPLIT_BINARY" \
+        --case "$1" --cores "$CORES" --port "$PORT" --output "$TMPDIR/$1" >"$TMPDIR/$1.log" 2>&1
+  }
+  row_begin "splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split, accepts the off values"
+  splitout_boot_case default \
+    && ok "splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split, accepts the off values" \
+    || bad "splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split, accepts the off values" "see $TMPDIR/default.log"
+  row_begin "splitout boot contract: tomokv-split boots split mode and FLIP"
+  splitout_boot_case split \
+    && ok "splitout boot contract: tomokv-split boots split mode and FLIP" \
+    || bad "splitout boot contract: tomokv-split boots split mode and FLIP" "see $TMPDIR/split.log"
+  row_begin "splitout build contract: make install installs tomokv only; tomokv-split is not in all"
+  splitout_boot_case build \
+    && ok "splitout build contract: make install installs tomokv only; tomokv-split is not in all" \
+    || bad "splitout build contract: make install installs tomokv only; tomokv-split is not in all" "see $TMPDIR/build.log"
+}
+
 job_asan(){
 # 42 translation units: compiled in parallel with a header-aware object cache rather than in one
 # serial g++, which cost 365s and was the largest row in the gate.
@@ -1574,10 +1866,11 @@ if [ -n "${GATE_ASAN_BINARY:-}" ]; then
     && ok "ASAN build" || bad "ASAN build" "instrumented arm is missing or lacks ASAN: $ASAN"
   return
 fi
-pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $ASAN "$PWD/build/gate-cache/obj-asan" \
-    "-std=c++20 -O1 -g -fsanitize=address -march=native -pthread -I." \
-    "-luring -pthread -lssl -lcrypto" \
-    src/main.cc src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-asan-build.txt \
+# strict6single: build/asan/tomokv is one executable holding both engines (--strict-order 1
+# selects the strict engine in-process). The lock serializes it with the strict4mk ASAN row.
+pausable taskset -c "$BUILD_CORES" flock "$PWD/build/.make-asan.lock" make -C "$PWD" -j"$BUILD_JOBS" asan asan-split \
+    >"$TMPDIR/gate-asan-build.txt" 2>&1 \
+    && ln -sfn "$PWD/build/asan/tomokv" "$ASAN" \
     && ok "ASAN build" || bad "ASAN build" "see $TMPDIR/gate-asan-build.txt"
 }
 
@@ -1589,18 +1882,21 @@ job_atomfix6_units(){
   local ns flavor target label mode source park_sanitized=1 park_db0_sanitized=1
   pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" \
       build/atomfix6-unit build/atomfix6-db0-unit build/atomfix6-asan build/atomfix6-db0-asan \
-      build/atomfix6-tsan build/atomfix6-db0-tsan build/atomfix6-park-unit \
-      build/atomfix6-park-db0-unit build/atomfix6-queue-asan build/atomfix6-queue-tsan \
+      build/atomfix6-tsan build/atomfix6-db0-tsan build/atomfix6-queue-asan build/atomfix6-queue-tsan \
       >"$TMPDIR/build.log" 2>&1
-  pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/atomfix6.mk \
+  # Both park modes use real split-capable owners, including every sanitizer arm.
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" \
+      build/atomfix6-park-unit build/atomfix6-park-db0-unit >>"$TMPDIR/build.log" 2>&1
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -f Makefile -f tools/atomfix6.mk \
       -j"$BUILD_JOBS" build/atomfix6-park-asan >>"$TMPDIR/build.log" 2>&1 || park_sanitized=0
   local sources=()
   for source in src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
-    [ "$source" = src/core/version.cc ] || sources+=("$source")
+    case "$source" in src/core/version.cc|src/core/strict_boot.cc) continue;; esac
+    sources+=("$source")
   done
   pausable taskset -c "$BUILD_CORES" tests/parbuild.sh build/atomfix6-park-tsan \
-      "$PWD/build/gate-cache/obj-core-tsan" \
-      '-std=c++20 -O1 -g -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -I.' \
+      "$PWD/build/gate-cache/obj-atomfix6-park-tsan" \
+      '-std=c++20 -O1 -g -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SPLIT_BUILD=1 -I.' \
       '-luring -pthread -lssl -lcrypto -lm -Wl,--compress-debug-sections=zlib' \
       tests/atomfix6_park_unit.cc "${sources[@]}" >>"$TMPDIR/build.log" 2>&1 || park_sanitized=0
   for flavor in asan tsan; do
@@ -1611,16 +1907,16 @@ job_atomfix6_units(){
     # objects are already in this parbuild and must be linked only once.
     local -a normal_objects=()
     if [ "$flavor" = asan ]; then
-      normal_objects=(build/mdbqsbr-asan/src/*/*.o)
+      normal_objects=(build/split-units/build/mdbqsbr-asan/src/*/*.o)
     else
-      for source in build/gate-cache/obj-core-tsan/src_*.o; do
+      for source in build/gate-cache/obj-atomfix6-park-tsan/src_*.o; do
         case "$source" in *_main.o|*_version.o) continue;; esac
         normal_objects+=("$source")
       done
     fi
     pausable taskset -c "$BUILD_CORES" tests/parbuild.sh "build/atomfix6-park-db0-$flavor" \
         "$PWD/build/gate-cache/obj-atomfix6-db0-$flavor" \
-        "-std=c++20 -O1 -g -gz=zlib -march=native -pthread $sanitizer -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I." \
+        "-std=c++20 -O1 -g -gz=zlib -march=native -pthread $sanitizer -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SPLIT_BUILD=1 -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I." \
         "${normal_objects[*]} -luring -pthread -lssl -lcrypto -lm -Wl,--compress-debug-sections=zlib" \
         tests/atomfix6_park_unit.cc "${sources[@]}" >>"$TMPDIR/build.log" 2>&1 || park_db0_sanitized=0
   done
@@ -1644,10 +1940,11 @@ job_atomfix6_units(){
       row_begin "$label"
       local park_ok=1 suffix=''
       [ "$ns" != db0 ] || suffix=-db0
-      make -q "$target" && taskset -c "$CORES" "$target" "$mode" \
+      tools/split_units.sh fresh "$target" && taskset -c "$CORES" "$target" "$mode" \
           >"$TMPDIR/park-$ns-$mode.log" 2>&1 || park_ok=0
       [ "$park_sanitized" = 1 ] && [ "$park_db0_sanitized" = 1 ] && \
-          make -f Makefile -f tools/atomfix6.mk -q build/atomfix6-park-asan || park_ok=0
+          make -C build/split-units TOMO_SPLIT_BUILD=1 TOMO_SPLIT_TREE=1 BUILD_ROOT=build \
+            -f Makefile -f tools/atomfix6.mk -q build/atomfix6-park-asan || park_ok=0
       ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
           taskset -c "$CORES" "build/atomfix6-park$suffix-asan" "$mode" \
           >"$TMPDIR/park-asan-$ns-$mode.log" 2>&1 || park_ok=0
@@ -1762,9 +2059,9 @@ job_parkwake_live(){
 }
 job_parkwake_unit(){
   local label="parkwake park/wake unit (F3 ExDrain ack, F11 epoch, F12 notice, F10 announce)"
-  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/parkwake-unit >"$TMPDIR/build.log" 2>&1
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" build/parkwake-unit >"$TMPDIR/build.log" 2>&1
   row_begin "$label"
-  if make -q build/parkwake-unit && taskset -c "$CORES" build/parkwake-unit >"$TMPDIR/unit.log" 2>&1 &&
+  if tools/split_units.sh fresh build/parkwake-unit && taskset -c "$CORES" build/parkwake-unit >"$TMPDIR/unit.log" 2>&1 &&
       [ "$(grep -c '^PASS parkwake' "$TMPDIR/unit.log")" = 5 ]; then ok "$label"
   else bad "$label" "see $TMPDIR/unit.log and build.log"; fi
 }
@@ -1877,7 +2174,7 @@ taskset -c "$CORES" python3 tests/docs_drift.py --self-test >"$TMPDIR/docs-drift
 # docsregen: +1 quick and +1 full; config_unit is collected before the quick exit.
 # EXPECT_QUICK/EXPECT_FULL remain maintainer-owned.
 row_begin "Redis config quoting + mid-value #"
-g++ -std=c++20 -O2 -I. tests/config_parser_test.cc -o $TMPDIR/tomokv-config-parser-test \
+g++ -std=c++20 -O2 -DTOMO_SPLIT_BUILD=1 -I. tests/config_parser_test.cc -o $TMPDIR/tomokv-config-parser-test \
     && taskset -c "$CORES" $TMPDIR/tomokv-config-parser-test \
     && ok "Redis config quoting + mid-value #" || bad "Redis config quoting + mid-value #"
 }
@@ -1887,13 +2184,15 @@ job_flip_unit(){
 # test that nothing built; a model regression surfaced only in flipctl.py's live 2-5 min row.
 row_begin "flip controller model unit"
 local controller_ok=1
-g++ -std=c++20 -O2 -I. tests/flipctl_unit.cc src/core/flipctl.cc -o $TMPDIR/tomokv-flipctl-unit \
+# splitout: FLIP is a tomokv-split feature; its units compile and link the split build.
+g++ -std=c++20 -O2 -DTOMO_SPLIT_BUILD=1 -I. tests/flipctl_unit.cc src/core/flipctl.cc -o $TMPDIR/tomokv-flipctl-unit \
     2>$TMPDIR/gate-flipctl-unit.txt \
     && $TMPDIR/tomokv-flipctl-unit >>$TMPDIR/gate-flipctl-unit.txt 2>&1 \
     || controller_ok=0
-pausable taskset -c "$BUILD_CORES" make -f tests/ctlfix.mk -j"$BUILD_JOBS" build/ctlfix-unit \
+pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -f tests/ctlfix.mk -j"$BUILD_JOBS" build/ctlfix-unit \
     >>$TMPDIR/gate-flipctl-unit.txt 2>&1 || controller_ok=0
-if make -f tests/ctlfix.mk -q build/ctlfix-unit; then
+if tools/split_units.sh fresh build/ctlfix-unit 2>/dev/null || \
+    make -C build/split-units TOMO_SPLIT_BUILD=1 TOMO_SPLIT_TREE=1 BUILD_ROOT=build -f tests/ctlfix.mk -q build/ctlfix-unit; then
   for regression in completions boot calibration; do
     taskset -c "$CORES" build/ctlfix-unit "$regression" >>$TMPDIR/gate-flipctl-unit.txt 2>&1 \
         || controller_ok=0
@@ -2670,6 +2969,583 @@ job_hang12_units(){
 # younger write demoting a read, and the other-key control) through the plain and reordered
 # parsers with read-local 1, and the owner path with read-local 0; native ASAN/UBSAN and TSAN.
 # 30 variants, one ARMED line each. DQ=+1, DF=+1.
+# RLHASH: U1-U5 and G1-G3. All 29 rows are collected before quick exit.
+# DQ=DF=+29: EXPECT_QUICK/EXPECT_FULL updated from 1345/1362 to 1374/1391 with these rows.
+rlhash_run_unit(){
+  local row=$1 binary=$2 variant root
+  for variant in release asan tsan; do
+    root="build/rlhash-gate-$variant"
+    [ "${RLHASH_BUILD_OK:-0}" = 1 ] || return 1
+    if [ "$variant" = tsan ]; then
+      TSAN_OPTIONS=halt_on_error=1:exitcode=66 taskset -c "$CORES" setarch "$(uname -m)" -R \
+        "$root/rlhash-$binary-unit" "$row" >"$TMPDIR/$row-$variant.log" 2>&1 || return 1
+    else
+      ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+        taskset -c "$CORES" "$root/rlhash-$binary-unit" "$row" \
+          >"$TMPDIR/$row-$variant.log" 2>&1 || return 1
+    fi
+  done
+}
+job_rlhash_units(){
+  local variant root flags je
+  RLHASH_BUILD_OK=1
+  for variant in release asan tsan; do
+    root="build/rlhash-gate-$variant"
+    flags='-std=c++20 -O2 -g -Wall -Wextra -march=native -pthread'; je=1
+    if [ "$variant" = asan ]; then
+      flags+=' -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie'; je=0
+    elif [ "$variant" = tsan ]; then
+      flags+=' -O1 -fsanitize=thread -fno-omit-frame-pointer -no-pie'; je=0
+    fi
+    pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" BUILD_ROOT="$root" JE="$je" \
+      CXXFLAGS="$flags" "$root/rlhash-view-unit" "$root/rlhash-core-unit" \
+      >"$TMPDIR/build-$variant.log" 2>&1 || RLHASH_BUILD_OK=0
+  done
+  row_begin "rlhash U1 encoder caps and field TTL (release ASAN TSAN)"
+  if rlhash_run_unit view view; then ok "rlhash U1 encoder caps and field TTL (release ASAN TSAN)"
+  else bad "rlhash U1 encoder caps and field TTL (release ASAN TSAN)" "see $TMPDIR/view-*.log"; fi
+  row_begin "rlhash U2 admission CLOCK budget OOM collisions (release ASAN TSAN)"
+  if rlhash_run_unit cache view; then ok "rlhash U2 admission CLOCK budget OOM collisions (release ASAN TSAN)"
+  else bad "rlhash U2 admission CLOCK budget OOM collisions (release ASAN TSAN)" "see $TMPDIR/cache-*.log"; fi
+  row_begin "rlhash U3 retire and publish ABA hooks (release ASAN TSAN)"
+  if rlhash_run_unit retire core && rlhash_run_unit publish core; then
+    ok "rlhash U3 retire and publish ABA hooks (release ASAN TSAN)"
+  else bad "rlhash U3 retire and publish ABA hooks (release ASAN TSAN)" "see $TMPDIR/retire-*.log and publish-*.log"; fi
+  row_begin "rlhash U4 forced copy and peek-drop windows (release ASAN TSAN)"
+  if rlhash_run_unit copy core; then ok "rlhash U4 forced copy and peek-drop windows (release ASAN TSAN)"
+  else bad "rlhash U4 forced copy and peek-drop windows (release ASAN TSAN)" "see $TMPDIR/copy-*.log"; fi
+  row_begin "rlhash U5 registry equivalence and integrated lane (release ASAN TSAN)"
+  if rlhash_run_unit registry0 view && rlhash_run_unit registry1 view; then
+    ok "rlhash U5 registry equivalence and integrated lane (release ASAN TSAN)"
+  else bad "rlhash U5 registry equivalence and integrated lane (release ASAN TSAN)" "see $TMPDIR/registry*-*.log"; fi
+}
+job_rlhash(){
+  local prefix engine atomic reorder battery label ready=1
+  IFS=- read -r prefix engine atomic reorder <<< "$1"
+  if boot_fused "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" --reorder "$reorder" \
+      --read-local 0 --key-lb 0 --client-lb 0 --flip-auto 0; then
+    py tests/read_local_hash.py 127.0.0.1 "$PORT" --transcript-only --transcript "$TMPDIR/reference.json" \
+      >"$TMPDIR/reference.log" 2>&1 || ready=0
+  else ready=0; fi
+  stop
+  boot_fused "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" --reorder "$reorder" \
+    --read-local 1 --key-lb 0 --client-lb 0 --flip-auto 0 \
+    --enable-debug-command yes || ready=0
+  for battery in G1 G2 G3; do
+    label="rlhash $battery (1s read-local 1 $engine atomic $atomic reorder $reorder)"
+    row_begin "$label"
+    local rc=1
+    if [ "$ready" = 1 ]; then
+      case "$battery" in
+        G1) py tests/read_local_hash.py 127.0.0.1 "$PORT" --reference "$TMPDIR/reference.json" \
+              >"$TMPDIR/$battery.log" 2>&1; rc=$?;;
+        G2) py tests/rlorder_probe.py --hash --port "$PORT" --seconds "${GATE_RLHASH_SECONDS:-6}" \
+              >"$TMPDIR/$battery.log" 2>&1; rc=$?;;
+        G3) py tests/tornread.py --hash --port "$PORT" --seconds "${GATE_RLHASH_SECONDS:-6}" \
+              >"$TMPDIR/$battery.log" 2>&1; rc=$?;;
+      esac
+    fi
+    [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/$battery.log, reference.log and $SRVLOG"
+  done
+  stop
+}
+
+# Key ordering: 56 forced schedules per build, plus each independent guard deletion.
+# One unit row and eight live rows; all are collected before the quick-tier exit.
+job_rlrelax_units(){
+  local label="read-local key ordering: same-key guards and cross-key witnesses (release ASAN TSAN)"
+  local rc=0 arm binary macro klass expected control_rc
+  # splitout: a default-build row: default tree. Its ASAN arm runs core-concurrency-mdbqsbr-asan
+  # (what core-concurrency-unit copies), never rebuilding the split core-concurrency-unit that the
+  # FLIP unit rows read.
+  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/rlrelax-unit build/rl12-route-unit \
+      build/core-concurrency-mdbqsbr-asan build/core-concurrency-mdbqsbr-tsan \
+      build/rlrelax-nc-parse build/rlrelax-nc-plan build/rlrelax-nc-drain \
+      >"$TMPDIR/build.log" 2>&1 || rc=1
+  row_begin "$label"
+  if [ "$rc" = 0 ]; then
+    taskset -c "$CORES" build/rl12-route-unit >"$TMPDIR/route-equivalence.log" 2>&1 || rc=1
+    taskset -c "$CORES" build/rl12-route-unit armed >>"$TMPDIR/route-equivalence.log" 2>&1 || rc=1
+    for arm in release asan tsan; do
+      binary=build/rlrelax-unit
+      [ "$arm" != asan ] || binary=build/core-concurrency-mdbqsbr-asan
+      [ "$arm" != tsan ] || binary=build/core-concurrency-mdbqsbr-tsan
+      if [ "$arm" = tsan ]; then
+        TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R taskset -c "$CORES" \
+          "$binary" rlrelax >"$TMPDIR/$arm.log" 2>&1 || rc=1
+      else
+        ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 taskset -c "$CORES" \
+          "$binary" rlrelax >"$TMPDIR/$arm.log" 2>&1 || rc=1
+      fi
+      [ "$(grep -c '^ARMED rlorder ' "$TMPDIR/$arm.log")" = 56 ] || rc=1
+      grep -Fxq 'PASS core concurrency rlrelax (state assertions fired)' "$TMPDIR/$arm.log" || rc=1
+    done
+    for macro in parse plan drain; do
+      case "$macro" in
+        parse) klass=owner-read-same; expected='rlkey parse must route the same-key younger read';;
+        plan) klass=owner-read-second-same; expected='rlkey planner must move the older same-key read';;
+        drain) klass=exec-demote-same; expected='rlkey drain must reject younger same-key local read';;
+      esac
+      for arm in plain r7; do for size in 100 4096; do
+        control_rc=0
+        taskset -c "$CORES" "build/rlrelax-nc-$macro" "rlrelax-$klass-$arm-$size" \
+          >"$TMPDIR/nc-$macro-$arm-$size.log" 2>&1 || control_rc=$?
+        [ "$control_rc" = 1 ] && grep -Fq "$expected" "$TMPDIR/nc-$macro-$arm-$size.log" || rc=1
+      done; done
+    done
+  fi
+  [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/{build,release,asan,tsan,nc-*}.log"
+}
+
+job_rlrelax(){
+  local prefix engine atomic reorder cell label rc=0 cells geometry
+  IFS=- read -r prefix engine atomic reorder <<< "$1"
+  label="rlrelax key order (1s read-local 1 $engine atomic $atomic reorder $reorder)"
+  row_begin "$label"
+  cells="owner-read owner-read-value owner-read-second own-write control-other-key mset-pair-100b mset-pairrev-100b mset-pair-4k mset-pairrev-4k mgetpair-100b mgetpair-4k same-owner-read same-owner-second same-mget same-hash"
+  [ "$atomic" != 0 ] || cells="$cells f1-mget-8193 f1-mget-16k f1-mget-k160"
+  if boot_fused "$CANDIDATE_BINARY" --net-io "$engine" --atomic "$atomic" --reorder "$reorder" \
+      --read-local 1 \
+      --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes; then
+    for cell in $cells; do
+      local extra=(--allow-cross-key)
+      [ "$cell" != owner-read ] || extra+=(--require-cross-key 1)
+      py tests/rlorder_probe.py --port "$PORT" --cell "$cell" --seconds "${GATE_RLORDER_SECONDS:-6}" \
+        --require-read-local 1 "${extra[@]}" --tag "$1-$cell" --json "$TMPDIR/$cell.json" \
+        >"$TMPDIR/$cell.log" 2>&1 || { rc=1; echo "FAIL $cell" >>"$TMPDIR/cells.log"; }
+    done
+    py tests/read_local_order.py ycsb-shape --port "$PORT" --seconds "${GATE_RLORDER_SECONDS:-6}" \
+      >"$TMPDIR/ycsb-shape.log" 2>&1 || { rc=1; echo 'FAIL ycsb-shape' >>"$TMPDIR/cells.log"; }
+    local torn_extra=()
+    [ "$atomic" != 0 ] || torn_extra+=(--inside-shard)
+    py tests/torn_mset.py 127.0.0.1 "$PORT" 6 "${torn_extra[@]}" \
+      >"$TMPDIR/torn-mset.log" 2>&1 || { rc=1; echo 'FAIL torn-mset' >>"$TMPDIR/cells.log"; }
+    for geometry in inside cross; do
+      local writer=mset
+      [ "$atomic:$geometry" != 0:cross ] || writer=exec
+      py tests/tornread.py --port "$PORT" --label "$1-$geometry" --seconds 6 --read-mode getmget \
+        --writer-kind "$writer" --key-geometry "$geometry" --geometry debug \
+        --require-atomic "$atomic" --require-mode 1s --require-read-local 1 --require-reorder "$reorder" \
+        --json "$TMPDIR/getmget-$geometry.json" >"$TMPDIR/getmget-$geometry.log" 2>&1 \
+        || { rc=1; echo "FAIL getmget-$geometry" >>"$TMPDIR/cells.log"; }
+    done
+    py tests/hash_torn.py --port "$PORT" >"$TMPDIR/hash-torn.log" 2>&1 \
+      || { rc=1; echo 'FAIL hash-torn' >>"$TMPDIR/cells.log"; }
+    py tests/ryow.py 127.0.0.1 "$PORT" >"$TMPDIR/ryow.log" 2>&1 \
+      || { rc=1; echo 'FAIL ryow' >>"$TMPDIR/cells.log"; }
+    py tests/hash_ryow.py --port "$PORT" >"$TMPDIR/hash-ryow.log" 2>&1 \
+      || { rc=1; echo 'FAIL hash-ryow' >>"$TMPDIR/cells.log"; }
+    py tests/read_local_lane.py 127.0.0.1 "$PORT" >"$TMPDIR/lane.log" 2>&1 \
+      || { rc=1; echo 'FAIL lane' >>"$TMPDIR/cells.log"; }
+    # These batteries explicitly change atomic themselves; run them after the boot-mode probes.
+    py tests/atomic_torn.py 127.0.0.1 "$PORT" >"$TMPDIR/atomic-torn.log" 2>&1 \
+      || { rc=1; echo 'FAIL atomic-torn' >>"$TMPDIR/cells.log"; }
+    py tests/atomic_hazards.py 127.0.0.1 "$PORT" >"$TMPDIR/atomic-hazards.log" 2>&1 \
+      || { rc=1; echo 'FAIL atomic-hazards' >>"$TMPDIR/cells.log"; }
+    if [ "$atomic" = 1 ]; then
+      py tests/atomic_ryow.py 127.0.0.1 "$PORT" --no-rate-assertions >"$TMPDIR/atomic-ryow.log" 2>&1 \
+        || { rc=1; echo 'FAIL atomic-ryow' >>"$TMPDIR/cells.log"; }
+    fi
+  else rc=1; fi
+  stop
+  [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/cells.log and cell logs"
+}
+
+# One aggregate unit row, twenty paper configurations, and two control rows.
+# All 23 strict-order collect sites precede the quick exit.
+# rl12strictfix: three aggregate rows collected before the quick-tier exit.
+# The 8 December lane brief explicitly authorizes the matching EXPECT update.
+job_rl12strictfix_units(){
+  local label="strictfix: forced cleanup, ack and EXEC schedules (release ASAN TSAN)"
+  row_begin "$label"
+  if py tests/rl12strictfix.py --case units --output "$TMPDIR" --cores "$CORES"; then ok "$label"
+  else bad "$label" "see $TMPDIR/result.json"; fi
+}
+job_rl12strictfix_negative(){
+  local label="strictfix: every seeded defect fails its exact negative-control witness" ready=0
+  # Build isolated mutants before timing their witnesses, as for rl12pub. The
+  # consuming phase rechecks source and binary digests; no stale image can pass.
+  if pausable taskset -c "$BUILD_CORES" make -C "$PWD" -f tests/rl12strictfix.mk \
+       build/rl12strictfix/negative-build RL12STRICTFIX_BUILD_CORES="$BUILD_CORES" \
+       RL12STRICTFIX_BUILD_JOBS="$BUILD_JOBS" >"$TMPDIR/build.log" 2>&1; then ready=1; fi
+  row_begin "$label"
+  if [ "$ready" = 1 ] && py tests/rl12strictfix.py --case negative --no-build --output "$TMPDIR" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --jobs 24; then ok "$label"
+  else bad "$label" "see $TMPDIR/result.json and negative-control build logs"; fi
+}
+job_rl12strictfix_live(){
+  local label="strictfix: ordered publications and disconnect progress in every configuration"
+  row_begin "$label"
+  if py tests/rl12strictfix.py --case live --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --client-cores "$LOAD_CORES" --port "$PORT"; then ok "$label"
+  else bad "$label" "see $TMPDIR/result.json and cell logs"; fi
+}
+
+# STRICTORDER2 lane 1: three rows, collected before the quick exit (+3/+3).
+# EXPECT_QUICK / EXPECT_FULL remain maintainer-owned.
+# STRICTORDER2 plumbing brief explicitly authorizes these +2/+2 rows and the
+# pending lane-1 +3/+3 count correction. Collect sites precede the quick exit.
+job_strictplumb_units(){
+  local label="strict plumbing: prefix, exact ring, wakes and negative-controls"
+  row_begin "$label"
+  if py tests/strictplumb_checks.py --output "$TMPDIR" --cores "$CORES" --build-cores "$BUILD_CORES" \
+       >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and result.json"; fi
+}
+job_strictplumb_live(){
+  local label="strict plumbing: publication classes, lifetime and AOF completion"
+  row_begin "$label"
+  if py tests/strictplumb_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --port "$PORT" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and boot logs"; fi
+}
+# STRICTORDER3 L2a: +1 quick / +1 full, collection precedes the quick exit.
+# Maintainer owns EXPECT_QUICK / EXPECT_FULL (1424/1441 -> 1425/1442).
+job_strict3gate_live(){
+  local label="strict IOP: forced gate, allowed reads, M idle, EXEC, WATCH and blocking wake"
+  row_begin "$label"
+  if py tests/strict3gate_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --port "$PORT" >"$TMPDIR/campaign.log" 2>&1 && \
+     py tests/strict3gate_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR/local" \
+       --local-only --cores "$CORES" --port "$PORT" >"$TMPDIR/local.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and server.log"; fi
+}
+# STRICTORDER3 L2b: two additional rows before the quick exit (+2/+2).
+# Including L2a's pending row: maintainer-owned counts become 1427/1444.
+job_strict3mget_units(){
+  local label="strict multikey: forced schedules, sanitizers, model and negative-controls"
+  row_begin "$label"
+  if py tests/strict3mget_forced.py --output "$TMPDIR" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --negative --model >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and result.json"; fi
+}
+job_strict3mget_live(){
+  local label="strict multikey: one instant, current M, atomic groups and blocking XREAD"
+  row_begin "$label"
+  if py tests/strict3mget_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --port "$PORT" >"$TMPDIR/campaign.log" 2>&1 && \
+     py tests/strict3mget_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR/local" \
+       --read-local 1 --reorder 1 --cores "$CORES" --port "$PORT" >"$TMPDIR/local.log" 2>&1 && \
+     py tests/strict3mget_live.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR/versioned" \
+       --versioned-allow-only --cores "$CORES" --port "$PORT" >"$TMPDIR/versioned.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and server.log"; fi
+}
+# STRICTORDER3 L3 (strict3live): nine rows before the quick exit (+9/+9). The lane brief
+# authorizes the EXPECT update, including L2a's +1 and L2b's +2 pending rows.
+job_strict3live_liveness(){
+  local label="strict liveness: chains, key-LB, AOF, pause, scripts, kills, M hold, shutdown, multikey (idle + loaded)"
+  row_begin "$label"
+  # Idle rows keep the 100 ms stall bound. Loaded rows (one busy process per server core)
+  # require completion and bound stalls at 500 ms; the lane report records the observed
+  # worst loaded stalls, which exceed 100 ms in two rows. The eleven rows are named: the
+  # idle-server chain (strict5adopt) is its own gate row, job_strict5poll_idle_chain.
+  if py tests/strict3live_liveness.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --client-cores "$LOAD_CORES" --port "$PORT" --load both \
+       --rows chains64 --rows mset-del-chains --rows keylb-moves --rows aof-rewrite \
+       --rows appendfsync-always --rows client-pause --rows busy-script --rows kill-storms \
+       --rows m-hold-1s --rows shutdown-gated --rows multikey-hot-writer \
+       --load-stall-ms "${GATE_STRICT3LIVE_LOAD_STALL_MS:-500}" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and $TMPDIR/result.json"; fi
+}
+job_strict3live_litmus(){
+  local prefix kind rl ro net label
+  IFS=- read -r prefix kind rl ro net <<< "$1"
+  label="strict live litmus $rl $ro $net: every FORBID row zero, controls and allowed outcomes armed"
+  row_begin "$label"
+  if py tests/strict3live_litmus.py --cell --gate --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --client-cores "$LOAD_CORES" --port "$PORT" \
+       --read-local "${rl#rl}" --reorder "${ro#ro}" --net "$net" \
+       --iterations "${GATE_STRICT3LIVE_ITERATIONS:-20000}" --cap 4 --control-cap 10 --allow-cap 10 \
+       --burst 2 >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and $TMPDIR/result.json"; fi
+}
+# strict4val (9 Dec 2026): the strict4gate, strict4mk and strict4fix lanes' tests, six rows collected
+# before the quick exit (+6/+6). The strict4val brief authorizes EXPECT 1436/1453 -> 1442/1459,
+# equal to tests/gateplan.py --json row_inventory. The forced rows run the strictplumb owner fixtures
+# that strictplumb_units builds (release, ASAN/UBSAN, TSAN under setarch -R), then their seeded-defect
+# negative-controls (each must fail with its exact witness). No server boots in the forced rows.
+job_strict4gate_forced(){
+  local label="strict4gate forced: gate fast path, R6 followers, deferral, unrung busy owner, multi-owner polls, chain table and F8 (release ASAN TSAN) and its negative-control"
+  row_begin "$label"
+  # negative-control: the strict3fix_negative.py image TOMO_STRICT4GATE_NC_UNCLASSIFIED (a write
+  # published without NB classification) must abort the drain's retirement check.
+  if py tests/strict4gate_forced.py --output "$TMPDIR/forced" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --skip-build >"$TMPDIR/forced.log" 2>&1 && \
+     py tests/strict3fix_negative.py --output "$TMPDIR/negative" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --control unclassified >"$TMPDIR/negative.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/forced.log, $TMPDIR/negative.log and their result.json"; fi
+}
+job_strict4mk_forced(){
+  local label="strict4mk forced: precise multi-key validation schedules (release ASAN TSAN) and five negative-controls"
+  row_begin "$label"
+  # The five negative-controls are whole release fixture trees under build/strict4mk/nc (FlatStore
+  # marks are inline in every object); make rebuilds them only when their sources change.
+  if py tests/strict4mk_forced.py --output "$TMPDIR" --cores "$CORES" --build-cores "$BUILD_CORES" \
+       --negative --build-nc >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log, result.json and negative-control-*.build.log"; fi
+}
+job_strict4fix_forced(){
+  local label="strict4fix forced: hold-released frames re-admitted ahead of cut-pool refills (release ASAN TSAN) and the CUT_GATE negative-control"
+  row_begin "$label"
+  if py tests/strict4fix_forced.py --output "$TMPDIR/forced" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --skip-build >"$TMPDIR/forced.log" 2>&1 && \
+     py tests/strict4fix_forced.py --output "$TMPDIR/negative" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --negative >"$TMPDIR/negative.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/forced.log, $TMPDIR/negative.log and their result.json"; fi
+}
+# The key-scoped hold witness boots the strict engine of each flavor twice (read-local/reorder 00 and
+# 11). Release uses the candidate; ASAN/UBSAN and TSAN build their one executable (both engines,
+# --strict-order 1 selects strict in-process) first, outside the row (a timed hidden build
+# dependency on the slot's build cores), under the same lock as the ASAN build and racefix TSAN rows.
+# Every flavor runs under setarch -R (required by TSAN); sanitizer reports are fatal.
+job_strict4mk_hold(){
+  local prefix flavor binary label rc=0 cell
+  IFS=- read -r prefix flavor <<< "$1"
+  binary=$CANDIDATE_BINARY
+  if [ "$flavor" != release ]; then
+    binary="$PWD/build/$flavor/tomokv"
+    pausable taskset -c "$BUILD_CORES" flock "$PWD/build/.make-$flavor.lock" make -C "$PWD" -j"$BUILD_JOBS" "$flavor" \
+        >"$TMPDIR/build.log" 2>&1 || rc=1
+  fi
+  label="strict4mk key-scoped hold: younger other-key write runs, same-key write held ($flavor, read-local/reorder 00 and 11)"
+  row_begin "$label"
+  if [ "$rc" = 0 ]; then
+    for cell in 00 11; do
+      quiet_wait
+      ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+        TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R \
+        python3 tests/strict4mk_hold_live.py --binary "$binary" --output "$TMPDIR/$cell" \
+        --cores "$CORES" --port "$PORT" --read-local "${cell:0:1}" --reorder "${cell:1:1}" \
+        >"$TMPDIR/$cell.log" 2>&1 || rc=1
+    done
+  fi
+  if [ "$rc" = 0 ]; then ok "$label"
+  else bad "$label" "see $TMPDIR/build.log, $TMPDIR/00.log, $TMPDIR/11.log and */result.json"; fi
+}
+# strict5adopt (10 Dec 2026): the polling write gate is the only strict gate. Two rows collected
+# before the quick exit (+2/+2); the strict5adopt brief authorizes EXPECT 1442/1459 -> 1444/1461,
+# equal to tests/gateplan.py --json row_inventory.
+# strict5poll_forced: tests/strict5poll_forced.py on the release, ASAN/UBSAN and TSAN (setarch -R)
+# owner fixtures that strictplumb_units builds (no server boots), then both seeded-defect
+# negative-control trees: TOMO_STRICT5POLL_NC_EARLY_RELEASE must fail its MP and 2+2W witnesses
+# and TOMO_STRICT5POLL_NC_NO_SLEEP_REGISTER its 1 s liveness witness.
+job_strict5poll_forced(){
+  local label="strict5poll forced: head-only poll, chain order, sorted insertion, hold walk, sleep rule and late progress (release ASAN TSAN) and two negative-controls"
+  row_begin "$label"
+  if py tests/strict5poll_forced.py --output "$TMPDIR/forced" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --skip-build >"$TMPDIR/forced.log" 2>&1 && \
+     py tests/strict5poll_forced.py --output "$TMPDIR/negative" --cores "$CORES" \
+       --build-cores "$BUILD_CORES" --negative >"$TMPDIR/negative.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/forced.log, $TMPDIR/negative.log and their result.json"; fi
+}
+# The idle-server chain (tests/strict3live_liveness.py row idle-chain, idle only: the row pauses
+# its prober so every owner sleeps between rounds): one connection pipelines 64 writes across
+# every owner, alternating plain and slow-head rounds; each hop needs a sleeping owner woken. A
+# missed ring costs the 50 ms park timeout, above the row's 20 ms per-write bound.
+job_strict5poll_idle_chain(){
+  local label="strict liveness: idle-server chain, 64 cross-owner writes wake sleeping owners (20 ms per write)"
+  row_begin "$label"
+  if py tests/strict3live_liveness.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --client-cores "$LOAD_CORES" --port "$PORT" --rows idle-chain --load off \
+       >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and $TMPDIR/result.json"; fi
+}
+# strict6single: one executable. The build contract (no strict executable; the engine's objects,
+# namespaces and budgets; default compile commands identical to the two-executable build) and the
+# in-process selection (sources, refusals, one process, INFO tomokv_engine, exact argv).
+job_strictv_boot(){
+  local label="strict engine: in-process selection, build contract, source precedence and atomic refusals"
+  row_begin "$label"
+  if py tests/strict_build_contract.py --output "$TMPDIR/build-contract.json" \
+       --cores "$BUILD_CORES" >"$TMPDIR/build-contract.log" 2>&1 && \
+     py tests/strict_boot.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+       --cores "$CORES" --port "$PORT" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and boot logs"; fi
+}
+# strict6single: the default side of the one executable against frozen 879648e615 (I-1) and against
+# the two-executable default build of a6e0ed4802 (every differing function listed; only the boot
+# selection may differ), each with a binary negative-control; I-3 wire; I-2 layouts, I-4 placement.
+job_strictv_identity(){
+  # splitout: split mode and FLIP left the default build, so the default no longer matches the
+  # frozen 879648e615 reference by design. I-1 is replaced by the function diff against the
+  # pre-split default (strictv 504a9967e1): every differing function is listed; split/FLIP code
+  # left outside the shared, documented set or in the strict engine fails, and a binary
+  # negative-control must be detected. I-2 (sizes, member offsets, I-4 symbol placement) and I-3
+  # (COMMAND wire, INFO schema with the removed fields listed, CONFIG) stay checks.
+  local label="strict default: function diff to the pre-split default 504a9967e1 (every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO" ready=0
+  local pre="$PWD/build/splitout-pre/source/build/tomokv"
+  # The reference compilation is outside the row watchdog, on the leased build cores.
+  if py tests/splitout_identity.py --post "$CANDIDATE_BINARY" --output "$TMPDIR/functions" \
+       --cores "$BUILD_CORES" --jobs 24 --build-only >"$TMPDIR/build.log" 2>&1; then ready=1; fi
+  row_begin "$label"
+  if [ "$ready" = 1 ] && \
+     py tests/splitout_identity.py --pre "$pre" --post "$CANDIDATE_BINARY" --split "$SPLIT_BINARY" \
+       --output "$TMPDIR/functions" --cores "$BUILD_CORES" >"$TMPDIR/functions.log" 2>&1 && \
+     py tests/splitout_layout.py --pre "$pre" --post "$CANDIDATE_BINARY" --output "$TMPDIR/offsets" \
+       >"$TMPDIR/offsets.log" 2>&1 && \
+     py tests/splitout_wire_identity.py --pre "$pre" --post "$CANDIDATE_BINARY" --post-split "$SPLIT_BINARY" \
+       --output "$TMPDIR/wire" --cores "$CORES" --port "$PORT" >"$TMPDIR/wire.log" 2>&1 && \
+     py tests/strict3gate_identity.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR/layouts" \
+       --reference "$PWD/build/splitout-pre/source" --cores "$BUILD_CORES" >"$TMPDIR/i2-i4.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/{functions,offsets,wire,i2-i4,build}.log"; fi
+}
+job_strictv_plumbing(){
+  local label="strict visibility plumbing: eight-worker assertion smoke" ready=0
+  if pausable taskset -c "$BUILD_CORES" make -C "$PWD" build/strict-plumbing-bench \
+       >"$TMPDIR/build.log" 2>&1; then ready=1; fi
+  row_begin "$label"
+  if [ "$ready" = 1 ] && py tests/strict_plumbing_smoke.py --binary "$PWD/build/strict-plumbing-bench" \
+       --output "$TMPDIR" --cpus "$CORES" --reader-cpus "$LOAD_CORES" --build-cores "$BUILD_CORES" \
+       >"$TMPDIR/smoke.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/{build,smoke}.log"; fi
+}
+
+job_strictorder_units(){
+  local label="strict session order: forced production schedules (release ASAN TSAN)" rc=0 flavor binary
+  row_begin "$label"
+  pausable taskset -c "$BUILD_CORES" make -j24 build/strictorder-unit \
+      build/core-concurrency-mdbqsbr-asan build/core-concurrency-mdbqsbr-tsan \
+      >"$TMPDIR/build.log" 2>&1 || rc=1
+  if [ "$rc" = 0 ]; then
+    for flavor in release asan tsan; do
+      case "$flavor" in
+        release) binary=build/strictorder-unit;;
+        asan) binary=build/core-concurrency-mdbqsbr-asan;;
+        tsan) binary=build/core-concurrency-mdbqsbr-tsan;;
+      esac
+      if [ "$flavor" = tsan ]; then
+        ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 TSAN_OPTIONS=halt_on_error=1:exitcode=66 \
+          setarch x86_64 -R taskset -c "$CORES" "$binary" strictorder >"$TMPDIR/$flavor.log" 2>&1 || rc=1
+      else
+        ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+          taskset -c "$CORES" "$binary" strictorder >"$TMPDIR/$flavor.log" 2>&1 || rc=1
+      fi
+      [ "$(grep -c '^ARMED strictorder ' "$TMPDIR/$flavor.log")" = 180 ] || rc=1
+    done
+  fi
+  [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/{build,release,asan,tsan}.log"
+}
+job_rl12_torn_shapes(){
+  local label="torn-read shape oracle: reply-wait ordering and IOP pipelined reads"
+  row_begin "$label"
+  if py tests/tornread_shape_test.py >"$TMPDIR/oracle.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/oracle.log"; fi
+}
+
+job_rl12_broad(){
+  local label="broad routes: whole-connection conflicts in every valid mode" publication_controls_ready=0
+  # rl12broad/pub extend this existing pre-quick row: DQ=DF=0; EXPECT remains unchanged.
+  # Full-source negative-control builds belong outside the correctness watchdog,
+  # like rlhash_units' builds. The timed row refuses any stale/missing image.
+  if pausable taskset -c "$BUILD_CORES" make -C "$PWD" -f tests/rl12pub.mk \
+      build/rl12pub/negative-build RL12PUB_BUILD_CORES="$BUILD_CORES" \
+      RL12PUB_OUTPUT="$TMPDIR/publication-negative-build" \
+      >"$TMPDIR/publication-negative-build.log" 2>&1; then publication_controls_ready=1; fi
+  # splitout: the split tree's strictorder-unit runs the 2s SWAPDB broad schedules (tests/rl12_units.py).
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build-local -j"$BUILD_JOBS" build/strictorder-unit \
+      >"$TMPDIR/split-unit-build.log" 2>&1 || publication_controls_ready=0
+  row_begin "$label"
+  if [ "$publication_controls_ready" = 1 ] &&
+     py tests/rl12_units.py --case broad --output "$TMPDIR/forced" --cores "$CORES" --build-cores "$BUILD_CORES" >"$TMPDIR/forced.log" 2>&1 &&
+     py tests/rl12_units.py --case broad2 --output "$TMPDIR/pipelines" --cores "$CORES" --build-cores "$BUILD_CORES" >"$TMPDIR/pipelines.log" 2>&1 &&
+     py tests/rl12pub.py --output "$TMPDIR/publications" --cores "$CORES" >"$TMPDIR/publications.log" 2>&1 &&
+     py tests/rl12pub_controls.py --no-build --output "$TMPDIR/publication-negative-controls" --cores "$BUILD_CORES" --test-cores "$CORES" >"$TMPDIR/publication-negative-controls.log" 2>&1 &&
+     py tests/rl12pub_busy_timeout.py --output "$TMPDIR/publication-busy-timeout" --build-cores "$BUILD_CORES" --cores "$CORES" >"$TMPDIR/publication-busy-timeout.log" 2>&1 &&
+     py tests/rl12_matrix.py --case broad --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_observe(){
+  local label="read-local MONITOR and TRACKING: strings and hash views in both order modes"
+  row_begin "$label"
+  if py tests/rl12_matrix.py --case observe --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_multidb(){
+  local label="read-local databases: SELECT MOVE SWAPDB preserve live hash views"
+  row_begin "$label"
+  if py tests/rl12_matrix.py --case multidb --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_partial(){
+  local label="read-local partial demotion: cleared suffix refusal and tombstones"
+  row_begin "$label"
+  if py tests/rl12_units.py --case partial --output "$TMPDIR" --cores "$CORES" --build-cores "$BUILD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_sensitivity(){
+  local label="live same-key cells kill ordering negative-control in every relaxed configuration"
+  row_begin "$label"
+  if py tests/rl12_sensitivity.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" --build-cores "$BUILD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_identity(){
+  local label="public 1.1.7 read-local-zero COMMAND CONFIG and INFO identity"
+  row_begin "$label"
+  if py tests/rl12_identity.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_migration(){
+  local label="key-LB migration with live hash views in both order modes"
+  row_begin "$label"
+  if py tests/rl12_matrix.py --case migration --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_flip(){
+  local label="2s FLIP with parked hash reads in both order modes"
+  row_begin "$label"
+  if py tests/rl12_matrix.py --case flip --binary "$CANDIDATE_BINARY" --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and per-cell logs"; fi
+}
+
+job_rl12_ack(){
+  local label="strict acknowledgements: visibility hold and out-of-band third-party reads"
+  row_begin "$label"
+  if py tests/rl12_ack.py --binary "$CANDIDATE_BINARY" --output "$TMPDIR" \
+      --cores "$CORES" --client-cores "$LOAD_CORES" --build-cores "$BUILD_CORES" --port "$PORT" \
+      >"$TMPDIR/campaign.log" 2>&1; then ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and candidate/negative-control logs"; fi
+}
+
+job_strictorder(){
+  local label="strict session order ${1#strictorder-}: probes or required boot refusal"
+  row_begin "$label"
+  if py tests/strict_order_lane.py --binary "$CANDIDATE_BINARY" --config "${1#strictorder-}" \
+      --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" \
+      --seconds "${GATE_STRICTORDER_SECONDS:-3}" >"$TMPDIR/campaign.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and configuration logs"; fi
+}
+job_strictorder_control(){
+  local label="strict session order zero: sensitive controls in all twenty configurations" rc=0
+  row_begin "$label"
+  if py tests/strict_order_lane.py --binary "$CANDIDATE_BINARY" --control \
+      --output "$TMPDIR" --port "$PORT" --cores "$CORES" --client-cores "$LOAD_CORES" \
+      --seconds "${GATE_STRICTORDER_SECONDS:-3}" --skew "${GATE_STRICTORDER_SKEW:-4}" \
+      >"$TMPDIR/campaign.log" 2>&1; then :; else rc=1; fi
+  if [ -n "${GATE_STRICTORDER_PRE:-}" ]; then
+    py tests/strict_order_wire_identity.py --pre "$GATE_STRICTORDER_PRE" --post "$CANDIDATE_BINARY" \
+      --output "$TMPDIR/identity" --port "$PORT" --cores "$CORES" \
+      >"$TMPDIR/identity.log" 2>&1 || rc=1
+  fi
+  [ "$rc" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/campaign.log and identity.log; NOT-SENSITIVE is not a pass"
+}
+job_strictorder_nc(){
+  local label="strict IOP negative-controls: eight defects fail their armed witness"
+  row_begin "$label"
+  if py tests/strict3gate_controls.py --output "$TMPDIR" --cores "$CORES" \
+      --build-cores "$BUILD_CORES" \
+      >"$TMPDIR/campaign.log" 2>&1; then
+    ok "$label"
+  else bad "$label" "see $TMPDIR/campaign.log and control logs"; fi
+}
+
 job_rlorder_units(){
   local label="read-local read order of one connection: owner-routed, own-write, demoted and older-lane reads (ASAN+TSAN)"
   row_begin "$label"
@@ -2694,9 +3570,9 @@ job_rlorder_units(){
 # GET is served by the local lane and the younger one by its owner; plain and reordered parsers
 # with read-local 1 and the owner path with read-local 0, both key orders, every writer schedule,
 # the four cleanup timings, the read hold absent or present at the first read, the reader's QSBR
-# publication pinned or rotating. Fails on any new-then-predecessor pair, and as vacuous unless
-# every arm x key order x timing returned the new value to the first read while the second was
-# served by its owner. Native ASAN/UBSAN and TSAN; 1840 variants, one ARMED line each. DQ=+1, DF=+1.
+# publication pinned or rotating. These atomic-cut schedules retain their existing stronger
+# no-new-then-predecessor assertion and witnessed owner window; general cross-key relaxation
+# is tested by rlrelax. Native ASAN/UBSAN and TSAN; 1840 variants, one ARMED line each. DQ=+1, DF=+1.
 job_rlxshard_units(){
   local label="read-local forced cross-shard schedule: older lane GET, younger owner GET vs one atomic MSET (ASAN+TSAN)"
   row_begin "$label"
@@ -2718,7 +3594,7 @@ job_rlxshard_units(){
 # rlorder live: tests/rlorder_probe.py cells on a fused read-local boot of every mode in which
 # local reads exist (io_uring and epoll, atomic 0 and 1, reorder 0 and 1). Each cell: 32 writers and
 # 32 readers on groups whose keys share one shard, values stamped per group; any read that observes
-# an older state than an earlier read of its connection, or a torn value, fails the row; a cell that
+# an older state of the same key, or a torn value, fails the row; a cell that
 # checked too little or served nothing locally fails it as vacuous. The F1 cells (a single-shard
 # MSET above the IO prebuild cutoff against local MGET) run at atomic 0, where they could fail.
 # One row per boot: 8 rows. DQ=+8, DF=+8.
@@ -2733,7 +3609,7 @@ job_rlorder(){
       --read-local 1 --key-lb 0 --client-lb 0 --flip-auto 0 --enable-debug-command yes; then
     for cell in $cells; do
       py tests/rlorder_probe.py --port "$PORT" --cell "$cell" --seconds "${GATE_RLORDER_SECONDS:-6}" \
-        --require-read-local 1 --tag "$1-$cell" --json "$TMPDIR/$cell.json" \
+        --require-read-local 1 --allow-cross-key --tag "$1-$cell" --json "$TMPDIR/$cell.json" \
         >"$TMPDIR/$cell.log" 2>&1 || { rc=1; echo "rlorder cell $cell FAILED" >>"$TMPDIR/cells.log"; }
     done
   else
@@ -3018,7 +3894,7 @@ job_aclkeys_wake(){
   row_begin "$label"
   # V1: both database images, split/fused, atomic 0/1 and all eleven schedules.
   # The unit asserts latch stages 1/2/3 and the final ready-mask notification.
-  taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/aclkeys-wake-unit build/aclkeys-wake-db0-unit \
+  taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" build/aclkeys-wake-unit build/aclkeys-wake-db0-unit \
       >"$log" 2>&1 \
       && taskset -c "$CORES" python3 tools/aclkeys3_verify.py "$TMPDIR/aclkeys-wake" \
           --rounds 1 --cores "$CORES" >>"$log" 2>&1 \
@@ -3051,7 +3927,7 @@ for FLUSHFIX_CASE in flush headers; do
   fi
 done
 row_begin "multidb serverless owners"
-unit_ready multidb-unit && taskset -c "$CORES" ./build/multidb-unit \
+unit_ready multidb-unit && unit_ready mdbqsbr-unit && taskset -c "$CORES" ./build/multidb-unit \
     >"$TMPDIR/multidb-unit.log" 2>&1 \
     && taskset -c "$CORES" python3 tests/mdbqsbr_checks.py build/mdbqsbr-unit \
         >>"$TMPDIR/multidb-unit.log" 2>&1 \
@@ -3282,18 +4158,18 @@ done; done
 # slotless geometry); tests/acceptbalance.py states the asserted bound and why.
 job_acceptbalance(){
   local label
-  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/acceptbalance-unit build/acceptbalance-stress \
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" build/acceptbalance-unit build/acceptbalance-stress \
       >"$TMPDIR/build.log" 2>&1
   label='accept-balance serverless placement and reservation lifetime'
   row_begin "$label"
-  if make -q build/acceptbalance-unit &&
+  if tools/split_units.sh fresh build/acceptbalance-unit &&
       taskset -c "$CORES" build/acceptbalance-unit >"$TMPDIR/unit.log" 2>&1 &&
       grep -Fxq 'PASS acceptbalance serverless' "$TMPDIR/unit.log"; then
     ok "$label"
   else bad "$label" "see $TMPDIR/unit.log and $TMPDIR/build.log"; fi
   label='accept-balance multithreaded chooser and landing stress'
   row_begin "$label"
-  if make -q build/acceptbalance-stress &&
+  if tools/split_units.sh fresh build/acceptbalance-stress &&
       taskset -c "$CORES" build/acceptbalance-stress >"$TMPDIR/stress.log" 2>&1 &&
       grep -q '^PASS acceptbalance multithreaded' "$TMPDIR/stress.log"; then
     ok "$label"
@@ -3379,15 +4255,19 @@ job_acceptbalance_asan(){
   [ "$failed" = 0 ] && ok "$label" || bad "$label" "see $TMPDIR/sigterm-*.log and results.json"
 }
 job_acceptbalance_tsan(){
-  # Full-server TSAN tree, built once per gate run into its own cache root. The live run
-  # suppresses only the two documented diagnostic reads (tests/acceptbalance_tsan.supp).
+  # The chooser fixture needs split/FLIP objects; the live 1s row needs the product,
+  # including its strict engine. Never share objects between these two TSAN roots.
   local root="$PWD/build/gate-cache/acceptbalance-tsan" label
-  local flags='-std=c++20 -O1 -g -Wall -Wextra -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -fno-pie -no-pie'
-  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" \
-      "$root/tomokv" "$root/acceptbalance-stress" >"$TMPDIR/build.log" 2>&1
+  local product_root="$PWD/build/gate-cache/acceptbalance-product-tsan" product_ready=0
+  local flags='-std=c++20 -O1 -g -Wall -Wextra -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer'
+  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" BUILD_ROOT="$root" TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS="$flags" \
+      "$root/acceptbalance-stress" >"$TMPDIR/build.log" 2>&1
+  if pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" BUILD_ROOT="$product_root" \
+      TOMO_SPLIT_BUILD=0 TOMO_STRICT_ENGINE_LINK=1 JE=0 CXXFLAGS="$flags -fPIE -pie" \
+      "$product_root/tomokv" >"$TMPDIR/product-build.log" 2>&1; then product_ready=1; fi
   label='accept-balance chooser and landing stress under TSAN'
   row_begin "$label"
-  if make -q BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" "$root/acceptbalance-stress" &&
+  if make -q BUILD_ROOT="$root" TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS="$flags" "$root/acceptbalance-stress" &&
       TSAN_OPTIONS=halt_on_error=1:exitcode=66 taskset -c "$CORES" setarch x86_64 -R \
         "$root/acceptbalance-stress" >"$TMPDIR/stress-tsan.log" 2>&1 &&
       grep -q '^PASS acceptbalance multithreaded' "$TMPDIR/stress-tsan.log"; then
@@ -3395,13 +4275,16 @@ job_acceptbalance_tsan(){
   else bad "$label" "see $TMPDIR/stress-tsan.log and $TMPDIR/build.log"; fi
   label='accept-balance live spread and parity under TSAN (1s, uring)'
   row_begin "$label"
-  if make -q BUILD_ROOT="$root" JE=0 CXXFLAGS="$flags" "$root/tomokv" &&
-      py tests/acceptbalance.py --binary "$root/tomokv" --cores "$CORES" --port "$PORT" \
+  # Successful make above proves freshness; make -q always sees the phony strict-engine step.
+  if [ "$product_ready" = 1 ] &&
+      readelf -h "$product_root/tomokv" | grep -q 'Type:.*DYN' &&
+      readelf -Ws "$product_root/tomokv" | grep -q __tsan_init &&
+      py tests/acceptbalance.py --binary "$product_root/tomokv" --cores "$CORES" --port "$PORT" \
         --mode 1s --net-io uring --suite short --output "$TMPDIR/live-tsan" --launcher setarch,x86_64,-R \
         --server-env "TSAN_OPTIONS=halt_on_error=1:exitcode=66:suppressions=$PWD/tests/acceptbalance_tsan.supp" \
         >"$TMPDIR/live-tsan.log" 2>&1; then
     ok "$label"
-  else bad "$label" "see $TMPDIR/live-tsan.log and results.json"; fi
+  else bad "$label" "see $TMPDIR/product-build.log, live-tsan.log and results.json"; fi
 }
 
 job_ntfix_input(){
@@ -3787,7 +4670,8 @@ job_tornhold(){
 
 job_tornhold_units(){
   row_begin "tornhold generation/bucket/parser/WB lifetimes (normal and db0)"
-  if pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/tornread-unit build/tornhold-db0-unit \
+  # splitout: the units' parser/WB fixtures run the split executors (ExLoop): split tree.
+  if pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" build/tornread-unit build/tornhold-db0-unit \
       >"$TMPDIR/build.log" 2>&1 &&
       taskset -c "$CORES" build/tornread-unit >"$TMPDIR/unit.log" 2>&1 &&
       taskset -c "$CORES" build/tornhold-db0-unit >>"$TMPDIR/unit.log" 2>&1; then
@@ -3813,7 +4697,7 @@ job_tornhold_progress(){
   local placement=()
   if [ "$kind" = flip ]; then
     hold_binary="$PWD/tests/tornhold_progress.py"
-    ptrace_binary="$CANDIDATE_BINARY"
+    ptrace_binary=$(mode_binary flip)  # splitout: the wrapper execs the server itself
     # The migrating reader is placed by reconnecting until it lands on a chosen IO,
     # which balanced accept (1.1.1 default) never does: keep the kernel's spread.
     placement=(--accept-balance 0)
@@ -3953,15 +4837,17 @@ job_rlfix5(){
                     "RLFIX5_STAMP=$proof_root/scopes.stamp")
   unit_root=${GATE_RLFIX5_UNITS:-$proof_root/counts/scopes/post}
   if [ -z "${GATE_RLFIX5_UNITS:-}" ]; then
-    if make -q all && cmp -s "$CANDIDATE_BINARY" build/tomokv; then
+    if tools/build_fresh.sh && cmp -s "$CANDIDATE_BINARY" build/tomokv &&
+        make -q TOMO_SPLIT_BUILD=1 BUILD_ROOT=build/split build/split/tomokv-split &&
+        cmp -s "$SPLIT_BINARY" build/split/tomokv-split; then
       # The three rlfix5 families share this target and its probe outputs. Concurrent slots
       # once ran the recipe together: one strip read a probe another's linker was rewriting
       # (landing gate-run.0IGVkV). The first holder builds; the others then find it fresh.
       mkdir -p "$proof_root"
       if ! pausable flock "$proof_root/scopes.lock" \
-          taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" -f Makefile -f tools/rlfix5.mk \
+          taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" -o build/tomokv -o build/split/tomokv-split -f Makefile -f tools/rlfix5.mk \
           "${proof_make[@]}" "$proof_root/scopes.stamp" >"$TMPDIR/build.log" 2>&1 ||
-          ! make -f Makefile -f tools/rlfix5.mk -q "${proof_make[@]}" "$proof_root/scopes.stamp"; then
+          ! make -o build/tomokv -o build/split/tomokv-split -f Makefile -f tools/rlfix5.mk -q "${proof_make[@]}" "$proof_root/scopes.stamp"; then
         unit_root="$TMPDIR/missing"
       fi
     else
@@ -4023,7 +4909,7 @@ job_rlfix3_info(){
   # Default native witnesses belong to this fresh local server. An external
   # PRE/PAD candidate must explicitly supply its matching native witnesses;
   # otherwise a POST helper could make an unfixed external INFO handler pass.
-  elif make -q all && cmp -s "$CANDIDATE_BINARY" build/tomokv && \
+  elif tools/build_fresh.sh && cmp -s "$CANDIDATE_BINARY" build/tomokv && \
       pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" build/rlfix3-info-unit build/rlfix3-info-db0-unit \
       >"$TMPDIR/build.log" 2>&1 && make -q build/rlfix3-info-unit build/rlfix3-info-db0-unit; then built=1; fi
   [ "$built" = 1 ] || echo 'INFO native witness build/pairing refused; external candidates need matching GATE_RLFIX3_INFO_{,DB0_}UNIT' >>"$TMPDIR/build.log"
@@ -4856,19 +5742,30 @@ stop
 # It boots its own arms; the maintainer runs it on the quiet box with the rest of the gate.
 quiet_wait
 row_begin "cross-shard dispatch scaling"
-XDS_PORT=$PORT XDS_CPUS=$CORES XDS_BIN="$CANDIDATE_BINARY" bash tests/xshard_dispatch_scale.sh \
+# splitout: the script boots its arms itself with no thread mode, which was split mode (2s) before
+# the split: its owner geometry is a tomokv-split geometry.
+XDS_PORT=$PORT XDS_CPUS=$CORES XDS_BIN="$(mode_binary split)" bash tests/xshard_dispatch_scale.sh \
     >$TMPDIR/gate-xds.txt 2>&1 \
     && ok "cross-shard dispatch scaling" || bad "cross-shard dispatch scaling" "see $TMPDIR/gate-xds.txt"
 }
 
 job_persistfmt(){
   local mode engine case label
+  local split_scheduled=${GATE_PERSISTFMT_SPLIT_SCHEDULED:-$PWD/build/persistfmt/scheduled-split/tomokv}
   local scheduled=${GATE_PERSISTFMT_SCHEDULED:-$PWD/build/persistfmt/scheduled/tomokv}
   if [ -z "${GATE_PERSISTFMT_SCHEDULED:-}" ]; then
     taskset -c "$BUILD_CORES" make -f Makefile -f tools/persistfmt.mk -j"$BUILD_JOBS" \
         build/persistfmt/scheduled/tomokv >"$TMPDIR/persistfmt-schedule-build.log" 2>&1 || return 1
   fi
+  if [ -z "${GATE_PERSISTFMT_SPLIT_SCHEDULED:-}" ]; then
+    taskset -c "$BUILD_CORES" make -f Makefile -f tools/persistfmt.mk -j"$BUILD_JOBS" \
+        TOMO_SPLIT_BUILD=1 BUILD_ROOT=build/split PERSISTFMT_OBJECTS=build/split \
+        PERSISTFMT_SCHEDULE=build/persistfmt/scheduled-split build/persistfmt/scheduled-split/tomokv \
+        >"$TMPDIR/persistfmt-schedule-split-build.log" 2>&1 || return 1
+  fi
+  local scheduled_image
   for mode in 1s 2s; do for engine in epoll uring; do
+    scheduled_image="$scheduled"; [ "$mode" != 2s ] || scheduled_image="$split_scheduled"
     # Native AOF has always required a snapshot preamble. The unsupported no
     # format is documented in `git show v1.0:MEASURE-REQUEST-persistfmt.md`, not a passing row.
     for case in stream-roundtrip stream-interchange stream-options wire-values save bgsave shutdown reload aof-yes aof-failure; do
@@ -4877,7 +5774,7 @@ job_persistfmt(){
       py tests/persistfmt.py "$case" --binary "$CANDIDATE_BINARY" \
           --oracle-binary "$REDIS74_ROOT/src/redis-server" --cores "$CORES" --port "$PORT" \
           --ratio "$GATE_RATIO" --mode "$mode" --engine "$engine" \
-          --scheduled-binary "$scheduled" \
+          --scheduled-binary "$scheduled_image" \
           --artifacts "$TMPDIR/persistfmt-$case-$mode-$engine" \
           >"$TMPDIR/persistfmt-$case-$mode-$engine.log" 2>&1 \
           && ok "$label" || bad "$label" "see $TMPDIR/persistfmt-$case-$mode-$engine.log"
@@ -5793,6 +6690,16 @@ if ! taskset -c "$BUILD_CORES" python3 tools/trackfix_schedule.py "${schedule_ar
   bad "tracking delayed-write order vs Redis 7.4" "see $TMPDIR/schedule-build.log"
   return
 fi
+# The scheduling hooks must also be present in every split leg.
+local split_scheduled="$scheduled-split"
+local split_schedule_args=(--split --objects "${GATE_TRACKFIX_SPLIT_OBJECTS:-build/split}" --output "$split_scheduled")
+[ -z "${GATE_TRACKFIX_REF:-}" ] || split_schedule_args+=(--ref "${GATE_TRACKFIX_REF}")
+if ! taskset -c "$BUILD_CORES" python3 tools/trackfix_schedule.py "${split_schedule_args[@]}" \
+    >"$TMPDIR/schedule-split-build.log" 2>&1; then
+  bad "tracking delayed-write order vs Redis 7.4" "see $TMPDIR/schedule-split-build.log"
+  return
+fi
+local SPLIT_BINARY="$split_scheduled/tomokv"
 local CANDIDATE_BINARY="$scheduled/tomokv"
 
 guard_port "$oracle_port"
@@ -6023,6 +6930,16 @@ if ! taskset -c "$BUILD_CORES" python3 tools/notifycompat_schedule.py "${schedul
   bad "tracking REDIRECT close vs Redis 7.4" "see $TMPDIR/schedule-build.log"
   return
 fi
+# The scheduling hooks must also be present in every split leg.
+local split_scheduled="$scheduled-split"
+local split_schedule_args=(--split --objects "${GATE_NOTIFYCOMPAT_SPLIT_OBJECTS:-build/split}" --output "$split_scheduled")
+[ -z "${GATE_NOTIFYCOMPAT_REF:-}" ] || split_schedule_args+=(--ref "${GATE_NOTIFYCOMPAT_REF}")
+if ! taskset -c "$BUILD_CORES" python3 tools/notifycompat_schedule.py "${split_schedule_args[@]}" \
+    >"$TMPDIR/schedule-split-build.log" 2>&1; then
+  bad "tracking REDIRECT close vs Redis 7.4" "see $TMPDIR/schedule-split-build.log"
+  return
+fi
+local SPLIT_BINARY="$split_scheduled/tomokv"
 local CANDIDATE_BINARY="$scheduled/tomokv"
 
 guard_port "$oracle_port"
@@ -6321,7 +7238,8 @@ job_fliplisten(){
   for direction in io-ex ex-io; do
     for outcome in complete rollback; do
       row_begin "FLIP listener conservation ($direction, $outcome)"
-      py tests/fliplisten.py --binary "$CANDIDATE_BINARY" --port "$PORT" --cores "$CORES" \
+      # splitout: FLIP-only, and the driver asserts /proc/PID/exe is its --binary: tomokv-split.
+      py tests/fliplisten.py --binary "$(mode_binary flip)" --port "$PORT" --cores "$CORES" \
           --direction "$direction" --outcome "$outcome" \
           --output "$TMPDIR/fliplisten-$direction-$outcome" \
           >"$TMPDIR/gate-fliplisten-$direction-$outcome.txt" 2>&1 \
@@ -6565,7 +7483,7 @@ for PERSIST_MODE in 2s 1s; do
   for PERSIST_CASE in kill term; do
     row_begin "AOF in-window $PERSIST_CASE recovery ($PERSIST_MODE, $NET_IO)"
     quiet_wait
-    if python3 tests/persistfix.py --binary "$CANDIDATE_BINARY" --mode "$PERSIST_MODE" \
+    if python3 tests/splitroute.py tests/persistfix.py --binary "$CANDIDATE_BINARY" --mode "$PERSIST_MODE" \
         --case "$PERSIST_CASE" --net-io "$NET_IO" --cores "$CORES" --ratio "$GATE_RATIO" \
         --port "$PORT" --artifacts "$TMPDIR/persistfix" \
         >"$TMPDIR/persistfix-$PERSIST_MODE-$PERSIST_CASE.log" 2>&1; then
@@ -6678,7 +7596,7 @@ for AOFFIX_MODE in 1s 2s; do
   for AOFFIX_CASE in snapshot filename error tickets exec_tickets resurrection rewrite_fail2 manifest_missing; do
     row_begin "aoffix2 $AOFFIX_CASE ($AOFFIX_MODE, $NET_IO)"
     quiet_wait
-    if python3 tests/aoffix2.py "$AOFFIX_CASE" --binary "$CANDIDATE_BINARY" \
+    if python3 tests/splitroute.py tests/aoffix2.py "$AOFFIX_CASE" --binary "$CANDIDATE_BINARY" \
         --mode "$AOFFIX_MODE" --engine "$NET_IO" --cores "$CORES" --ratio "$GATE_RATIO" \
         --port "$PORT" --artifacts "$TMPDIR/aoffix2-$AOFFIX_CASE-$AOFFIX_MODE-$NET_IO" \
         >"$TMPDIR/aoffix2-$AOFFIX_CASE-$AOFFIX_MODE-$NET_IO.log" 2>&1; then
@@ -6691,7 +7609,7 @@ for AOFFIX_MODE in 1s 2s; do
   for AOFFIX_POLICY in everysec always; do
     row_begin "aoffix2 off-writer acknowledgement $AOFFIX_POLICY ($AOFFIX_MODE, $NET_IO)"
     quiet_wait
-    if python3 tests/aoffix2.py latency --binary "$CANDIDATE_BINARY" \
+    if python3 tests/splitroute.py tests/aoffix2.py latency --binary "$CANDIDATE_BINARY" \
         --mode "$AOFFIX_MODE" --engine "$NET_IO" --policy "$AOFFIX_POLICY" \
         --cores "$CORES" --ratio "$GATE_RATIO" --port "$PORT" \
         --artifacts "$TMPDIR/aoffix2-latency-$AOFFIX_POLICY-$AOFFIX_MODE-$NET_IO" \
@@ -6706,7 +7624,7 @@ done
 for AOFFIX_LARGE_CASE in large large_placed; do
 row_begin "aoffix2 $AOFFIX_LARGE_CASE (1s, $NET_IO)"
 quiet_wait
-if python3 tests/aoffix2.py "$AOFFIX_LARGE_CASE" --binary "$CANDIDATE_BINARY" \
+if python3 tests/splitroute.py tests/aoffix2.py "$AOFFIX_LARGE_CASE" --binary "$CANDIDATE_BINARY" \
     --mode 1s --engine "$NET_IO" --cores "$CORES" --port "$PORT" \
     --artifacts "$TMPDIR/aoffix2-$AOFFIX_LARGE_CASE-$NET_IO" \
     >"$TMPDIR/aoffix2-$AOFFIX_LARGE_CASE-$NET_IO.log" 2>&1; then
@@ -6735,6 +7653,7 @@ txn_proof_boot "$CANDIDATE_BINARY" --protected-mode no --atomic "$AOF_FRAME_ATOM
     --enable-debug-command yes --dir "$AOF_FRAME_DIR" \
     || bad "AOF frame-order purpose boot (atomic $AOF_FRAME_ATOMIC)"
 row_begin "AOF control frame never inside a large record (atomic $AOF_FRAME_ATOMIC)"
+mkdir -p build/persistfix
 unit_ready persistfix-units \
     && taskset -c "$CORES" ./build/persistfix-unit frameorder \
     >$TMPDIR/gate-aof-frameorder-$AOF_FRAME_ATOMIC.txt 2>&1 \
@@ -6842,7 +7761,8 @@ tlsboot(){ # auth-mode [extra TLS knobs]
   guard_port "$PORT"
   guard_port "$TLS_PORT"
   SRVLOG=$(mktemp $TMPDIR/gate-tls-srv.XXXXXX)
-  taskset -c $CORES "$CANDIDATE_BINARY" --databases 1 --port "$PORT" --tls-port "$TLS_PORT" \
+  taskset -c $CORES "$(split_image "$CANDIDATE_BINARY" "${default_shape[@]}" "${ratio[@]}" "$@")" \
+      --databases 1 --port "$PORT" --tls-port "$TLS_PORT" \
       --bind 127.0.0.1 --shards 16 "${default_shape[@]}" "${ratio[@]}" \
       "${engine_args[@]}" --protected-mode no --dir "$TLS_DIR" --save '' \
       --tls-cert-file "$TLS_DIR/server.crt" --tls-key-file "$TLS_DIR/server.key" \
@@ -7120,6 +8040,8 @@ py tests/gate_history.py self-test >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || con
 py tests/gate_process_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
 py tests/gates_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
 py tests/gate_subset_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
+py tests/negative_build_cache_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
+py tests/blockfix4_arming_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
 py tests/redis_tcl_test.py >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
 py tests/wb_policy.py --self-test >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
 py tests/lb_stationary.py --self-test >> $TMPDIR/gate-abbagate-unit.txt 2>&1 || controls_ok=0
@@ -7194,6 +8116,7 @@ job_h3fix11_latency(){ h3fix11_case latency; }
 
 job_wave14_functions(){
   local label="wave14 function snapshot and journal history" scheduled="${WAVE14_CAPTURE_BINARY:-}"
+  local split_scheduled="${WAVE14_CAPTURE_SPLIT_BINARY:-}"
   local select=()
   [ "${WAVE14_CAPTURE_SINGLE:-0}" != 1 ] || select=(--single)
   row_begin "$label"
@@ -7206,7 +8129,16 @@ job_wave14_functions(){
     fi
     scheduled="$TMPDIR/scheduled/tomokv"
   fi
-  py tests/wave14_functions.py --binary "$scheduled" --oracle "$REDIS74_ROOT/src/redis-server" \
+  if [ -z "$split_scheduled" ]; then
+    if ! cmp -s build/split/tomokv-split "$SPLIT_BINARY" ||
+       ! taskset -c "$BUILD_CORES" python3 tools/wave14_capture.py --split --objects build/split \
+           --output "$TMPDIR/scheduled-split" >"$TMPDIR/build-split.log" 2>&1; then
+      bad "$label" "split scheduling twin must use selected split objects; see $TMPDIR/build-split.log"
+      return
+    fi
+    split_scheduled="$TMPDIR/scheduled-split/tomokv"
+  fi
+  py tests/wave14_functions.py --binary "$scheduled" --split-binary "$split_scheduled" --oracle "$REDIS74_ROOT/src/redis-server" \
       --port "$PORT" --cores "$CORES" --ratio "$GATE_RATIO" --output "$TMPDIR/proof" \
       "${select[@]}" >"$TMPDIR/proof.log" 2>&1 \
       && ok "$label" || bad "$label" "see $TMPDIR/proof.log"
@@ -7468,9 +8400,9 @@ job_evictcap(){
 job_infofix_latency(){
   local passed=1 mode tracking batch label="Redis 7.4 infofix exact latency batch witness"
   row_begin "$label"
-  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" -f Makefile -f tools/infofix_latency.mk \
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" -f Makefile -f tools/infofix_latency.mk \
       build/infofix-latency-unit >"$TMPDIR/build.log" 2>&1 &&
-      make -q -f Makefile -f tools/infofix_latency.mk build/infofix-latency-unit || passed=0
+      make -C build/split-units TOMO_SPLIT_BUILD=1 TOMO_SPLIT_TREE=1 BUILD_ROOT=build -q -f Makefile -f tools/infofix_latency.mk build/infofix-latency-unit || passed=0
   for mode in 1s 2s; do for tracking in 0 1; do for batch in 1 32; do
     taskset -c "$CORES" "${GATE_INFOFIX_LATENCY_UNIT:-build/infofix-latency-unit}" "$mode" "$tracking" "$batch" \
         >>"$TMPDIR/latency.log" 2>&1 || passed=0
@@ -7657,7 +8589,7 @@ zcboot(){
   SRVLOG=$(mktemp $TMPDIR/gate-srv-zc.XXXXXX)
   local shape=(--ratio "$GATE_RATIO")
   [ "${GATE_TXN_FUSED:-0}" != 1 ] || shape=(--thread-mode fused)
-  taskset -c $CORES "$1" --databases 1 --port $PORT --bind 127.0.0.1 --shards 16 "${shape[@]}" \
+  taskset -c $CORES "$(split_image "$1" "${shape[@]}")" --databases 1 --port $PORT --bind 127.0.0.1 --shards 16 "${shape[@]}" \
       --dir "$(mktemp -d "$TMPDIR/zc-data.XXXXXX")" --save '' --zc-min 16384 \
       --net-io "${GATE_ZC_NET_IO:-uring}" > "$SRVLOG" 2>&1 &
   SRV=$!
@@ -7697,10 +8629,16 @@ job_rldbg(){
 # enough that the load balancer moves no shards at all. So this row supplies both missing halves:
 # a debug build that states the ownership laws as assertions, and traffic that forces shard moves.
 row_begin "read-local ownership-invariant build"
+local source sources=()
+for source in src/main.cc src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
+  # The stand-alone fused image has its own main, with no strict boot wrapper.
+  case "$source" in src/core/flipctl.cc|src/core/strict_boot.cc|src/core/order_watermark.cc) continue;; esac
+  sources+=("$source")
+done
 pausable taskset -c "$BUILD_CORES" tests/parbuild.sh $RLDBG "$PWD/build/gate-cache/obj-rlcachedbg" \
-    "-std=c++20 -O2 -g -march=native -pthread -DTOMO_JEMALLOC -DTOMO_RL_CACHE_DEBUG -I." \
+    "-std=c++20 -O2 -g -march=native -pthread -DTOMO_JEMALLOC -DTOMO_RL_CACHE_DEBUG -DTOMO_PASS_REQUESTS_FUSED -I." \
     "-ljemalloc -luring -pthread -lssl -lcrypto -lm" \
-    src/main.cc src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c 2>$TMPDIR/gate-rlcachedbg-build.txt \
+    "${sources[@]}" 2>$TMPDIR/gate-rlcachedbg-build.txt \
     && ok "read-local ownership-invariant build" \
     || bad "read-local ownership-invariant build" "see $TMPDIR/gate-rlcachedbg-build.txt"
 }
@@ -7773,12 +8711,13 @@ job_core_tsan_build(){
   local source sources=()
   for source in src/net/*.cc src/core/*.cc src/cmd/*.cc src/snapshot/*.cc src/persist/*.cc src/store/*.cc third_party/lua/helpers/*.c; do
     # Match Makefile's SERVER_ONLY_SRC exclusion; this binary has its own main.
-    [ "$source" = src/core/version.cc ] || sources+=("$source")
+    case "$source" in src/core/version.cc|src/core/strict_boot.cc) continue;; esac
+    sources+=("$source")
   done
   mkdir -p "$RUN_DIR/unit-ready"
   pausable taskset -c "$BUILD_CORES" tests/parbuild.sh "$CORE_TSAN" \
       "$PWD/build/gate-cache/obj-core-tsan" \
-      '-std=c++20 -O1 -g -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -I.' \
+      '-std=c++20 -O1 -g -march=native -pthread -fsanitize=thread -fno-omit-frame-pointer -no-pie -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SPLIT_BUILD=1 -I.' \
       '-luring -pthread -lssl -lcrypto -lm' tests/core_concurrency_unit.cc "${sources[@]}" \
       >"$TMPDIR/build.log" 2>&1 && : > "$RUN_DIR/unit-ready/core-concurrency-tsan"
 }
@@ -7814,15 +8753,16 @@ tsan_unit(){
 # marker, just like core_tsan_build/waits_tsan_build. Build failure is a red row.
 job_racefix_tsan_build(){
   mkdir -p "$RUN_DIR/unit-ready"
-  pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" tsan \
+  pausable taskset -c "$BUILD_CORES" flock "$PWD/build/.make-tsan.lock" make -j"$BUILD_JOBS" tsan tsan-split \
       >"$TMPDIR/build.log" 2>&1 && : > "$RUN_DIR/unit-ready/racefix-tsan"
 }
 job_racefix_counters(){
-  local mode failed=0
+  local mode image failed=0
   row_begin "INFO command/socket counters (TSan, both modes)"
   if unit_ready racefix-tsan; then
     for mode in 2s 1s; do
-      py tests/racefix.py counters --binary build/tomokv-tsan --mode "$mode" \
+      image=build/tomokv-tsan; [ "$mode" != 2s ] || image=build/tomokv-split-tsan
+      py tests/racefix.py counters --binary "$image" --mode "$mode" \
           --cores "$CORES" --port "$PORT" --output "$TMPDIR/counters-$mode" \
           >"$TMPDIR/counters-$mode.log" 2>&1 || failed=1
     done
@@ -7866,32 +8806,42 @@ job_dbdefault(){
 job_production_units(){
   local target
   mkdir -p "$RUN_DIR/unit-ready"
-  pausable taskset -c "$BUILD_CORES" make -k -j"$BUILD_JOBS" \
+  # splitout: these programs link the server objects and use the split executor (ExLoop) and FLIP
+  # as harness and subjects, so tools/split_units.sh builds them against the tomokv-split objects
+  # (a split-configured copy of the tree) and copies them back to the same build/ paths.
+  # mdbqsbr-unit is an order-only build prerequisite of multidb-unit but is also
+  # executed separately: request its copy-back explicitly as well.
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -k -j"$BUILD_JOBS" \
       build/wave15-stream-unit build/wave15-stream-db0-unit build/wave15-flip-eof-unit build/wave15-flip-eof-db0-unit build/wave15-idle-unit build/wave15-idle-db0-unit build/expire-notify-unit build/ktls-lifetime-unit build/moverfix-unit build/moverfix-db0-unit build/publishfix-unit build/at15-unit build/at15-db0-unit build/execabort-watch-unit build/execabort-watch-db0-unit build/core-concurrency-unit build/atomic-survivors-unit build/exec1s-unit build/exec1s-word-tsan build/at412-owner build/txnorder-fifo-unit build/txnorder-fifo-db0-unit build/txnorder-chain-unit build/txnorder-chain-db0-unit build/txnorder-index-unit build/txnorder-index-db0-unit build/txnorder-retry-unit build/txnorder-wound-unit build/txnorder-wound-db0-unit build/txnorder-wake-unit build/txnorder-episodes build/txnorder-episodes-debug build/txnorder-watch-unit build/txnorder-watch-db0-unit build/netcmd-unit build/encodingfix-unit build/netcap-unit \
-      build/waits-unit build/rehash-waits-unit build/multidb-unit build/multidb-boundary-unit build/storesize-unit build/respresume-unit build/respresume-migration \
+      build/waits-unit build/rehash-waits-unit build/multidb-unit build/mdbqsbr-unit build/multidb-boundary-unit build/storesize-unit build/respresume-unit build/respresume-migration \
       build/gaterows5-units build/exbatch-unit build/exbatch-db0-unit build/wb-rule-units build/wbland-units build/rltopo-unit build/lbplanner-units build/shutdown-unit build/persistfix-units build/ktls-keyupdate build/ktls-keyupdate-unit build/flushfix-units build/splitlocal-unit build/reorder-engagement-unit build/reorder-engagement-unit-db0 build/racefix-climon build/aoforder-scheduled >"$TMPDIR/build.log" 2>&1
   # -q verifies prerequisites as well as output existence: a failed compile cannot reuse a stale
   # executable. Each dependent historical row owns the failure; this helper adds no gate row.
-  make -q build/respresume-unit && : > "$RUN_DIR/unit-ready/respresume-unit"
-  make -q build/respresume-migration && : > "$RUN_DIR/unit-ready/respresume-migration"
-  for target in wave15-stream-unit wave15-stream-db0-unit wave15-flip-eof-unit wave15-flip-eof-db0-unit wave15-idle-unit wave15-idle-db0-unit gaterows5-units expire-notify-unit ktls-lifetime-unit moverfix-unit moverfix-db0-unit publishfix-unit at15-unit at15-db0-unit execabort-watch-unit execabort-watch-db0-unit core-concurrency-unit atomic-survivors-unit exec1s-unit exec1s-word-tsan at412-owner txnorder-fifo-unit txnorder-fifo-db0-unit txnorder-chain-unit txnorder-chain-db0-unit txnorder-index-unit txnorder-index-db0-unit txnorder-retry-unit txnorder-wound-unit txnorder-wound-db0-unit txnorder-wake-unit txnorder-episodes txnorder-episodes-debug txnorder-watch-unit txnorder-watch-db0-unit netcmd-unit encodingfix-unit netcap-unit waits-unit rehash-waits-unit multidb-unit multidb-boundary-unit storesize-unit wb-rule-units wbland-units rltopo-unit lbplanner-units shutdown-unit persistfix-units exbatch-unit exbatch-db0-unit ktls-keyupdate ktls-keyupdate-unit flushfix-units splitlocal-unit reorder-engagement-unit reorder-engagement-unit-db0 racefix-climon aoforder-scheduled; do
-    make -q "build/$target" && : > "$RUN_DIR/unit-ready/$target"
+  tools/split_units.sh fresh build/respresume-unit && : > "$RUN_DIR/unit-ready/respresume-unit"
+  tools/split_units.sh fresh build/respresume-migration && : > "$RUN_DIR/unit-ready/respresume-migration"
+  for target in wave15-stream-unit wave15-stream-db0-unit wave15-flip-eof-unit wave15-flip-eof-db0-unit wave15-idle-unit wave15-idle-db0-unit gaterows5-units expire-notify-unit ktls-lifetime-unit moverfix-unit moverfix-db0-unit publishfix-unit at15-unit at15-db0-unit execabort-watch-unit execabort-watch-db0-unit core-concurrency-unit atomic-survivors-unit exec1s-unit exec1s-word-tsan at412-owner txnorder-fifo-unit txnorder-fifo-db0-unit txnorder-chain-unit txnorder-chain-db0-unit txnorder-index-unit txnorder-index-db0-unit txnorder-retry-unit txnorder-wound-unit txnorder-wound-db0-unit txnorder-wake-unit txnorder-episodes txnorder-episodes-debug txnorder-watch-unit txnorder-watch-db0-unit netcmd-unit encodingfix-unit netcap-unit waits-unit rehash-waits-unit multidb-unit mdbqsbr-unit multidb-boundary-unit storesize-unit wb-rule-units wbland-units rltopo-unit lbplanner-units shutdown-unit persistfix-units exbatch-unit exbatch-db0-unit ktls-keyupdate ktls-keyupdate-unit flushfix-units splitlocal-unit reorder-engagement-unit reorder-engagement-unit-db0 racefix-climon aoforder-scheduled; do
+    tools/split_units.sh fresh "build/$target" && : > "$RUN_DIR/unit-ready/$target"
   done
   pausable taskset -c "$BUILD_CORES" make -j"$BUILD_JOBS" mdbqsbr-live-arms \
       >"$TMPDIR/mdbqsbr-live-build.log" 2>&1 && : > "$RUN_DIR/unit-ready/mdbqsbr-live-arms"
-  pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/blockfix_cost.mk \
+  # splitout: the split-mode multidb rows' parked/no-wake arms (build/split-units/build/mdbqsbr2-*).
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -j"$BUILD_JOBS" mdbqsbr-live-arms \
+      >"$TMPDIR/mdbqsbr-live-split-build.log" 2>&1 && : > "$RUN_DIR/unit-ready/mdbqsbr-live-arms-split"
+  pausable taskset -c "$BUILD_CORES" make -o build/tomokv -f Makefile -f tools/blockfix_cost.mk \
       -j"$BUILD_JOBS" build/blockfix-cost >"$TMPDIR/blockfix-cost-build.log" 2>&1 &&
-      make -f Makefile -f tools/blockfix_cost.mk -q build/blockfix-cost \
+      make -o build/tomokv -f Makefile -f tools/blockfix_cost.mk -q build/blockfix-cost \
           build/tomokv.blockfix-cost.sha256 && : > "$RUN_DIR/unit-ready/blockfix-cost"
-  pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/blockfix2.mk \
+  # splitout: both fixtures include the split-executor/FLIP survivor checks (split objects).
+  local split_make=(make -C build/split-units TOMO_SPLIT_BUILD=1 TOMO_SPLIT_TREE=1 BUILD_ROOT=build)
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -f Makefile -f tools/blockfix2.mk \
       -j"$BUILD_JOBS" build/blockfix2-unit build/blockfix2-db0-unit >"$TMPDIR/blockfix2-build.log" 2>&1
   for target in blockfix2-unit blockfix2-db0-unit; do
-    make -f Makefile -f tools/blockfix2.mk -q "build/$target" && : > "$RUN_DIR/unit-ready/$target"
+    "${split_make[@]}" -f Makefile -f tools/blockfix2.mk -q "build/$target" && : > "$RUN_DIR/unit-ready/$target"
   done
-  pausable taskset -c "$BUILD_CORES" make -f Makefile -f tools/blockrace.mk \
+  pausable taskset -c "$BUILD_CORES" tools/split_units.sh build -f Makefile -f tools/blockrace.mk \
       -j"$BUILD_JOBS" build/blockrace-unit build/blockrace-db0-unit >"$TMPDIR/blockrace-build.log" 2>&1
   for target in blockrace-unit blockrace-db0-unit; do
-    make -f Makefile -f tools/blockrace.mk -q "build/$target" && : > "$RUN_DIR/unit-ready/$target"
+    "${split_make[@]}" -f Makefile -f tools/blockrace.mk -q "build/$target" && : > "$RUN_DIR/unit-ready/$target"
   done
   return 0
 }
@@ -7902,9 +8852,14 @@ job_multidb(){
   row_begin "$label"
   # This existing row now includes fresh parked/load/BLPOP boots and their wake
   # controls before the historical busy + serial-order pair. No new ledger row.
-  if unit_ready mdbqsbr-live-arms && py tests/mdbqsbr_live.py \
-      --binary "$CANDIDATE_BINARY" --parked-binary build/mdbqsbr2-park/tomokv \
-      --no-wake-binary build/mdbqsbr2-no-wake/tomokv --mode "$mode" \
+  # splitout: split-mode rows boot the parked/no-wake arms built in the split tree.
+  local arms=build arm_image=tomokv arms_ready=mdbqsbr-live-arms
+  if [ "$mode" != 1s ]; then
+    arms=build/split-units/build arm_image=tomokv-split arms_ready=mdbqsbr-live-arms-split
+  fi
+  if unit_ready "$arms_ready" && py tests/mdbqsbr_live.py \
+      --binary "$CANDIDATE_BINARY" --parked-binary "$arms/mdbqsbr2-park/$arm_image" \
+      --no-wake-binary "$arms/mdbqsbr2-no-wake/$arm_image" --mode "$mode" \
       --read-local "$read_local" --atomic "$atomic" --cores "$CORES" --port "$PORT" \
       --output "$TMPDIR/mdbqsbr-live" >"$TMPDIR/mdbqsbr-live.log" 2>&1; then live_ok=1; fi
   local boot_fn=boot
@@ -7945,6 +8900,22 @@ unit_ready(){
 }
 
 job_dependencies(){
+  # splitout: every job that waits for the release build also waits for tomokv-split, which
+  # split/FLIP boots run (split_image); it builds in parallel with the release build.
+  local listed
+  listed=$(job_dependencies_base "$1")
+  printf '%s\n' $listed
+  # No command-substitution just to normalize these finite dependency names:
+  # selection and initialization use this helper to construct the fixed graph.
+  local dependency
+  for dependency in $listed; do
+    if [ "$dependency" = release ] && [ "$1" != split_release ]; then
+      echo split_release
+      break
+    fi
+  done
+}
+job_dependencies_base(){
   local dependency
   case "$1" in
     perfio_stream)
@@ -7966,7 +8937,7 @@ job_dependencies(){
       for dependency in "${JOB_NAMES[@]}"; do
         [ "$dependency" = atomic_batteries ] || printf '%s\n' "$dependency"
       done;;
-    release|asan|rldbg|core_tsan_build|waits_tsan_build|racefix_tsan_build|tailgen_build|config_unit|filter_unit|ring_unit|storage_units|acl_metadata|cmd_metadata|abba_selftest|reorder_sync|witness_contracts) ;;
+    release|split_release|asan|rldbg|core_tsan_build|waits_tsan_build|racefix_tsan_build|tailgen_build|config_unit|filter_unit|ring_unit|storage_units|acl_metadata|cmd_metadata|abba_selftest|reorder_sync|witness_contracts) ;;
     flip_unit) echo production_units;; # ctlfix-unit links the shared release objects
     stallfix_units|core_units|flipfix_units|flipfix5_units|flipfix6_units|flipfix7_units|atomfix6_units) echo 'production_units core_tsan_build';;
     block11_units|block11_snapshot_units) echo 'production_units core_tsan_build';;
@@ -7975,6 +8946,39 @@ job_dependencies(){
     collapse11_units) echo 'production_units core_tsan_build';;
     hot8hang11_units) echo 'production_units core_tsan_build';;
     hang12_units) echo 'production_units core_tsan_build';;
+    # These rows share the mdbqsbr ASAN/TSAN objects. Let their existing build
+    # owners finish before another make can write the same output paths.
+    rlrelax_units) echo production_units;;
+    strictorder_units) echo 'production_units rlrelax_units';;
+    rl12strictfix_units) echo strictorder_units;;
+    rl12strictfix_negative) echo rl12strictfix_units;;
+    rl12strictfix_live) echo release;;
+    # The NC linker also consumes strictorder-release objects, which do not
+    # exist after the ordinary release build on a clean checkout.
+    rl12_broad|rl12_partial)
+      if [ "${GATE_RL12_PREBUILT_UNITS:-0}" = 1 ] && [ "$GATE_PARTIAL" = 1 ]; then
+        # Diagnostic only: each row requires make -q freshness, not file existence.
+        echo release
+      else echo 'release strictorder_units'; fi;;
+    rl12_ack) echo 'release strictplumb_units';;
+    rl12_observe) echo 'release';;
+    rl12_multidb) echo 'release';;
+    rl12_sensitivity) echo 'release';;
+    rl12_identity) echo 'release';;
+    rl12_migration) echo 'release';;
+    rl12_flip) echo 'release';;
+    strictorder-nc) echo strictplumb_units;;
+    strict3gate_live|strict3mget_live|strict3live_liveness|strict3live-litmus-*) echo release;;
+    strict3mget_units) echo strictplumb_units;;
+    # The forced rows read the fixtures strictplumb_units builds (and the release fixture objects
+    # the negative-control links reuse); the hold rows boot the candidate or their own builds.
+    strict4gate_forced|strict4mk_forced|strict4fix_forced) echo strictplumb_units;;
+    strict4mk_hold-*) echo release;;
+    # strict5adopt: the forced row reads the owner fixtures strictplumb_units builds (its
+    # negative-control trees are whole release fixture builds); the idle chain boots the candidate.
+    strict5poll_forced) echo strictplumb_units;;
+    strict5poll_idle_chain) echo release;;
+    strictv_boot|strictv_identity|strictorder-control|strictorder-*) echo release;;
     rlorder_units) echo 'production_units core_tsan_build';;
     rlxshard_units) echo 'production_units core_tsan_build';;
     racefix_counters) echo racefix_tsan_build;;
@@ -7996,7 +9000,11 @@ job_dependencies(){
 }
 job_ready(){
   local dependency
-  for dependency in $(job_dependencies "$1"); do
+  [[ ${JOB_DEPENDENCIES[$1]+known} ]] || {
+    echo "gate dependency graph has no job: $1" >&2
+    return 1
+  }
+  for dependency in ${JOB_DEPENDENCIES[$1]}; do
     [ -f "$RUN_DIR/jobs/$dependency/done" ] || return 1
   done
   return 0
@@ -8006,6 +9014,14 @@ job_ready(){
 if [ "${GATE_PARTIAL:-0}" = 1 ]; then
   plan_jobs
   select_jobs || exit $?
+  # Serverless subsets can omit release. Bind their existing candidate before
+  # starting any worker; release-containing runs bind after their initial build.
+  if [[ " ${JOB_NAMES[*]} " != *' release '* ]]; then
+    candidate_identity_capture || {
+      echo 'GATE PREFLIGHT: cannot capture candidate identity' >&2
+      exit 2
+    }
+  fi
 fi
 MISSING=
 for tool in g++ make python3 redis-cli memtier_benchmark ss taskset timeout awk setarch flock; do
@@ -8053,6 +9069,8 @@ for root in inbox eval segments notify functions waitaof misconf; do collect_job
 collect_job wave14_functions
 for SF4_CASE in cap tracking blocked shutdown dirty; do collect_job "scriptfix4-$SF4_CASE"; done
 collect_job release
+collect_job split_release
+collect_job splitout_boot
 collect_job storefix5
 
 collect_job asan
@@ -8147,6 +9165,61 @@ collect_job hot8hang11_units
 collect_job hang12_units
 # rlorder: one serverless row and eight live rows (one boot each), in JOB_NAMES for every tier and
 # collected here, before the quick exit: DQ=+9, DF=+9.
+# RLHASH collect sites are before the quick-tier exit: five units + 8 x 3 live = 29.
+collect_job rlhash_units
+for RH_ENGINE in uring epoll; do for RH_ATOMIC in 0 1; do for RH_REORDER in 0 1; do
+  collect_job "rlhash-$RH_ENGINE-$RH_ATOMIC-$RH_REORDER"
+done; done; done
+collect_job rlrelax_units
+for RK_ENGINE in uring epoll; do for RK_ATOMIC in 0 1; do for RK_REORDER in 0 1; do
+  collect_job "rlrelax-$RK_ENGINE-$RK_ATOMIC-$RK_REORDER"
+done; done; done
+# Strict-order: 23 aggregate rows at this line BEFORE the quick-tier exit.
+collect_job strictorder_units
+# strictv1: +3 quick/+3 full at these collection lines BEFORE the quick exit.
+collect_job strictv_boot
+collect_job strictv_identity
+collect_job strictv_plumbing
+collect_job strictplumb_units
+collect_job strictplumb_live
+collect_job strict3gate_live
+collect_job strict3mget_units
+collect_job strict3mget_live
+# strict3live: +9 quick / +9 full, counted here BEFORE the quick-tier exit.
+collect_job strict3live_liveness
+for SL_RL in 0 1; do for SL_RO in 0 1; do for SL_NET in uring epoll; do
+  collect_job "strict3live-litmus-rl$SL_RL-ro$SL_RO-$SL_NET"
+done; done; done
+# strict4val: +6 quick / +6 full, counted here BEFORE the quick-tier exit.
+collect_job strict4gate_forced
+collect_job strict4mk_forced
+collect_job strict4fix_forced
+for S4_FLAVOR in release asan tsan; do collect_job "strict4mk_hold-$S4_FLAVOR"; done
+# strict5adopt: +2 quick / +2 full, counted here BEFORE the quick-tier exit.
+collect_job strict5poll_forced
+collect_job strict5poll_idle_chain
+# +3 quick / +3 full, counted here BEFORE the quick-tier exit.
+collect_job rl12strictfix_units
+collect_job rl12strictfix_negative
+collect_job rl12strictfix_live
+collect_job rl12_ack
+collect_job rl12_flip
+collect_job rl12_migration
+collect_job rl12_identity
+collect_job rl12_sensitivity
+collect_job rl12_partial
+collect_job rl12_multidb
+collect_job rl12_observe
+collect_job rl12_broad
+collect_job rl12_torn_shapes
+collect_job strictorder-control
+collect_job strictorder-nc
+for SO_MODE in 1s 2s; do for SO_RL in 0 1; do for SO_RO in 0 1; do
+  [ "$SO_MODE" = 1s ] || { [ "$SO_RL" = 0 ] && [ "$SO_RO" = 0 ]; } || continue
+  for SO_AT in 0 1; do for SO_NET in uring epoll; do
+    collect_job "strictorder-$SO_MODE-rl$SO_RL-ro$SO_RO-at$SO_AT-$SO_NET"
+  done; done
+ done; done; done
 collect_job rlorder_units
 for RO_ENGINE in uring epoll; do for RO_ATOMIC in 0 1; do for RO_REORDER in 0 1; do
   collect_job "rlorder-$RO_ENGINE-$RO_ATOMIC-$RO_REORDER"
@@ -8531,8 +9604,10 @@ fi
 stop
 set_slot 0
 
+# gatefix23: +1 quick/full row; candidate and link-input identities must survive all jobs.
 if [ "$TIER" = quick ]; then
   join_workers
+  candidate_identity
   phase end
   program_state "$EXPECT_QUICK"
   echo; echo "GATE(quick): $PASS ok, $FAIL FAIL (wall $((SECONDS-GATE_STARTED))s)"; [ $FAIL -eq 0 ] || exit 1; exit 0
@@ -8742,7 +9817,7 @@ PY
       nic_kill_srv $NIC_PORT || return 1
       # --protected-mode no: protected mode (vanilla-compat: no bind check) denies non-local
       # peers when no password is set — which is every NIC cell.
-      NIC_SRV_CORES=$2 nic_boot "gate_$1" "$CPP" --databases 1 --port $NIC_PORT --bind $NIC_SRV_IP --ratio $3 --shards $4 --protected-mode no || return 1
+      NIC_SRV_CORES=$2 nic_boot "gate_$1" "$CPP" --databases 1 --port $NIC_PORT --bind $NIC_SRV_IP --thread-mode fused --shards $4 --protected-mode no || return 1
       NIC_TO=1200 NIC_LG_CORES=$6 nic_memtier -t 16 -c 4 --pipeline=32 --ratio=1:0 --key-pattern=P:P \
           --key-minimum=1 --key-maximum=$KMAX -n allkeys -d 64 >/dev/null 2>&1
       local f=$BL_LOGDIR/g_$1.log
@@ -8779,6 +9854,7 @@ else
   say "NIC regression cells" "NOT RUN ($NIC_NOT_RUN)"
 fi
 
+candidate_identity
 phase end
 program_state "$((EXPECT_FULL+NIC_CHECKED))"
 GATE_CLEANUP_RC=$ABBA_CLEANUP_RC

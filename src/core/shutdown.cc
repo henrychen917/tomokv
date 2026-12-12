@@ -99,6 +99,14 @@ void IoLoop::shutdown_clients_after_join() {
     wb_.bind_plain_hold([](void* context, Client& client) {
         auto* loop = static_cast<IoLoop*>(context);
         auto& rob = client.rob();
+#if TOMO_STRICT_BUILD
+        // BUGS9: the strict engine's serve calls this hook after EVERY retirement
+        // (TOMO_WB_POST_DRAIN, wb.h: its live hook also wakes strict waiters), not only for a
+        // live plain hold, so it must test liveness itself, as init()'s hook does. Without the
+        // test, retiring an owed reply here (SHUTDOWN NOSAVE during a busy script leaves one)
+        // released the empty hold's kNone slot and PlainReadHolds::release aborted.
+        if (!rob.plain_hold().live()) return;
+#endif
         loop->scatter_pool_.plain_hold_retire(*loop->srv_, rob.plain_hold(), rob.flush_id(),
                                               rob.quiesced(), loop->self_->id());
     });
@@ -257,14 +265,17 @@ void IoLoop::shutdown_clients_after_join() {
     pending_serve_.clear();
     pending_handoffs_.clear();
     script_busy_client_posts_.clear();
+    capacity_waiters_.clear();  // BUGS9: every member is a gathered client (clients())
     client_migrations_.clear();
     while (!pending_releases_.empty()) {
         auto r = pending_releases_.front();
         pending_releases_.pop_front();
         release(r.shard, r.ptr);
     }
+#if TOMO_SPLIT_BUILD
     for (const BorrowRelease& r : flip_borrow_releases_) release(r.shard, r.ptr);
     flip_borrow_releases_.clear();
+#endif
     // TLS MULTI retirement and pre-join send completions can already have
     // published releases. Drain every inbox here, including owners whose IO
     // destructor ran earlier; no worker remains to consume these channels.

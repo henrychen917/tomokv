@@ -18,6 +18,16 @@ import subprocess
 import tarfile
 
 
+# What the copied Makefile needs for `make -n -B <objects>/tomokv` and the link run here:
+# the assert map generator, the strictorder_tools.mk include, the link-script generator and the
+# layout checker ($(BIN) prerequisites; the generated script is <objects>/strict_engine.ld from
+# the build of those objects) and the prerequisites of the db0 main.o adapter. A dry run
+# executes no Python, so their imports are not needed.
+MAKEFILE_TOOLS = ('tools/assert_map.py', 'tools/strictorder_tools.mk', 'tools/strict_engine_ldscript.py',
+                  'tools/strict_engine_layout.py',
+                  'tools/strict_boot_link.py', 'tools/lbstall_artifacts.py')
+
+
 HOOK = '''
     // Disposable aoforder scheduling hook: two groups install in opposite shard orders.
     if (state.atomic_write && state.kind == Kind::Mset && op.argc() == 5) {
@@ -48,8 +58,9 @@ def main():
     affinity = ','.join(map(str, sorted(os.sched_getaffinity(0))))
     prefix = ['taskset', '-c', affinity]
     if args.ref:
+        # ls-tree lists only the files that exist at that revision.
         extras = subprocess.check_output(['git', 'ls-tree', '--name-only', args.ref,
-                                          'tools/assert_map.py'], cwd=root, text=True).splitlines()
+                                          *MAKEFILE_TOOLS], cwd=root, text=True).splitlines()
         archive = subprocess.check_output(prefix + ['git', 'archive', args.ref,
                                                    'src', 'third_party', 'Makefile', *extras], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -59,7 +70,8 @@ def main():
             shutil.copytree(root / name, source / name, dirs_exist_ok=True)
         shutil.copy2(root / 'Makefile', source / 'Makefile')
         (source / 'tools').mkdir(exist_ok=True)
-        shutil.copy2(root / 'tools/assert_map.py', source / 'tools/assert_map.py')
+        for name in MAKEFILE_TOOLS:
+            shutil.copy2(root / name, source / name)
     path = source / 'src/cmd/scatter_engine.inc'
     text = cpp.read(path)
     anchor = '/* TOMO_TOOL_ANCHOR aoforder-expiry */'
@@ -70,8 +82,10 @@ def main():
     if args.prepare_only:
         print('source hooks prepared:', source)
         return
+    # splitout: the split tree's executable is tomokv-split (the Makefile passes its name).
     dry = subprocess.check_output(prefix + ['make', '-n', '-B',
-        f'BUILD_ROOT={objects}', str(objects / 'tomokv')], cwd=source, text=True)
+        f'BUILD_ROOT={objects}', str(objects / os.environ.get('TOMO_BIN_NAME', 'tomokv'))],
+        cwd=source, text=True)
     commands = [shlex.split(line) for line in dry.splitlines()
                 if line.startswith(('g++ ', 'c++ ', 'clang++ '))]
     compiles = [cmd for cmd in commands if '-c' in cmd and 'src/cmd/xshard.cc' in cmd]

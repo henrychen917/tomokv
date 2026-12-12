@@ -17,6 +17,29 @@ REMOVALS = ('SET+RENAME,MSET+RENAME,EXPIRE(EXISTS)+RENAME,FLUSHDB+RENAME,FLUSHAL
             'FLUSHDB-ASYNC+RENAME,FLUSHALL-ASYNC+RENAME,DEL+RENAME(ctl)')
 
 
+def natural_vacuous(summary, records):
+    """Only a clean, complete run that missed the live-record window may re-arm."""
+    attempts = [r for r in records if 'i' in r]
+    return (summary.get('attempts') == 128 and summary.get('parked') == 128 and
+            summary.get('hits') == 0 and summary.get('served') == 128 and
+            summary.get('hit_defects') == 0 and summary.get('nonhit_defects') == 0 and
+            summary.get('served_after_long') == 0 and
+            len(attempts) == 128 and all(r.get('eval') == '1' and r.get('mset') == '+OK' and
+                                       r.get('served_within_grace') for r in attempts))
+
+
+def rearm_natural(perform, limit=8):
+    """Fresh child/boot per attempt; exhausted or defective arms remain failures."""
+    attempts = []
+    for attempt in range(limit):
+        row = perform(attempt)
+        assert not (row['passed'] and row['vacuous']), 'a vacuous natural witness cannot pass'
+        attempts.append(row)
+        if row['passed'] or not row['vacuous']:
+            break
+    return dict(attempts[-1], attempts=attempts)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', required=True)
@@ -43,23 +66,36 @@ def main():
 
     def run(server, mode, rl, atomic, script, extra, check):
         label = '-'.join(map(str, [server, mode, rl, atomic, len(results)]))
-        dest = a.output / label
-        dest.mkdir()
-        cmd = [sys.executable, str(ROOT / 'blockfix4_repro' / script), '--server', server,
-               '--mode', mode, '--rl', str(rl), '--atomic', str(atomic), '--port', str(a.port)] + extra
-        child_env = dict(env, BLOCKFIX4_OUTPUT=str(dest.resolve()))
-        with (dest / 'stdout.log').open('w') as out:
-            proc = subprocess.run(cmd, env=child_env, stdout=out, stderr=subprocess.STDOUT, timeout=240)
-        logs = list((dest / 'logs').glob('*.jsonl'))
-        records = [json.loads(line) for path in logs for line in path.read_text().splitlines()]
-        summaries = [r for r in records if r.get('event') == 'summary']
-        errors = []
-        if proc.returncode or len(summaries) != 1:
-            errors.append(f'child rc={proc.returncode}, summaries={len(summaries)}')
-        else:
-            errors += check(summaries[0], records, server)
-        row = dict(label=label, command=cmd, passed=not errors, errors=errors,
-                   summary=summaries[0] if summaries else None)
+        natural = script == 'item1_natural.py'
+
+        def perform(attempt):
+            # A new child owns a new server, clients and key population. Keep
+            # each 128-attempt witness and its semantic checks exactly intact.
+            dest = a.output / (label + (f'-arm{attempt + 1}' if natural else ''))
+            dest.mkdir()
+            cmd = [sys.executable, str(ROOT / 'blockfix4_repro' / script), '--server', server,
+                   '--mode', mode, '--rl', str(rl), '--atomic', str(atomic), '--port', str(a.port)] + extra
+            child_env = dict(env, BLOCKFIX4_OUTPUT=str(dest.resolve()))
+            with (dest / 'stdout.log').open('w') as out:
+                proc = subprocess.run(cmd, env=child_env, stdout=out, stderr=subprocess.STDOUT, timeout=240)
+            logs = list((dest / 'logs').glob('*.jsonl'))
+            records = [json.loads(line) for path in logs for line in path.read_text().splitlines()]
+            summaries = [r for r in records if r.get('event') == 'summary']
+            errors = []
+            if proc.returncode or len(summaries) != 1:
+                errors.append(f'child rc={proc.returncode}, summaries={len(summaries)}')
+            else:
+                errors += check(summaries[0], records, server)
+            vacuous = (natural and proc.returncode == 0 and len(summaries) == 1 and
+                       natural_vacuous(summaries[0], records))
+            if vacuous:
+                print(label, f'UNARMED fresh boot {attempt + 1}/8', flush=True)
+            return dict(label=label, command=cmd, passed=not errors, errors=errors,
+                        vacuous=vacuous, output=str(dest),
+                        summary=summaries[0] if summaries else None)
+
+        row = rearm_natural(perform) if natural else perform(0)
+        errors = row['errors']
         results.append(row)
         print(label, 'PASS' if not errors else 'FAIL', '; '.join(errors), flush=True)
         (a.output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')

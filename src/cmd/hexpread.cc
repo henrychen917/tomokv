@@ -18,7 +18,7 @@ namespace tomo {
 namespace hexpread {
 // Reply-only field visibility for an immutable atomic predecessor. Storage is command-local;
 // all table walks and random state changes stay in the cold expiry implementation.
-struct HashReadView {
+struct HashReplyView {
     const HashFieldTtl* ttls = nullptr;
     int64_t now_ms = 0;
     uint32_t expired = 0;
@@ -29,7 +29,7 @@ struct HashReadView {
     }
     uint64_t random(uint64_t seed, uint64_t bound);
 };
-bool hash_ttl_read_view(Shard& shard, Op& op, KvObj*& object, HashReadView& view);
+bool hash_ttl_read_view(Shard& shard, Op& op, KvObj*& object, HashReplyView& view);
 
 bool parse_i64(Slice text, int64_t& value) {
     if (text.n == 0 || text.n >= 21) return false;
@@ -117,7 +117,7 @@ void reply_scan(Op& op, uint64_t cursor, const std::vector<ScanItem>& items, boo
 
 enum class GetAllMode : uint8_t { Fields, Values, Both };
 
-bool filtered_select_unique(HashReadView& view, uint32_t population, uint32_t count,
+bool filtered_select_unique(HashReplyView& view, uint32_t population, uint32_t count,
                             std::vector<uint32_t>& selected) {
     try {
         selected.reserve(count);
@@ -146,7 +146,7 @@ bool filtered_select_unique(HashReadView& view, uint32_t population, uint32_t co
     }
 }
 
-void filtered_cmd_hget(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hget(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     (void)shard;
     Slice value;
     if (!object || !view.visible(op.arg(2)) || !hash_field_value_ro(object, op.arg(2), value))
@@ -155,7 +155,7 @@ void filtered_cmd_hget(Shard& shard, Op& op, KvObj* object, HashReadView& view) 
         reply_bulk(op.sink(), value);
 }
 
-void filtered_cmd_hmget(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hmget(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     (void)shard;
     reply_array_header(op.sink(), op.argc() - 2);
     for (uint32_t i = 2; i < op.argc(); i++) {
@@ -167,12 +167,12 @@ void filtered_cmd_hmget(Shard& shard, Op& op, KvObj* object, HashReadView& view)
     }
 }
 
-void filtered_cmd_hlen(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hlen(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     (void)shard;
     reply_int(op.sink(), object ? (hash_ttl_field_count(object) - view.expired) : 0);
 }
 
-void filtered_cmd_hexists(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hexists(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     (void)shard;
     Slice value;
     reply_int(
@@ -180,7 +180,7 @@ void filtered_cmd_hexists(Shard& shard, Op& op, KvObj* object, HashReadView& vie
         object && view.visible(op.arg(2)) && hash_field_value_ro(object, op.arg(2), value) ? 1 : 0);
 }
 
-void filtered_cmd_hstrlen(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hstrlen(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     (void)shard;
     Slice value;
     reply_int(op.sink(),
@@ -190,7 +190,7 @@ void filtered_cmd_hstrlen(Shard& shard, Op& op, KvObj* object, HashReadView& vie
 }
 
 void filtered_generic_getall(Shard& shard, Op& op, GetAllMode mode, KvObj* object,
-                             HashReadView& view) {
+                             HashReplyView& view) {
     (void)shard;
     if (!object) {
         if (mode == GetAllMode::Both)
@@ -206,7 +206,7 @@ void filtered_generic_getall(Shard& shard, Op& op, GetAllMode mode, KvObj* objec
         reply_array_header(op.sink(), count);
     struct Context {
         Op& op;
-        HashReadView& view;
+        HashReplyView& view;
         GetAllMode mode;
     } context{op, view, mode};
     hash_read_visit(object, 0, 0, &context, [](void* raw, Slice field, Slice value) {
@@ -217,7 +217,7 @@ void filtered_generic_getall(Shard& shard, Op& op, GetAllMode mode, KvObj* objec
     });
 }
 
-void filtered_cmd_hscan(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hscan(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     uint64_t cursor = 0;
     if (!command_parse_scan_cursor(op.arg(2), cursor)) {
         reply_err(op.sink(), "ERR invalid cursor");
@@ -235,7 +235,7 @@ void filtered_cmd_hscan(Shard& shard, Op& op, KvObj* object, HashReadView& view)
     std::vector<ScanItem> items;
     try {
         struct Context {
-            HashReadView& view;
+            HashReplyView& view;
             ScanOptions& options;
             std::vector<ScanItem>& items;
         } context{view, options, items};
@@ -256,7 +256,7 @@ void filtered_cmd_hscan(Shard& shard, Op& op, KvObj* object, HashReadView& view)
     reply_scan(op, cursor, items, options.no_values);
 }
 
-void filtered_cmd_hrandfield(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+void filtered_cmd_hrandfield(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     int64_t signed_count = 0;
     bool with_values = false;
     if (op.argc() >= 3) {
@@ -305,7 +305,7 @@ void filtered_cmd_hrandfield(Shard& shard, Op& op, KvObj* object, HashReadView& 
     try {
         live.reserve(population);
         struct Context {
-            HashReadView& view;
+            HashReplyView& view;
             std::vector<ScanItem>& live;
         } context{view, live};
         hash_read_visit(object, 0, 0, &context, [](void* raw, Slice field, Slice value) {
@@ -378,12 +378,12 @@ void filtered_cmd_hrandfield(Shard& shard, Op& op, KvObj* object, HashReadView& 
     }
 }
 
-bool HashReadView::field_live(Slice field) const {
+bool HashReplyView::field_live(Slice field) const {
     const int64_t at = ttls->get(field);
     return at < 0 || at > now_ms;
 }
 
-uint64_t HashReadView::random(uint64_t seed, uint64_t bound) {
+uint64_t HashReplyView::random(uint64_t seed, uint64_t bound) {
     // Do not update the parked hash's PRNG. Only this reply's generator advances.
     if (!random_state) {
         timespec ts{};
@@ -398,7 +398,7 @@ uint64_t HashReadView::random(uint64_t seed, uint64_t bound) {
     return static_cast<uint64_t>((static_cast<unsigned __int128>(value) * bound) >> 64);
 }
 
-void hash_fill_read_view(Shard& shard, KvObj*& object, HashReadView& view) {
+void hash_fill_read_view(Shard& shard, KvObj*& object, HashReplyView& view) {
     HashFieldTtl** slot = hash_ttl_slot(object);
     view.ttls = slot ? *slot : nullptr;
     view.now_ms = shard.now_ms();
@@ -411,13 +411,13 @@ void hash_fill_read_view(Shard& shard, KvObj*& object, HashReadView& view) {
     }
 }
 
-bool hash_ttl_read_view(Shard& shard, Op& op, KvObj*& object, HashReadView& view) {
+bool hash_ttl_read_view(Shard& shard, Op& op, KvObj*& object, HashReplyView& view) {
     if (shard.store().atomic_read_owns_value(op.hash, op.key(), object)) return false;
     hash_fill_read_view(shard, object, view);
     return true;
 }
 
-bool hash_filtered_reply(Shard& shard, Op& op, KvObj* object, HashReadView& view) {
+bool hash_filtered_reply(Shard& shard, Op& op, KvObj* object, HashReplyView& view) {
     const char* name = op.spec->name;
     if (std::strcmp(name, "HGET") == 0)
         filtered_cmd_hget(shard, op, object, view);
@@ -453,7 +453,7 @@ bool hash_parked_reply(Shard& shard, Op& op) {
         shard.store().atomic_resolve(op.hash, op.key(), shard.store().atomic_read_epoch());
     if (!object || !object->is_type(Type::Hash)) return false;
     KvObj* found = object;
-    HashReadView view;
+    HashReplyView view;
     if (!hash_ttl_read_view(shard, op, object, view)) return false;
     shard.note_keyspace_read(found);
     return hash_filtered_reply(shard, op, object, view);
@@ -463,7 +463,7 @@ bool hash_parked_reply(Shard& shard, Op& op) {
 // already booked the keyspace hit; filter lapsed fields without reaping. False: not answered.
 bool hash_capture_reply(Shard& shard, Op& op, KvObj* object) {
     using namespace hexpread;
-    HashReadView view;
+    HashReplyView view;
     hash_fill_read_view(shard, object, view);
     return hash_filtered_reply(shard, op, object, view);
 }

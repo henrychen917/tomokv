@@ -271,6 +271,21 @@ class CorrectnessBudgetWiring(unittest.TestCase):
         cases = [(label, '') for label in labels]
         cases.append(('ABBA comparison + saturation negative controls', 'with-scheduler-controls'))
         cases.append(('at412 T6', ''))
+        cases.append(('strictfix: every seeded defect fails its exact negative-control witness', ''))
+        release_budgets = {
+            'ASAN build': (1260,
+                'gatefix28-rel12-5f7be975fc-2026-12-12-1907-898.94s-plus-40pct-rounded-'
+                'includes-split-asan-since-gatefix23-B6'),
+            'ACLKEYS3 last-owner-task wake': (1020,
+                'gatefix28-rel12-5f7be975fc-2026-12-12-1907-710.85s-plus-40pct-rounded'),
+            'strict default: function diff to the pre-split default 504a9967e1 '
+            '(every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO': (1020,
+                'gatefix28-rel12-5f7be975fc-2026-12-12-1907-694.32s-plus-40pct-rounded'),
+            'build dependency: make build/rl12strictfix/negative-build': (1560,
+                'gatefix28-proof-2026-12-13-gate-run.mr4JRj-960.87s-cold-build-plus-40pct-'
+                'rounded-1380s-max-consumer-1113.87s-end-to-end-1560s-floor'),
+        }
+        cases.extend((label, '') for label in release_budgets)
         stub = r'''
 set -u
 ROW_PLAN="$TMPDIR/plan.json"
@@ -285,9 +300,13 @@ row_begin "$FIXTURE_LABEL" "$FIXTURE_CONTEXT"
                                                ('no-history-conservative-default', 900, 900)):
                     with self.subTest(label=label, context=context, basis=basis):
                         if label == 'ABBA comparison + saturation negative controls':
-                            expected = 660
+                            expected = 840
                         if label == 'at412 T6':
                             expected = 2400
+                        if label.startswith('strictfix: every seeded defect'):
+                            expected = 1560
+                        if label in release_budgets:
+                            expected = release_budgets[label][0]
                         plan = dict(schema=1, defaults=dict(fallback_seconds=900), rows={label: dict(
                             timeout_seconds=limit, median_seconds=114, basis=basis)})
                         (Path(tmp) / 'plan.json').write_text(json.dumps(plan))
@@ -296,11 +315,16 @@ row_begin "$FIXTURE_LABEL" "$FIXTURE_CONTEXT"
                             text=True, capture_output=True, timeout=5)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn(f'WATCH\t{expected}\t', result.stdout)
+                        if label in release_budgets:
+                            self.assertIn(f'WATCH\t{expected}\t{release_budgets[label][1]}', result.stdout)
                         if label == 'ABBA comparison + saturation negative controls':
-                            self.assertIn('WATCH\t660\tabba-selftest-wave7-landing-442.80s-plus-40pct-rounded',
+                            self.assertIn('WATCH\t840\tabba-selftest-gatefix26-2026-12-12-589.78s-plus-40pct-rounded',
                                           result.stdout)
                         if label == 'at412 T6':
                             self.assertIn('WATCH\t2400\tat412-T6-75-storms-30.5s-each', result.stdout)
+                        if label.startswith('strictfix: every seeded defect'):
+                            self.assertIn('WATCH\t1560\tstrictfix-negative-1113.87s-end-to-end-plus-'
+                                          '40pct-rounded', result.stdout)
 
 
 class LedgerWiring(unittest.TestCase):
@@ -308,6 +332,7 @@ class LedgerWiring(unittest.TestCase):
                           'tests/gate_receipt.py', 'tests/abba_instrument.py',
                           'tests/background_environment_test.py', 'tests/gate_history.py',
                           'tests/gate_process_test.py', 'tests/gates_test.py', 'tests/gate_subset_test.py',
+                          'tests/negative_build_cache_test.py', 'tests/blockfix4_arming_test.py',
                           'tests/redis_tcl_test.py',
                           'tests/wb_policy.py', 'tests/lb_stationary.py', 'tests/netio.py',
                           'tests/gateprod.py', 'tests/tailgen_stall.py')
@@ -353,7 +378,7 @@ py(){
   # New control helpers must not accidentally inherit the feature-cell verdict.
   case "$1" in
     tests/feature_gate.py) return "$WIRE_RC";;
-    tests/abbagate.py|tests/gate_quiet.py|tests/gate_measurements.py|tests/gate_receipt.py|tests/abba_instrument.py|tests/background_environment_test.py|tests/gate_history.py|tests/gate_process_test.py|tests/gates_test.py|tests/gate_subset_test.py|tests/redis_tcl_test.py|tests/wb_policy.py|tests/lb_stationary.py|tests/netio.py|tests/gateprod.py|tests/tailgen_stall.py)
+    tests/abbagate.py|tests/gate_quiet.py|tests/gate_measurements.py|tests/gate_receipt.py|tests/abba_instrument.py|tests/background_environment_test.py|tests/gate_history.py|tests/gate_process_test.py|tests/gates_test.py|tests/gate_subset_test.py|tests/negative_build_cache_test.py|tests/blockfix4_arming_test.py|tests/redis_tcl_test.py|tests/wb_policy.py|tests/lb_stationary.py|tests/netio.py|tests/gateprod.py|tests/tailgen_stall.py)
       printf '%s\\n' "$1" >> "$WIRE_CONTROLS"
       if [ -z "$WIRE_ABBA_HELPER" ] || [ "$1" = "$WIRE_ABBA_HELPER" ]; then
         return "$WIRE_ABBA_RC"
@@ -552,6 +577,7 @@ class NICPrerequisites(unittest.TestCase):
         # printer. Only host observations and NIC work are fake; no namespace is touched.
         stub = r'''
 PORT=25000; PERF_SERVER_CORES=96-103; PERF_LOAD_CORES=104-111; CANDIDATE_BINARY=/unused-server
+candidate_identity(){ :; } # the candidate guard has its own failure controls
 ROW_ID=
 [(){
   if [[ $# = 3 && ( $1 = -f || $1 = -x ) && $2 = /usr/bin/redis-cli ]]; then
@@ -583,7 +609,10 @@ nic_assert_link(){
 }
 nic_kill_srv(){ :; }
 nic_tune(){ :; }
-nic_boot(){ printf '%s\n' "$NIC_CLI_BIN" >> "$TMPDIR/clients"; }
+nic_boot(){
+  printf '%s\n' "$NIC_CLI_BIN" >> "$TMPDIR/clients"
+  printf '%s\0' "$@" > "$TMPDIR/boot-argv"
+}
 nic_memtier(){ printf 'Totals %s\n' "$WIRE_RATE"; }
 '''
         with tempfile.TemporaryDirectory(prefix='nic-prereqs-', dir=root / 'build') as temporary:
@@ -618,6 +647,8 @@ nic_memtier(){ printf 'Totals %s\n' "$WIRE_RATE"; }
             self.assertEqual(result.stderr, '')
             return SimpleNamespace(stdout=result.stdout, explicit=str(explicit), fallback=str(fallback),
                 checked=int((directory / 'checked').read_text()),
+                boot_argv=((directory / 'boot-argv').read_bytes().decode().rstrip('\0').split('\0')
+                           if (directory / 'boot-argv').exists() else []),
                 **{name: (directory / name).read_text().splitlines()
                    for name in ('events', 'rows', 'clients')})
 
@@ -642,6 +673,8 @@ nic_memtier(){ printf 'Totals %s\n' "$WIRE_RATE"; }
                 self.assertEqual(result.events, ['begin', 'link'])
                 self.assertEqual(result.rows, ['ok'])
                 self.assertEqual(result.checked, 1)
+                self.assertNotIn('--ratio', result.boot_argv)
+                self.assertIn('fused', result.boot_argv)
                 self.assertNotIn('NOT RUN', result.stdout)
 
     def test_missing_prerequisites_are_named_without_ledger_rows(self):
@@ -1062,7 +1095,10 @@ collect_job(){
         cpus = set(os.sched_getaffinity(0))
         if os.environ.get('GATE_RUN_ID') and os.environ.get('GATE_CORES'):
             from _gate_process import cpus as parse_cpus
-            cpus.update(parse_cpus(os.environ['GATE_CORES']))
+            # Use the gate's explicit lease even if a host supervisor repins
+            # this Python process after launch. Never claim that new affinity.
+            cpus = set(parse_cpus(os.environ['GATE_CORES']))
+            cpus.update(parse_cpus(os.environ['GATE_LOAD_CORES']))
         cls.fixture_cpus = sorted(cpus)
         cpus = cls.fixture_cpus
         # Three CPUs cover the explicit three-slot controls. Spread the whole
@@ -1197,6 +1233,7 @@ printf(){
         # File barriers force the opposite completion order without relying on sleep durations
         # or machine scheduling. No stub opens a socket or invokes a server/build/benchmark.
         stub = '''
+candidate_identity(){ :; } # This fixture exercises scheduling; hash controls are separate.
 job_body(){
   local current=$1 dependency affinity=
   if [ "$current" = "$FAILED_JOB" ] && [ "$FAILURE_BEHAVIOR" = before-affinity ]; then
@@ -1480,10 +1517,11 @@ printf '%s %s\\n' "$PASS" "$FAIL" > "$RUN_DIR/counts"
 
     def test_partial_jobs_use_the_real_scheduler_and_finalizers(self):
         result = self._run_scheduler(slots=2, ordered=False, only_jobs='debug-0 debug-1')
-        self.assertEqual(result['counts'], (3, 0), result['output'])
-        self.assertEqual(set(result['completion']), {'release', 'debug-0', 'debug-1'})
+        self.assertEqual(result['counts'], (4, 0), result['output'])
+        self.assertEqual(set(result['completion']), {'release', 'split_release', 'debug-0', 'debug-1'})
         self.assertEqual(result['helpers'], {'production_units'})
         self.assertEqual(result['ledger'], b'ok\tcorrectness family release\n'
+                         b'ok\tcorrectness family split_release\n'
                          b'ok\tcorrectness family debug-0\nok\tcorrectness family debug-1\n')
 
     def test_large_gate_script_avoids_single_argument_limit(self):
@@ -1806,7 +1844,7 @@ python3(){
                         text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
             calls = [shlex.split(line) for line in (directory / 'drivers').read_text().splitlines()]
-            expected = [['tests/persistfix.py', '--binary', '/unused-candidate', '--mode', mode,
+            expected = [['tests/splitroute.py', 'tests/persistfix.py', '--binary', '/unused-candidate', '--mode', mode,
                          '--case', case, '--net-io', engine, '--cores', '112-119',
                          '--ratio', '6:2', '--port', '19000', '--artifacts', temporary + '/persistfix']
                         for fused in ('0', '1') for engine in ('epoll', 'uring') for mode in ('2s', '1s')
@@ -2001,6 +2039,7 @@ pausable(){ printf '%s\0' "$@" > "$RUN_DIR/argv"; return "$BUILD_RC"; }
                 flags = args[index + 3]
                 self.assertIn('-fsanitize=thread', flags)
                 self.assertIn('-DTOMO_CORE_CONCURRENCY_TEST', flags)
+                self.assertIn('-DTOMO_SPLIT_BUILD=1', flags)
                 self.assertNotIn('-fsanitize=address', flags)
                 self.assertEqual(set(args[index + 5:]), expected)
                 self.assertFalse(any(arg.endswith('.o') for arg in args))
@@ -2035,6 +2074,7 @@ class CompleteTierDispatch(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         gate = (root / 'tests/gate.sh').read_text()
         start = gate[gate.index('plan_jobs(){'):gate.index('\ncollect_job(){')]
+        start += '\n' + gate[gate.index('job_dependencies(){'):gate.index('\njob_ready(){')]
         # Keep the real quick exit, collectors and ABBA background/wait dispatch. Replace only
         # the workload boundaries; a premature measurement, lost full job or wrong argv fails.
         coordinator = gate[gate.index('\nstart_workers\n'):
@@ -2055,6 +2095,7 @@ mkdir -p "$RUN_DIR/unit-ready"; touch "$RUN_DIR/unit-ready/tailgen"
 LEDGER="$RUN_DIR/ledger"; TIMINGS="$RUN_DIR/timings"; : > "$LEDGER"; : > "$TIMINGS"
 phase(){ printf 'PHASE %s\n' "$1" >> "$EVENTS"; }
 program_state(){ :; }
+candidate_identity(){ :; }
 quiet_wait(){ :; }
 row_begin(){ :; }
 collect_job(){
@@ -2213,7 +2254,7 @@ class ShutdownBootWiring(unittest.TestCase):
     def test_generic_boots_disable_save_but_keep_explicit_overrides(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        functions = gate[gate.index('launch(){'):gate.index('boot_log_tail(){')]
+        functions = gate[gate.index('boot_selects_split(){'):gate.index('boot_log_tail(){')]
         functions += gate[gate.index('boot(){'):gate.index('stop(){')]
         # Execute the real launch/boot argv construction. Stub process launch and port checks;
         # an empty seq suppresses the readiness loop, so there is no listener or socket access.
@@ -2250,7 +2291,8 @@ class TlsBootGeometry(unittest.TestCase):
     def test_partial_mode_engine_defaults_allow_explicit_overrides(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        helper = gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
+        helper = gate[gate.index('boot_selects_split(){'):gate.index('launch(){')] + \
+                 gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
         with tempfile.TemporaryDirectory(dir=root / 'build') as directory:
             for args, mode, engine in [([], 'fused', 'epoll'),
                     (['--thread-mode', '2s', '--net-io', 'uring'], '2s', 'uring')]:
@@ -2260,7 +2302,7 @@ guard_port(){ :; }
 seq(){ :; }
 taskset(){ printf '%s\\0' "$@" > "$TMPDIR/argv"; }
 CORES=8-15; PORT=21100; TLS_PORT=21101; GATE_RATIO=6:2
-CANDIDATE_BINARY=/unused/tomokv; TLS_DIR=/unused/tls
+CANDIDATE_BINARY=/unused/tomokv; SPLIT_BINARY=/unused/tomokv-split; ASAN=/unused/asan; SPLIT_ASAN=/unused/split-asan; TLS_DIR=/unused/tls
 ''' + helper + '\ntlsboot no "$@"\nwait "$SRV"\n'
                 run = subprocess.run(['bash', '-c', script, 'tlsboot', *args],
                     capture_output=True, text=True, timeout=5,
@@ -2275,7 +2317,8 @@ CANDIDATE_BINARY=/unused/tomokv; TLS_DIR=/unused/tls
     def test_ratio_follows_thread_mode_value_and_preserves_other_arguments(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        helper = gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
+        helper = gate[gate.index('boot_selects_split(){'):gate.index('launch(){')] + \
+                 gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
         cases = [
             (['yes'], True),
             (['optional'], True),
@@ -2300,14 +2343,14 @@ guard_port(){ :; }
 seq(){ :; }
 taskset(){ printf '%s\\0' "$@" > "$TMPDIR/argv"; }
 CORES=80-87; PORT=22800; TLS_PORT=22801; GATE_RATIO=6:2
-CANDIDATE_BINARY=/unused/tomokv; TLS_DIR=/unused/tls
+CANDIDATE_BINARY=/unused/tomokv; SPLIT_BINARY=/unused/tomokv-split; ASAN=/unused/asan; SPLIT_ASAN=/unused/split-asan; TLS_DIR=/unused/tls
 ''' + helper + '\ntlsboot "$@"\nwait "$SRV"\n'
                     result = subprocess.run(['bash', '-c', script, 'tlsboot', *args],
                                             capture_output=True, text=True, timeout=5,
                                             env=dict(os.environ, TMPDIR=directory))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     argv = (Path(directory) / 'argv').read_bytes().split(b'\0')[:-1]
-                    expected = ['-c', '80-87', '/unused/tomokv', '--databases', '1',
+                    expected = ['-c', '80-87', '/unused/tomokv-split' if split else '/unused/tomokv', '--databases', '1',
                                 '--port', '22800', '--tls-port', '22801', '--bind',
                                 '127.0.0.1', '--shards', '16']
                     if split:
@@ -2427,6 +2470,145 @@ class TclOrderFailurePreservation(unittest.TestCase):
             self.assertIs(result, row)
             with self.assertRaises(ValueError):
                 redis_tcl.validate_passing(result, [name], known)
+
+
+class CandidateIdentityGuard(unittest.TestCase):
+    names = ('tomokv', 'strict_engine.ld', 'tomokv.default-layout',
+             'tomokv.default-got.ld', 'tomokv.layout.json')
+
+    @staticmethod
+    def helpers():
+        gate = (Path(__file__).resolve().parents[1] / 'tests/gate.sh').read_text()
+        return gate[gate.index('candidate_identity_snapshot(){'):gate.index('job_release(){')]
+
+    def fixture(self, directory):
+        (directory / 'build').mkdir()
+        paths = [directory / 'build' / name for name in self.names]
+        for path in paths:
+            path.write_bytes(('candidate input: ' + path.name).encode())
+        return paths
+
+    def run_guard(self, directory, action):
+        stub = 'row_begin(){ :; }; ok(){ echo ok; }; bad(){ echo FAIL; }; '
+        return subprocess.run(['bash', '-uc', stub + self.helpers() + action],
+            cwd=directory, text=True, capture_output=True,
+            env=dict(os.environ, RUN_DIR=str(directory), BUILD_CANDIDATE='1',
+                     CANDIDATE_BINARY=str(directory / 'build/tomokv')))
+
+    def test_serverless_partial_captures_before_workers_without_rebinding_release(self):
+        root = Path(__file__).resolve().parents[1]
+        gate = (root / 'tests/gate.sh').read_text()
+        start = gate.index('# ---- 0. preflight:')
+        block = gate[gate.index('if [ "${GATE_PARTIAL:-0}" = 1 ]; then', start):gate.index('\nMISSING=', start)]
+        for jobs in ('abba_selftest', 'release abba_selftest'):
+            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory(dir=root / 'build') as temp:
+                directory = Path(temp)
+                paths = self.fixture(directory)
+                stub = 'plan_jobs(){ read -r -a JOB_NAMES <<< "$TEST_JOBS"; }; select_jobs(){ :; };\n'
+                result = subprocess.run(['bash', '-uc', self.helpers() + stub + block],
+                    cwd=directory, text=True, capture_output=True,
+                    env=dict(os.environ, GATE_PARTIAL='1', TEST_JOBS=jobs, RUN_DIR=temp,
+                             BUILD_CANDIDATE='1', CANDIDATE_BINARY=str(paths[0])))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = directory / 'candidate-start.json'
+                if jobs.startswith('release '):
+                    self.assertFalse(receipt.exists(), 'release must capture only after its build')
+                else:
+                    self.assertEqual(set(json.loads(receipt.read_text())), {str(p) for p in paths})
+                    self.assertEqual(self.run_guard(directory, 'candidate_identity').stdout.strip(), 'ok')
+
+    def test_changed_or_missing_candidate_input_is_a_dedicated_failure(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in self.names:
+            for mutation in ('none', 'bytes', 'inode', 'mtime_ns', 'ctime_ns', 'missing'):
+                with self.subTest(name=name, mutation=mutation), tempfile.TemporaryDirectory(dir=root / 'build') as temp:
+                    directory = Path(temp)
+                    self.fixture(directory)
+                    result = self.run_guard(directory, 'candidate_identity_capture')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    path = directory / 'build' / name
+                    before = path.stat(); payload = path.read_bytes()
+                    if mutation == 'bytes': path.write_bytes(b'changed')
+                    if mutation == 'inode':
+                        replacement = path.with_name(path.name + '.replacement')
+                        replacement.write_bytes(payload)
+                        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        replacement.replace(path)
+                        self.assertNotEqual(path.stat().st_ino, before.st_ino)
+                    if mutation == 'mtime_ns':
+                        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
+                    if mutation == 'ctime_ns':
+                        mode = stat.S_IMODE(before.st_mode)
+                        path.chmod(mode ^ stat.S_IXUSR)
+                        path.chmod(mode)
+                        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+                        self.assertNotEqual(path.stat().st_ctime_ns, before.st_ctime_ns)
+                    if mutation == 'missing': path.unlink()
+                    if mutation in ('inode', 'mtime_ns', 'ctime_ns'):
+                        self.assertEqual(path.read_bytes(), payload, 'metadata-only control must preserve bytes')
+                    result = self.run_guard(directory, 'candidate_identity')
+                    self.assertEqual(result.stdout.strip(), 'ok' if mutation == 'none' else 'FAIL', result.stderr)
+
+    def test_each_metadata_field_is_compared_independently(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in self.names:
+            for field in ('inode', 'mtime_ns', 'ctime_ns'):
+                with self.subTest(name=name, field=field), tempfile.TemporaryDirectory(dir=root / 'build') as temp:
+                    directory = Path(temp)
+                    self.fixture(directory)
+                    result = self.run_guard(directory, 'candidate_identity_capture')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    receipt = directory / 'candidate-start.json'
+                    snapshot = json.loads(receipt.read_text())
+                    # Real metadata changes often alter ctime too. Poison only one
+                    # field here so omitting any of the three comparisons is caught.
+                    snapshot[str(directory / 'build' / name)][field] += 1
+                    receipt.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + '\n')
+                    self.assertEqual(self.run_guard(directory, 'candidate_identity').stdout.strip(), 'FAIL')
+
+    def test_missing_candidate_input_cannot_be_captured(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in self.names:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=root / 'build') as temp:
+                directory = Path(temp)
+                self.fixture(directory)
+                (directory / 'build' / name).unlink()
+                result = self.run_guard(directory, 'candidate_identity_capture')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+                self.assertEqual(self.run_guard(directory, 'candidate_identity').stdout.strip(), 'FAIL')
+
+
+class SplitUnitCopyback(unittest.TestCase):
+    def test_only_requested_programs_leave_the_split_copy(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(dir=root / 'build') as temp:
+            directory = Path(temp); (directory / 'tools').mkdir(); (directory / 'build').mkdir()
+            for name in ('split_units.sh', 'split_unit_outputs.py'):
+                shutil.copy2(root / 'tools' / name, directory / 'tools' / name)
+            (directory / 'Makefile').write_text(
+                'build/set: build/wanted build/control/unit build/unwanted\n\ttouch $@\n'
+                'build/wanted build/control/unit build/unwanted: build/strict_engine.ld\n'
+                '\tmkdir -p $(dir $@)\n\tcp /bin/true $@\n'
+                'build/strict_engine.ld:\n\tmkdir -p build\n\techo changed > $@\n')
+            sentinels = [directory / 'build' / name for name in ('tomokv', 'strict_engine.ld')]
+            for path in sentinels: path.write_bytes(b'original')
+            before = [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels]
+            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build', 'build/wanted'],
+                           cwd=directory, check=True, capture_output=True)
+            self.assertTrue((directory / 'build/wanted').is_file())
+            self.assertFalse((directory / 'build/unwanted').exists())
+            self.assertEqual(before, [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels])
+            wanted = directory / 'build/wanted'
+            wanted.write_bytes(b'default fixture must survive a split-local build')
+            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build-local', 'build/wanted'],
+                           cwd=directory, check=True, capture_output=True)
+            self.assertEqual(wanted.read_bytes(), b'default fixture must survive a split-local build')
+            self.assertNotEqual((directory / 'build/split-units/build/wanted').read_bytes(), wanted.read_bytes())
+            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build', 'build/set'],
+                           cwd=directory, check=True, capture_output=True)
+            self.assertTrue((directory / 'build/control/unit').is_file())
+            self.assertEqual(before, [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels])
 
 
 if __name__ == '__main__':

@@ -124,6 +124,7 @@ class Server:
         argv += ['--uring-recv-ring', str(args.uring_recv_ring), '--pass-requests', str(args.pass_requests)]
         if args.mode == '2s':
             argv += ['--ratio', args.ratio]
+        argv += args.extra  # recvstall: engine flags such as --strict-order 1
         (self.directory / 'argv.json').write_text(json.dumps(argv) + '\n')
         self.log = (self.directory / 'server.log').open('w')
         self.process = subprocess.Popen(argv, stdout=self.log, stderr=subprocess.STDOUT,
@@ -339,6 +340,9 @@ def main():
     parser.add_argument('--receive', nargs='+', choices=('adapt', 'primed', 'multishot'), default=['adapt', 'primed'])
     parser.add_argument('--kinds', nargs='+', choices=('eval', 'fcall'), default=['eval', 'fcall'])
     parser.add_argument('--kill-only', action='store_true', help='omit shutdown and half-close cases')
+    parser.add_argument('--skip-shutdown', action='store_true',
+                        help='omit only the SHUTDOWN NOSAVE cases (kill and half-close still run)')
+    parser.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='extra server flags (last option)')
     args = parser.parse_args()
     if args.data_dir:
         args.data_dir = args.data_dir.resolve()
@@ -360,6 +364,8 @@ def main():
         for kind in args.kinds:
             for receive in args.receive:
                 cases = [(False, False)] if args.kill_only else [(False, False), (False, True), (True, False)]
+                if args.skip_shutdown:
+                    cases = [case for case in cases if not case[0]]
                 for shutdown, half_close in cases:
                     results.append(exercise(args, kind, receive, front, shutdown, half_close))
                     (args.output / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')

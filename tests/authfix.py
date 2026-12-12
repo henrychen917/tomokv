@@ -92,6 +92,9 @@ class Server:
             if mode == '2s':
                 self.args += ['--ratio', run.args.ratio]
         self.args += list(extra)
+        from splitroute import route
+        self.args = route(self.args)
+        self.binary = Path(self.args[3])
         self.refusal = refusal
         self.booted = False
 
@@ -99,7 +102,8 @@ class Server:
         assert not listeners(self.port), ('occupied port', self.port)
         self.log = (self.path / 'server.log').open('wb')
         self.process = subprocess.Popen(self.args, stdout=self.log, stderr=subprocess.STDOUT)
-        self.meta = dict(command=self.args, pid=self.process.pid)
+        self.meta = dict(command=self.args, pid=self.process.pid, binary=str(self.binary),
+                         binary_sha256=hashlib.file_digest(self.binary.open('rb'), 'sha256').hexdigest())
         try:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:

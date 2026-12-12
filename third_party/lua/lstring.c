@@ -82,9 +82,18 @@ uint32_t murmur32(const uint8_t* key, size_t len, uint32_t seed) {
   uint32_t hash = seed;
 
   const size_t nblocks = len / 4;
+#if !TOMO_STRICT_BUILD && !defined(__SANITIZE_ADDRESS__)
   const uint32_t* blocks = (const uint32_t*) key;
+#endif
   for (size_t i = 0; i < nblocks; i++) {
+#if TOMO_STRICT_BUILD || defined(__SANITIZE_ADDRESS__)
+    /* Lua strings need not be four-byte aligned. Keep sanitizer images' (both
+       engines share this VM) load defined; memcpy lowers to the same x86 load. */
+    uint32_t k;
+    memcpy(&k, key + i * sizeof(k), sizeof(k));
+#else
     uint32_t k = blocks[i];
+#endif
     k *= c1;
     k = (k << r1) | (k >> (32 - r1));
     k *= c2;

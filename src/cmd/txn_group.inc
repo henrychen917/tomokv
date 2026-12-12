@@ -93,6 +93,27 @@ bool txn_group_release(ScatterState& state) {
     return true;
 }
 
+// BUGS15: FLUSH's arrival and placement wait, shard by shard, for an instant at which the shard
+// holds no undecided blind group (txn_blind_scan: an MSET/MSETNX/DEL... group that no claim
+// orders). Under continuous multi-key writes every shard always held one, so FLUSHALL/FLUSHDB
+// waited until the load stopped (20-24 s in docs/fix/bugs15/repro, both engines). A FLUSH refused
+// that way raises the admission barrier (Server::census_barrier_raise, one count per FLUSH): new
+// atomic groups wait for admission, the admitted ones decide, the shards clear and the FLUSH
+// places. The count is held through phase two as well (its collapse waits for every reader
+// registered below its ticket, atomic_flush_ready, and such a reader can itself wait for the
+// undecided blind groups of its keys) and drops when the FLUSH completes (flush_complete) or its
+// state is destroyed (xshard_destroy). Its ordering rules are unchanged: it is still the one
+// claimed unit it was; only admission of new atomic groups waits while it runs.
+void flush_barrier_raise(ScatterState& state) {
+    auto* attempt = state.group_attempt();
+    if (state.kind != Kind::Flush || !attempt ||
+        attempt->flush_barrier.load(std::memory_order_acquire))
+        return;
+    if (!state.server->census_barrier_raise()) return;  // saturated: waits without a count
+    if (attempt->flush_barrier.exchange(true, std::memory_order_acq_rel))
+        state.server->census_barrier_lower(0, false);  // another owner raised it first: one count
+}
+
 // Build physical-key claims on their owner. Scripts proceed directly to placement;
 // other dependency-bearing groups retain the arrival barrier.
 // Dynamic SORT requests are covered by whole-shard read holds from phase one.
@@ -139,7 +160,10 @@ bool txn_group_arrive(ScatterState& state, Shard& shard, Op& op) {
     if (state.kind == Kind::Script) return true;
 #endif
     if (!(noted & 1u)) {
-        if (txn_blind_scan(shard, claims, &state) != TxnBlind::Clear) return false;
+        if (txn_blind_scan(shard, claims, &state) != TxnBlind::Clear) {
+            flush_barrier_raise(state);  // BUGS15: FLUSH only
+            return false;
+        }
         noted |= 1u;
         attempt->arrivals.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -166,6 +190,7 @@ bool /* TOMO_TOOL_BIND txn_group_ready */ txn_group_ready(ScatterState& state, S
 #ifdef TOMO_ONEWAVE_TEST
     if (TOMO_ONEWAVE_TEST(3) && blind == TxnBlind::Completing) blind = TxnBlind::Clear;
 #endif
+    if (blind != TxnBlind::Clear) flush_barrier_raise(state);  // BUGS15: FLUSH only
     if (blind == TxnBlind::Completing) return false;
     if (blind == TxnBlind::Crossing) {
 #ifdef TOMO_ONEWAVE_TEST
@@ -268,7 +293,14 @@ bool txn_group_touch(ScatterState& state, Shard& shard, uint64_t hash, Slice key
             state.server->note_txn(state.server->worker_of_shard(shard.id()),
                                    TxnCounter::OrderViolations);
             ready = false;
-        } else if (entry.origin_conn_id != state.origin_conn_id &&
+        } else if (
+#if TOMO_STRICT_BUILD
+                   // In strict mode write-capable scripts are claim-first.
+                   // script_has_writes is only known after RUN, so cannot
+                   // classify a read-only fallback during placement.
+                   !(state.strict_script_reads && !state.script_claim_first) &&
+#endif
+                   entry.origin_conn_id != state.origin_conn_id &&
                    epoch > state.server->atomic_snapshot()) {
             state.server->note_txn(state.server->worker_of_shard(shard.id()), TxnCounter::Waits);
             ready = false;
@@ -557,6 +589,12 @@ void txn_group_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterAr
     next->group_attempt()->age_ns = attempt.age_ns;
     next->group_attempt()->age_io = attempt.age_io;
     next->group_attempt()->age_seq = attempt.age_seq;
+    // BUGS15: a held FLUSH admission-barrier count moves to the next attempt of the same FLUSH
+    // (the wounded attempt is destroyed below without dropping it).
+    if (__builtin_expect(attempt.flush_barrier.load(std::memory_order_relaxed), false))
+        next->group_attempt()->flush_barrier.store(
+            attempt.flush_barrier.exchange(false, std::memory_order_acq_rel),
+            std::memory_order_release);
     next->admitted = previous.admitted;
     next->admission_generation = previous.admission_generation;
     previous.admitted = false;
@@ -620,6 +658,12 @@ void atomic_free_unit_intent(UnitRef* allocation) {
         const auto& intent = *reinterpret_cast<const AtomicScriptIntent*>(&unit + 1);
         const uint32_t shard =
             intent.kind == 2 ? intent.hash : state.server->router().shard_of(intent.hash);
+#if TOMO_STRICT_BUILD
+        if (state.strict_script_reads && state.strict_script_reads[shard].expiry_hold) {
+            state.strict_script_reads[shard].expiry_hold = false;
+            state.server->shard(shard).store().strict_expiry_unpin();
+        }
+#endif
         if (state.script_front_run && static_cast<int32_t>(shard) == state.script_coordinator_shard) {
             auto& stats = state.server->shard(shard).stats();
             stats.hits += state.group_attempt()->script_lookup_hits;

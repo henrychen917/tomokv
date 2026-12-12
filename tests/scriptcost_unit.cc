@@ -32,20 +32,20 @@ static void allow_test() {
     need(command_registry_init(true), "registry init");
     for (uint32_t i = 0; i < command_registry_size(); ++i) {
         const auto* spec = command_registry_at(i);
-        need(spec->script_allowed == old_allowed_name(spec->name), spec->name);
+        need(spec->script_allowed() == old_allowed_name(spec->name), spec->name);
         const auto* notify = command_notify_variant(spec);
-        need(notify && notify->script_allowed == spec->script_allowed &&
-             notify->script_extended == spec->script_extended, "notify allow metadata");
+        need(notify && notify->script_allowed() == spec->script_allowed() &&
+             notify->script_extended() == spec->script_extended(), "notify allow metadata");
         const auto* tls = command_tls_variant(spec);
-        need(tls && tls->script_allowed == spec->script_allowed &&
-             tls->script_extended == spec->script_extended, "TLS allow metadata");
-        need(command_notify_variant(tls)->script_allowed == spec->script_allowed,
+        need(tls && tls->script_allowed() == spec->script_allowed() &&
+             tls->script_extended() == spec->script_extended(), "TLS allow metadata");
+        need(command_notify_variant(tls)->script_allowed() == spec->script_allowed(),
              "TLS notify allow metadata");
     }
 #include "scriptcost_allow_oracle.inc"
     for (const char* name : old_allowed) {
         const auto* spec = command_lookup(Slice(name));
-        need(spec && spec->script_allowed && old_allowed_name(name), name);
+        need(spec && spec->script_allowed() && old_allowed_name(name), name);
     }
 }
 static void cache_test() {
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < command_registry_size(); ++i) {
             const auto* spec = command_registry_at(i);
             std::printf("%s: %s\n", spec->name,
-                        spec->script_allowed ? "ALLOW" : script_exclusion_at_boot(*spec));
+                        spec->script_allowed() ? "ALLOW" : script_exclusion_at_boot(*spec));
         }
         return 0;
     }

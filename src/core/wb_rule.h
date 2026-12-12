@@ -280,7 +280,7 @@ struct Phase2 {
     // draining. A dead client is skipped after removing the FIFO pin. TLS/epoll failures use
     // the IO close paths; return value counts work/served clients rather than guaranteeing a
     // successful socket send.
-    template <bool HasTls, bool kEp, class Loop, bool Coded = true>
+    template <bool HasTls, bool kEp, class Loop, bool Coded = true, bool Strict = false>
     __attribute__((always_inline)) static inline uint32_t serve(Loop& loop) {
         using ServerType = std::remove_pointer_t<decltype(loop.srv_)>;
         uint32_t work = 0;
@@ -305,6 +305,23 @@ struct Phase2 {
             loop.pending_serve_.pop_front();
             ++visits;
             if constexpr (requires { loop.wb_group_begin(*c); }) loop.wb_group_begin(*c);
+            // Freeze the acquired Done prefix before WB can observe additional completions.
+            // Only the strict instantiation samples the visibility frontier.
+            uint64_t strict_limit = 0;
+            if constexpr (Strict) {
+                if (!c->dead()) {
+                    strict_limit = loop.strict_retire_limit(*c);
+                    if (strict_limit == c->rob().flush_id() && !c->rob().quiesced() &&
+                        c->rob().at(strict_limit).state.load(std::memory_order_acquire) == OpState::Done) {
+                        loop.wb_group_end(*c);
+                        loop.pending_serve_.push_back(c); // keep FIFO lifetime pin, never go dormant
+#if !TOMO_STRICT_BUILD
+                        ++work; // v1 default body retained for binary identity
+#endif
+                        continue;
+                    }
+                }
+            }
             Reason reason = Reason::Other;
             const bool held = !c->dead() && defer(*c, loop.wb_config_, &reason, loop.wb_clock_);
             if constexpr (requires { loop.wb_group_end(*c); }) loop.wb_group_end(*c);
@@ -328,13 +345,27 @@ struct Phase2 {
             if (c->dead()) continue;
             served++;
             wblat::SendScope wb_group_cut(*c, loop.wb_config_.policy == 2);
-            // Keep unfinished groups reachable even when their Done notices
+            [[maybe_unused]] auto visibility_cut = [&] {
+                if constexpr (Strict) {
+                    struct Scope {
+                        RobDrainCut saved;
+                        Scope(Client& client, uint64_t limit) : saved(rob_drain_cut) {
+                            if (saved.rob == &client.rob()) limit = std::min(limit, saved.end);
+                            rob_drain_cut = {&client.rob(), limit};
+                        }
+                        ~Scope() { rob_drain_cut = saved; }
+                    };
+                    return Scope(*c, strict_limit);
+                } else return 0;
+            }();
+            // Strict prefix cuts, like unfinished groups, must stay reachable
+            // in every policy even when their Done notices
             // were consumed before this bounded drain. This scope also covers
             // suppressed replies and transport-specific early exits.
             struct GroupPending {
                 Loop& loop; Client* client;
                 ~GroupPending() {
-                    if (loop.wb_config_.policy == 2 && !client->dead() &&
+                    if ((Strict || loop.wb_config_.policy == 2) && !client->dead() &&
                         !client->rob().quiesced() && !client->serve_pending()) {
                         client->set_serve_pending(true);
                         loop.pending_serve_.push_back(client);

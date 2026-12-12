@@ -1,0 +1,5 @@
+# Existing 1.1.7 INFO diagnostic reads of owner-written plain counters.
+# Same anchored function suppression as tests/acceptbalance_tsan.supp, without
+# its DEBUG LBSIGNALS suppression. New hash-view counters are atomic. Always
+# report unsuppressed baseline reproduction alongside any use of this file.
+race:^cmd_info$

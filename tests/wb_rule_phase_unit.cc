@@ -907,15 +907,15 @@ struct CoreConcurrencyTest {
         for (const char* name : {"EVAL", "EVALSHA", "FCALL", "LPOS", "SCAN", "HSCAN", "KEYS",
                                  "SORT", "LRANGE", "SETRANGE", "ZRANGE", "BLPOP", "MULTI", "EXEC"}) {
             const auto* spec = command_lookup(Slice(name));
-            require(spec && spec->wb_class == wblat::Heavy, "heavy command mapping");
+            require(spec && spec->wb_class() == wblat::Heavy, "heavy command mapping");
         }
-        require(command_lookup(Slice("GET"))->wb_class == wblat::Read &&
-                command_lookup(Slice("SET"))->wb_class == wblat::Write &&
-                command_lookup(Slice("MGET"))->wb_class == wblat::Multi,
+        require(command_lookup(Slice("GET"))->wb_class() == wblat::Read &&
+                command_lookup(Slice("SET"))->wb_class() == wblat::Write &&
+                command_lookup(Slice("MGET"))->wb_class() == wblat::Multi,
                 "ordinary read/write/vector classes");
         for (uint32_t i = 0; i < command_registry_size(); ++i) {
             const auto* spec = command_registry_at(i);
-            if (spec && spec->wb_class == wblat::Heavy) std::printf("wblat-heavy %s\n", spec->name);
+            if (spec && spec->wb_class() == wblat::Heavy) std::printf("wblat-heavy %s\n", spec->name);
         }
     }
     template <bool Fused>

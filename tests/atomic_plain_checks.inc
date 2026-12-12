@@ -122,7 +122,8 @@ void plain_blocking_check(Server& server) {
         const auto hash = FlatStore::hash_key(slice(key));
         require(store.atomic_script_pin(hash, slice(key)), "blocking target intent pinned");
         const auto cut = server.atomic_snapshot();
-        require(server.atomic_commit_reserve() > cut, "unrelated commit bracket opened");
+        const uint64_t held_ticket = server.atomic_commit_reserve();
+        require(held_ticket > cut, "unrelated commit bracket opened");
         const bool list = blocking_is_list(kind);
         require(local(server,
                       list ? std::vector<std::string>{"RPUSH", key, "wake", "kept"}
@@ -154,9 +155,16 @@ void plain_blocking_check(Server& server) {
         // its epilogue; this fixture has no IO thread or ring to notify.
         state.active_tasks.store(1);
         Ring unused_ring;
+#if TOMO_STRICT_BUILD
+        const uint64_t before_pop = server.atomic_commit_drawn();
+#endif
         require(blocking_run_direct(state, shard, server.thread(server.worker_of_shard(0)),
                                     unused_ring),
                 "AT2: resumed pop consumes the acknowledged wake push instead of re-parking");
+#if TOMO_STRICT_BUILD
+        require(op->ord_x.load() > before_pop,
+                "strict resumed blocking draw records X on its public Op");
+#endif
         const std::string reply(op->reply.data(), op->reply.size());
         const std::string consumed = state.pop_left ? "wake" : "kept";
         require(state.phase.load() == BlockingPhase::Completed &&
@@ -166,7 +174,13 @@ void plain_blocking_check(Server& server) {
         require(!store.find(hash, slice(key)),
                 "old reader still sees the immutable absent version");
         store.atomic_clear_read_epoch();
+
+#if TOMO_STRICT_BUILD
+        server.atomic_commit_publish(held_ticket);
+#else
         server.atomic_commit_publish();
+#endif
+
         const auto remaining = local(server, {list ? "LRANGE" : "ZRANGE", key, "0", "-1"}, 1000);
         require(
             remaining == "*1\r\n$4\r\n" + (state.pop_left ? std::string("kept") : "wake") + "\r\n",

@@ -5,9 +5,9 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build/scriptcost-controls'
 out.mkdir(parents=True, exist_ok=True)
 commands = (root / 'src/cmd/commands.cc').read_text()
-needle = 'copy.script_allowed = script_allowed_at_boot(copy);'
+needle = 'copy.set_script_allowed(script_allowed_at_boot(copy));'
 assert commands.count(needle) == 1
-(out / 'commands.cc').write_text(commands.replace(needle, 'copy.script_allowed = false;'))
+(out / 'commands.cc').write_text(commands.replace(needle, 'copy.set_script_allowed(false);'))
 cache = (root / 'src/cmd/script_source_cache.h').read_text()
 needle = 'if (local.generation != generation)'
 assert cache.count(needle) == 1

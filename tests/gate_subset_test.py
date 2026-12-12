@@ -27,10 +27,10 @@ class Subset(unittest.TestCase):
         result = select('debug-0,debug-1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
-                         ['release', 'production_units', 'debug-0', 'debug-1'])
+                         ['release', 'split_release', 'production_units', 'debug-0', 'debug-1'])
         result = select('core_units')
         self.assertEqual(set(result.stdout.splitlines()),
-                         {'release', 'core_tsan_build', 'production_units', 'core_units'})
+                         {'release', 'split_release', 'core_tsan_build', 'production_units', 'core_units'})
 
     def test_unknown_empty_and_wrong_tier_fail_before_workers(self):
         for spec, tier in [('debug-2', 'full'), ('   ', 'full'), ('*', 'full'),
@@ -42,12 +42,12 @@ class Subset(unittest.TestCase):
 
     def test_atomic_barrier_does_not_pull_in_unrequested_work(self):
         result = select('atomic_batteries')
-        self.assertEqual(result.stdout.splitlines(), ['release', 'atomic_batteries'])
+        self.assertEqual(result.stdout.splitlines(), ['release', 'split_release', 'atomic_batteries'])
 
     def test_differ_alias_keeps_all_fold_children(self):
         result = select('differ-split')
         self.assertEqual(set(result.stdout.splitlines()),
-                         {'release', 'differ-split-0', 'differ-split-1', 'differ-equivalence'})
+                         {'release', 'split_release', 'differ-split-0', 'differ-split-1', 'differ-equivalence'})
 
     def test_disabled_selector_is_byte_identical(self):
         baseline = select(partial=False, mutation='\nselect_jobs(){ :; }\n')
@@ -75,7 +75,7 @@ source tests/gate_subset.sh
 JOB_NAMES=(production_units); PASS=0; FAIL=0; LEDGER="$RUN_DIR/ledger"
 mkdir -p "$RUN_DIR/jobs/production_units"
 printf '17 0 0\n' > "$RUN_DIR/jobs/production_units/done"
-join_workers(){ :; }; phase(){ :; }; cleanup(){ :; }
+candidate_identity(){ :; }; join_workers(){ :; }; phase(){ :; }; cleanup(){ :; }
 job_label(){ echo "$1"; }
 bad(){ FAIL=$((FAIL+1)); echo "FAIL $1: $2"; }
 collect_job(){ echo 'unexpected row collection'; exit 99; }

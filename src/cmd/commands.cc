@@ -12,6 +12,7 @@
 #include "../exec/op.h"
 #include "../net/resp.h"
 #include "../core/wblat.h"
+#include "t_hash_readlocal.h"
 
 #include <cstdio>
 #include <cstring>
@@ -33,6 +34,22 @@ struct Registry {
 };
 
 Registry g_registry;
+
+void classify_broad_route(CommandSpec& spec) {
+    if (spec.first_key == 0 &&
+        (!std::strcmp(spec.name, "PUBLISH") || !std::strcmp(spec.name, "SPUBLISH")))
+        spec.flags |= CmdFlags::Publish;
+    if (spec.flags & CmdFlags::StreamRoute) return;
+    if (spec.first_key == 0) {
+        for (const char* exempt : {"PING", "ECHO", "TIME", "LOLWUT", "COMMAND"})
+            if (!std::strcmp(spec.name, exempt)) return;
+        spec.flags |= CmdFlags::BroadRoute | CmdFlags::AlwaysBroad;
+    } else if (spec.flags & (CmdFlags::AllShards | CmdFlags::RandomShard | CmdFlags::ConfigRoute)) {
+        spec.flags |= CmdFlags::BroadRoute | CmdFlags::AlwaysBroad;
+    } else if (spec.first_key >= spec.min_arity || (spec.flags & CmdFlags::ScriptRoute)) {
+        spec.flags |= CmdFlags::BroadRoute;
+    }
+}
 
 inline uint8_t ascii_upper(uint8_t c) {
     return (c >= 'a' && c <= 'z') ? static_cast<uint8_t>(c - ('a' - 'A')) : c;
@@ -161,9 +178,43 @@ CommandLengthClass command_length_class_for(const CommandSpec& spec, bool read_l
 
 HotCommandSpecs g_hot_command_specs;
 
+bool command_hash_view_row_valid(const CommandSpec& row, uint64_t categories, bool armed) {
+    uint64_t hash = 0, write = 0;
+    for (const auto& category : kAclCategories) {
+        if (!std::strcmp(category.name, "hash")) hash = category.bit;
+        if (!std::strcmp(category.name, "write")) write = category.bit;
+    }
+    // Generic key replacement/deletion uses the store's H1/H2/H3 hooks. This
+    // registry check covers commands that can mutate the hash value itself,
+    // irrespective of which command family registered them.
+    if (!(categories & hash) ||
+        !((categories & write) || (row.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash))))
+        return true;
+    const CommandTable originals[] = {hash_command_table(), hash_ttl_command_table()};
+    const CommandTable wrapped[] = {hash_command_table_read_local(), hash_ttl_command_table_read_local()};
+    for (unsigned family = 0; family < 2; ++family) {
+        if (originals[family].size != wrapped[family].size) return false;
+        for (size_t i = 0; i < originals[family].size; ++i) {
+            const auto& plain = originals[family].specs[i];
+            if (std::strcmp(plain.name, row.name)) continue;
+            const auto& selected = wrapped[family].specs[i];
+            if (std::strcmp(plain.name, selected.name) || plain.handler == selected.handler ||
+                plain.handler_notify == selected.handler_notify) return false;
+            const auto& expected = armed ? selected : plain;
+            return row.handler == expected.handler && row.handler_notify == expected.handler_notify &&
+                   (row.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash)) ==
+                       (expected.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash));
+        }
+    }
+    return false;
+}
+
 bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_armed) {
+#if !TOMO_SPLIT_BUILD
+    (void)fused_mode;  // fused is the only mode of the default build
+#endif
     if (g_registry.built) return true;
-    const CommandTable families[] = {
+    CommandTable families[] = {
         string_command_table(),       hash_command_table(),        hash_ttl_command_table(),
         list_command_table(),         set_command_table(),         zset_command_table(),
         zset_ops_command_table(),     geo_command_table(),         stream_command_table(),
@@ -171,6 +222,25 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
         functions_command_table(),    server_tail_command_table(), slowlog_command_table(),
         lcs_command_table(),          cmdgap_command_table(),      pfdebug_command_table(),
     };
+    if (read_local_armed) {
+        const CommandTable selected[] = {hash_command_table_read_local(),
+                                          hash_ttl_command_table_read_local()};
+        for (unsigned f = 0; f < 2; ++f) {
+            const auto& original = families[f + 1];
+            const auto& armed = selected[f];
+            if (original.size != armed.size) std::abort();
+            for (size_t i = 0; i < original.size; ++i) {
+                const auto& a = original.specs[i];
+                const auto& b = armed.specs[i];
+                if (std::strcmp(a.name, b.name) || a.min_arity != b.min_arity ||
+                    a.max_arity != b.max_arity || a.flags != (b.flags & ~uint64_t(CmdFlags::ReadLocalHash)) ||
+                    a.first_key != b.first_key || a.last_key != b.last_key ||
+                    a.key_step != b.key_step || a.id != b.id ||
+                    (b.flags & CmdFlags::ReadLocalEligible)) std::abort();
+            }
+            families[f + 1] = armed;
+        }
+    }
     size_t total = 0;
     for (const CommandTable& family : families) total += family.size;
     if (total > 255) {
@@ -191,27 +261,34 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
         for (const CommandTable& family : families)
             for (size_t i = 0; i < family.size; i++) {
                 CommandSpec copy = family.specs[i];
-                copy.script_allowed = script_allowed_at_boot(copy);
-                copy.script_extended = copy.script_allowed &&
-                                       !script_legacy_name_allowed_at_boot(copy.name);
+                copy.set_script_allowed(script_allowed_at_boot(copy));
+                copy.set_script_extended(copy.script_allowed() &&
+                                         !script_legacy_name_allowed_at_boot(copy.name));
                 if (const auto* metadata = command_metadata_lookup(Slice(copy.name));
                     metadata && command_metadata_is_container(*metadata))
                     copy.flags |= CmdFlags::ClientCommandName;
-                copy.wb_class = wblat::classify(copy, command_length_class_for(copy, false));
-                copy.length_class =
-                    static_cast<uint8_t>(command_length_class_for(copy, read_local_armed));
+                copy.set_wb_class(wblat::classify(copy, command_length_class_for(copy, false)));
+                copy.set_length_class(
+                    static_cast<uint8_t>(command_length_class_for(copy, read_local_armed)));
+#if TOMO_SPLIT_BUILD  // the default build's FLIP row is already the unavailable handler
                 if (fused_mode && !std::strcmp(copy.name, "FLIP")) {
-                    copy.flags &= ~CmdFlags::FlipAsync;
+                    copy.flags &= ~uint64_t(CmdFlags::FlipAsync);
                     copy.handler = cmd_flip_unavailable;
                     copy.handler_notify = cmd_flip_unavailable;
                 }
+#endif
                 const AclCommandCategoryDefinition* categories =
                     generated_acl_categories(copy.name);
                 if (!categories) {
                     std::fprintf(stderr, "missing generated ACL categories for '%s'\n", copy.name);
                     return false;
                 }
+                if (!command_hash_view_row_valid(copy, categories->categories, read_local_armed)) {
+                    std::fprintf(stderr, "unwrapped hash-mutating registry row '%s'\n", copy.name);
+                    return false;
+                }
                 copy.id = static_cast<uint16_t>(g_registry.entries.size());
+                classify_broad_route(copy);
                 g_registry.acl_categories[copy.id] = categories->categories;
                 g_registry.entries.push_back(copy);
             }
@@ -224,6 +301,9 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
         return false;
     }
 
+#if TOMO_STRICT_BUILD
+    strict_reader_classes_build(g_registry.entries.data(), g_registry.entries.size());
+#endif
     try {
         for (auto& entry : g_registry.entries)
             if (!std::strcmp(entry.name, "CLIENT") ||
@@ -447,6 +527,16 @@ bool command_reply_container_outer_arity(Op& op, const CommandSpec& spec, bool u
 }
 
 uint32_t command_registry_size() { return static_cast<uint32_t>(g_registry.entries.size()); }
+
+__attribute__((noinline)) bool command_broad_arguments(const Op& op) {
+    if (static_cast<uint32_t>(op.spec->first_key) >= op.argc()) return true;
+    if (!(op.spec->flags & CmdFlags::ScriptRoute)) return false;
+    const Slice count = op.arg(2);
+    for (uint32_t i = 0; i < count.n; ++i)
+        if (count.p[i] != '0' && !(i == 0 && (count.p[i] == '-' || count.p[i] == '+')))
+            return false;
+    return true;
+}
 
 const CommandSpec* command_registry_at(uint32_t id) {
     return id < g_registry.entries.size() ? &g_registry.entries[id] : nullptr;

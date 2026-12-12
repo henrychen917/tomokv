@@ -8,6 +8,10 @@
 #pragma once
 
 KvObj* FlatStore::expire_found(int t, uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+    strict_expired(cached_now_ms_);
+    if (strict_expiry_pinned(h)) return nullptr;
+#endif
     if (snapshot_active_ && t == 1) return nullptr;
     if (client_pause_expiry_held()) return nullptr;
     // Logical expiry never needs reclamation. With a full armed ring, leave the object and
@@ -76,6 +80,10 @@ inline void FlatStore::notify_emit(FlatNotifySink* sink, uint32_t cls, NotifyEve
 
 inline bool FlatStore::erase_in(int t, uint64_t h, Slice key, bool* was_expired,
                                 const KvObj* replacement) {
+#if TOMO_STRICT_BUILD
+    // Every physical erase, including reaps outside owner tasks (F5).
+    StrictMemberMark strict_mark(*this, h);
+#endif
     if (__builtin_expect(read_local_enabled_, false))
         return erase_in_read_local(t, h, key, was_expired, replacement);
     if (!tab_[t]) return false;
@@ -375,6 +383,7 @@ inline void FlatStore::clear_read_local() {
     // opens before the first slot store and closes after the table bracket below.
     ForeignReadPoisonGuard broad_change(*this);
     ReadLocalTableGuard table_change(*this);
+    hash_view_clear_all();
     expires_.clear();
     for (int t = 0; t < 2; t++) {
         if (!tab_[t]) continue;
@@ -414,6 +423,7 @@ inline void FlatStore::clear_read_local() {
 inline void FlatStore::clear_during_snapshot_read_local() {
     ForeignReadPoisonGuard broad_change(*this);
     ReadLocalTableGuard table_change(*this);
+    hash_view_clear_all();
     expires_.clear();
     for (int t = 0; t < 2; t++) {
         if (!tab_[t]) continue;
@@ -616,6 +626,9 @@ inline bool FlatStore::erase_in_read_local(int t, uint64_t h, Slice key, bool* w
 // Snapshot serialization and all versioned/claimed paths retain immutable replacement.
 inline FlatStore::OverwriteResult FlatStore::try_publish_int(uint64_t h, KvObj* o,
                                                              int64_t value) {
+#if TOMO_STRICT_BUILD
+    strict_mark_key(h);
+#endif
     // Reject armed unaligned words before TLS, pending state, allocation or counters.
     if (read_local_enabled_ && o && !o->int_word_aligned())
         return OverwriteResult::NotPossible;
@@ -739,6 +752,7 @@ inline void FlatStore::retire_obj_read_local(KvObj* object, const KvObj* replace
         return;
     }
 #endif
+    hash_view_on_retire(object);
     read_local_store_state_armed().retire_sink.retire(this, object, capacity,
                                                       &FlatStore::read_local_reclaim_object);
 }
@@ -984,6 +998,13 @@ inline void FlatStore::read_local_pending_publish(AtomicEntry& entry) {
                                  [&](uint32_t index) { return atomic_entry_hash(entry, index); });
     foreign_read_pending_witness_open(state);
     entry.foreign_read_unsafe_published = true;
+#ifndef TOMO_RLHASH_FAULT_NO_PUBLISH_DROP
+    // H2: drop before any exchange can park the source. The filter stays open
+    // until collapse has retired every detached predecessor.
+    if (state.hash_views_owner && state.hash_views_owner->live.load(std::memory_order_relaxed))
+        for (uint32_t i = 0; i < entry.capacity; ++i)
+            hash_view_drop(atomic_entry_hash(entry, i), HashViewDrop::Atomic);
+#endif
 }
 
 inline void FlatStore::read_local_pending_unpublish(AtomicEntry& entry) {

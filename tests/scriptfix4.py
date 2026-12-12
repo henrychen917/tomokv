@@ -332,6 +332,8 @@ class Server:
             if fsize:
                 resource.setrlimit(resource.RLIMIT_FSIZE,(fsize,fsize)); signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
         env=dict(os.environ,LC_ALL='C'); env.pop('TOMO_AOF_ACK_WINDOW',None)
+        from splitroute import route
+        argv = route(argv)
         self.p=subprocess.Popen(argv,stdout=self.log,stderr=subprocess.STDOUT,env=env,preexec_fn=limits)
         self.pid=self.p.pid; self.c=None; self.ready=False; self.stopped=False
         ACTIVE.append(self)

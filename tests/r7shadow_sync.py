@@ -21,6 +21,37 @@ IO = ('run_loop', 'sweep', 'visit_active_rotating', 'flush_ready', 'admit_fd', '
       'on_tls_socket_poll', 'parse_and_dispatch', 'fused_demote_local_read_batch')
 
 
+def strict_busy_envelope():
+    # Busy service has its own ingress, outside parse_and_dispatch. Keep the
+    # relaxed body untouched and give the strict copy the same S/W admission.
+    source = str(cpp.function(cpp.read(ROOT / 'src/core/script_busy.inc'), 'script_busy_parse'))
+    source = source.replace('DispatchResult script_busy_parse(Client* c)',
+                            'IoLoop::DispatchResult IoLoop::strict_script_busy_parse(Client* c)', 1)
+    anchor = '        auto& rob = c->rob();'
+    assert source.count(anchor) == 1
+    source = source.replace(anchor, anchor + "\n        const auto pass_rpos = c->rpos();", 1)
+    # Decode the escape form before S/W admission. The ordinary strict parser
+    # redirects here first when busy; only these cross-client controls bypass it.
+    anchor = '            const bool busy_escape = command_is_busy_escape(*op);'
+    assert source.count(anchor) == 1
+    source = source.replace(anchor, anchor + """
+            if (!busy_escape) {
+#ifndef TOMO_STRICT_NC_FENCE
+                if (!broad_all_finished(rob)) {
+                    note_strict_wait(StrictOrderEvent::Unfinished);
+                    return c->rpos() == pass_rpos ? DispatchResult::NeedInput : DispatchResult::Progress;
+                }
+#endif
+                if (!strict_commits_visible()) {
+                    note_strict_wait(StrictOrderEvent::Watermark);
+                    return DispatchResult::Progress;
+                }
+            }""", 1)
+    return ("#if !TOMO_STRICT_BUILD\n" + source + "\n#else\n"
+            "IoLoop::DispatchResult IoLoop::strict_script_busy_parse(Client* c) {\n"
+            "    return script_busy_parse(c);\n}\n#endif")
+
+
 def removal_inventory(root):
     root = Path(root)
     removed = ('Targeted' + 'Ifid', 'SuppressOrdinary' + 'ActiveMark',
@@ -190,6 +221,7 @@ def envelopes():
             names.update(drain_tasks='r7_drain_tasks')
         else:
             names.update({name: 'r7_' + name for name in base.EX if name.startswith('fused_')})
+            names['parse_entry'] = 'r7_parse_entry'
         decls = []
         for method in methods:
             body = cpp.Source(base.rename(function(source, method), names))
@@ -244,15 +276,33 @@ def envelopes():
                 body = body.replace('ReadLocalDemotionPlan plan;', 'r7_ReadLocalDemotionPlan plan;')
             if owner == 'IoLoop' and method == 'flush_ready':
                 body = body.replace('Phase2::serve<', 'HeldPhase2::serve<')
+                body = body.replace('strict_serve<HasTls, kEp, Fused>()', 'strict_serve<HasTls, kEp, Fused, true>()')
             if method == 'fused_baseline_pass':
                 opening = body.index('{') + 1
                 body = body[:opening] + '\n    if (auto* held = srv_->held_owner(self_->id())) ++held->counts[r7::ProgressPasses];' + body[opening:]
             if method == 'parse_and_dispatch':
+                # gatefix23 gave each emitted assertion its own inventory salt.
+                # Preserve the approved condition and salt in the armed copy.
+                condition = 'scatter_dispatch.barrier || !(spec->flags & CmdFlags::Write)'
+                needle = 'TOMO_ASSERT(' + condition + ');'
+                assert body.count(needle) == 1
+                body = body.replace(needle, 'TOMO_ASSERT_SALT(' + condition + ', 1);')
+                # Strict synthetic readers retain the connection position.
+                # The armed parser must stop this pass when admission waits;
+                # keep this transformation in the generator, not only its copy.
+                needle = '            if (strict_read_dispatch_entry(*this, conn, *op, consumed)) continue;'
+                assert body.count(needle) == 1
+                body = body.replace(needle, '''if constexpr (Strict) {
+                if (strict_read_dispatch_entry(*this, conn, *op, consumed)) {
+                    if (conn.atomic_backpressure()) break;
+                    continue;
+                }
+            }''')
                 opening = body.index('{') + 1
                 body = body[:opening] + '''
     // PAD A delegates to the inherited parser before any shadow scratch or scan.
     if (!r7::shadow_available())
-        return parse_and_dispatch<NoBorrow, BatchOps>(c);
+        return parse_and_dispatch<NoBorrow, BatchOps, Strict>(c);
     // Command bytes resolve static fallback and holdability before publication.
     auto* learning = srv_->reorder_learning();
 ''' + body[opening:]
@@ -607,6 +657,7 @@ def held_ordering(source):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--write', action='store_true')
+    parser.add_argument('destination', nargs='?', choices=['-'], help='regenerate in place')
     args = parser.parse_args()
     bodies, declarations = envelopes()
     # The small authored drain prefix is also owned by this generator for the learning hook.
@@ -653,5 +704,22 @@ if __name__ == '__main__':
     for owner, filename in [('ExLoopT<Fused>', 'ex_loop.h'), ('IoLoop', 'io_loop.h')]:
         base.update(ROOT / 'src/core' / filename,
                     ''.join('    ' + line + '\n' for line in declarations[owner].splitlines()), args.write)
+    # A second emission site instantiates only Strict=true. The definitions are
+    # identical to the generated R7 parser/plan; extern templates keep that new
+    # code out of the existing reorder.cc compiler budget.
+    start = bodies.index('class IoLoop::r7_ReadLocalDemotionPlan {')
+    end = bodies.index('\n    };\n', start) + len('\n    };\n')
+    strict = ('// GENERATED by tests/r7shadow_sync.py; do not edit.\n' +
+              bodies[:bodies.index('class IoLoop::r7_ReadLocalDemotionPlan {')] +
+              bodies[start:end] + '\n' + str(cpp.function(cpp.Source(bodies), 'r7_parse_and_dispatch')) + '\n')
+    strict = re.sub(r'/\* TOMO_TOOL_BIND [^*]+\*/', '', strict)
+    needle = 'TOMO_ASSERT_SALT(scatter_dispatch.barrier || !(spec->flags & CmdFlags::Write), 1);'
+    assert strict.count(needle) == 1
+    strict = strict.replace(needle, needle.replace(', 1);', ', 2);'))
+    strict += '\n' + strict_busy_envelope() + '\n'
+    strict_path = ROOT / 'src/core/strict_order_r7.inc'
+    if not strict_path.exists() or strict_path.read_text() != strict:
+        if not args.write: raise ValueError('stale strict R7 emission envelope')
+        strict_path.write_text(strict)
     removal_inventory(ROOT)
     print('R7 shadow production envelopes: current')

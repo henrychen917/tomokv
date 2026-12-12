@@ -41,7 +41,10 @@ class Server:
             if mode == '2s':
                 cmd += ['--ratio', a.ratio]
         cmd += list(extra)
-        self.record = dict(argv=cmd, binary_sha256=hashlib.sha256(Path(binary).read_bytes()).hexdigest())
+        from splitroute import route
+        cmd = route(cmd)
+        binary = cmd[3]
+        self.record = dict(argv=cmd, binary=str(binary), binary_sha256=hashlib.sha256(Path(binary).read_bytes()).hexdigest())
         self.logpath = self.directory / (label + '.log')
         self.log = self.logpath.open('w')
         self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT,
@@ -657,7 +660,7 @@ def maxmemory_case(a, mode, engine):
         env = None
         if mode != 'redis':
             env = dict(LD_PRELOAD=str(hook), CFGFIX2_FAIL_ARM=str(marker),
-                       CFGFIX2_FAIL_RECEIPT=str(receipt), CFGFIX2_FAIL_RANGES=clock_ranges(a.binary),
+                       CFGFIX2_FAIL_RECEIPT=str(receipt), CFGFIX2_FAIL_RANGES=clock_ranges(__import__('splitroute').route([a.binary, '--thread-mode', mode])[0]),
                        CFGFIX2_FAIL_CPU=str(target), CFGFIX2_FAIL_OWNERS=str(owners))
         result = dict(databases=databases, owners=None if mode == 'redis' else owners,
                       target_cpu=None if mode == 'redis' else target)

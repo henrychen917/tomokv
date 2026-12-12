@@ -111,7 +111,8 @@ class Contracts(unittest.TestCase):
             def info(conn, section):
                 if section == "server": return {"shards": "16"}
                 return {"atomic_" + key: str(value) for key, value in
-                        dict(groups=0, inflight=0, window_stalls=0, credit_debt=0, credit_pool=256).items()}
+                        dict(groups=0, inflight=0, window_stalls=0, window_over=0,
+                             credit_debt=0, credit_pool=256).items()}
             class ReachedFreshArm(Exception): pass
             def discover(conn, prefix, **kwargs):
                 prefixes.append((conn, prefix))
@@ -159,7 +160,8 @@ class Contracts(unittest.TestCase):
         def info(conn, section):
             if section == "server": return {"shards": "16"}
             return {"atomic_" + key: str(value) for key, value in
-                    dict(groups=0, inflight=0, window_stalls=0, credit_debt=0, credit_pool=256).items()}
+                    dict(groups=0, inflight=0, window_stalls=0, window_over=0,
+                         credit_debt=0, credit_pool=256).items()}
         with patch.object(_lib, "Conn", Connection), patch.object(_lib, "info", info), \
              patch.object(_lib, "owner_buckets", side_effect=AssertionError("malformed")) as discover:
             with self.assertRaisesRegex(AssertionError, "malformed"):

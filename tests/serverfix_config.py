@@ -44,7 +44,7 @@ def inventory():
 
 
 # Deliberate existing lifetime/representation differences, exercised and recorded.
-IMMUTABLE = set('hll-sparse-max-bytes unixsocket unixsocketperm dir dbfilename '
+IMMUTABLE = set('strict-order hll-sparse-max-bytes unixsocket unixsocketperm dir dbfilename '
                 'net-io net-incoming-cpu net-busy-poll-us net-prefer-busy-poll thread-mode read-local zc-min-read-local reorder wb-policy wb-small-pipe wb-complete-visits wb-complete-wait-us '
                 'key-lb key-lb-damping client-lb accept-balance flip-auto appendfilename appenddirname tls-port '
                 'tls-cert-file tls-key-file tls-ca-cert-file tls-ca-cert-dir '
@@ -61,7 +61,7 @@ LIFETIME_DIFFERENCES = set('hll-sparse-max-bytes '
                            'tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers '
                            'tls-ciphersuites tls-key-file tls-port tls-prefer-server-ciphers '
                            'tls-protocols tracking-table-max-keys'.split())
-NATIVE_IMMUTABLE = set('net-io net-incoming-cpu net-busy-poll-us net-prefer-busy-poll thread-mode read-local reorder wb-policy wb-small-pipe '
+NATIVE_IMMUTABLE = set('strict-order net-io net-incoming-cpu net-busy-poll-us net-prefer-busy-poll thread-mode read-local reorder wb-policy wb-small-pipe '
                        'wb-complete-visits wb-complete-wait-us key-lb key-lb-damping client-lb flip-auto accept-balance'.split())
 
 

@@ -22,6 +22,9 @@ AtomicEntry* FlatStore::atomic_install_flush(ScatterState* group, int ns,
                                              std::atomic<uint32_t>* refs, uint64_t origin,
                                              uint32_t shard) {
     if (!atomic_ensure_pending()) return nullptr;
+#if TOMO_STRICT_BUILD
+    strict_mark_epoch();  // FLUSH changes every key of the namespace
+#endif
     auto* entry = atomic_alloc_entry(0, 0);
     if (!entry) return nullptr;
     entry->group = group;
@@ -262,6 +265,9 @@ public:
 // read-local physical erasure release-stores a tombstone before QSBR retirement under range poison.
 // Retirement can encounter deferred-ring back-pressure; unarmed retirement preserves send borrows.
 bool FlatStore::/* TOMO_TOOL_BIND atomic_flush_erase */ atomic_flush_erase(AtomicEntry& range) {
+#if TOMO_STRICT_BUILD
+    strict_mark_epoch();
+#endif
     uint64_t work = 0;
     size_t occurrences = 0;
     for (auto* e = range.next; e; e = e->next) {
@@ -308,6 +314,7 @@ bool FlatStore::/* TOMO_TOOL_BIND atomic_flush_erase */ atomic_flush_erase(Atomi
             if constexpr (!kSingleDatabase) storesize_replace(object, nullptr);
             untrack_expire(hash);
             if (read_local_enabled_) {
+                hash_view_clear_all();
                 read_local_slot_store(&tab_[table][slot], kTombBit);
                 retire_obj_read_local(object);
             } else {

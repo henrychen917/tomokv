@@ -32,6 +32,7 @@ struct CoreConcurrencyTest {
         cfg.save.clear();
         Server server;
         need(server.prepare_boot(cfg) && server.init(cfg), "gate geometry");
+        need(server.thread_mode() == cfg.thread_mode, "requested mode must be compiled into fixture");
         command_bind_server(&server);
         const auto owner = server.worker_of_shard(0);
         auto loop = std::make_unique<ExLoopT<Fused>>();

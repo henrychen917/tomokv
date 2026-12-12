@@ -14,6 +14,13 @@
 // owner's completion signal; notify_sender fences Done before that publication. The executor
 // ring carries wakeups and persistence work, not socket sends.
 #pragma once
+#if TOMO_STRICT_BUILD
+#include <list>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+#endif
+#include "../cmd/t_hash_readlocal.h"
 #include "../cmd/txn_retry_queue.h"
 #include "atomic_parked.h"
 #include "long_yield_budget.h"
@@ -166,6 +173,8 @@ struct ReadLocalExState<true> {
 };
 
 using ReadLocalExImpl = ReadLocalExState<true>::Impl;
+static_assert(offsetof(ReadLocalExImpl, reserved_schedule) == 36);
+static_assert(offsetof(ReadLocalExImpl, lane_admit_cap) == 38);
 static_assert(std::is_empty_v<ReadLocalExState<false>>);
 
 // Stack-only captures borrow immutable objects and table words within the current QSBR
@@ -188,6 +197,16 @@ template <bool Fused>
 class /* TOMO_TOOL_BIND ExLoopT */ ExLoopT {
 public:
     using FusedCompletionFn = void (*)(void*, Client*);
+#if TOMO_STRICT_BUILD
+    // Joined cleanup: IO owns the abandoned Ops/scatter states; this list owns
+    // only borrowed Task references, which must disappear before Client teardown.
+    void strict_reap_held() {
+        if (!strict_state_) return;
+        strict_reap_index();
+        strict_wake_.store(false, std::memory_order_relaxed);
+        if (srv_ && self_) srv_->strict_iop().parked(self_->id(), 0);
+    }
+#endif
 
     // Bind the pinned physical thread's executor before entering its loop. Optional local-read
     // allocation, ring initialization or database-wake registration can return false. Earlier
@@ -196,6 +215,10 @@ public:
     bool init(Server* srv, ThreadCtx* self, bool dormant = false) {
         srv_ = srv;
         self_ = self;
+#if TOMO_STRICT_BUILD
+        srv_->strict_iop().bind(self_->id(), &strict_wake_);
+        strict_bind_sleeper();
+#endif
         srv_->bind_owner_notify_pending(self_->id(), &notify_keyless_pending_);
         aof_manager_ = srv->aof().configured() ? &srv->aof() : nullptr;
         cfgfix_register_executor(srv, self->id(), this, [](void* opaque, int action) {
@@ -359,6 +382,9 @@ public:
     // consume a bounded slice if either lane resource passed its half-capacity mark.
     // No parser Op/capture is live here. Failure to demote keeps input unconsumed and
     // lets the normal owner phase make progress; never retry a foreign probe here.
+    [[gnu::noinline]] void strict_local_read_begin();
+    [[gnu::noinline]] ReadLocalFallbackReason strict_local_read(Op& op);
+
     bool read_local_parse_slice() {
         auto& lane = read_local_impl();
 #ifdef TOMO_RLMIX_NO_WATERMARK_CONTROL
@@ -450,6 +476,10 @@ public:
     template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue = false,
               bool InterleaveLocalReads = false>
     uint32_t /* TOMO_TOOL_BIND fused_pass_impl */ fused_pass_impl() {
+#if TOMO_STRICT_BUILD
+        order::ExecutionScope ord_pass_scope(self_->id(), nullptr);
+        srv_->ord_poll(self_->id());
+#endif
         // Phase 1: bind the rotation lifetime, refresh clocks, and check ownership barriers.
         ++exec1s_counters[self_->id()].owner_passes;
         Server::ClientWorkScope client_work(*srv_, self_->id());
@@ -524,6 +554,9 @@ public:
                 did += aof_flush_pass();
                 did += drain_notify_keyless(self_->sig());
             }
+#if TOMO_STRICT_BUILD
+            if (srv_->lb_acked(self_->id())) strict_suspend_wake();
+#endif
             did += ring_.for_each_cqe([&](io_uring_cqe* cqe) { on_cqe(cqe); });
             did += lb_control_pass();
         } else {
@@ -551,6 +584,9 @@ public:
                         }
                     }
             }
+#if TOMO_STRICT_BUILD
+            if (snapshot_blocks_tasks()) strict_suspend_wake();
+#endif
             flush_xshard_commits();
             if (__builtin_expect(srv_->blocking_waiters() != 0, false) &&
                 !shutdown_snapshot_blocks_tasks() && cached_now_ms_ >= blocking_beat_ms_) {
@@ -628,6 +664,10 @@ public:
     template <uint32_t BatchOps, bool ConsumeTasks, bool IofusedPrivateQueue = false,
               bool InterleaveLocalReads = false>
     uint32_t /* TOMO_TOOL_BIND fused_sweep_impl */ fused_sweep_impl() {
+#if TOMO_STRICT_BUILD
+        order::ExecutionScope ord_pass_scope(self_->id(), nullptr);
+        srv_->ord_poll(self_->id());
+#endif
         ++exec1s_counters[self_->id()].owner_passes;
         if (lb_controller_armed_ && srv_->lb_dispatch_paused())
             return fused_pass_impl<BatchOps, ConsumeTasks, IofusedPrivateQueue>();
@@ -678,6 +718,7 @@ public:
 
     Ring& ring() { return ring_; }
 
+#if TOMO_SPLIT_BUILD  // the split-role executor loop (tomokv-split)
     // Contract: the pinned thread runs its active EX tenure until stop or role change. Require
     // successful init/activation on the split owner executor.
     // Owns queue draining, shard maintenance, ring submission and blocked-flag publication;
@@ -688,6 +729,9 @@ public:
     // arm/recheck/wait so a racing producer cannot strand work. Completion is release-published
     // by task paths; this loop sends no replies and reports no recoverable loop-level error.
     void /* TOMO_TOOL_BIND run */ run() {
+#if TOMO_STRICT_BUILD
+        order::ExecutionScope ord_loop_scope(self_->id(), nullptr);
+#endif
         // Phase 1: bind owner-only configuration hooks and initialize role-tenure state.
         const MemoryConfigBinding memory_config_binding(this);
         static_assert(!Fused);
@@ -804,10 +848,11 @@ public:
             // Phase 4: charge empty polling to idle time, then submit prepared ring work.
             // FLIP derives demand from role busy shares; counting empty spin passes as busy
             // would make the idle-spin budget look like executor demand.
+            // BUGS9 (TSAN): owner-only counters sampled by Server::lb_fold_signals (relaxed).
             if (did)
-                sig.busy_ns += pass_ns;
+                __atomic_store_n(&sig.busy_ns, sig.busy_ns + pass_ns, __ATOMIC_RELAXED);
             else
-                sig.idle_ns += pass_ns;
+                __atomic_store_n(&sig.idle_ns, sig.idle_ns + pass_ns, __ATOMIC_RELAXED);
 
             // Flush prepared SQEs before looping. Recv re-arms and cross-ring wakes are
             // PREPARED during the work section but only reach the kernel on submit; taking
@@ -819,6 +864,9 @@ public:
                 continue;
             }
 
+#if TOMO_STRICT_BUILD
+            srv_->ord_poll(self_->id());
+#endif
             // Phase 5: respect the frozen safe point or audit all queues before parking.
             // A frozen executor must never fall through to sweep(): sweep owns expiry, MVCC
             // cleanup and blocking-waiter walks, any of which can touch a shard after ExDrain's
@@ -867,7 +915,11 @@ public:
             // means service it now, not at the 50 ms timeout. Cold: gated on a blocked client.
             const bool blocking_owed = __builtin_expect(srv_->blocking_waiters() != 0, false) &&
                                        blocking_owner_dirty_pending(*self_);
-            if (!blocking_owed && !self_->any_ex_inbound() && !long_yield_park_pending()) {
+            if (!blocking_owed && !self_->any_ex_inbound() && !long_yield_park_pending()
+#if TOMO_STRICT_BUILD
+                && !srv_->ord_prepare_park(self_->id())
+#endif
+                ) {
                 IdleStats::note(srv_->idle_stats(self_->id()).parks);
                 if constexpr (Fused) self_->read_local_retire_sink().block_cache->release_all();
                 database_work.park();
@@ -880,6 +932,7 @@ public:
         }
         long_yield_rotation(true);
     }
+#endif
 
 private:
     friend class IoLoop;
@@ -1307,12 +1360,14 @@ private:
     // never retries locally. The caller's ordered prefix commit preserves same-key dependencies.
     // SmallBuf::grow does not check malloc's result; reply allocation failure is not handled.
     // Caller-owned captures die before the rotation tick.
+    #include "read_local_hash.inc"
+
     PreparedLocalRead prepare_local_read(
-        Op& op, FlatStore* home, bool mget,
+        Op& op, FlatStore* home, bool special,
         const FlatStore::ReadLocalPrefetchCapture* captured = nullptr) {
-        if (mget) {
+        if (special) {
             if (captured) std::abort();
-            return prepare_captured_local_mget(op);
+            return prepare_captured_local_special(op);
         }
         FlatStore& store = *home;
         ReadLocalCaptureBuffer<1> local_capture;
@@ -1434,9 +1489,8 @@ private:
             uint64_t op_ids[kReadLocalDrainChunkOps];
             ReadLocalFallbackReason fallbacks[kReadLocalDrainChunkOps];
         } chunk;
-        static_assert(kReadLocalDrainChunkOps <= 32, "mget_mask is one 32-bit word");
+        static_assert(kReadLocalDrainChunkOps <= 32, "special_mask is one 32-bit word");
         ReadLocalCaptureBuffer<kReadLocalDrainChunkOps> captures;
-        const uint32_t nshards = srv_->nshards();
         ReadLocalStats& stats = self_->read_local_stats();
         uint32_t work = 0;
         uint32_t consumed = 0;
@@ -1471,23 +1525,23 @@ private:
             // Phase 2: gather one same-client chunk without crossing a ROB generation.
             // Gather: one ROB frontier snapshot for the whole same-client run (see
             // Rob::pending_read_local(id, dispatch, flush)), and each entry's Op, home store and
-            // MGET class resolved here once. bit i of mget_mask marks an MGET entry.
+            // Special class resolved here once. bit i of special_mask marks MGET or hash.
             const uint64_t dispatch = rob.dispatch_id();
             const uint64_t flush = rob.flush_id();
-            uint32_t mget_mask = 0;
+            uint32_t special_mask = 0;
             while (count < lane.lane_count && count < capacity) {
                 const uint32_t index = (lane.lane_head + count) & (kInboxSlots - 1);
                 const auto& task = lane.lane[index];
                 if (task.client != client || !rob.pending_read_local(task.op_id, dispatch, flush))
                     break;
                 Op& op = rob.at(task.op_id);
-                const bool mget = read_local_mget(op);
-                if (!mget && op.shard < 0) std::abort();
+                const bool special = command_is_read_local_special(*op.spec);
+                if (!special && op.shard < 0) std::abort();
                 chunk.ops[count] = &op;
-                chunk.stores[count] = mget ? nullptr : &srv_->shard(op.shard).store();
+                chunk.stores[count] = special ? nullptr : &srv_->shard(op.shard).store();
                 chunk.op_ids[count] = task.op_id;
                 chunk.fallbacks[count] = lane.lane_fallbacks[index];
-                mget_mask |= uint32_t{mget} << count;
+                special_mask |= uint32_t{special} << count;
                 count++;
             }
             if (!count) std::abort();
@@ -1498,7 +1552,7 @@ private:
             // pre-capturing a following GET could otherwise let that later command regress.
             if (__builtin_expect(srv_->climon_armed() & Server::kClimonTracking, false))
                 for (uint32_t i = 0; i < count; ++i) tracking_observe_local(*srv_, *chunk.ops[i]);
-            const bool point_capture_batch = mget_mask == 0;
+            const bool point_capture_batch = special_mask == 0;
             if (point_capture_batch) {
                 // Prefetch the chunk's home slots, then capture decoded immutable objects
                 // and prefetch their value bytes before reply construction.
@@ -1525,24 +1579,30 @@ private:
             uint64_t prefix_bits = 0;
             for (uint32_t i = 0; i < count; i++) {
                 Op& op = *chunk.ops[i];
-                const bool mget = ((mget_mask >> i) & 1u) != 0;
+                const bool special = ((special_mask >> i) & 1u) != 0;
                 if (owner_fence && chunk.fallbacks[i] == ReadLocalFallbackReason::None) {
-                    // Any unfinished older owner-routed read of the connection holds this read
-                    // back (rlorder): overlap keeps its attribution, any other is program order.
-                    bool overlap_owner = false;
+                    // Recheck same-key predecessors that were demoted after parsing.
+                    bool nonoverlap_owner = false;
                     bool broad_owner = false;
                     const bool owner_conflict = rob.read_local_owner_conflicts_before(
                         chunk.op_ids[i], [&](const Op& owner) {
-                            if (read_local_commands_overlap(op, owner)) {
-                                overlap_owner = true;
+                            const bool overlap_now = read_local_commands_overlap(op, owner);
+                            if (overlap_now) {
                                 broad_owner |= !read_local_owner_command_is_precise(owner);
+                            } else {
+                                nonoverlap_owner = true;
                             }
-                            return true;
+#ifdef TOMO_RLKEY_NC_DRAIN
+                            return false;
+#else
+                            return overlap_now;
+#endif
                         });
+                    if (nonoverlap_owner && !owner_conflict)
+                        srv_->rl_drain_counters(self_->id()).note_key_drain_admit();
                     if (owner_conflict) {
-                        chunk.fallbacks[i] = !overlap_owner ? ReadLocalFallbackReason::OrderFence
-                                             : broad_owner  ? ReadLocalFallbackReason::ContextRoute
-                                                            : ReadLocalFallbackReason::ContextOwnerKey;
+                        chunk.fallbacks[i] = broad_owner ? ReadLocalFallbackReason::ContextRoute
+                                                        : ReadLocalFallbackReason::ContextOwnerKey;
                     }
                 }
                 if (chunk.fallbacks[i] == ReadLocalFallbackReason::None) {
@@ -1551,15 +1611,15 @@ private:
                         prepared =
                             prepare_local_read(op, chunk.stores[i], false, &captures.entries[i]);
                     } else {
-                        prepared = prepare_local_read(op, chunk.stores[i], mget);
+                        prepared = prepare_local_read(op, chunk.stores[i], special);
                     }
                     chunk.fallbacks[i] = prepared.fallback;
                     if (first_fallback == count &&
                         prepared.fallback == ReadLocalFallbackReason::None) {
                         prefix_keyspace_hits += prepared.keyspace_hits;
                         prefix_keyspace_misses += prepared.keyspace_misses;
-                        prefix_mget_hits += mget;
-                        prefix_demand += mget ? std::min<uint32_t>(op.argc() - 1, nshards) : 1;
+                        prefix_mget_hits += special;
+                        prefix_demand += special ? read_local_special_prefix_demand(op, prefix_mget_hits) : 1;
                         prefix_bits |= Rob<kRobWindow>::read_local_slot_bit(chunk.op_ids[i]);
                     }
                 }
@@ -1638,6 +1698,9 @@ private:
     }
 
     bool flip_quiesced() const {
+#if TOMO_STRICT_BUILD
+        if (strict_has_gated()) return false;
+#endif
         if (held_pending()) return false;
         if (long_yield_pending_ && !long_yield_pending_->empty()) return false;
         if (aof_manager_ && aof_manager_->completions_pending(self_->id())) return false;
@@ -1682,11 +1745,14 @@ private:
         work += drain_notify_keyless(self_->sig());
         lb_bucket_bytes_pass();
         work += lb_control_pass();
+#if TOMO_SPLIT_BUILD
         if constexpr (!Fused)
             work += flip_control_pass();
+#endif
         return work;
     }
 
+#if TOMO_SPLIT_BUILD  // split executors' FLIP/database stage driver (tomokv-split)
     // Every stage action below tests Server::flip_stage_owed(), never flip_acked() alone: the stage
     // was sampled at the top of this pass and may belong to a FLIP that has since finished.
     bool flip_owed(FlipStage stage) const {
@@ -1774,6 +1840,8 @@ private:
         }
         return 0;
     }
+
+#endif
 
     // Owner-thread load-balancing barrier. Acknowledge only after every local lifetime is
     // quiescent, then retry coordinator notification if the ring lacks an SQE. On adoption,
@@ -1985,6 +2053,13 @@ private:
         return n;
     }
 
+#if TOMO_STRICT_BUILD
+    bool aof_unposted() {
+        for (Shard* shard : self_->shards())
+            if (shard->store().aof().has_pending()) return true;
+        return false;
+    }
+#endif
     uint32_t aof_flush_pass() {
         if (__builtin_expect(aof_manager_ == nullptr, true)) return 0;
         aof_manager_->debug_ack_window(self_->id(), ring_);
@@ -2097,8 +2172,14 @@ private:
                 floor = srv_->atomic_read_floor();
                 sampled = true;
             }
+#if TOMO_STRICT_BUILD
+            shard->strict_cleanup_now_ms(cached_now_ms_, cached_lru_clock_);
+            const auto swept = xshard_cleanup_shard_at(*shard, floor, cleanup_cutoff, budget - work);
+            work += swept;
+#else
             shard->set_cached_now_ms(cached_now_ms_, cached_lru_clock_);
             work += xshard_cleanup_shard_at(*shard, floor, cleanup_cutoff, budget - work);
+#endif
             if (work >= budget) break;
         }
         return work;
@@ -2163,6 +2244,7 @@ private:
         return drain_local_reads_bounded<true>(UINT32_MAX);
     }
 
+#if TOMO_SPLIT_BUILD
     // Owner-managed sidecar scratch; no locked layout or shared hot word changes.
     void publish_split_drain_max() {
         auto& stats = srv_->split_drain_stats(self_->id());
@@ -2171,6 +2253,7 @@ private:
         if (split_tasks_this_pass_ > maximum.load(std::memory_order_relaxed))
             maximum.store(split_tasks_this_pass_, std::memory_order_relaxed);
     }
+#endif
 
     template <uint32_t BatchOps = kGenthreadExBatchOps, bool IofusedPrivateQueue = false>
     uint32_t drain_tasks(bool unmasked = false) {
@@ -2198,6 +2281,7 @@ private:
             : (unmasked ? self_->drain_tasks_unmasked<IofusedPrivateQueue>(take)
                         : self_->drain_tasks<IofusedPrivateQueue>(take));
         if (held) exec_batch<IofusedPrivateQueue>(batch, held);
+#if TOMO_SPLIT_BUILD  // only split drains are capped (tomokv-split)
         if (hit_bound) {
             auto& stats = srv_->split_drain_stats(self_->id());
             stats.bounded.store(stats.bounded.load(std::memory_order_relaxed) + 1,
@@ -2209,6 +2293,7 @@ private:
             auto& drains = srv_->scan_spread_stats(self_->id()).split_drains;
             drains.store(drains.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
+#endif
         self_->sig().ops += n;
         return n;
     }
@@ -2311,6 +2396,19 @@ private:
             // The Mark-time AOF segment switch is positional. Publish every pre-cut owner buffer
             // before acknowledging Freeze so the writer can drain a complete old segment.
             aof_flush_pass();
+#if TOMO_STRICT_BUILD
+            // strict13aof: the switch also opens the new increment's order domain at the written
+            // frontier, so no staged record may stay behind a full channel: its slot would hold
+            // that frontier. Retry the post (draining the writer's channel on its own thread).
+            for (uint32_t spin = 0; aof_manager_ && aof_manager_->recording() &&
+                                    aof_unposted() && spin < 4000000;
+                 ++spin) {
+                aof_manager_->drain_for_producer(self_->id(), ring_);
+                ring_.submit_and_reap();
+                std::this_thread::yield();
+                aof_flush_pass();
+            }
+#endif
             snapshot_owner_state_ = SnapshotOwnerState::Frozen;
             snapshot_manager_->owner_frozen(snapshot_epoch_);
             return 1;
@@ -2450,6 +2548,9 @@ private:
         // Pre-image preparation and backlog ownership belong to the current owner too.
         // execute()'s forwarding guard runs too late for this wrapper.
         if (forward_stale_task<IofusedPrivateQueue>(task)) return true;
+#if TOMO_STRICT_BUILD
+        if (strict_gate_or_park(task)) return true;
+#endif
         // MULTI's tagged task owns its command images outside the public ROB and performs the
         // snapshot pre-image gate per installed transaction key.  Never decode it as a normal op.
         if (multi_task_tagged(task)) return execute_resumed<IofusedPrivateQueue>(task);
@@ -2568,11 +2669,13 @@ private:
         const uint32_t n =
             unmasked ? self_->drain_tasks_unmasked_capped<IofusedPrivateQueue, BatchOps>(take, &hit_bound)
                      : self_->drain_tasks_capped<IofusedPrivateQueue, BatchOps>(take, &hit_bound);
+#if TOMO_SPLIT_BUILD
         if (hit_bound && srv_->thread_mode() == ThreadMode::Split) {
             auto& stats = srv_->split_drain_stats(self_->id());
             stats.bounded.store(stats.bounded.load(std::memory_order_relaxed) + 1,
                                 std::memory_order_relaxed);
         }
+#endif
         self_->sig().ops += n;
         // Retire at least as many deferred Tasks as this drain can add, plus one batch of old debt;
         // otherwise a saturated post-capture owner could remain in Draining forever.
@@ -2675,6 +2778,9 @@ private:
 
     __attribute__((noinline)) void prefetch_weave_batch(const Task* batch, uint32_t n, bool units_only = false) {
         if (n < 2) return;
+#if TOMO_STRICT_BUILD
+        if (!units_only) xshard_weave_warm(batch, n, self_->id(), *srv_);  // STRICT10EFF item 1
+#endif
         // At most 128 keys total, including singles: four full execution windows.
         // Captured pointers survive only this call; execution has not begun.
         WeaveKey hints[128];
@@ -2712,12 +2818,18 @@ private:
             for (uint32_t k = 0; k < count; ++k) {
                 stores[used] = &store;
                 if (task.scatter || !slots_warm) store.prefetch(hints[used].hash);
+#if TOMO_STRICT_BUILD
+                store.strict_prefetch_side(hints[used].hash);  // STRICT10EFF item 1
+#endif
                 ++used;
             }
         }
         uint64_t objects = 0, lines = 0, misses = 0, writes = 0;
         // Probe once. No command or reclamation runs between capture and consumption.
         for (uint32_t i = 0; i < used; ++i) {
+#if TOMO_STRICT_BUILD
+            stores[i]->strict_prefetch_side_chain(hints[i].hash);  // STRICT10EFF item 1
+#endif
             objects_hint[i] = stores[i]->prefetch_weave_object(
                 hints[i].hash, true);
             if (!objects_hint[i]) ++misses;
@@ -2889,6 +3001,21 @@ private:
 
     template <bool IofusedPrivateQueue>
     __attribute__((noinline)) void exec_batch_weave(const Task* batch, uint32_t n) {
+#if TOMO_STRICT_BUILD
+        // STRICT10EFF item 1: a strict batch carrying a scatter fragment always takes the weave.
+        // The feedback gate below needs 64 consecutive probes with a 5% gain to switch on; strict
+        // batch costs vary too much for that (deferrals, gate passes), so it never did (every owner
+        // stayed off: INFO ex_weave_owners_on 0), and a multi-key fragment of one or two keys then
+        // paid a full dependent miss per probe (atomic_find_physical about 400-580 cycles per key).
+        // The weave only warms lines (table slots, objects, values, change marks and version-index
+        // heads): it changes no state and no decision. Batches without a scatter task keep the gate.
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!batch[i].scatter || !batch[i].client || batch[i].op_id == UINT64_MAX) continue;
+            if (xshard_retries_.empty()) prefetch_weave_batch(batch, n);
+            exec_batch_body<IofusedPrivateQueue>(batch, n);
+            return;
+        }
+#endif
         auto& stats = srv_->ex_weave_stats(self_->id());
         if (weave_rule_batch(batch, n)) {
             exec_batch_body<IofusedPrivateQueue>(batch, n);
@@ -3067,9 +3194,14 @@ private:
 #ifdef TOMO_EXEC1S_DEBUG
         Exec1sVisitScope visits(self_->id());
 #endif
+#if TOMO_SPLIT_BUILD
         return (Fused ? multi_execute_task_fused : multi_execute_task_split)(
             *srv_, task, shard, self_->id(), self_->domain(),
                                   aof_manager_ ? &context : nullptr, &promoter);
+#else
+        return multi_execute_task_fused(*srv_, task, shard, self_->id(), self_->domain(),
+                                        aof_manager_ ? &context : nullptr, &promoter);
+#endif
     }
 
     __attribute__((noinline)) void queue_fast_multi_retry(const Task& task) {
@@ -3135,7 +3267,12 @@ private:
     // same-connection tasks sharing a key, and fresh inbox work pauses while that queue is nonempty.
     template <bool IofusedPrivateQueue = false>
     uint32_t service_atomic_deferred() {
+#if TOMO_STRICT_BUILD
+        const uint32_t strict_work = strict_service_held<IofusedPrivateQueue>();
+        if (atomic_deferred_.empty()) return strict_work;
+#else
         if (atomic_deferred_.empty()) return 0;
+#endif
         // One oldest operation per connection per pass, bounded by the ordinary
         // owner batch. Followers cannot advance before this head's predecessor
         // publishes its decision. Do not walk or rotate through those followers.
@@ -3162,6 +3299,9 @@ private:
             if (!complete) xshard_retries_.push_back(task);
         }
         // Count held heads as work so a remote decision cannot leave us asleep.
+#if TOMO_STRICT_BUILD
+        work += strict_work;
+#endif
         return work;
     }
 
@@ -3175,6 +3315,9 @@ private:
     // Both indexes are empty on any path with no cross-shard atomic window open.
     __attribute__((always_inline)) bool has_parked_predecessor(const Task& task, Op& op,
                                                                int32_t shard_id) {
+#if TOMO_STRICT_BUILD
+        if (strict_gated_ && strict_held_predecessor(task, op, shard_id) != kStrictNone) return true;
+#endif
         if (__builtin_expect(atomic_deferred_.empty() && xshard_retries_.empty(), true))
             return false;
         return parked_predecessor_in(atomic_deferred_, task, op, shard_id) ||
@@ -3506,6 +3649,7 @@ private:
     std::vector<uint8_t> snapshot_done_shards_;
     std::vector<std::unique_ptr<SnapshotChunk>> snapshot_pending_chunks_;
     std::vector<std::deque<Task>> snapshot_backlogs_;
+#include "strict_poll.inc"
     AtomicParkedTasks atomic_deferred_;
     TxnRetryQueues multi_retries_;
     AtomicParkedTasks xshard_retries_;
@@ -3615,8 +3759,8 @@ public:
         if (cell >= r7::kLearnCells) return ticket;
         if (task.shard < 0) {
             const auto encoded = static_cast<uint32_t>(~task.shard) & 3;
-            if ((encoded == 1 && op.spec->length_class == 2) ||
-                (encoded == 2 && op.spec->length_class != 2)) ticket.overridden = true;
+            if ((encoded == 1 && op.spec->length_class() == 2) ||
+                (encoded == 2 && op.spec->length_class() != 2)) ticket.overridden = true;
         }
         ticket.worker = &worker; ticket.cell = cell;
         return ticket;
@@ -3662,7 +3806,12 @@ using FusedExLoop = ExLoopT<true>;
 // additional state is one eight-byte read-local implementation pointer. Historical layout
 // comparisons are archived in docs/decisions/readability-a6.md; these assertions define the size.
 
+#if TOMO_STRICT_BUILD
+static_assert(sizeof(ExLoop) == 5880);
+static_assert(sizeof(FusedExLoop) == 5888);
+#else
 static_assert(sizeof(ExLoop) == 5848);
 static_assert(sizeof(FusedExLoop) == 5856);
+#endif
 
 }  // namespace tomo

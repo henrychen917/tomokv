@@ -1,7 +1,7 @@
 {
   "source": "/home/user/Projects/cx-final/build/gate-ledger-iteration.txt",
   "source_sha256": "b421d669d6451c5ba7a7a9d91ddfd002c76b04ce5a9d4b08cb22f108da7d6bdc",
-  "purpose": "serverless expected-label fixture only, never evidence of lane execution; derived from the cited source by removing the retired split-overlap-only writeback row (overlapaxe, -1 quick/-1 full), retaining all eight aclkeys4 SWAPDB/XREAD wake rows; ttlclean adapts the deadline-sidecar row to inline deadline-allocation-failure coverage (+0 quick/+0 full); scriptfix declares eight focused Lua/function rows before the quick exit (+8 quick/+8 full); savefix adds 24 witnessed shutdown-save/capture rows (+24 quick/+24 full); aclfix adds six reproductions per thread mode before the quick exit (+12 quick/+12 full); authfix adds five config/auth/slowlog regression rows before the quick exit (+5 quick/+5 full); clientfix adds 14 focused correctness rows before the quick exit (+14 quick/+14 full); racefix adds INFO counter TSan and directed Climon refresh rows before the quick-tier exit (+2 quick/+2 full); perfio adds two migration and two stream mode rows before the quick exit (+4/+4); perfex adds two binary regressions and two live TTL sampler rows before quick exit (+4 quick/+4 full); rlresize adds the storage flush-prepared-capacity case and two armed resize retirement rows (atomic-growth, flush-prepared) before the quick exit (+3 quick/+3 full); dbdefault adds one default-config row covering both modes before the quick exit (+1 quick/+1 full); respresume adds twelve resumable-RESP rows (fragment, cpu and neighbour x 1s/2s x epoll/uring) collected after respcompat, before the quick exit (+12 quick/+12 full); aoforder declares three commit-order regressions before the quick-tier exit (+3 quick/+3 full); EXPECT constants remain maintainer-owned; hexpread adds three parked-hash expiry rows and one OBJECT expiry row per mode before the quick exit (+8 quick/+8 full), with EXPECT constants left to the maintainer; ntfix adds four directed N1-N4 rows before the quick exit (+4 quick/+4 full), retaining the wave3 labels; EXPECT constants remain maintainer-owned; moverfix adds eight deterministic/live atomic-0 conservation rows before quick exit (+8/+8); notifyorder adds the exact lazy-expiry ordering row before the quick exit (+1 quick/+1 full); notifyorder A5 adds the local script notification AOF row there (+1 quick/+1 full); EXPECT constants remain maintainer-owned; clockcut adds three NT-new-4 command-clock rows (2s, 1s, 2s epoll; with the NT-new-7 exact-deadline assertions) before the quick exit (+3 quick/+3 full); txnorder merge preserves the fourteen transaction rows before the quick exit (+14/+14); source inventory only; bugs5 preserves three aggregate rows before quick exit (+3/+3), covering all mode/engine/atomic legs; EXPECT constants remain maintainer-owned; compat3 adds six oracle-backed rows before the quick exit (+6/+6); trackfix adds two aggregate rows before quick exit (+2/+2); wave5 composes fliplisten row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5 composes netfix row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5 composes iofix row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5b reopens WB4.1 and removes its row before quick exit (-1 quick/-1 full); required counts 739/756, EXPECT constants remain maintainer-owned; execfair adds one aggregate fast-lane fired witness before quick exit (+1/+1), EXPECT remains maintainer-owned; wave6 also preserves all notifycompat rows (+8/+8); wave6 preserves datafix1 (+7/+7), EXPECT constants untouched; wave6 additive dispatchfix labels (+5/+5), all 785 declared rows, expected quick/full 768/785; EXPECT untouched; rlfix3 adds sixteen rows before quick exit (+16/+16), required counts 784/801; EXPECT constants remain maintainer-owned; blockfix adds three registry/MKSTREAM/XINFO oracle rows before quick exit (+3/+3), all 788 declared rows, required quick/full 771/788; EXPECT untouched; wave7 preserves atomfix5 two additional rows; EXPECT unchanged; wave7 six-lane integration adds 30 quick/full rows, all 815 labels; maintainer EXPECT update to 798/815 pending; iofix3 restores WB4.1 before the quick-tier exit (+1 quick/+1 full); EXPECT remains maintainer-owned, required 799/816; rlfix5 adds T10 monotonic reads and T2 latency-tracking toggles in both directions, each in both modes, before the quick exit (+6/+6); EXPECT constants remain maintainer-owned; stallfix adds two cut-window mode rows and one forced LB acknowledgement row before the quick exit (+3/+3); EXPECT constants remain maintainer-owned; ledger11 reconciles the integrated 1.1 source declarations: retire 48 unsupported split read-local/reorder labels, add two claim-first and seven eviction labels before the quick-tier exit (-39 quick/-39 full); authorized EXPECT counts come from gate.sh --json row_inventory: 1293 quick/1310 full; source inventory only, no runtime evidence; inv3b adds the three frontrun11 labels immediately after snapfix2 (+3 quick/+3 full); uncalled hang11 helpers contribute no landing rows; authorized EXPECT from corrected gate JSON plan: 1296 quick/1313 full; source inventory only; int4v adds onewave11's four one-wave liveness rows after the txnorder rows, exit11's four shutdown worker-TLS rows after snapfix_shutdown, and block11's two serverless sanitizer rows after stallfix_units (their jobs ran in every tier but no complete-run collection line existed; int4v added one for each), all before the quick exit (+10 quick/+10 full); authorized EXPECT from the gate JSON plan: 1306 quick/1323 full; source inventory only; int6v adds snapstall11's two serverless sanitizer rows after block11's two (their jobs ran in every tier but no complete-run collection line existed; int6v added one for each), before the quick exit (+2 quick/+2 full); h3fix11's rows are partial-only; authorized EXPECT from the gate JSON plan: 1308 quick/1325 full; source inventory only; int9v adds collapse11's and hot8hang11's serverless sanitizer rows after snapstall11's two (their jobs ran in every tier but no complete-run collection line existed; int9v added one for each), before the quick exit (+2 quick/+2 full); snapstall12's rows are partial-only; authorized EXPECT from the gate JSON plan: 1310 quick/1327 full; source inventory only",
+  "purpose": "serverless expected-label fixture only, never evidence of lane execution; derived from the cited source by removing the retired split-overlap-only writeback row (overlapaxe, -1 quick/-1 full), retaining all eight aclkeys4 SWAPDB/XREAD wake rows; ttlclean adapts the deadline-sidecar row to inline deadline-allocation-failure coverage (+0 quick/+0 full); scriptfix declares eight focused Lua/function rows before the quick exit (+8 quick/+8 full); savefix adds 24 witnessed shutdown-save/capture rows (+24 quick/+24 full); aclfix adds six reproductions per thread mode before the quick exit (+12 quick/+12 full); authfix adds five config/auth/slowlog regression rows before the quick exit (+5 quick/+5 full); clientfix adds 14 focused correctness rows before the quick exit (+14 quick/+14 full); racefix adds INFO counter TSan and directed Climon refresh rows before the quick-tier exit (+2 quick/+2 full); perfio adds two migration and two stream mode rows before the quick exit (+4/+4); perfex adds two binary regressions and two live TTL sampler rows before quick exit (+4 quick/+4 full); rlresize adds the storage flush-prepared-capacity case and two armed resize retirement rows (atomic-growth, flush-prepared) before the quick exit (+3 quick/+3 full); dbdefault adds one default-config row covering both modes before the quick exit (+1 quick/+1 full); respresume adds twelve resumable-RESP rows (fragment, cpu and neighbour x 1s/2s x epoll/uring) collected after respcompat, before the quick exit (+12 quick/+12 full); aoforder declares three commit-order regressions before the quick-tier exit (+3 quick/+3 full); EXPECT constants remain maintainer-owned; hexpread adds three parked-hash expiry rows and one OBJECT expiry row per mode before the quick exit (+8 quick/+8 full), with EXPECT constants left to the maintainer; ntfix adds four directed N1-N4 rows before the quick exit (+4 quick/+4 full), retaining the wave3 labels; EXPECT constants remain maintainer-owned; moverfix adds eight deterministic/live atomic-0 conservation rows before quick exit (+8/+8); notifyorder adds the exact lazy-expiry ordering row before the quick exit (+1 quick/+1 full); notifyorder A5 adds the local script notification AOF row there (+1 quick/+1 full); EXPECT constants remain maintainer-owned; clockcut adds three NT-new-4 command-clock rows (2s, 1s, 2s epoll; with the NT-new-7 exact-deadline assertions) before the quick exit (+3 quick/+3 full); txnorder merge preserves the fourteen transaction rows before the quick exit (+14/+14); source inventory only; bugs5 preserves three aggregate rows before quick exit (+3/+3), covering all mode/engine/atomic legs; EXPECT constants remain maintainer-owned; compat3 adds six oracle-backed rows before the quick exit (+6/+6); trackfix adds two aggregate rows before quick exit (+2/+2); wave5 composes fliplisten row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5 composes netfix row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5 composes iofix row inventory additively, retaining duplicate labels and protected EXPECT constants; wave5b reopens WB4.1 and removes its row before quick exit (-1 quick/-1 full); required counts 739/756, EXPECT constants remain maintainer-owned; execfair adds one aggregate fast-lane fired witness before quick exit (+1/+1), EXPECT remains maintainer-owned; wave6 also preserves all notifycompat rows (+8/+8); wave6 preserves datafix1 (+7/+7), EXPECT constants untouched; wave6 additive dispatchfix labels (+5/+5), all 785 declared rows, expected quick/full 768/785; EXPECT untouched; rlfix3 adds sixteen rows before quick exit (+16/+16), required counts 784/801; EXPECT constants remain maintainer-owned; blockfix adds three registry/MKSTREAM/XINFO oracle rows before quick exit (+3/+3), all 788 declared rows, required quick/full 771/788; EXPECT untouched; wave7 preserves atomfix5 two additional rows; EXPECT unchanged; wave7 six-lane integration adds 30 quick/full rows, all 815 labels; maintainer EXPECT update to 798/815 pending; iofix3 restores WB4.1 before the quick-tier exit (+1 quick/+1 full); EXPECT remains maintainer-owned, required 799/816; rlfix5 adds T10 monotonic reads and T2 latency-tracking toggles in both directions, each in both modes, before the quick exit (+6/+6); EXPECT constants remain maintainer-owned; stallfix adds two cut-window mode rows and one forced LB acknowledgement row before the quick exit (+3/+3); EXPECT constants remain maintainer-owned; ledger11 reconciles the integrated 1.1 source declarations: retire 48 unsupported split read-local/reorder labels, add two claim-first and seven eviction labels before the quick-tier exit (-39 quick/-39 full); authorized EXPECT counts come from gate.sh --json row_inventory: 1293 quick/1310 full; source inventory only, no runtime evidence; inv3b adds the three frontrun11 labels immediately after snapfix2 (+3 quick/+3 full); uncalled hang11 helpers contribute no landing rows; authorized EXPECT from corrected gate JSON plan: 1296 quick/1313 full; source inventory only; int4v adds onewave11's four one-wave liveness rows after the txnorder rows, exit11's four shutdown worker-TLS rows after snapfix_shutdown, and block11's two serverless sanitizer rows after stallfix_units (their jobs ran in every tier but no complete-run collection line existed; int4v added one for each), all before the quick exit (+10 quick/+10 full); authorized EXPECT from the gate JSON plan: 1306 quick/1323 full; source inventory only; int6v adds snapstall11's two serverless sanitizer rows after block11's two (their jobs ran in every tier but no complete-run collection line existed; int6v added one for each), before the quick exit (+2 quick/+2 full); h3fix11's rows are partial-only; authorized EXPECT from the gate JSON plan: 1308 quick/1325 full; source inventory only; int9v adds collapse11's and hot8hang11's serverless sanitizer rows after snapstall11's two (their jobs ran in every tier but no complete-run collection line existed; int9v added one for each), before the quick exit (+2 quick/+2 full); snapstall12's rows are partial-only; authorized EXPECT from the gate JSON plan: 1310 quick/1327 full; source inventory only; rlhash adds five U1-U5 unit rows and G1-G3 in eight engine/atomic/reorder cells, all before quick exit (+29/+29); EXPECT updated to 1374/1391 in the same lane, matching the gate JSON plan; source inventory only; rlint integrates hash views and relaxed key order: one key-order unit plus eight live rows before quick exit (+9/+9), and renames U5 without changing its count; task brief explicitly authorizes EXPECT updates to 1383/1400. rl12tests records the 23 pre-existing strict-order rows and ten new release-test rows, all before the quick-tier exit (+33/+33 against the previous constants); item 3 of the 8 Dec lane brief explicitly authorizes EXPECT 1416/1433. Source inventory only; the retained DBSIZE failure prevents a green release receipt.; release 1.2 reconciles one existing broad-route rename and three existing strictfix rows with the source declarations; EXPECT remains unchanged at 1419 quick/1436 full. Source inventory only, not a runtime receipt.; strictplumb reconciles the strictv1 strict-row label change (refusals retained, no count change), adds the three strictv1 rows and two plumbing rows before quick exit; the lane brief explicitly authorizes EXPECT 1424/1441. Source inventory only, never runtime acceptance.",
   "labels": [
     "rootcore inbox",
     "rootcore eval",
@@ -32,6 +32,10 @@
     "scriptfix4 dirty (2s, uring)",
     "scriptfix4 dirty (2s, epoll)",
     "release build (+footprint locks)",
+    "tomokv-split build (split mode and FLIP test executable)",
+    "splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split, accepts the off values",
+    "splitout boot contract: tomokv-split boots split mode and FLIP",
+    "splitout build contract: make install installs tomokv only; tomokv-split is not in all",
     "storefix5 randomkey append idle accounting (1s)",
     "storefix5 randomkey append idle accounting (2s)",
     "ASAN build",
@@ -205,6 +209,86 @@
     "MVCC cleanup by two owners after a shard transfer (ASAN+TSAN)",
     "same-connection MSET cycle after a transaction boundary service (ASAN+TSAN)",
     "read-local MGET lowering behind an idle connection's cut-FIFO head (ASAN+TSAN)",
+    "rlhash U1 encoder caps and field TTL (release ASAN TSAN)",
+    "rlhash U2 admission CLOCK budget OOM collisions (release ASAN TSAN)",
+    "rlhash U3 retire and publish ABA hooks (release ASAN TSAN)",
+    "rlhash U4 forced copy and peek-drop windows (release ASAN TSAN)",
+    "rlhash U5 registry equivalence and integrated lane (release ASAN TSAN)",
+    "rlhash G1 (1s read-local 1 uring atomic 0 reorder 0)",
+    "rlhash G2 (1s read-local 1 uring atomic 0 reorder 0)",
+    "rlhash G3 (1s read-local 1 uring atomic 0 reorder 0)",
+    "rlhash G1 (1s read-local 1 uring atomic 0 reorder 1)",
+    "rlhash G2 (1s read-local 1 uring atomic 0 reorder 1)",
+    "rlhash G3 (1s read-local 1 uring atomic 0 reorder 1)",
+    "rlhash G1 (1s read-local 1 uring atomic 1 reorder 0)",
+    "rlhash G2 (1s read-local 1 uring atomic 1 reorder 0)",
+    "rlhash G3 (1s read-local 1 uring atomic 1 reorder 0)",
+    "rlhash G1 (1s read-local 1 uring atomic 1 reorder 1)",
+    "rlhash G2 (1s read-local 1 uring atomic 1 reorder 1)",
+    "rlhash G3 (1s read-local 1 uring atomic 1 reorder 1)",
+    "rlhash G1 (1s read-local 1 epoll atomic 0 reorder 0)",
+    "rlhash G2 (1s read-local 1 epoll atomic 0 reorder 0)",
+    "rlhash G3 (1s read-local 1 epoll atomic 0 reorder 0)",
+    "rlhash G1 (1s read-local 1 epoll atomic 0 reorder 1)",
+    "rlhash G2 (1s read-local 1 epoll atomic 0 reorder 1)",
+    "rlhash G3 (1s read-local 1 epoll atomic 0 reorder 1)",
+    "rlhash G1 (1s read-local 1 epoll atomic 1 reorder 0)",
+    "rlhash G2 (1s read-local 1 epoll atomic 1 reorder 0)",
+    "rlhash G3 (1s read-local 1 epoll atomic 1 reorder 0)",
+    "rlhash G1 (1s read-local 1 epoll atomic 1 reorder 1)",
+    "rlhash G2 (1s read-local 1 epoll atomic 1 reorder 1)",
+    "rlhash G3 (1s read-local 1 epoll atomic 1 reorder 1)",
+    "read-local key ordering: same-key guards and cross-key witnesses (release ASAN TSAN)",
+    "rlrelax key order (1s read-local 1 uring atomic 0 reorder 0)",
+    "rlrelax key order (1s read-local 1 uring atomic 0 reorder 1)",
+    "rlrelax key order (1s read-local 1 uring atomic 1 reorder 0)",
+    "rlrelax key order (1s read-local 1 uring atomic 1 reorder 1)",
+    "rlrelax key order (1s read-local 1 epoll atomic 0 reorder 0)",
+    "rlrelax key order (1s read-local 1 epoll atomic 0 reorder 1)",
+    "rlrelax key order (1s read-local 1 epoll atomic 1 reorder 0)",
+    "rlrelax key order (1s read-local 1 epoll atomic 1 reorder 1)",
+    "strict session order: forced production schedules (release ASAN TSAN)",
+    "strict engine: in-process selection, build contract, source precedence and atomic refusals",
+    "strict default: function diff to the pre-split default 504a9967e1 (every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO",
+    "strict visibility plumbing: eight-worker assertion smoke",
+    "strict plumbing: prefix, exact ring, wakes and negative-controls",
+    "strict plumbing: publication classes, lifetime and AOF completion",
+    "strict IOP: forced gate, allowed reads, M idle, EXEC, WATCH and blocking wake",
+    "strictfix: forced cleanup, ack and EXEC schedules (release ASAN TSAN)",
+    "strictfix: every seeded defect fails its exact negative-control witness",
+    "strictfix: ordered publications and disconnect progress in every configuration",
+    "strict acknowledgements: visibility hold and out-of-band third-party reads",
+    "2s FLIP with parked hash reads in both order modes",
+    "key-LB migration with live hash views in both order modes",
+    "public 1.1.7 read-local-zero COMMAND CONFIG and INFO identity",
+    "live same-key cells kill ordering negative-control in every relaxed configuration",
+    "read-local partial demotion: cleared suffix refusal and tombstones",
+    "read-local databases: SELECT MOVE SWAPDB preserve live hash views",
+    "read-local MONITOR and TRACKING: strings and hash views in both order modes",
+    "broad routes: whole-connection conflicts in every valid mode",
+    "torn-read shape oracle: reply-wait ordering and IOP pipelined reads",
+    "strict session order control: probes or required boot refusal",
+    "strict session order nc: probes or required boot refusal",
+    "strict session order 1s-rl0-ro0-at0-uring: probes or required boot refusal",
+    "strict session order 1s-rl0-ro0-at0-epoll: probes or required boot refusal",
+    "strict session order 1s-rl0-ro0-at1-uring: probes or required boot refusal",
+    "strict session order 1s-rl0-ro0-at1-epoll: probes or required boot refusal",
+    "strict session order 1s-rl0-ro1-at0-uring: probes or required boot refusal",
+    "strict session order 1s-rl0-ro1-at0-epoll: probes or required boot refusal",
+    "strict session order 1s-rl0-ro1-at1-uring: probes or required boot refusal",
+    "strict session order 1s-rl0-ro1-at1-epoll: probes or required boot refusal",
+    "strict session order 1s-rl1-ro0-at0-uring: probes or required boot refusal",
+    "strict session order 1s-rl1-ro0-at0-epoll: probes or required boot refusal",
+    "strict session order 1s-rl1-ro0-at1-uring: probes or required boot refusal",
+    "strict session order 1s-rl1-ro0-at1-epoll: probes or required boot refusal",
+    "strict session order 1s-rl1-ro1-at0-uring: probes or required boot refusal",
+    "strict session order 1s-rl1-ro1-at0-epoll: probes or required boot refusal",
+    "strict session order 1s-rl1-ro1-at1-uring: probes or required boot refusal",
+    "strict session order 1s-rl1-ro1-at1-epoll: probes or required boot refusal",
+    "strict session order 2s-rl0-ro0-at0-uring: probes or required boot refusal",
+    "strict session order 2s-rl0-ro0-at0-epoll: probes or required boot refusal",
+    "strict session order 2s-rl0-ro0-at1-uring: probes or required boot refusal",
+    "strict session order 2s-rl0-ro0-at1-epoll: probes or required boot refusal",
     "read-local read order of one connection: owner-routed, own-write, demoted and older-lane reads (ASAN+TSAN)",
     "rlorder read order (1s read-local 1 uring atomic 0 reorder 0)",
     "rlorder read order (1s read-local 1 uring atomic 0 reorder 1)",
@@ -1364,7 +1448,27 @@
     "read-local ownership invariants",
     "Redis 7.4 differential matrix",
     "Redis 7.4 differential matrix (armed fused + read-local)",
-    "glob/scan grammar parity vs Redis 7.4"
+    "glob/scan grammar parity vs Redis 7.4",
+    "strict multikey: forced schedules, sanitizers, model and negative-controls",
+    "strict multikey: one instant, current M, atomic groups and blocking XREAD",
+    "strict liveness: chains, key-LB, AOF, pause, scripts, kills, M hold, shutdown, multikey (idle + loaded)",
+    "strict live litmus rl0 ro0 uring: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl0 ro0 epoll: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl0 ro1 uring: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl0 ro1 epoll: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl1 ro0 uring: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl1 ro0 epoll: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl1 ro1 uring: every FORBID row zero, controls and allowed outcomes armed",
+    "strict live litmus rl1 ro1 epoll: every FORBID row zero, controls and allowed outcomes armed",
+    "strict4gate forced: gate fast path, R6 followers, deferral, unrung busy owner, multi-owner polls, chain table and F8 (release ASAN TSAN) and its negative-control",
+    "strict4mk forced: precise multi-key validation schedules (release ASAN TSAN) and five negative-controls",
+    "strict4fix forced: hold-released frames re-admitted ahead of cut-pool refills (release ASAN TSAN) and the CUT_GATE negative-control",
+    "strict4mk key-scoped hold: younger other-key write runs, same-key write held (release, read-local/reorder 00 and 11)",
+    "strict4mk key-scoped hold: younger other-key write runs, same-key write held (asan, read-local/reorder 00 and 11)",
+    "strict4mk key-scoped hold: younger other-key write runs, same-key write held (tsan, read-local/reorder 00 and 11)",
+    "strict5poll forced: head-only poll, chain order, sorted insertion, hold walk, sleep rule and late progress (release ASAN TSAN) and two negative-controls",
+    "strict liveness: idle-server chain, 64 cross-owner writes wake sleeping owners (20 ms per write)",
+    "candidate image unchanged during gate"
   ],
   "supplement": {
     "source": "origin/cpp 4329c26f0 tests/gate.sh job_wb_rule_units",
@@ -2044,5 +2148,203 @@
     "required_quick": 1344,
     "required_full": 1361,
     "note": "One serverless sanitizer row (core-concurrency-unit rlxshard: 1840 variants, ASAN/UBSAN then TSAN): the forced cross-shard read-local schedule a reviewer of the paper asked for. The label is inserted after rlorder's in source order. No row retired. EXPECT_QUICK 1343 -> 1344, EXPECT_FULL 1360 -> 1361. Serverless fixture only, no claimed execution (mainline bookkeeping 2026-11-27)."
+  },
+  "rl12tests_supplement": {
+    "task": "8 Dec 2026 rl12tests item 3 explicitly authorizes EXPECT and fixture update",
+    "source": "tests/gate.sh",
+    "source_sha256": "d42d54725cdded78935a1c86a3d512bb9bb9b1011fb311e814cc4622f6328e67",
+    "quick_boundary_line": 8927,
+    "quick": 1416,
+    "full": 1433,
+    "prior_constants": [
+      1383,
+      1400
+    ],
+    "prior_source_inventory": [
+      1406,
+      1423
+    ],
+    "added_labels": [
+      "strict acknowledgements: visibility hold and out-of-band third-party reads",
+      "2s FLIP with parked hash reads in both order modes",
+      "key-LB migration with live hash views in both order modes",
+      "public 1.1.7 read-local-zero COMMAND CONFIG and INFO identity",
+      "live same-key cells kill ordering negative-control in every relaxed configuration",
+      "read-local partial demotion: cleared suffix refusal and tombstones",
+      "read-local databases: SELECT MOVE SWAPDB preserve live hash views",
+      "read-local MONITOR and TRACKING: strings and hash views in both order modes",
+      "read-local broad routes: every earlier and later local read",
+      "torn-read shape oracle: round-trip cross-key and strict pipelines"
+    ],
+    "status": "source inventory only; retained DBSIZE failure is NOT a passing release receipt"
+  },
+  "release12_supplement": {
+    "source_commit": "edebb8acab",
+    "renamed_label": [
+      "read-local broad routes: every earlier and later local read",
+      "broad routes: whole-connection conflicts in every valid mode"
+    ],
+    "added_fixture_labels": [
+      "strictfix: forced cleanup, ack and EXEC schedules (release ASAN TSAN)",
+      "strictfix: every seeded defect fails its exact negative-control witness",
+      "strictfix: ordered publications and disconnect progress in every configuration"
+    ],
+    "collect_lines": [
+      8570,
+      8571,
+      8572
+    ],
+    "quick_exit_line": 8975,
+    "expected_quick": 1419,
+    "expected_full": 1436,
+    "gate_rows_added_by_release_preparation": 0,
+    "status": "Fixture-only reconciliation; no gate execution or EXPECT change."
+  },
+  "strict3gate_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "57fbc473d3ec0254969edf40b3364518401a389190b78d3495301daac872579b",
+    "added_labels": [
+      "strict IOP: forced gate, allowed reads, M idle, EXEC, WATCH and blocking wake"
+    ],
+    "renamed_label": [
+      "torn-read shape oracle: round-trip cross-key and strict pipelines",
+      "torn-read shape oracle: reply-wait ordering and IOP pipelined reads"
+    ],
+    "DQ": 1,
+    "DF": 1,
+    "collection_line": 8643,
+    "quick_exit_line": 9050,
+    "required_quick": 1425,
+    "required_full": 1442,
+    "status": "Reviewed source inventory only. EXPECT constants remain 1424/1441, maintainer-owned and untouched; no gate execution claimed."
+  },
+  "strict3live_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "c71bd740cbe347a5536d6c7726e8ad1cc7bd8810817ecc9ef134e184b232d8b8",
+    "added_labels": [
+      "strict multikey: forced schedules, sanitizers, model and negative-controls",
+      "strict multikey: one instant, current M, atomic groups and blocking XREAD",
+      "strict liveness: chains, key-LB, AOF, pause, scripts, kills, M hold, shutdown, multikey (idle + loaded)",
+      "strict live litmus rl0 ro0 uring: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl0 ro0 epoll: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl0 ro1 uring: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl0 ro1 epoll: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl1 ro0 uring: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl1 ro0 epoll: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl1 ro1 uring: every FORBID row zero, controls and allowed outcomes armed",
+      "strict live litmus rl1 ro1 epoll: every FORBID row zero, controls and allowed outcomes armed"
+    ],
+    "DQ": 11,
+    "DF": 11,
+    "collection_lines": {
+      "strict3mget_units/live (L2b)": [
+        8700,
+        8701
+      ],
+      "strict3live_liveness + eight strict3live-litmus-* (L3)": 8703
+    },
+    "required_quick": 1436,
+    "required_full": 1453,
+    "status": "Reviewed source inventory: L2b's two pending labels plus L3's nine. The strict3live lane brief authorizes EXPECT 1424/1441 -> 1436/1453; no gate execution claimed by this fixture."
+  },
+  "strict4val_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "3acd24e9cab5112e3f19abd04209d4e562765664d1a382da56372c37553266e5",
+    "added_labels": [
+      "strict4gate forced: gate fast path, R6 followers, parking, IO backstop, bucket wake and F8 (release ASAN TSAN) and its negative-control",
+      "strict4mk forced: precise multi-key validation schedules (release ASAN TSAN) and five negative-controls",
+      "strict4fix forced: hold-released frames re-admitted ahead of cut-pool refills (release ASAN TSAN) and the CUT_GATE negative-control",
+      "strict4mk key-scoped hold: younger other-key write runs, same-key write held (release, read-local/reorder 00 and 11)",
+      "strict4mk key-scoped hold: younger other-key write runs, same-key write held (asan, read-local/reorder 00 and 11)",
+      "strict4mk key-scoped hold: younger other-key write runs, same-key write held (tsan, read-local/reorder 00 and 11)"
+    ],
+    "DQ": 6,
+    "DF": 6,
+    "collection_lines": {
+      "strict4gate_forced, strict4mk_forced, strict4fix_forced": [
+        8815,
+        8816,
+        8817
+      ],
+      "strict4mk_hold-{release,asan,tsan}": 8818
+    },
+    "required_quick": 1442,
+    "required_full": 1459,
+    "status": "Reviewed source inventory: the six strict4val rows (strict4gate/strict4mk/strict4fix forced rows with their negative-controls, and the strict4mk key-scoped hold witness on release, ASAN and TSAN). The strict4val brief authorizes EXPECT 1436/1453 -> 1442/1459; no gate execution claimed by this fixture."
+  },
+  "strict5adopt_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "b55f0426d5cf6d265945fed4e3886e6ab5abe034c323e160beafbbb83ec6f0d2",
+    "added_labels": [
+      "strict5poll forced: head-only poll, chain order, sorted insertion, hold walk, sleep rule and late progress (release ASAN TSAN) and two negative-controls",
+      "strict liveness: idle-server chain, 64 cross-owner writes wake sleeping owners (20 ms per write)"
+    ],
+    "renamed_labels": {
+      "strict4gate forced: gate fast path, R6 followers, parking, IO backstop, bucket wake and F8 (release ASAN TSAN) and its negative-control": "strict4gate forced: gate fast path, R6 followers, deferral, unrung busy owner, multi-owner polls, chain table and F8 (release ASAN TSAN) and its negative-control"
+    },
+    "DQ": 2,
+    "DF": 2,
+    "collection_lines": {
+      "strict5poll_forced": [
+        8868
+      ],
+      "strict5poll_idle_chain": [
+        8869
+      ]
+    },
+    "required_quick": 1444,
+    "required_full": 1461,
+    "status": "Reviewed source inventory: the polling write gate replaced park-and-wake (strict5adopt). Two rows added before the quick exit (the strict5poll forced rows with both negative-controls on release, ASAN and TSAN; the idle-server chain liveness row); the strict4gate forced row now names its polling-gate rows (same job, renamed label). The strict5adopt brief authorizes EXPECT 1442/1459 -> 1444/1461; no gate execution claimed by this fixture."
+  },
+  "strict6single_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "93e873ff9b3295d985cc0d7abdccf84e9fefa93dc66f51c73b15b3a197983f55",
+    "added_labels": [],
+    "renamed_labels": {
+      "strict executable: hand-off, source precedence and atomic refusals": "strict engine: in-process selection, build contract, source precedence and atomic refusals",
+      "strict default: whole-function identity to 879648e615 and negative-control": "strict default: whole-function identity to 879648e615 and to the two-executable build, negative-controls"
+    },
+    "DQ": 0,
+    "DF": 0,
+    "required_quick": 1444,
+    "required_full": 1461,
+    "status": "Reviewed source inventory: one executable (strict6single). The strictv_boot and strictv_identity jobs keep their positions and are renamed: in-process engine selection (and the build contract) instead of the tomokv-strict hand-off; identity to 879648e615 and to the two-executable build of a6e0ed4802. EXPECT unchanged; no gate execution claimed by this fixture."
+  },
+  "splitout_supplement": {
+    "source": "tests/gate.sh",
+    "source_sha256": "86e3592ca57dae373009a35e972a72173716da6afd299bd3fad08ee114b2f7b1",
+    "added_labels": [
+      "tomokv-split build (split mode and FLIP test executable)",
+      "splitout boot contract: tomokv refuses split mode and FLIP-on naming tomokv-split, accepts the off values",
+      "splitout boot contract: tomokv-split boots split mode and FLIP",
+      "splitout build contract: make install installs tomokv only; tomokv-split is not in all"
+    ],
+    "renamed_labels": {
+      "strict default: whole-function identity to 879648e615 and to the two-executable build, negative-controls": "strict default: function diff to the pre-split default 504a9967e1 (every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO"
+    },
+    "DQ": 4,
+    "DF": 4,
+    "collection_lines": {
+      "split_release": [
+        8851
+      ],
+      "splitout_boot": [
+        8852
+      ]
+    },
+    "required_quick": 1448,
+    "required_full": 1465,
+    "status": "Reviewed source inventory: split mode (2s) and FLIP moved to the tomokv-split test executable (splitout). Four rows added before the quick exit, right after the release build: the tomokv-split build, and the three boot/build contract rows (tomokv refuses split mode and FLIP-on naming tomokv-split and accepts the off values; tomokv-split boots split mode and FLIP; make install installs tomokv only). The splitout brief authorizes EXPECT 1444/1461 -> 1448/1465; The strictv_identity row keeps its job and position and is renamed: the function diff to the pre-split default replaces I-1 (879648e615), I-2 and I-3 stay checks. No gate execution claimed by this fixture."
+  },
+  "gatefix23_supplement": {
+    "added_labels": [
+      "candidate image unchanged during gate"
+    ],
+    "removed_labels": [],
+    "DQ": 1,
+    "DF": 1,
+    "required_quick": 1449,
+    "required_full": 1466,
+    "status": "Authorized Dec 12 gatefix23 decision 11. Coordinator hash check runs before each final tally and in partial runs; source inventory only."
   }
 }

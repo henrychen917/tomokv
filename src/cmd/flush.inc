@@ -27,10 +27,15 @@ bool Shard::watch_reserve_flush(int physical_db, const void* token, std::atomic<
                                                                  ScatterArenaPool& pool,
                                                                  uint32_t io, uint64_t origin,
                                                                  ScatterDispatch& dispatch,
-                                                                 bool force_atomic) {
+                                                                 bool force_atomic,
+                                                                 Client* origin_client) {
     if (!command_validate_all_shards(op)) return ScatterPrepare::Error;
     uint64_t generation = 0;
-    if (!force_atomic && !server.atomic_try_admit(io, generation, true))
+    if (!force_atomic && !server.atomic_try_admit(io, generation, true)
+        // BUGS9: the full-window waiver (atomic_window_waiver, scatter_engine.inc); INT10A: in the
+        // lean strict engine too (its FLUSH had none)
+        && !atomic_window_waiver(server, io, origin_client, generation, true)
+    )
         return ScatterPrepare::Backpressure;
     const size_t bytes = arena_layout_bytes(Kind::Flush, 0, server.nshards(), server.nshards(),
                                             false, true, server.nthreads(), false);
@@ -215,6 +220,14 @@ bool flush_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterState&
     }
     if (server.blocking_waiters()) blocking_atomic_published(server, self, ring, state);
     server.atomic_apply_close(self.id(), state.apply_open);
+    // BUGS15: the FLUSH is complete on every shard: its admission-barrier count drops (this owner's
+    // thread rings the IOs parked behind it). Held through phase two too: its collapse waits for
+    // every reader registered below its ticket (atomic_flush_ready), and such a reader can itself
+    // wait for the undecided blind groups of its keys; with new groups admitted it waited ~60 ms.
+    if (auto* attempt = state.group_attempt(); attempt &&
+        attempt->flush_barrier.load(std::memory_order_relaxed) &&
+        attempt->flush_barrier.exchange(false, std::memory_order_acq_rel))
+        server.census_barrier_lower(self.id(), true);
     return ScatterFinish::Final;
 }
 

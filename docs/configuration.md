@@ -36,15 +36,36 @@ CONFIG SET also requires yes/no for these boolean settings.
 
 ## Threads, placement, and execution
 
+**Split mode and FLIP live in the `tomokv-split` test build.** `tomokv` is fused (`1s`)
+only: it refuses `--thread-mode 2s` (or `split`) and `--flip-auto 1` at boot, from the
+command line or a configuration file, with a message naming `tomokv-split`, for example
+`--thread-mode 2s is unavailable: tomokv is fused (1s) only; split mode (2s) and FLIP live
+in the tomokv-split test build (make tomokv-split)`. `--thread-mode 1s` (`fused`) and
+`--flip-auto 0` are accepted as no-ops, so existing configurations and harness flags keep
+working; `--ratio` is refused as in any fused boot. The `FLIP` command stays registered and
+replies `ERR FLIP is unavailable: tomokv is fused (1s) only; split mode (2s) and FLIP live
+in the tomokv-split test build`. `INFO` keeps the fused boot's FLIP witnesses unchanged
+(`flip_auto:0`, `flip_fingerprint_window:0`, `flip_available:0`,
+`flip_unavailable_reason:threads_are_fused` and the Flipctl section's `unavailable` form, which
+tools read to establish that no FLIP can be in progress) and drops the FLIP maneuver counters
+(`flip_completed` … `flip_refused_close`), the `lb_flip_*` spreads and the split-drain fields
+(`split_drains_bounded`, `split_drain_max_tasks`); `CONFIG GET flip-auto` reports `0`.
+`make tomokv-split` builds `build/split/tomokv-split`: the same sources with split mode and
+the FLIP controller compiled in (default `thread-mode 2s`), default engine only (it refuses
+`--strict-order 1`: the strict engine is fused-only and lives in `tomokv`). It is a test
+executable, not part of `make` and never installed; the rows below that mention `2s`, `ratio`
+or `flip-auto 1` describe it.
+
 | Name | Kind | Type / grammar | Default | Change | INFO field | Semantics / parser anchor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `thread-mode` | T | `2s` or `1s`; aliases `split`, `fused` | `2s` | Boot/GET | `thread_mode` | Separate IO/executor roles or both on each thread Source: `src/core/config.h:1464`. |
-| `ratio` | T | Positive `io:ex` counts | Unset; even split in 2s | Boot | `io_threads`, `ex_threads` (current) | Whole-server role counts; rejected in 1s Source: `src/core/config.h:1483`. |
+| `thread-mode` | T | `1s` (alias `fused`); `2s`/`split` only in `tomokv-split` | `1s` (`tomokv-split`: `2s`) | Boot/GET | `thread_mode` | Separate IO/executor roles or both on each thread Source: `src/core/config.h:1464`. |
+| `ratio` | T | Positive `io:ex` counts | Unset; even split in 2s | Boot | `io_threads`, `ex_threads` (current; `tomokv-split` only) | Whole-server role counts (`tomokv-split` split mode); rejected in 1s and by `tomokv` Source: `src/core/config.h:1483`. |
 | `place` | T | Comma-separated `ifid@CPU` / `ex@CPU` | Derived from allowed CPUs | Boot | `thread_cpus` | Explicit placement; mutually exclusive with ratio within a source, CLI replaces file choice Source: `src/core/config.h:1800`. |
 | `shards` | T | `-1` or integer 1..256 | `-1` → min(8 × executors, 256) | Boot | `shards` | Initial migration units; resolved before recovery Source: `src/core/config.h:1504`. |
 | `shard-home` | T | Complete comma-separated `shard:executor_tid` map | Round-robin | Boot | `shard_home`; `shard_owners` (current) | Dense placement thread IDs, not CPU IDs; empty owners allowed Source: `src/core/config.h:1786`. |
 | `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning; requires `net-incoming-cpu 0`. Source: `src/core/config.h:1788`. |
-| `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET on the parsing thread, `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
+| `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET and eight hash reads on the parsing thread (up to 128 fields, 4 KiB image; 256 cache slots per shard), `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
+| `strict-order` | T | u32, 0 or 1 | `0` | Boot/GET | `strict_order` (only at 1); `tomokv_engine` and `strict_*` from the strict engine | `1` selects the strict engine linked into `tomokv` (in-process, at boot) and requires `atomic 1`, `thread-mode 1s` and a mounted `/proc`: each connection's writes take effect for every client in the order sent, a write reply means the write is visible to every client, pipelined reads of different keys stay unordered, and multi-key reads observe one instant. `0` orders key conflicts; acknowledged writes can remain invisible to snapshot readers while another atomic commit is in flight. Boot-only, not runtime mutable. See [session ordering](#session-ordering) and [strict order](ARCHITECTURE.md#strict-order). In both modes RESP3 pushes arrive when the observer drains its inbox: a later-write reply may precede an earlier-write push (Redis appends pushes synchronously). Source: `src/core/config.h:1539`. |
 | `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s scheduler for long reads (held admission; see [Long commands](ARCHITECTURE.md#long-commands)); `reorder 1` with 2s is refused at boot Source: `src/core/config.h:1513`. |
 | `wb-policy` | T | Literal `0`, `1` or `2` | `2` | Boot/GET | `wb_policy` (Writeback) | 0 flushes all; 1 retains the composite rule; 2 batches replies by the requests parsed together on each connection, with slow-command, busy-owner and byte escapes; see [reply batching](#reply-batching-in-116). Source: `src/core/config.h:1519`. |
 | `wb-small-pipe` | T | Canonical decimal 0..64 | `64` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule; default completes the whole ROB window; `src/core/config.h:845`. |
@@ -54,7 +75,7 @@ CONFIG SET also requires yes/no for these boolean settings.
 | `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
 | `client-lb` | T | u32, 0 or 1 | `0` | Boot/GET | `client_lb` | Disabled by default in 1.1.6; 1 samples client demand and permits later moves between IO threads. Source: `src/core/config.h:1548`. |
 | `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP connection (only with `net-incoming-cpu 0`) or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
-| `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived) | Automatic IO/executor split controller; 1s rejects 1 Source: `src/core/config.h:1553`. |
+| `flip-auto` | T | u32, 0 or 1 | `0` | Boot/GET | `flip_auto`, `flip_fingerprint_window` (derived; always `0` in `tomokv`) | Automatic IO/executor split controller, `tomokv-split` only; `tomokv` accepts `0` as a no-op and refuses `1` naming `tomokv-split`; 1s rejects 1 Source: `src/core/config.h:1553`. |
 | `hash` | T | `mix64` or `siphash` | `mix64` | Boot | `hash` | Select key hash implementation Source: `src/core/config.h:1790`. |
 | `zc-min` | T | u32 bytes | `2048` | Live | `zc_min` | Owner-served GET borrow threshold (0 disables). Lane-served GET/MGET replies always copy, and TLS connections never borrow; see the lifetime constraint below. Borrowed bytes count toward `client-output-buffer-limit` like copied ones. It does not move the write-back rule's 16,384-byte escape, which is a constant. Source: `src/core/config.h:1773`. |
 | `embed-budget` | T | u32 percent, 0..100 | `25` | Live | `embed_budget_shard_N` (Server); DEBUG EMBED-FIT STATE | Allocator-rounded extra allowance for newly built strings of 193..1024 bytes without maxmemory. Zero permits free embedding. Any memory limit forces new strings over 192 bytes external, including recovery. Existing objects retain layout until rebuilt; see string layout below. Source: `src/core/config.h:1765`. |
@@ -99,6 +120,8 @@ setting separately. All three completion settings apply only to policy 1.
 See [group reply batching](#group-reply-batching-wb-policy-2) and
 [INFO fields](info.md#writeback) for policy 2 and its counters.
 
+### Atomic admission
+
 `INFO stats`'s `atomic_window_stalls` counts failed **attempts** at
 `Server::atomic_try_admit` whose credit result is `Full`. It is neither elapsed
 wait time nor a count of distinct stalled commands. EXEC first calls
@@ -110,6 +133,24 @@ not identify a particular command family. Observe `atomic_credit_pool` and
 `atomic_inflight` alongside it when diagnosing saturation. This definition
 retains the pre-check and existing fast polling behaviour; it does not claim to
 measure all admission backpressure (AT4.11).
+
+A frame refused for shared capacity (a full atomic window, or a full owner inbox)
+stays in its connection's read buffer, and the connection joins an oldest-first
+capacity queue on its IO thread. Every IO pass retries the queued connections,
+oldest first, before it parses newly received input; a connection refused again
+keeps its place. A connection that holds no admitted atomic group is admitted
+above a window that refuses only because it is full: at most one such credit per
+connection, and at most the window size in total, so the groups in flight never
+exceed twice the window. The snapshot barrier still refuses new groups as
+before. This changes only which refused frame is parsed and admitted first,
+not what any command does; it applies to scatter groups, scripts, resumed
+blocking moves, EXEC and FLUSH, in both engines and on both network engines.
+`INFO stats` reports two cumulative counters, summed over IO threads:
+
+| Field | Meaning |
+|---|---|
+| `atomic_window_over` | Atomic groups the full-window waiver admitted above the window limit (an admission that took the waiver path after losing a race for a credit within the limit is not counted) |
+| `io_capacity_waits` | Connections that joined an IO thread's capacity queue because a frame was refused for a full atomic window or a full owner inbox (a connection already queued is not counted again) |
 
 Write EXEC and ordinary writing cross-shard scripts claim their declared key
 sets before running commands. EXEC retains an arrival barrier in both modes,
@@ -126,6 +167,8 @@ that guarantee. EXEC and scripts retain their own admission machinery at
 both settings. During a background save, a connection's later multi-key tasks
 wait behind its earlier held writes on each owner.
 
+### Pinning and local reads
+
 The file-only spelling `pin yes` leaves the default alone; `pin no` translates
 to the valueless `--no-pin`. A later `pin yes` does not undo an earlier `pin no`. `--help` prints usage and exits; it is not a knob.
 
@@ -134,6 +177,151 @@ refused at boot. A quota refusal or full lane **defers the frame,
 never demotes it**: bytes remain unconsumed until lane work drains. Safety/ordering failures can still require owner
 execution. RYOW uses the connection's live write-ring predicate, including its
 arming fence, precise hashes/keysets and conservative overflow generation. See [Local reads](ARCHITECTURE.md#local-reads).
+`read-local 1` also serves `HGET`, `HMGET`, `HGETALL`, `HKEYS`, `HVALS`,
+`HEXISTS`, `HLEN` and `HSTRLEN` from immutable hash views. Eligible hashes have
+at most 128 fields and a cached image no larger than 4 KiB, including metadata,
+RESP encoding and allocation rounding. Hashes with field-expiry state and reads
+without a safe cached view use the owner. There are 256 cache slots per shard;
+no separate hash option is needed. Read-local 0 allocates no lane or hash-view state.
+
+### Session ordering
+
+The default `strict-order 0` applies to the whole server, with read-local either
+off or on (and in the split mode of `tomokv-split`). Commands on the same key keep their order,
+and a connection always reads its own writes unless another client changes that
+key. Commands on different keys may take effect out of order in a pipeline,
+as in Dragonfly; Redis preserves connection order. Replies retain request order.
+Whole-keyspace and session commands keep their place, including DBSIZE, KEYS,
+SCAN, FLUSH*, SWAPDB, SELECT, MULTI/EXEC, PUBLISH, WAIT and zero-key scripts.
+PUBLISH waits for earlier commands and later non-publication commands wait for it;
+consecutive publications can deliver to different channels in either order.
+Pipelines mixing writes and PUBLISH are slower while subscribers exist.
+
+With `--atomic 1` (the default), multi-key commands are atomic. Use one MGET,
+MULTI/EXEC or script for a coherent multi-key observation. Separate GETs are
+separate observations, and disabling atomic cross-shard writes removes the
+guarantee for ordinary cross-shard mutations such as MSET. Ordering DBSIZE does
+not make its plain count exact: DBSIZE and INFO keyspace counts are published
+per batch, so `SET newkey; DBSIZE` can return the old count, and with `atomic 1`
+a count can briefly include keys of a multi-key write that is applied but not yet
+decided (or of an MSETNX about to be refused). `DBSIZE NOW` is exact: it counts
+the versions visible at its cut. In strict mode DBSIZE and INFO keyspace count
+at one instant.
+
+Default mode can acknowledge a write while other clients' snapshot reads still
+cannot see it, for as long as another atomic commit is in flight. In both modes
+RESP3 pushes arrive when the observer's thread drains its inbox, so a reply
+reflecting a later write can precede an earlier write's tracking invalidation,
+keyspace event or pub/sub push. Redis appends pushes synchronously. See all
+[known limitations](RELEASE-1.2.md#known-limitations).
+
+**Strict order.** `strict-order 1`, given as a flag or in the configuration
+file, selects strict session order for the whole server. The rules, the litmus
+table and the expected costs are in [ARCHITECTURE.md](ARCHITECTURE.md#strict-order).
+In short, strict order guarantees that:
+
+- a connection's writes take effect for every client in the order they were
+  sent, including pipelined writes to different shards, multi-key MSET, DEL and
+  UNLINK, MULTI/EXEC and scripts, and a write's reply means that the write is
+  visible to every client;
+- order established by waiting for a reply carries across connections and
+  clients, including hand-offs outside the server; every key is sequentially
+  consistent, and overwriting a value orders like reading it;
+- multi-key reads observe one instant: MGET, EXISTS and TOUCH, SUNION, SINTER,
+  SDIFF, SINTERCARD, ZUNION, ZINTER, ZDIFF and ZINTERCARD without STORE, LCS,
+  PFCOUNT, SORT without STORE and SORT_RO, XREAD, read-only MULTI/EXEC, EVAL_RO,
+  EVALSHA_RO, FCALL_RO, KEYS, DBSIZE, RANDOMKEY and INFO keyspace. They never
+  return part of an atomic command, nor a connection's later write together with
+  an older value of a key it wrote earlier;
+- PUBLISH and SPUBLISH start only after the connection's earlier writes are
+  visible to every client, and an EXEC aborted by WATCH replies only after the
+  aborting write is visible to every client.
+
+Strict order does not:
+
+- order pipelined reads: reads of different keys in one pipeline, a read
+  pipelined after a write to another key and a write pipelined after a read of
+  another key may take effect in any order (wait for the reply where order
+  matters);
+- change the RESP3 push timing described above;
+- make a SCAN traversal a snapshot (each SCAN call is one instant);
+- place expiry or eviction in any connection's order: they are deletions made by
+  the server (once a read has observed a key as expired, later reads do not
+  return it);
+- cover server state or diagnostics: CONFIG, SCRIPT, FUNCTION, ACL, CLIENT,
+  DEBUG, and MONITOR, which shows commands when they are parsed.
+
+Strict order requires `atomic 1` and `thread-mode 1s`. `tomokv` refuses
+`strict-order 1` with `atomic 0` (`--strict-order 1 requires --atomic 1`), and
+`tomokv` has no split mode at all: `--thread-mode 2s` is refused while the arguments
+are parsed (`--thread-mode 2s is unavailable: tomokv is fused (1s) only; ...`), with or
+without strict order. `tomokv-split` has no strict engine and refuses `--strict-order 1`
+(`--strict-order 1 is unavailable in tomokv-split: the strict engine is fused-only and
+lives in tomokv`). `strict-order` is boot-only: it is readable with
+`CONFIG GET strict-order`, and `CONFIG SET` refuses it as immutable. While
+strict, `CONFIG SET atomic 0` is refused (`ERR strict order requires atomic 1;
+cannot CONFIG SET atomic 0`).
+
+There is one executable. `tomokv` holds both engines: the default engine and the
+strict engine (the same sources built with strict ordering, in their own
+namespaces). After resolving the configuration file and command line,
+`tomokv --strict-order 1` selects the strict engine in the same process, before
+any thread, listener or table exists: it reads its original argv from
+`/proc/self/cmdline` (so `/proc` must be mounted), runs the strict engine's
+static initializers and enters its `main`, which parses the configuration again
+with the strict engine's parser and keeps every strict refusal above. Nothing is
+executed or installed beside `tomokv`: there is no `tomokv-strict` executable,
+no re-exec and no `TOMOKV_STRICT_REEXEC` marker (a caller-set value is ignored).
+The version banner is the same in both modes (it is printed before the
+configuration is read). INFO server reports `tomokv_engine:strict` in strict mode
+(the replacement for the former `tomokv_executable:tomokv-strict`; absent in
+default mode), and `executable` is the `tomokv` path in both modes. With strict
+order off, `atomic` retains its existing boot and runtime behavior, and the
+default engine is the same code as the former default executable (see
+[one executable, two engines](ARCHITECTURE.md#strict-order)). `make` builds the
+one release executable; `make asan` and `make tsan` build sanitizer executables
+that also hold both engines. A `tomokv` linked from another build root without
+`TOMO_STRICT_ENGINE_LINK=1` holds only the default engine and refuses
+`strict-order 1` at boot (`this image was linked without the strict engine`).
+`make install PREFIX=/path` installs `tomokv`.
+
+The strict engine adds these INFO server fields. Counters are totals since
+boot, summed over threads.
+
+| Field | Meaning |
+|---|---|
+| `strict_order` | `1` |
+| `strict_gate_checks` | Writes checked against their connection's previous write, once per write and owner |
+| `strict_gate_parks` | Commands deferred on an owner: writes whose predecessor was not yet performed, and later same-key commands of that connection waiting behind them |
+| `strict_gate_polls` | Deferred commands examined by the owners' per-pass polls (an owner re-checks its deferred commands on every pass; busy owners receive no wake-up messages) |
+| `strict_sleep_registrations` | Registrations of an owner, before it sleeps, on a connection whose deferred commands it holds |
+| `strict_wakes_completer`, `strict_wakes_io`, `strict_wakes_m` | Wake-ups of a registered sleeping owner by the predecessor's completion, by its IO thread after retirement, and by the committed prefix advancing |
+| `strict_gated_tasks`, `strict_peak_gated_tasks` | Commands deferred now; sum of the per-owner peaks |
+| `strict_gate_wait_us_bucket_0` … `strict_gate_wait_us_bucket_31` | Park durations: bucket 0 counts waits under 1 µs, bucket b ≥ 1 counts waits from 2^(b−1) µs up to 2^b µs, bucket 31 everything longer |
+| `strict_stall_age_us`, `strict_stall_client`, `strict_stall_op`, `strict_stall_owner`, `strict_stall_cmd` | The oldest parked command: age, client id, operation id, owner thread and command name (`0` and `none` when nothing is parked) |
+| `strict_m_hold_ticket` | Non-zero while `DEBUG STRICT-M-HOLD` holds the committed prefix |
+| `strict_mkread_attempts` | Multi-key read attempts (one per collection, optimistic or claimed) |
+| `strict_mkread_retries` | Optimistic attempts whose check found a returned key changed |
+| `strict_mkread_fallbacks` | Attempts that read under read claims after the optimistic attempts failed (two attempts; four for MGET, EXISTS and TOUCH) |
+| `strict_mkread_lean_single`, `strict_mkread_lean_remote`, `strict_mkread_lean_owner`, `strict_mkread_lean_vremote`, `strict_lean_window_over` | The optimistic MGET/EXISTS/TOUCH reader: accepted attempts on one shard, accepted by the remote check alone, and accepted after an owner validation round; remote acceptances that validated a versioned key; and admissions through the full-window waiver (see [atomic admission](#atomic-admission)) |
+| `strict_order_m`, `strict_order_m_drawn` | Committed prefix of atomic tickets; tickets drawn |
+| `strict_order_m_ring_overflows` | Commit-ring overflows |
+| `strict_order_waits_ack_watermark` | Reply-retirement passes that stopped at a write not yet covered by the committed prefix |
+| `strict_order_waits_publish` | EXEC or PUBLISH admissions held until the connection was quiescent while keyspace notifications or client tracking were armed |
+| `tomokv_engine` | `strict` (replaces the former `tomokv_executable:tomokv-strict`) |
+| `strict_order_waits_unfinished`, `strict_order_waits_watermark`, `strict_order_local_inline_hits`, `strict_order_local_inline_fallbacks` | Retained for compatibility; always `0` in the strict engine |
+
+Multi-key read attempts, failed checks and claimed fallbacks are counted by
+the three `strict_mkread_*` fields; they are also included in the INFO stats
+fields `atomic_txn_attempts`, `atomic_txn_retries` and `atomic_txn_readonly`.
+A multi-key read is checked only against changes to the keys it returned (see
+[strict order](ARCHITECTURE.md#strict-order)). An owner
+whose oldest parked command is at least 100 ms old logs
+`strict IOP stall: age_us=... client=... op=... command=... owner=...` at most
+once per second. With debug commands enabled, `DEBUG ORDER` prints the gate,
+stall and committed-prefix fields, `DEBUG STRICT-HOLD <client-id> <shard> on|off` parks
+that client's commands for one shard, and `DEBUG STRICT-M-HOLD on|off` holds the
+committed prefix; these are test commands.
 
 `reorder_retired=1` in 2s describes mode restriction, not removal of the 1s
 mechanism. Split mode accepts only `reorder 0`; it
@@ -223,7 +411,7 @@ The Redis-compatible default is `databases 16`. Paper and benchmark launches set
 | `shutdown-on-sigint` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGINT shutdown policy; default follows the configured persistence policy, force permits exit after a failed final save Source: `src/core/config.h:1652`. |
 | `shutdown-on-sigterm` | R | Space-separated `default`, `save`, `nosave`, `now`, `force` (case-insensitive); `save` and `nosave` conflict | `default` | Live | — | SIGTERM shutdown policy, with the same modifier grammar as SIGINT. Runtime Lua checks shutdown at its VM hook; a native handler must return before cooperative shutdown proceeds Source: `src/core/config.h:1653`. |
 | `appendonly` | R | `yes` or `no` (case-insensitive) | `no` | Live | `aof_enabled` | ON starts an initial background rewrite; OFF drains, fsyncs and closes. Active atomic/persistence/topology transitions currently refuse the switch; see the persistence restrictions above. Source: `src/core/config.h:1668`. |
-| `appendfsync` | R | `always`, `everysec`, `no` (case-insensitive) | `everysec` | Live | Related: `aof_fsyncs` | AOF batch sync policy, Known limitation with `always`: an EXEC that contains PUBLISH, SPUBLISH or SUBSCRIBE, and FUNCTION LOAD, DELETE, FLUSH and RESTORE, reply (and publish) before their record is synced, so a crash in that window can undo an acknowledged change. Ordinary write completion observes the durable frontier; see the release limitations before relying on mixed EXEC effects. Source: `src/core/config.h:1678`. |
+| `appendfsync` | R | `always`, `everysec`, `no` (case-insensitive) | `everysec` | Live | Related: `aof_fsyncs` | AOF batch sync policy, Known limitation with `always`: an EXEC that contains PUBLISH, SPUBLISH or SUBSCRIBE, and FUNCTION LOAD, DELETE, FLUSH and RESTORE, reply (and publish) before their record is synced, so a crash in that window can undo an acknowledged change. Ordinary write completion observes the durable frontier under `always` in both engines. Under `everysec` and `no` the engines differ: the strict engine (`strict-order 1`) completes a write at the written frontier (its record was handed to the kernel with write(2) before the reply, so a process crash cannot undo an acknowledged write; an OS crash or power loss can, up to about a second under `everysec`), while the default engine does not hold the completion (its reply can leave before the record's write(2), so a process crash can undo an acknowledged write; Redis writes the record before replying); the EXEC/FUNCTION exceptions above apply to every policy; see the release limitations before relying on mixed EXEC effects. Source: `src/core/config.h:1678`. |
 | `appendfilename` | R | Nonempty name without `/` | `appendonly.aof` | Boot/GET | — | AOF name prefix Source: `src/core/config.h:1700`. |
 | `appenddirname` | R | Nonempty name without `/` | `appendonlydir` | Boot/GET | — | Multipart AOF subdirectory under dir Source: `src/core/config.h:1702`. |
 | `auto-aof-rewrite-percentage` | R | u32 percent | `100` | Live | Related: `aof_auto_rewrite_triggers` | Growth trigger, 0 disables automatic rewrite Source: `src/core/config.h:1704`. |
@@ -245,15 +433,43 @@ snapshot fails startup. Choose a fresh directory for
 an empty example. The save schedule describes periodic saves; it alone does not
 establish shutdown durability (see `src/cmd/server_tail.cc:249`, `src/main.cc:65`).
 
+**AOF after a crash in strict mode.** With `strict-order 1` every AOF write
+takes a commit-order slot while it is not yet visible to anyone else: a plain
+write when its command records it (one slot for all records of a multi-key
+command on one shard), an atomic group (MSET, EXEC, script) before its decision
+is published. An aborted group's reserved slot is filled by an abort record.
+Recovery replays, per writer session, only the writes whose slots form the
+contiguous run from the session's start; writes recorded past the first missing
+slot are not replayed (`AOF warning: ... commit-order cut: N records ...` at
+boot). The restored data is therefore a prefix of the commit order: no write is
+restored without every write it followed on its connection or observed, and every
+acknowledged write is restored: with `appendfsync always` the reply gate waits for
+the same order frontier, and with `everysec` and `no` a write replies only after
+its record was written, so a process crash loses no acknowledged write (an OS
+crash or power loss can, as `appendfsync` describes). A crash can discard slightly
+more of the newest, unacknowledged writes than without these records. The default
+engine's AOF writer is unchanged: after a crash, a default-mode AOF can restore a
+connection's later write without an earlier one, and with `everysec` or `no` a
+process crash can lose acknowledged writes (see `appendfsync`). Both engines load files
+of either engine and of 1.1.7. **Downgrade:** 1.1.7 refuses a strict-mode AOF
+(`invalid AOF GCMT record`); restart with `--strict-order 0` and run
+`BGREWRITEAOF` first, then the directory loads in 1.1.7.
+
 ### DBSIZE and INFO keyspace publication
 
 In both database images, plain `DBSIZE` and INFO's keyspace section read
 per-shard published counters. Each owner publishes at an executor batch boundary:
 the count can lag its owner's mutations by **one batch boundary**, with no fixed
 wall-clock bound while an owner is busy. A pipeline can observe the preceding
-batch's count. `DBSIZE NOW` is TomoKV's exact-on-demand extension; it scatters to
-all owners and counts the selected logical database after earlier dispatched
-work. Neither mode reaps expired-but-resident keys merely to count them.
+batch's count. With `atomic 1` the published counters also include the keys of
+an atomic multi-key write that its owners have applied but whose group is not yet
+decided, so a count can briefly include keys that are not yet visible, or keys of
+an MSETNX that is about to be refused. `DBSIZE NOW` is TomoKV's exact-on-demand
+extension; it scatters to all owners and counts the selected logical database
+after earlier dispatched work, counting only the versions visible at its cut.
+Neither mode reaps expired-but-resident keys merely to count them. In strict mode
+(`strict-order 1`), DBSIZE and INFO keyspace instead count at one instant (see
+[strict order](ARCHITECTURE.md#strict-order)).
 
 INFO emits `dbN:keys=K,expires=E,avg_ttl=T,subexpiry=S` for each nonempty logical database. `keys` and
 `expires` have the same one-boundary publication lag. `avg_ttl` is a nonnegative
@@ -523,7 +739,7 @@ read-only lane capability (`zc-min-read-local`, always `0`). Owner-served GETs,
 including fallbacks from an armed lane, borrow at value length >= `zc-min`;
 0 disables borrowing. Scatter gather uses `min(zc-min, ValueSlot::kInline)`
 when enabled and also copies when disabled. `ValueSlot::kInline` is 1,024 bytes,
-so the default gather threshold stays at 1,024 bytes in 1.1.7. Owner-served GETs
+so the default gather threshold remains at 1,024 bytes in 1.2. Owner-served GETs
 of 1,024 bytes still copy; values of 2,048 bytes or more can borrow. Userspace TLS
 copies replies.
 
@@ -539,7 +755,10 @@ The existing lane design keeps no store pointer in a completed reply.
 ## Worked example
 
 Save the following as `build/docs-example.conf` (create `build/` first). It
-uses real directives and leaves the shipped save/slowlog defaults armed:
+uses real directives and leaves the shipped save/slowlog defaults armed. It is a
+split-mode example, so it runs on the `tomokv-split` test build (`make tomokv-split`);
+for `tomokv`, drop `thread-mode 2s` and `--ratio 6:2` (the reply then reports
+`thread_mode=1s`):
 
 ```conf
 bind 127.0.0.1
@@ -562,7 +781,7 @@ directory and the gate's eight-core 6 IO + 2 executor geometry:
 
 ```bash
 DOCS_DATA_DIR=$(mktemp -d /tmp/tomokv-docsregen.XXXXXX)
-taskset -c 0-7 ./build/tomokv build/docs-example.conf --ratio 6:2 --dir "$DOCS_DATA_DIR"
+taskset -c 0-7 ./build/split/tomokv-split build/docs-example.conf --ratio 6:2 --dir "$DOCS_DATA_DIR"
 ```
 
 From another terminal: `redis-cli -p 6399 PING`,
@@ -648,7 +867,8 @@ Stored controls have these operational limits:
   aggregate client eviction; `list-compress-depth` does not compress quicklists.
 - Loader cadence and per-cycle connection limits do not change scheduling.
   `io-threads`/`io-threads-do-reads` do not select thread count or mode: use
-  `thread-mode`, affinity, `ratio` or `place`.
+  process affinity or `place` (`thread-mode` and `ratio` select split mode only
+  in `tomokv-split`).
 - TLS session-cache controls leave the native enabled/20480-session/300-second
   cache unchanged. TLS password, client identity and DH-file entries are stored.
 - Socket marks, THP/OOM policy, CPU lists, logos, process-title controls,
@@ -886,7 +1106,7 @@ single-shot receive was.
 
 TomoKV 1.1.2 (`1.1.2-cpp`) changes one default: `atomic` is now `1`. Ordinary
 multi-key writes (MSET, MSETNX, DEL, UNLINK spanning shards) publish one group
-decision, so a reader sees all of such a write or none of it, and MGET, EXISTS
+decision, so each read command sees all of such a write or none of it, and MGET, EXISTS
 and TOUCH read one committed snapshot. No behaviour changes at an explicit
 setting: a server started with `--atomic 0` (or `atomic 0` in the
 configuration file, or switched with `CONFIG SET atomic 0`) behaves as 1.1.1
@@ -895,12 +1115,12 @@ intermediate states, and an MSET racing a claim-first script is not a grouped
 write. EXEC and writing cross-shard scripts use their own group admission at
 both settings, as before.
 
-1.1.2 also contains three fixes:
+The fixes introduced in 1.1.2 and the current read-order contract are:
 
-| Area | 1.1.2 behavior | Before |
+| Area | Current behavior | Earlier behavior |
 |---|---|---|
 | Local reads with atomic multi-key writes | No stall | Under `--read-local 1` with atomic multi-key writes, the server could stall |
-| Program order of one connection's reads with local reads on | One connection's reads take effect in program order | A later read could be served before an earlier one that left the local lane |
+| Read ordering | Same-key order, read-your-writes and per-operation atomicity; cross-key reads may execute out of order | 1.1.2 applied a connection-wide local-read fence |
 | Single-shard MSET with values over 8 KiB at `atomic 0` | Local readers see it all or nothing | Local readers could observe it half applied |
 
 ## Connection balancing in 1.1.1
@@ -1005,6 +1225,24 @@ and keeps eligible TCP connections on multishot. Unsupported kernels, failed
 initial buffer registration, and sockets refusing multishot retain the ordinary
 single-shot fallback. TLS, Unix sockets and epoll do not use provided buffers.
 
+In every multishot mode, a request that ends with ENOBUFS (no provided buffer was
+free) is followed by exactly one plain single-shot receive into that connection's
+read buffer, and the arm after it is multishot again; an arm that would find every
+buffer pinned by parked bytes does the same. The kernel serves a pass's re-arms in
+submission order and one request may take up to 32 buffers while its socket stays
+non-empty, so re-arming multishot alone could lose that race on every pass while
+the connection's input waited in its socket. Parked bytes are still delivered
+first. `net_io_recv_multishot_enobufs` counts these terminations (each is followed
+by one such receive); the `net_io_recv_adaptive_*` counters are unaffected.
+
+Because of that receive, the ring size sets multishot capacity, not liveness. A
+larger ring keeps more large receives on multishot, which copies each byte once
+more (provided buffer to read buffer) than the plain receive. With 256 connections
+sending 32-key MSET/MGET pipelines on 8 IO threads, 256 or 1024 buffers measured
+10% slower on the strict engine and up to 15% faster on the default engine; small
+requests saw no ENOBUFS at any size. The default therefore stays automatic; raise
+it only after measuring the deployment's own traffic.
+
 `--uring-recv-ring -1` starts with 64 buffers (256 KiB). Every 100 ms, a window
 with at least 256 buffer-bearing completions, ENOBUFS terminations above 1% of
 those completions, and more clients on the thread than buffers grows the ring to
@@ -1067,7 +1305,7 @@ close. A parked FIFO still cancels its receive for TCP backpressure. This applie
 whenever the option is nonzero, including auto's uncapped state, so a cap never
 retains provided buffers and composes with automatic ring resizing.
 
-In split (`2s`) mode, the budget belongs to each IO thread's parse/dispatch pass;
+In split (`2s`) mode (`tomokv-split`), the budget belongs to each IO thread's parse/dispatch pass;
 executor scheduling is unchanged. In fused (`1s`) mode it bounds the same input
 work before the existing owner and reply work. It applies to non-TLS connections
 on io_uring, including single-shot fallback and Unix sockets. Epoll and TLS keep
@@ -1147,7 +1385,7 @@ the result on your machine.
 CPU placement bypasses `accept-balance` for TCP. Unix sockets still use
 `accept-balance`; with `net-incoming-cpu 0`, plain TCP also returns to that
 setting. `client-lb` now defaults to `0`; enabling it permits later connection
-migration. FLIP can also move established connections. Placement therefore
+migration. In `tomokv-split`, FLIP can also move established connections. Placement therefore
 applies at admission and is not a permanent affinity guarantee. CPU placement
 requires worker pinning: use `--net-incoming-cpu 0` with `--no-pin` (or `pin no`).
 

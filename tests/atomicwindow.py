@@ -22,23 +22,70 @@ RESUME_SECONDS = 30
 DRAIN_SECONDS = 5
 
 
+class StrictReconfigureSkipped(Exception):
+    """The approved strict arm cannot isolate an old lease behind prefix retirement."""
+
+
+def validate_window(table, before, limit, connections, reconfigure):
+    allowed = limit + min(limit, connections + int(reconfigure))
+    if table["inflight"] > allowed:
+        raise AssertionError("in-flight groups exceed documented waiver: %d > %d" %
+                             (table["inflight"], allowed))
+    if table["inflight"] > limit and table["window_over"] <= before["window_over"]:
+        raise AssertionError("window overshoot did not increment atomic_window_over")
+    # 6a7196c488/2c395554bf: the bounded waiver borrows credits. Final idle
+    # accounting must still return debt to exactly zero and restore the pool.
+    if not 0 <= table["credit_debt"] <= allowed - limit:
+        raise AssertionError("credit debt exceeds documented waiver: %r" % table)
+
+
+def window_controls():
+    """The live observer's predicate must reject excess and unaccounted admission."""
+    before = dict(window_over=7)
+    for connections, reconfigure in ((10, False), (10, True), (130, False), (300, True)):
+        allowed = 256 + min(256, connections + int(reconfigure))
+        good = dict(inflight=allowed, window_over=8, credit_debt=allowed-256)
+        validate_window(good, before, 256, connections, reconfigure)
+        for field, bad in (("inflight", allowed+1), ("window_over", 7),
+                           ("credit_debt", allowed-255)):
+            try:
+                validate_window(dict(good, **{field: bad}), before, 256, connections, reconfigure)
+            except AssertionError:
+                continue
+            raise AssertionError("atomic-window negative control survived: " + field)
+
+
 def held_burst(host, port, *, whole_window, reconfigure=False):
     """Witness overlap or global admission; optionally rebuild credits with groups still live."""
+    window_controls()
     if reconfigure and not whole_window:
         raise ValueError("credit reconfiguration needs the global-window arm")
     admin = _lib.Conn(host, port, timeout=30)
     try:
         server = _lib.info(admin, "server")
+        strict = server.get("strict_order") == "1"
+        iop = strict and "strict_gate_checks" in server
         limit = min(16 * int(server["shards"]), 1024)
         connections = 2 * ((limit + 63) // 64) + 2 if whole_window else 1
         depth = 64 if whole_window else 24
+        if strict and whole_window:
+            # Strict admits at most two unfinished groups per connection. Fill
+            # the same global window with enough independent connections.
+            connections = limit // 2 + 2
+            depth = 2
+        if strict and reconfigure:
+            # Strict prefix retirement keeps successors behind the parked EXEC;
+            # the old-lease-isolation schedule requires their independent drain.
+            # Global admission/overlap and final credit drain remain tested below.
+            raise StrictReconfigureSkipped(
+                "strict reconfigure arm inapplicable: prefix retirement prevents isolated old lease")
         label = "reconfigure" if reconfigure else "window" if whole_window else "overlap"
         history = []
 
         def sample():
             table = _lib.info(admin, "stats")
             return {key: int(table["atomic_" + key]) for key in
-                    ("groups", "inflight", "window_stalls", "credit_debt", "credit_pool")}
+                    ("groups", "inflight", "window_stalls", "window_over", "credit_debt", "credit_pool")}
 
         def idle(table):
             return (table["inflight"] == 0 and table["credit_debt"] == 0 and
@@ -117,11 +164,7 @@ def held_burst(host, port, *, whole_window, reconfigure=False):
                 table = sample()
                 peak = max(peak, table["inflight"])
                 stalls = table["window_stalls"] - before["window_stalls"]
-                if table["inflight"] > limit:
-                    raise AssertionError("in-flight groups exceed derived limit: %d > %d" %
-                                         (table["inflight"], limit))
-                if table["credit_debt"] != 0:
-                    raise AssertionError("fixed window acquired credit debt: %r" % table)
+                validate_window(table, before, limit, connections, reconfigure)
                 if errors:
                     raise AssertionError("atomic burst failed: %r" % errors)
                 return table
@@ -130,6 +173,7 @@ def held_burst(host, port, *, whole_window, reconfigure=False):
                 for _ in range(connections):
                     clients.append(_lib.Conn(host, port, timeout=30))
                 before = sample()
+                strict_before = int(_lib.info(admin, "server").get("strict_order_waits_unfinished", 0))
                 try:
                     if reconfigure:
                         # Keep one identified old-generation lease alive independently of the
@@ -180,6 +224,20 @@ def held_burst(host, port, *, whole_window, reconfigure=False):
                     while True:
                         table = observe()
                         armed = table["inflight"] >= 2 and (stalls > 0 or not whole_window)
+                        if strict and not whole_window:
+                            state = _lib.info(admin, "server")
+                            if iop:
+                                # IO may admit every group; G parks every fragment
+                                # of each successor before it can install anything.
+                                armed = (table["inflight"] == min(depth, 2) and
+                                         int(state["strict_gated_tasks"]) == 2 * (min(depth, 2) - 1))
+                            else:
+                                waits = int(state["strict_order_waits_unfinished"])
+                                armed = table["inflight"] == 1 and waits > strict_before
+                            if armed:
+                                time.sleep(.03)
+                                if observe()["inflight"] != (min(depth, 2) if iop else 1):
+                                    raise AssertionError("strict connection admitted a younger held group")
                         if armed and reconfigure:
                             # The full-window witness is captured. Let the MSET burst drain
                             # before CONFIG; the independently parked EXEC retains its lease.
@@ -312,7 +370,15 @@ def held_burst(host, port, *, whole_window, reconfigure=False):
                     else:
                         client.close()
                 if blocker is not None:
-                    blocker.close()
+                    try:
+                        # Even a failed witness must wait for the copied fanout lease;
+                        # otherwise the following unchanged churn check inherits it.
+                        if not blocker_done:
+                            blocker.sock.settimeout(RESUME_SECONDS)
+                            reply = blocker.read()
+                            assert reply == [b"OK", [b"a", b"b"]], reply
+                    finally:
+                        blocker.close()
                 held_rate = "%.1f" % (held_replies / arm_elapsed) if arm_elapsed else "n/a"
                 resume_rate = ("%.1f" % ((sum(replies) - release_replies) / resume_elapsed)
                                if resumed is not None and resume_elapsed else "n/a")

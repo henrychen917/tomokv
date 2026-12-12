@@ -43,13 +43,14 @@ class AssertionChecks(unittest.TestCase):
 
     def test_hash_and_function(self):
         sites = amap.scan(ROOT)
-        self.assertEqual(len(sites), 24)
+        self.assertEqual(len(sites), 33)
         self.assertEqual({s.id for s in sites}, {
             0x8eaaa9d1, 0x9248e48d, 0xe22cc6bf, 0xbb239bd2, 0x824e77ca,
             0xc19c4e83, 0xfb1fd85f, 0xa7817021, 0xa76723f6, 0xb91ad684,
             0x9f7faaf1, 0xedcd9184, 0xef3dd6f2, 0x919d052f, 0x8235cb69,
             0xe918e724, 0x8b36eb41, 0x9c7472e5, 0xd58617aa, 0xb125b2cb,
-            0xe3abdf66, 0x93bbfc19, 0x838fb830, 0xd501e359})
+            0xe3abdf66, 0x93bbfc19, 0x838fb830, 0xd501e359,
+            0xc5fb3ada, 0xb3dbb727, 0x84f90dcf, 0x9fe534b3, 0xf57d1ae7, 0xccc0a600, 0xcd25a2b6, 0xa5040be3, 0x88c4814c})
         self.assertEqual({cpp.canonical_symbol(s.function) for s in sites}, {
             'tomo::FlatStore::storesize_replace', 'tomo::FlatStore::storesize_deadline',
             'tomo::FlatStore::make_word', 'tomo::Shard::init',
@@ -60,7 +61,8 @@ class AssertionChecks(unittest.TestCase):
             '(anonymous)::txn_unlink_waiter', '(anonymous)::txn_link_waiter',
             'tomo::Shard::watch_append_reservation', 'set_number_format',
             'json_next_string_token', 'mp_encode_double', 'mp_decode_to_lua_array',
-            'mp_decode_to_lua_hash', 'mp_decode_to_lua_type'})
+            'mp_decode_to_lua_hash', 'mp_decode_to_lua_type',
+            'IoLoop::r7_parse_and_dispatch', 'tomo::IoLoop::parse_and_dispatch', 'tomo::IoLoop::r7_parse_and_dispatch', 'tomo::order::Iop::configure', 'tomo::order::Prefix::Prefix', 'tomo::order::assert_gate', 'tomo::order::assert_read_context', 'tomo::order::assert_retired'})
         amap.verify(sites, ROOT, 'g++')
         self.assertEqual(amap.fnv(' a\t +\n b '), amap.fnv('a+b'))
         self.assertNotEqual(amap.fnv('a', 0), amap.fnv('a', 1))
@@ -145,6 +147,12 @@ void after(){TOMO_ASSERT(ok);}
         sites = self.site('namespace n { struct [[nodiscard]] alignas(alignof(long)) '
                           'alignas(64) Node { void check(){TOMO_ASSERT(ok);} }; }')
         self.assertEqual([s.function for s in sites], ['n::Node::check'])
+
+    def test_constructor_braced_initializer_keeps_function_scope(self):
+        sites = self.site('namespace n { Node::Node(unsigned bits) '
+                          ': size_(uint64_t{1} << bits), mask_(size_ - 1) '
+                          '{ TOMO_ASSERT(bits < 20); } }')
+        self.assertEqual([s.function for s in sites], ['n::Node::Node'])
 
     def test_conditional_branches_keep_their_own_sites(self):
         sites = self.site('''namespace n {

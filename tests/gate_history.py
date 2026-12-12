@@ -87,6 +87,10 @@ def dependency_label(argv: list[str]) -> str:
     for index, argument in enumerate(argv):
         if Path(argument).name == "parbuild.sh" and index + 1 < len(argv):
             return canonical_label("build dependency: " + Path(argv[index + 1]).name)
+        if Path(argument).name == "split_units.sh":
+            # splitout: unit programs built against the tomokv-split objects (split-tree make).
+            targets = sorted(value for value in argv[index + 1:] if value.startswith("build/"))
+            return canonical_label("build dependency: split-units make " + (",".join(targets) or "default"))
         if Path(argument).name == "make":
             targets = sorted(value for value in argv[index + 1:] if value.startswith("build/"))
             return canonical_label("build dependency: make " + (",".join(targets) or "default"))

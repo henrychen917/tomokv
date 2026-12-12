@@ -340,7 +340,7 @@ def paper1_inventory_delta(expected):
     return expected
 
 
-def v11_inventory(binary):
+def v11_inventory(binary, version="v11"):
     """Exact ordinary-body inventory for the integrated candidate in the fixture.
 
     Every emitted clone stays in the byte audit. Inlined baseline work is
@@ -348,9 +348,10 @@ def v11_inventory(binary):
     binary digest; integration can change compiler outlining without adding an
     R7 path. Missing/extra clones and ordinary-to-R7 reachability still fail.
     """
-    expected = json.loads((Path(__file__).parent / 'fixtures/reorder-v11-inventory.json').read_text())['bodies']
+    assert version in ('v11', 'v12')
+    expected = json.loads((Path(__file__).parent / f'fixtures/reorder-{version}-inventory.json').read_text())['bodies']
     actual = {name: len(bodies) for name, bodies in binary.groups.items() if audit.category(name)}
-    assert actual == expected, ('v11 named inventory differs: missing=' +
+    assert actual == expected, (version + ' named inventory differs: missing=' +
                                repr(sorted(set(expected) - set(actual))) + ' extra=' +
                                repr(sorted(set(actual) - set(expected))) + ' clones=' +
                                repr([name for name in actual.keys() & expected.keys()
@@ -360,6 +361,10 @@ def v11_inventory(binary):
             for instruction in body['ins']:
                 assert not re.search(r'::(?:r7_|held_|learn_)|::r7::|::fused_owner_turn<true>', instruction), \
                     'reorder policy reachable directly from ordinary body: ' + name + ': ' + instruction
+    if version == 'v12':
+        return Counter({ns: sum(count for name, count in expected.items()
+                               if re.search(r'\b' + ns + r'::', name))
+                        for ns in ('tomo', 'tomo_db0', 'tomo_strict', 'tomo_strict_db0')})
     return Counter({ns: sum(count for name, count in expected.items()
                             if ('tomo_db0' if 'tomo_db0::' in name else 'tomo') == ns)
                     for ns in ('tomo', 'tomo_db0')})
@@ -465,7 +470,7 @@ if __name__ == '__main__':
     parser.add_argument('pre')
     parser.add_argument('post')
     parser.add_argument('output')
-    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1', 'v11'), default='v11',
+    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1', 'v11', 'v12'), default='v12',
                         help='wbrule/splitlocal retain historical inventories; overlapaxe requires the surviving bodies')
     args = parser.parse_args()
     out = Path(args.output)
@@ -473,8 +478,8 @@ if __name__ == '__main__':
     audit.self_test()
     pre = audit.Binary(args.pre, out, literal_pools=True)
     post = audit.Binary(args.post, out, literal_pools=True)
-    excluded = {'pre': off_roles(pre, shared=args.inventory == 'v11'),
-                'post': off_roles(post, shared=args.inventory == 'v11')}
+    excluded = {'pre': off_roles(pre, shared=args.inventory in ('v11', 'v12')),
+                'post': off_roles(post, shared=args.inventory in ('v11', 'v12'))}
     rows = audit.compare(pre, post, out)
     # The boot-selected db0 runtime duplicates the historical 168-body inventory;
     # the old single-runtime audit had 169. Later inventory deltas are explicit.
@@ -553,9 +558,11 @@ if __name__ == '__main__':
                                        flipfix7=args.inventory in ('flipfix7', 'wave15', 'paper1'),
                                        wave15=args.inventory in ('wave15', 'paper1'),
                                        paper1=args.inventory == 'paper1')
-    if args.inventory == 'v11':
-        for binary in (pre, post): expected = v11_inventory(binary)
-    counts = Counter('tomo_db0' if 'tomo_db0::' in row['name'] else 'tomo' for row in rows)
+    if args.inventory in ('v11', 'v12'):
+        for binary in (pre, post): expected = v11_inventory(binary, args.inventory)
+    counts = (Counter(re.search(r'\b(tomo(?:_strict)?(?:_db0)?)::', row['name'])[1] for row in rows)
+              if args.inventory == 'v12' else
+              Counter('tomo_db0' if 'tomo_db0::' in row['name'] else 'tomo' for row in rows))
     assert counts == expected, f'off-path inventory changed: {counts}, expected {expected}'
     def inventory(binary):
         return {name: len(bodies) for name, bodies in binary.groups.items() if audit.category(name)}

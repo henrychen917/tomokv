@@ -96,6 +96,8 @@ def process(a, label, mode='2s', engine='uring', db=16, extra=(), limit=None, or
     cmd = argv(a, directory, mode, engine, db, extra, oracle)
     if limit:
         cmd = ['prlimit', f'--nofile={limit}:{limit}'] + cmd
+    from splitroute import route
+    cmd = route(cmd)
     (directory / 'command.json').write_text(json.dumps(cmd))
     with (directory / 'server.log').open('w') as log:
         env = dict(os.environ, LC_ALL='C')

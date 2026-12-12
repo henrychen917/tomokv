@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 
+INSIDE_SHARD = "--inside-shard" in sys.argv
+sys.argv = [a for a in sys.argv if a != "--inside-shard"]
 HOST, PORT = sys.argv[1], int(sys.argv[2])
 SECONDS = float(sys.argv[3]) if len(sys.argv) > 3 else 6.0
 KEYS = ["torn:%d" % i for i in range(8)]
@@ -98,6 +100,17 @@ def reader():
         reads_done[0] += local
     sock.close()
 
+
+if INSIDE_SHARD:
+    # Atomic 0 promises whole-command visibility on one shard; cross-shard grouping is off.
+    import _lib
+    control = _lib.Conn(HOST, PORT)
+    candidates = ["torn:inside:%d" % i for i in range(512)]
+    placement = control.must("DEBUG", "SHARDS", *candidates)
+    sid = placement[0][0]
+    KEYS = [k for k, row in zip(candidates, placement) if row[0] == sid][:8]
+    assert len(KEYS) == 8 and len({row[0] for row in control.must("DEBUG", "SHARDS", *KEYS)}) == 1
+    control.close()
 
 # Seed so the first reads never see missing keys.
 s0, f0 = conn()

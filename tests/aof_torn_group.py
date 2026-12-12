@@ -282,6 +282,9 @@ def scan_file():
             kind = section[record + 4]
             payload_len = int.from_bytes(section[record + 16:record + 24], "little")
             ticket = int.from_bytes(section[record + 32:record + 40], "little")
+            if kind in (12, 13):  # strict13aof: GroupAbort / OrderOrigin (strict engine files)
+                record += 40 + payload_len
+                continue
             if kind != 7 or not ticket: raise AssertionError("non-GCMT control record")
             payload = record + 40
             count = int.from_bytes(section[payload:payload + 4], "little")

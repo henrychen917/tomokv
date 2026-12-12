@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    (ROOT / 'build/persistfix').mkdir(parents=True, exist_ok=True)
     outcomes = []
     schedules = [(ROOT / 'build/persistfix-unit', case, None)
                  for case in ('ack', 'remote', 'shutdown', 'refusal')]

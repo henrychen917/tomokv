@@ -3,7 +3,7 @@
 
 Each control is a mutated COPY of the production source that only this script builds: src/ is
 copied into build/rlxshard/controls/<name>/, one protection is removed there (an exact
-substitution with an asserted count, or the reverse of the read-order fix's diff), and the
+substitution with an asserted count), and the
 core-concurrency unit (ASAN/UBSAN) is built from that copy with the repository Makefile and run
 on the rlxshard row. Nothing under src/ of the worktree changes; no knob, hook or #ifdef.
 
@@ -24,15 +24,9 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/rlxshard/controls'
-F2 = '72884f6066'  # rlorder F2: the read-order fence
-F2_FILES = ['src/core/ex_loop.h', 'src/core/io_loop.h', 'src/core/read_local_parse.inc',
-            'src/core/reorder.cc']
-# name -> (protection, list of (file, old, new, expected count)) or 'revert-f2'
+# Connection-wide fencing is retired. Its replacement same-key controls run in
+# the rlrelax_units gate job; this tool keeps the four atomic snapshot controls.
 CONTROLS = {
-    # The order fence of the read-order fix: every hunk of 72884f6066 in the four files that
-    # implement it, reversed (the two INFO counters in thread.h/t_server.cc stay; they are inert).
-    'fence': ('order fence (read_local_parse.inc, both ReadLocalDemotionPlan copies, lane drain)',
-              'revert-f2'),
     # The local read's back-off on a pending atomic mark: the foreign-read filter never reports a
     # key unsafe, so lane reads (parse-time and execution-time) never step aside for a record.
     'backoff': ('local read back-off on a pending atomic mark (FlatStore::foreign_read_key_unsafe)',
@@ -80,25 +74,14 @@ def generate(name):
         if not (t / link).exists():
             (t / link).symlink_to(ROOT / link, target_is_directory=True)
     rows = []
-    if mutation == 'revert-f2':
-        patch = subprocess.run(['git', '-C', str(ROOT), 'show', '--format=', F2, '--', *F2_FILES],
-                               check=True, stdout=subprocess.PIPE).stdout
-        (t / 'f2.patch').write_bytes(patch)
-        subprocess.run(['patch', '-R', '-p1', '--no-backup-if-mismatch', '-i', 'f2.patch'], cwd=t,
-                       check=True, stdout=subprocess.PIPE)
-        assert subprocess.run(['grep', '-rq', 'OrderFence', 'src/core/read_local_parse.inc'],
-                              cwd=t).returncode != 0, 'fence still present after the reverse patch'
-        rows.append(dict(file=' '.join(F2_FILES), substitution=f'reverse of {F2}',
-                         patch_sha256=hashlib.sha256(patch).hexdigest()))
-    else:
-        for file, old, new, expected in mutation:
-            path = t / file
-            text = path.read_text()
-            count = text.count(old)
-            assert count == expected, f'{name}: {file}: {count} occurrences, expected {expected}'
-            path.write_text(text.replace(old, new))
-            rows.append(dict(file=file, old=old, new=new, count=count,
-                             sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    for file, old, new, expected in mutation:
+        path = t / file
+        text = path.read_text()
+        count = text.count(old)
+        assert count == expected, f'{name}: {file}: {count} occurrences, expected {expected}'
+        path.write_text(text.replace(old, new))
+        rows.append(dict(file=file, old=old, new=new, count=count,
+                         sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
     manifest = dict(name=name, protection=protection, mutations=rows)
     (t / 'control.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'generated control {name}: {protection}')

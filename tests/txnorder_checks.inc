@@ -238,7 +238,13 @@ void txnorder_checks(Server& server, const std::string& name) {
         }
         require(script.state->script_conflict.load() && script.state->aborted.load(),
                 "F2 script APPLY yields instead of waiting on the claim");
+
+#if TOMO_STRICT_BUILD
+        server.atomic_commit_publish(script.state->script_ticket);
+#else
         server.atomic_commit_publish();
+#endif
+
         holder->decision.aborted.store(true);
         finalize_reservations(*holder, shard);
         shard.store().atomic_script_unpin(hash, slice(dst));

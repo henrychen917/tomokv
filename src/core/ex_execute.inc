@@ -10,16 +10,24 @@
 // not necessarily completed the reply. false leaves retry ownership with the caller, which
 // must hold younger ordered work. Done is release-published only after the reply is complete;
 // the IO owner's acquire permits retirement. Queue allocation exceptions are not handled here.
+#if TOMO_STRICT_BUILD
+order::ExecutionScope ord_scope(self_->id(), t.client ? &t.client->rob().at(t.op_id) : nullptr);
+#endif
 // Phase 1: validate ownership before dispatching tagged transaction or cleanup work.
 // Count dispatch attempts, including retries and tagged transaction tasks. The
 // fused specialization has no counter update.
 if constexpr (!Yielding && !ReadLocalNoEvict) {
+#if TOMO_SPLIT_BUILD
     if constexpr (!Fused) ++srv_->split_drain_stats(self_->id()).pass_tasks;
+#endif
 }
 Server::ClientWorkScope client_work(*srv_, self_->id());
 // Forwarding, rather than a request epoch, resolves the route-read/enqueue race.  This check
 // must precede every shard dereference, including tagged MULTI and ownerless cleanup tasks.
 if (forward_stale_task<IofusedPrivateQueue>(t)) return true;
+#if TOMO_STRICT_BUILD
+if (strict_gate_or_park(t)) return true;
+#endif
 if (multi_task_tagged(t)) {
     Shard& shard = srv_->shard(t.shard);
     shard.set_cached_now_ms(cached_now_ms_, cached_lru_clock_);
@@ -51,7 +59,7 @@ if (multi_task_tagged(t)) {
         // on every shard, and parked_predecessor_in keeps this one behind it if it is deferred.
         // Parking in prepare_write_key deadlocked: the transaction held partial installs while
         // waiting on an older group whose order-blind key probe waited on those installs.
-        if (__builtin_expect(shard.store().atomic_has_records(), false) &&
+        if (TOMO_STRICT_LEAN_OWN_PARK(t) __builtin_expect(shard.store().atomic_has_records(), false) &&
             shard.store().atomic_has_foreign_unit_undecided(
                 t.client->id(),
                 [&t](const void* epoch) { return multi_task_owns_epoch(t, epoch); })) {
@@ -173,8 +181,28 @@ if (has_parked_predecessor(t, op, shard_id) ||
 if (!t.scatter && (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
     __builtin_expect(sh.has_watches(), false) && !multi_plain_write_ready(sh, op))
     return false;
+#if TOMO_STRICT_BUILD
+// Even an in-place read has a context. Records that appeared since publication
+// use the same current execution cut; the publication stamp only pins history.
+struct StrictReadContext {
+    FlatStore& store;
+    uint64_t saved_epoch, saved_origin;
+    bool bound;
+    StrictReadContext(FlatStore& store, Server& server, const Op& op, uint64_t origin)
+        : store(store), saved_epoch(store.atomic_read_epoch()),
+          saved_origin(store.atomic_read_origin_conn_id()),
+          bound(!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) ||
+                (strict_row_bits(*op.spec) & kStrictRowPfcount)) {
+        if (bound) {
+            const auto now = server.atomic_snapshot();
+            store.atomic_set_read_context(op.has_read_cut() ? op.read_cut(now) : now, origin);
+        }
+    }
+    ~StrictReadContext() { if (bound) store.atomic_set_read_context(saved_epoch, saved_origin); }
+} strict_read_context(sh.store(), *srv_, op, t.client->id());
+#endif
 // Publish only after dispatch parking: a queued slow task is not running.
-auto wb_slow = wb_slow_scope(op.spec->wb_class == wblat::Heavy);
+auto wb_slow = wb_slow_scope(op.spec->wb_class() == wblat::Heavy);
 // Records the op AND whether it was executed from this shard's home L3 domain. One compare
 // and one increment, no atomics — the shard has a single owner.
 sh.note_execution(self_->domain());
@@ -247,6 +275,14 @@ if (t.scatter) {
     reply_maxmemory_oom(op);
     if constexpr (Fused) l4prebuild_discard_set(op);
 } else {
+#if TOMO_STRICT_BUILD
+    // STRICT4MK: a registry read-only command declares its lookups as reads, so
+    // they leave every key change mark untouched. Any other row bumps the marks
+    // of the keys it looks up (a possible in-place edit).
+    order::LookupReadScope strict_read_lookups(
+        (op.spec->flags & CmdFlags::Readonly) &&
+        !(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)));
+#endif
     // A null pending-entry list is the sole common-path branch. With no cross-shard window,
     // handlers run without MVCC epoch loads, scope allocations, or cleanup work.
     const bool scoped_foreign_write =
@@ -278,6 +314,11 @@ if (t.scatter) {
             if (execute_handler) blocking_plain_mutation_published(sh, op);
         }
     } else {
+#if TOMO_STRICT_BUILD
+        // F8: an in-place NB write installs here, without candidates or tickets; it
+        // must have passed G on this owner. Reads never touch their strict tail here.
+        if (strict_may_gate(op)) order::assert_install("in-place write");
+#endif
         if (__builtin_expect(sh.has_watches(), false))
             watch_execute_handler(sh, op);
         else
@@ -312,13 +353,26 @@ if constexpr (Timed) slowlog_complete(op);
 
 // The optional persistence path owns Done until this pass's post and durability
 // boundary. Merely delaying notify_sender cannot protect an IO already serving.
+#if TOMO_STRICT_BUILD
+// Only a possible NB write loads its strict tail; a read's completion leaves it to IO.
+const bool strict_nb_completion = strict_may_gate(op) && (op.ord_flags & order::NB);
+#endif
 if (__builtin_expect(aof_manager_ != nullptr, false) &&
-    aof_manager_->defer_completion(self_->id(), op, t.client))
+    aof_manager_->defer_completion(self_->id(), op, t.client)) {
+#if TOMO_STRICT_BUILD
+    if (strict_nb_completion)
+        order::wake_successor(srv_->strict_iop(), *t.client, t.op_id, self_->id());
+#endif
     return true;
+}
 
 // Release pairs with the IO thread's acquire on Done: everything the handler wrote into
 // op.reply becomes visible through this one store.
 op.state.store(OpState::Done, std::memory_order_release);
+#if TOMO_STRICT_BUILD
+if (strict_nb_completion)
+    order::wake_successor(srv_->strict_iop(), *t.client, t.op_id, self_->id());
+#endif
 #ifdef TOMO_CORE_CONCURRENCY_TEST
 if (test_after_done_) test_after_done_(t.client);
 #endif

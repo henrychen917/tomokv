@@ -1,14 +1,10 @@
 // Included in CoreConcurrencyTest after hang12_checks.inc.
-// rlorder (TomoKV 1.1.1 release candidate): with local reads on, one connection's reads could take
-// effect out of program order. The contract (tests/tornread.py ORACLE): one connection's commands
-// take effect in program order, so a read never observes a state older than the state an earlier
-// read of the same connection observed, as far as another client's writes can show it.
-//
-// The witness is always the same. Two keys x and y live on ONE shard, owned by a thread other than
-// the reader's IO, so one owner queue orders everything that reaches the owner. The reader reads x
-// first and y second. A writer (another client, executed directly on the owner, i.e. at any moment
-// the scenario chooses) writes y first and x second. If the reader's first read returns the new x,
-// the writer had already written y, so the second read must return the new y as well.
+// Same-key monotonicity and RYOW are required. Cross-key reads may execute out of
+// program order. The forced schedule MUST exhibit that relaxation with local hits,
+// so a surviving connection-wide fence cannot make this battery pass vacuously.
+// Two distinct keys on one foreign-owned shard isolate the local/owner boundary.
+// The writer writes y before x; first-new/second-old is allowed for distinct keys.
+// The same-key classes independently require each parser/planner/drain protection.
 //
 // Every variant drives the production paths: the fused parser (plain parse_and_dispatch, or the
 // reordered r7_parse_and_dispatch with the reorder learner allocated as a reorder boot does), the
@@ -38,6 +34,9 @@
 static void rlorder_cycle(const std::string& klass, const std::string& arm, uint32_t value_size) {
     const bool read_local = arm != "rl0";
     const bool r7 = arm == "r7";
+    const bool key_order = read_local;
+    const bool same_key = klass.ends_with("-same") || klass == "write-then-read";
+    const bool hash_case = klass == "hash-same";
     const std::string variant = "rlorder-" + klass + "-" + arm + "-" + std::to_string(value_size);
     Fixture<true> f(false, 8, 16, 1, 6, read_local);
     command_bind_server(&f.server);
@@ -61,8 +60,11 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
             lane.lane_fallbacks = std::make_unique<ReadLocalFallbackReason[]>(kInboxSlots);
             require(lane.deferred.init(&f.server, &thread), "rlorder lane reclamation queue");
             thread.bind_read_local_retire_sink(*lane.deferred.sink());
-            for (Shard* shard : thread.shards())
+            for (Shard* shard : thread.shards()) {
+                if (hash_case)
+                    require(shard->store().hash_view_cache_owner() != nullptr, "rlorder hash view cache");
                 shard->store().configure_read_local(true, *lane.deferred.sink());
+            }
             loop.bind_fused_completion(nullptr, [](void*, Client*) {});
         }
         f.io.fused_executor_ = &reader;
@@ -136,6 +138,11 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     auto owners = [&] {
         for (int round = 0; round < 4; ++round)
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
+                f.loops[tid].service_multi_retries();
+                f.loops[tid].service_atomic_deferred();
+                f.loops[tid].service_xshard_retries();
+                if (f.loops[tid].xshard_retries_.empty())
+                    f.loops[tid].service_ordered_deferred();
                 f.loops[tid].drain_tasks(true);
                 f.loops[tid].flush_xshard_commits();
             }
@@ -170,9 +177,13 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         });
         return replies;
     };
+    // The hash cache caps the whole encoded view at 4096 bytes, including its
+    // index and RESP framing. Keep the large hash value admissible; string
+    // variants retain the full 4096-byte borrowed-reply case.
+    const uint32_t payload_size = hash_case ? std::min(value_size, 3072u) : value_size;
     auto value = [&](const char* tag, const std::string& key) {
         std::string v = std::string(tag) + ":" + key + ":";
-        if (v.size() < value_size) v.append(value_size - v.size(), 'p');
+        if (v.size() < payload_size) v.append(payload_size - v.size(), 'p');
         return v;
     };
     auto bulk = [](const std::string& v) {
@@ -186,6 +197,30 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     };
     for (const auto& key : {x, y, c_key}) set(key, value("old", key));
 
+    auto hash_write = [&](const char* tag) {
+        const std::string v = value(tag, x);
+        const auto reply = command(f, writer, {Slice("HSET"), slice(x), Slice("f"), slice(v)});
+        require(reply == ":0\r\n" || reply == ":1\r\n", "rlorder writer HSET");
+    };
+    auto hash_warm = [&] {
+        require(command_lookup(Slice("HGET"))->flags & CmdFlags::ReadLocalHash,
+                "rlorder hash registry must be armed before first lookup");
+        for (unsigned i = 0; i < 2; ++i)
+            command(f, writer, {Slice("HGET"), slice(x), Slice("f")});
+        if (!f.server.shard(sid).store().hash_view_present(FlatStore::hash_key(slice(x)))) {
+            auto* cache = f.server.shard(sid).store().hash_view_cache_owner();
+            std::fprintf(stderr, "hash view missing; flags=%u enabled=%d cache=%p live=%llu\n",
+                         command_lookup(Slice("HGET"))->flags, f.server.shard(sid).store().read_local_enabled(),
+                         static_cast<void*>(cache), static_cast<unsigned long long>(cache->live.load()));
+        }
+        require(f.server.shard(sid).store().hash_view_present(FlatStore::hash_key(slice(x))),
+                "rlorder same-hash view is armed");
+    };
+    if (hash_case) {
+        command(f, writer, {Slice("DEL"), slice(x)});
+        hash_write("old");
+        hash_warm();
+    }
     Client& r = connect(21);
     auto hits = [&]() -> uint64_t {
         return read_local ? f.server.thread(f.io_id).read_local_stats().hits : 0;
@@ -205,10 +240,44 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         set(second_read, value("new", second_read));
         set(first_read, value("new", first_read));
     };
+    if (klass.starts_with("partial-")) {
+#include "rl12_partial_checks.inc"
+    } else {
     // Program-ordered replies of the two value reads, wherever they sit in the pipeline.
     std::string first_read_key = x, second_read_key = y;
     size_t first_index = 0, second_index = 0, expected = 0;
-    if (klass == "owner-read" || klass == "owner-read-mget" || klass == "own-write" ||
+    if (klass == "owner-read-same" || klass == "mget-same" || hash_case) {
+        second_read_key = x;
+        first_index = 0; second_index = 1; expected = 2;
+        if (hash_case) {
+            // First hash read has no view, so production Phase 4 routes it to its owner.
+            auto& store = f.server.shard(sid).store();
+            store.hash_view_drop(FlatStore::hash_key(slice(x)), HashViewDrop::Write);
+            input(r, wire({"HGET", x, "f"})); parse(r);
+            require(!r.rob().has_pending_read_local(), "rlorder older hash read reached owner");
+            hash_warm();
+            input(r, wire({"HGET", x, "f"})); parse(r);
+        } else {
+            input(r, wire({"GETRANGE", x, "0", "-1"}) +
+                     (klass == "mget-same" ? wire({"MGET", x, y}) : wire({"GET", x})));
+            parse(r);
+        }
+        // Check the parser's own protection independently of the redundant drain backstop.
+        require(!r.rob().has_pending_read_local(), "rlkey parse must route the same-key younger read");
+        lane();
+        if (hash_case) hash_write("new"); else set(x, value("new", x));
+    } else if (klass == "owner-read-second-same") {
+        second_read_key = x;
+        input(r, wire({"GET", x}) + wire({"GETRANGE", x, "0", "-1"})); parse(r);
+        first_index = 0; second_index = 1; expected = 2;
+        require(!r.rob().has_pending_read_local(), "rlkey planner must move the older same-key read");
+        owners(); set(x, value("new", x)); lane();
+    } else if (klass == "write-then-read") {
+        second_read_key = x;
+        input(r, wire({"SET", x, value("new", x)}) + wire({"GET", x})); parse(r);
+        first_index = second_index = 1; expected = 2;
+        lane(); owners();
+    } else if (klass == "owner-read" || klass == "owner-read-mget" || klass == "own-write" ||
         klass == "control-other-key") {
         const std::string head = klass == "own-write" ? wire({"PERSIST", x})
                                  : klass == "control-other-key" ? wire({"SET", c_key, "1"})
@@ -223,7 +292,8 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         // CPU) has not reached the older owner-routed work yet. The writer then runs on the owner.
         lane();
         writer_pair(x, y);
-    } else if (klass == "exec-demote" || klass == "exec-demote-rev") {
+    } else if (klass == "exec-demote" || klass == "exec-demote-rev" || klass == "exec-demote-same") {
+        if (klass == "exec-demote-same") second_read_key = x;
         // The two value sizes mirror the probe's 100 B and 4 KiB cells; `rev` swaps the keys' roles.
         if (klass == "exec-demote-rev") std::swap(first_read_key, second_read_key);
         input(r, wire({"GET", first_read_key}) + wire({"GET", second_read_key}));
@@ -239,6 +309,8 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         if (read_local) store.foreign_read_scope_open(hash);
         lane();
         if (read_local) store.foreign_read_scope_close(hash);
+        if (klass == "exec-demote-same")
+            require(!r.rob().has_pending_read_local(), "rlkey failure closes over younger same-key read");
         writer_pair(first_read_key, second_read_key);
     } else if (klass == "owner-read-second") {
         input(r, wire({"GET", x}) + wire({"GETRANGE", y, "0", "-1"}));
@@ -271,6 +343,12 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     auto decode = [&](const std::string& reply, const std::string& key) {
         std::string body = reply;
         if (body.rfind("*1\r\n", 0) == 0) body = body.substr(4);  // one-key MGET
+        if (klass == "mget-same" && body.rfind("*2\r\n", 0) == 0) {
+            body = body.substr(4);
+            const auto end = body.find("\r\n");
+            const size_t n = std::stoul(body.substr(1, end - 1));
+            body.resize(end + 2 + n + 2);  // first member is x; the second is checked below
+        }
         if (body == bulk(value("old", key))) return 0;
         if (body == bulk(value("new", key))) return 1;
         return -1;
@@ -278,8 +356,8 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     const int first = decode(replies[first_index], first_read_key);
     const int second = decode(replies[second_index], second_read_key);
     const uint64_t local_hits = hits() - hits_before;
-    std::printf("ARMED rlorder %s: first read %s=%s, second read %s=%s, local hits %llu, borrowed replies %u\n",
-                variant.c_str(), first_read_key.c_str(),
+    std::printf("ARMED rlorder %s (%u-byte payload): first read %s=%s, second read %s=%s, local hits %llu, borrowed replies %u\n",
+                variant.c_str(), payload_size, first_read_key.c_str(),
                 first < 0 ? "?" : first ? "new" : "old", second_read_key.c_str(),
                 second < 0 ? "?" : second ? "new" : "old",
                 static_cast<unsigned long long>(local_hits), borrowed_replies);
@@ -287,32 +365,56 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     if (klass == "control-other-key" && read_local)
         require(local_hits == 2, "rlorder a write of another key leaves both GETs local");
     if (read_local) {
-        // The fix's telemetry: the order fence moved a read in every class but the control.
         const ReadLocalStats& stats = f.server.thread(f.io_id).read_local_stats();
-        std::printf("rlorder %s: order-fence reads %llu, opens %llu\n", variant.c_str(),
-                    static_cast<unsigned long long>(stats.fallback_order_fence),
-                    static_cast<unsigned long long>(stats.order_fence_opens));
-        if (klass == "control-other-key")
-            require(stats.fallback_order_fence == 0 && stats.order_fence_opens == 0,
-                    "rlorder the control opens no order fence");
-        else
-            require(stats.fallback_order_fence > 0 && stats.order_fence_opens > 0,
-                    "rlorder the order fence fired");
+        require(stats.fallback_order_fence == 0 && stats.order_fence_opens == 0,
+                "rlorder no connection-wide order fence");
+        if (!same_key)
+            require(local_hits > 0, "rlorder disjoint reads must be served locally");
     }
-    if (first == 1 && second == 0)
+    const bool expect_regression = key_order && !same_key && klass != "control-other-key";
+    if (first == 1 && second == 0 && !expect_regression)
         std::fprintf(stderr,
                      "rlorder %s: the second read returned the OLD %s after the first read "
                      "returned the NEW %s (the writer wrote %s first)\n",
                      variant.c_str(), second_read_key.c_str(), first_read_key.c_str(),
                      second_read_key.c_str());
-    require(!(first == 1 && second == 0),
-            "rlorder a younger read observed an older state than an earlier read of the same "
-            "connection");
+    require((first == 1 && second == 0) == expect_regression,
+            "rlorder forced cross-key relaxation or same-key order missing");
+    if (klass == "write-then-read") require(second == 1, "rlkey read sees its own SET");
+    if (klass == "mget-same")
+        require(replies[second_index] == "*2\r\n" + bulk(value("new", x)) + bulk(value("old", y)),
+                "rlkey whole same-key MGET reply");
+    if (klass == "exec-demote-same") {
+        // Isolate the drain backstop from the planner's redundant transitive closure. The normal
+        // execution-failure schedule above already checks that closure. Here production ROB and
+        // task publication create an older owner / younger local boundary after both admissions.
+        // Without this boundary NC_DRAIN is masked by the planner (both GETs move together).
+        Client& b = connect(22);
+        input(b, wire({"GET", x})); parse(b); lane(); owners(); retire(b);
+        input(b, wire({"GET", x}) + wire({"GET", x})); parse(b);
+        const uint64_t id = b.rob().flush_id();
+        require(b.rob().pending_read_local(id) && b.rob().pending_read_local(id + 1),
+                "rlkey drain witness has two admitted local reads");
+        b.rob().publish_pending_read_local_to_owner(id);
+        reader.note_local_read_demoted(b.rob().at(id));
+        require(f.server.thread(0).post_task_quiet(f.io_id, Task{&b, id, -1, nullptr},
+                                                  f.server.thread(f.io_id).sig()),
+                "rlkey drain witness publishes older owner task");
+        lane();
+        require(b.rob().at(id + 1).state.load(std::memory_order_acquire) != OpState::Done &&
+                    !b.rob().pending_read_local(id + 1),
+                "rlkey drain must reject younger same-key local read");
+        owners(); retire(b);
+    }
     for (uint32_t shard = 0; shard < f.server.nshards(); ++shard)
         require(f.server.shard(shard).store().outstanding_borrows() == 0,
                 "rlorder retirement released every borrowed reply");
+    }
 
     for (auto& c : clients) script_window_forget(f.server, f.io_id, *c);
+    if (hash_case)
+        for (uint32_t sid = 0; sid < f.server.nshards(); ++sid)
+            f.server.shard(sid).store().hash_view_clear_all();
     if (read_local)
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
             f.loops[tid].read_local_impl().deferred.drain_shutdown();

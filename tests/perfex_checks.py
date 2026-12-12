@@ -55,7 +55,7 @@ def batch_check(binary):
     expected = set()
     for ns in ("tomo", "tomo_db0"):
         for prefix in ("", "r7_"):
-            for fused in (("false", "true") if not prefix else ("true",)):
+            for fused in ("true",):
                 expected.add(f"unsigned int {ns}::ExLoopT<{fused}>::{prefix}drain_tasks<32u, false>(bool)")
             expected.add(f"unsigned int {ns}::ExLoopT<true>::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)")
     actual = [row[2] for row in rows]
@@ -83,7 +83,6 @@ def clock_inventory(binary):
     rows = symbols(binary, pattern)
     expected = set()
     for ns in ("tomo", "tomo_db0"):
-        expected.add(f"{ns}::ExLoopT<false>::run()")
         for method in ("run_loop", "r7_run_loop"):
             for unix in ("false", "true"):
                 for tls in ("false", "true"):

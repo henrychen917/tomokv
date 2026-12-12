@@ -39,6 +39,30 @@ public:
     void retire() {
         if (!used(state_.fetch_sub(1, std::memory_order_seq_cst))) std::abort();
     }
+    // BUGS9: one credit above the full window for a connection that holds no admitted group
+    // (Server::atomic_admit_over; the callers check the connection). The overshoot is bounded here
+    // by the limit itself, so the active count never exceeds twice the window. An unlimited window
+    // never refuses, so it never takes the waiver. retire() returns the credit like any other.
+    // `over` tells whether this credit is above the limit: a caller whose try_admit lost a CAS race
+    // (Contended) reaches here too and may be admitted within the limit.
+    // INT10A: every engine's waiver (the lean strict engine's STRICT7STARVE admit_over, unbounded,
+    // is gone): one rule, one bound.
+    bool admit_over_bounded(bool& over) {
+        uint64_t state = state_.load(std::memory_order_acquire);
+        do {
+            if (!limit(state) || used(state) == UINT32_MAX ||
+                used(state) >= 2 * uint64_t{limit(state)})
+                return false;
+        } while (!state_.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed));
+        over = used(state) >= limit(state);
+        return true;
+    }
+    bool over_room() const {
+        const uint64_t state = state_.load(std::memory_order_acquire);
+        return limit(state) && used(state) != UINT32_MAX &&
+               used(state) < 2 * uint64_t{limit(state)};
+    }
 
     uint32_t pool() const {
         const uint64_t state = state_.load(std::memory_order_acquire);

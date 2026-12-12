@@ -21,6 +21,10 @@
 #include <memory>
 #include <mutex>
 #include "cfgfix.h"
+#include "strict_order.h"
+#if TOMO_STRICT_BUILD
+#include "order_watermark.h"
+#endif
 #include "reorder_learn.h"
 #include "ex_weave_gate.h"
 #include "idle_policy.h"
@@ -31,7 +35,9 @@
 #include "shard.h"
 #include "thread.h"
 #include "reorder_held.h"
+#if TOMO_SPLIT_BUILD
 #include "flipctl.h"
+#endif
 #include "signalacct.h"
 #include "weighted_lb.h"
 #include "placement.h"
@@ -63,7 +69,23 @@ struct alignas(64) RlDrainCounters {
     std::atomic<uint64_t> turns{0}, carry{0}, carry_max{0}, pressure_episodes{0};
     std::atomic<uint64_t> boundaries{0}, boundary_entries{0}, boundary_max{0};
     std::atomic<uint64_t> parser_drains{0}, parser_entries{0};
+    std::atomic<uint64_t> key_admits{0}, key_kept{0}, key_drain_admits{0};
+
+    // Each row has one physical worker writer. Keep counter traffic on the cold edges.
+    [[gnu::cold, gnu::noinline]] void note_key_admit() {
+        key_admits.store(key_admits.load(std::memory_order_relaxed) + 1,
+                         std::memory_order_relaxed);
+    }
+    [[gnu::cold, gnu::noinline]] void note_key_kept(uint32_t n) {
+        key_kept.store(key_kept.load(std::memory_order_relaxed) + n,
+                       std::memory_order_relaxed);
+    }
+    [[gnu::cold, gnu::noinline]] void note_key_drain_admit() {
+        key_drain_admits.store(key_drain_admits.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
+    }
 };
+static_assert(sizeof(RlDrainCounters) == 128);
 inline constexpr uint32_t kLongYieldRule = 2;
 inline constexpr uint64_t kLongYieldQuantumNs = 50000;
 
@@ -139,6 +161,7 @@ struct LbClientMove {
     double weight = 0;
 };
 
+#if TOMO_SPLIT_BUILD
 struct FlipReport {
     uint32_t live_io = 0;
     uint32_t live_ex = 0;
@@ -153,6 +176,7 @@ struct FlipReport {
     uint64_t last_transfers = 0;
     bool moving = false;
 };
+#endif
 
 struct ScriptTimeState {
     // One reader cell and one failure counter per worker; slot 128 is the cold
@@ -376,7 +400,7 @@ public:
         }
         smt_mode_ = topo_.allowed_sibling_pairs() != 0;
         bool placed = false;
-        if (cfg.thread_mode == ThreadMode::Fused) {
+        if (!thread_mode_split(cfg.thread_mode)) {
             placed = placement_.build_fused(topo_, cfg.place);
         } else {
             // Default split divides allowed CPUs evenly between IO and EX; IO receives
@@ -422,6 +446,8 @@ public:
             return false;
         }
         cfg_ = cfg;
+        if (cfg.strict_order)
+            strict_order_counters_ = std::make_unique<StrictOrderCounters[]>(placement_.total_threads());
         if (cfg.wb_policy == 2) {
             wblat_threads_ = std::make_unique<wblat::Thread[]>(kMaxThreads);
             for (unsigned i = 0; i < kMaxThreads; ++i) {
@@ -513,6 +539,9 @@ public:
         // remasked at quiesced role changes; client/release/transfer arrays keep uniform
         // per-thread lanes, so conversion does not rewire the mesh.
         const uint32_t nthreads = placement_.total_threads();
+#if TOMO_STRICT_BUILD
+        ord_configure(nthreads);
+#endif
         if (cfg.accept_balance) {
             accept_inflight_.reset(new (std::nothrow) std::atomic<uint32_t>[nthreads]{});
             if (!accept_inflight_) {
@@ -526,10 +555,12 @@ public:
                 return false;
             }
         }
+#if TOMO_SPLIT_BUILD
         if (!flipctl_.init(cfg.thread_mode == ThreadMode::Split && cfg.flip_auto != 0, nthreads)) {
             std::fprintf(stderr, "fatal: could not allocate flip controller state\n");
             return false;
         }
+#endif
         threads_.resize(nthreads);
         // One consumer per physical worker, plus the serialized ownership-transfer coordinator.
         live_config_mailboxes_.reset(new (std::nothrow) LiveConfigMailbox[nthreads + 1]);
@@ -545,8 +576,12 @@ public:
             // Only the enabled flip controller arms its fingerprint writer. With
             // flip-auto off or in 1s it performs no fingerprint stores; the enabled
             // sampler uses the policy supplied by flip_fingerprint_window.
+#if TOMO_SPLIT_BUILD
             threads_[i]->init(i, placement_.role_of(i), nthreads, 0,
                               flip_fingerprint_window(flipctl_.enabled()));
+#else
+            threads_[i]->init(i, placement_.role_of(i), nthreads, 0);
+#endif
             threads_[i]->init_command_counts(command_registry_size());
         }
         if (read_local_enabled()) {
@@ -564,6 +599,10 @@ public:
             for (const auto& shard : shards_) {
                 if (!shard->store().prepare_read_local()) {
                     std::fprintf(stderr, "fatal: could not allocate read-local store state\n");
+                    return false;
+                }
+                if (!shard->store().prepare_read_local_hash_views(kHashViewAutoSlots)) {
+                    std::fprintf(stderr, "fatal: could not allocate hash read views\n");
                     return false;
                 }
             }
@@ -613,12 +652,17 @@ public:
         }
         for (uint32_t i = 0; i < nthreads; i++)
             atomic_read_floors_[i].store(UINT64_MAX, std::memory_order_relaxed);
+#if TOMO_STRICT_BUILD
+        for (uint32_t i = 0; i < kMaxThreads; i++) strict_floor_io_[i].slot = UINT64_MAX;  // POOL20
+#endif
         for (uint32_t i = 0; i < nthreads; i++)
             atomic_snapshot_completions_[i].store(0, std::memory_order_relaxed);
+#if TOMO_SPLIT_BUILD
         flip_target_io_.store(static_cast<uint32_t>(placement_.ifid_threads().size()),
                               std::memory_order_relaxed);
         flip_target_ex_.store(static_cast<uint32_t>(placement_.ex_threads().size()),
                               std::memory_order_relaxed);
+#endif
 
         // Phase 4: bind initial owners/routes, then snapshot and AOF state.
         // Default locality is flat round-robin across executor ids, with no node range.
@@ -816,7 +860,9 @@ public:
         return p ? p->debug(table) : std::string();
     }
 
-    ThreadMode thread_mode() const { return cfg_.thread_mode; }
+    // A compile-time constant in the default build (fused is its only mode), so every
+    // split-mode branch on it folds away; tomokv-split reads the boot setting.
+    ThreadMode thread_mode() const { return kSplitBuild ? cfg_.thread_mode : ThreadMode::Fused; }
     WbByteRow& wb_byte_row(uint32_t tid) { return wb_byte_rows_[tid]; }
     void wb_byte_stats(std::string& body) const {
         const char* names[] = {"complete", "half", "units", "large", "single", "deferred", "other", "held"};
@@ -836,7 +882,7 @@ public:
     }
     wblat::Thread* wb_group_thread(unsigned tid) { return wblat_threads_ ? &wblat_threads_[tid] : nullptr; }
     const char* thread_mode_name() const {
-        return cfg_.thread_mode == ThreadMode::Fused ? "1s" : "2s";
+        return thread_mode() == ThreadMode::Fused ? "1s" : "2s";
     }
 
     bool key_lb_signals_enabled() const { return cfg_.key_lb != 0; }
@@ -854,6 +900,7 @@ public:
 
     bool smt_units_enabled() const { return smt_mode_; }
 
+#if TOMO_SPLIT_BUILD
     bool flipctl_available() const { return cfg_.thread_mode == ThreadMode::Split; }
     bool flipctl_enabled() const { return flipctl_.enabled(); }
     uint32_t flipctl_tick_ms() const { return LbAutotune::kTickMs; }
@@ -878,6 +925,10 @@ public:
                "\nclient_threads=" + std::to_string(client_serving_thread_count()) +
                "\nowner_threads=" + std::to_string(shard_owner_count()) + "\n";
     }
+#else
+    // No FLIP controller: enqueue-age sampling is never armed.
+    static constexpr uint32_t effective_age_sample_rate() { return 0; }
+#endif
 
     // Client observations are gathered by the connection owner once per second. ROB dispatch
     // deltas are the operation-rate signal; live in-flight depth is a floor so a deep connection
@@ -1037,10 +1088,10 @@ public:
     // mode-independent truth used by cold control/reporting surfaces: a fused thread serves
     // clients AND owns shards even though its operational loop role is encoded as Ifid.
     bool serves_clients(Role role) const {
-        return role != Role::Idle && (cfg_.thread_mode == ThreadMode::Fused || role == Role::Ifid);
+        return role != Role::Idle && (thread_mode() == ThreadMode::Fused || role == Role::Ifid);
     }
     bool owns_shards(Role role) const {
-        return role != Role::Idle && (cfg_.thread_mode == ThreadMode::Fused || role == Role::Ex);
+        return role != Role::Idle && (thread_mode() == ThreadMode::Fused || role == Role::Ex);
     }
     bool serves_clients(uint32_t tid) const {
         return tid < nthreads() && serves_clients(thread(tid).role());
@@ -1127,6 +1178,7 @@ public:
         return count;
     }
 
+#if TOMO_SPLIT_BUILD
     FlipReport flip_report() const {
         FlipReport report;
         report.live_io = role_count(Role::Ifid, true);
@@ -1159,6 +1211,7 @@ public:
         report.moving = flip_stage_.load(std::memory_order_acquire) != FlipStage::Idle;
         return report;
     }
+#endif
 
     FlipStage flip_stage() const { return flip_stage_.load(std::memory_order_acquire); }
     uint64_t flip_epoch() const { return flip_epoch_.load(std::memory_order_acquire); }
@@ -1320,6 +1373,7 @@ public:
     // operations never hold this mutex: after either publishes Preparing/Planning, the other's
     // atomic state check is sufficient to refuse it.
     std::mutex& shape_transition_mutex() { return shape_transition_mu_; }
+#if TOMO_SPLIT_BUILD  // FLIP maneuver counters (tomokv-split)
     uint32_t flip_coordinator() const { return flip_coordinator_; }
     uint32_t flip_target_io() const { return flip_target_io_.load(std::memory_order_acquire); }
     uint32_t flip_target_ex() const { return flip_target_ex_.load(std::memory_order_acquire); }
@@ -1402,6 +1456,7 @@ public:
     uint64_t flip_conservation_violations() const {
         return flip_conservation_violations_.load(std::memory_order_relaxed);
     }
+#endif
     void set_loading(bool loading) { loading_.store(loading ? 1u : 0u, std::memory_order_release); }
     bool loading_begin() {
         // Runtime DEBUG loads and placement transitions use the same short admission edge as
@@ -1417,6 +1472,7 @@ public:
     }
     bool loading() const { return loading_.load(std::memory_order_acquire) != 0; }
 
+#if TOMO_SPLIT_BUILD  // FLIP plan accessors (tomokv-split)
     bool flip_is_candidate(uint32_t tid) const {
         return tid < nthreads() && flip_convert_[tid] != Role::Idle;
     }
@@ -1461,10 +1517,12 @@ public:
         if (source >= nthreads() || ordinal >= flip_client_plan_[source].size()) std::abort();
         flip_client_plan_[source][ordinal] = nullptr;
     }
+#endif
     // Signal-safe read of a pending SIGTERM/SIGINT stop that the save cron has not yet served.
     bool signal_shutdown_pending() const {
         return live_save_armed_.load(std::memory_order_acquire) & kSignalShutdown;
     }
+#if TOMO_SPLIT_BUILD  // FLIP planning (tomokv-split)
     uint32_t flip_shard_destination(uint32_t sid) const {
         return sid < nshards() ? flip_shard_destination_[sid] : UINT32_MAX;
     }
@@ -1751,6 +1809,7 @@ public:
         }
     }
 
+#endif
     // The monitor alone gathers and searches. The IO tail only installs a finished result.
     bool lb_controller_tick(uint32_t coordinator, uint64_t now_ms);
     bool lb_consume_plan(uint32_t coordinator);
@@ -1878,6 +1937,7 @@ public:
     void lb_debug_park(uint32_t tid, uint64_t bytes);
     void lb_stall_info(std::string& out) const;
     void lb_stage_timed_out();
+#if TOMO_SPLIT_BUILD  // FLIP admission (tomokv-split)
     bool flip_timed_out() const {
         return flip_deadline_ns_.load(std::memory_order_acquire) != 0 &&
                now_ns() >= flip_deadline_ns_.load(std::memory_order_acquire);
@@ -2102,6 +2162,7 @@ public:
         return true;
     }
 
+#endif
     void flip_set_stage(FlipStage stage) {
         if (stage == FlipStage::Idle) std::abort();
         flip_stage_.store(stage, std::memory_order_release);
@@ -2149,6 +2210,7 @@ public:
     uint64_t flip_stale_stage_refusals() const {
         return flip_stale_stage_refusals_.load(std::memory_order_relaxed);
     }
+#if TOMO_SPLIT_BUILD  // FLIP stage-hold diagnostic (tomokv-split)
     // DEBUG FLIP-STAGE-HOLD delays an executor that samples an already-acked ExInstall
     // before its owed check, until another FLIP is admitted or the bound expires.
     // This makes stale-stage validation deterministic on both engines. Read only in
@@ -2159,11 +2221,13 @@ public:
     uint16_t debug_flip_stage_hold_us() const {
         return debug_flip_stage_hold_us_.load(std::memory_order_relaxed);
     }
+#endif
     bool flip_all_role_acked(Role role, FlipStage stage) const {
         for (uint32_t tid = 0; tid < nthreads(); tid++)
             if (thread(tid).role() == role && !flip_acked(tid, stage)) return false;
         return true;
     }
+#if TOMO_SPLIT_BUILD  // FLIP failure, roles and completion (tomokv-split)
     void flip_note_failure(const std::string& error) {
         bool expected = false;
         if (!flip_failed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
@@ -2263,6 +2327,7 @@ public:
     }
 
 private:
+#endif
 #if TOMO_SINGLE_DATABASE
     // Single-database identity object: no mutable mapping allocation/publication and
     // no per-Server field. The configured multi-database runtime owns its mutable map.
@@ -2270,6 +2335,7 @@ private:
 #else
     DatabaseMap databases_;
 #endif
+#if TOMO_SPLIT_BUILD  // FLIP conservation checks (tomokv-split)
     std::string flip_smt_pairing_error(uint32_t requested_io) const {
         std::string nearest;
         auto add = [&](uint32_t io) {
@@ -2334,6 +2400,7 @@ private:
         return true;
     }
 
+#endif
 public:
     enum class ShutdownSave : uint8_t { Configured, Save, NoSave };
     SnapshotManager::StartResult shutdown(ShutdownSave save, ThreadCtx* writer, Ring* ring,
@@ -2607,8 +2674,12 @@ public:
         Shard& shard = *shards_[static_cast<uint32_t>(shard_id)];
         if (source >= threads_.size() || destination >= threads_.size() || source == destination ||
             !live_executor(source) ||
+#if TOMO_SPLIT_BUILD
             (!live_executor(destination) &&
              !(flip_stage() != FlipStage::Idle && flip_final_role(destination) == Role::Ex)) ||
+#else
+            !live_executor(destination) ||  // no FLIP-prepared executor exists
+#endif
             worker_of_shard(shard_id) != source)
             return false;
         auto& from = threads_[source]->shards();
@@ -2675,7 +2746,7 @@ public:
 
     bool live_executor(uint32_t tid) const {
         if (tid >= nthreads()) return false;
-        return cfg_.thread_mode == ThreadMode::Fused ? placement_.is_executor(tid)
+        return thread_mode() == ThreadMode::Fused ? placement_.is_executor(tid)
                                                      : thread(tid).role() == Role::Ex;
     }
     uint32_t executor_slot(uint32_t thread_id) const {
@@ -3103,11 +3174,93 @@ public:
         admission_token = 1;
         return true;
     }
+    // BUGS9: the default (and switch-off strict) engine's full-window waiver, STRICT7STARVE's rule
+    // for the lean engine: a frame of a connection that holds no admitted group (the caller tests
+    // Client::has_atomic_group_io) is not refused by a full window. Admission to a full window was
+    // unordered: the credits a retirement freed went to the fresh frames parsed first, on this IO
+    // or another, and a connection whose whole pipeline waited unparsed with nothing in flight was
+    // refused for up to 10 s (docs/fix/bugs9). With the waiver such a frame waits only for its own
+    // connection's groups. Every admission path that serves a connection applies it (scatter
+    // groups and scripts, resumed blocking moves, EXEC, FLUSH), so none of them is starved by a
+    // window the others hold above its limit. Overshoot: one credit per connection without a
+    // group, and at most the limit in total (admit_over_bounded); the snapshot barrier and atomic
+    // mode refuse exactly as atomic_try_admit does.
+    // INT10A: this is the ONE waiver of every engine. The lean strict engine's own copy
+    // (STRICT7STARVE: an unbounded admit_over, reached only where an origin client was passed, so a
+    // resumed blocking move or a FLUSH of the lean engine had no waiver -- the blockwake f8 shape)
+    // is gone; the lean engine keeps only its telemetry (StrictOrderEvent::LeanWindowOver) and its
+    // negative-control build (TOMO_STRICT7STARVE_NC_UNFAIR: no waiver on any path).
+    bool atomic_window_full_only(bool force = false) const {
+        return !snapshot_atomic_barrier_.load(std::memory_order_seq_cst) &&
+               (force || (atomic_mode_state() & kAtomicEnabledBit));
+    }
+    bool atomic_over_room() const { return atomic_credits_.over_room(); }
+    [[gnu::cold, gnu::noinline]] bool atomic_admit_over(uint32_t owner_io, uint64_t& admission_token,
+                                                       bool force = false) {
+        admission_token = 0;
+#if TOMO_STRICT_BUILD && defined(TOMO_STRICT7STARVE_NC_UNFAIR)
+        (void)owner_io; (void)force;
+        return false;  // negative-control: the unfixed window (refused until a credit is free)
+#else
+        bool over = false;
+        if (!atomic_window_full_only(force) || !atomic_credits_.admit_over_bounded(over))
+            return false;
+        AtomicAdmissionState& local = thread(owner_io).atomic_admission_state();
+        const bool first = local.active++ == 0;
+        if (first) atomic_activity_.fetch_add(1, std::memory_order_release);
+        if (snapshot_atomic_barrier_.load(std::memory_order_acquire) ||
+            (!force && !(atomic_mode_state() & kAtomicEnabledBit))) {
+            local.active--;
+            if (first) atomic_activity_.fetch_sub(1, std::memory_order_release);
+            atomic_credits_.retire();
+            return false;
+        }
+        thread(owner_io).note_atomic_group();
+        if (over)  // above the limit (a lost CAS race can also land here, within the limit)
+            local.window_over.store(local.window_over.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
+#if TOMO_STRICT_BUILD
+        strict_order_note(*this, owner_io, StrictOrderEvent::LeanWindowOver);
+#endif
+        admission_token = 1;
+        return true;
+#endif
+    }
     void set_snapshot_atomic_barrier(bool enabled) {
         if (enabled)
             snapshot_atomic_barrier_.fetch_or(1, std::memory_order_acq_rel);
         else
             snapshot_atomic_barrier_.fetch_and(uint8_t{0xfe}, std::memory_order_seq_cst);
+    }
+    // BUGS15: both engines. A FLUSH group raises the same count once its arrival or placement is
+    // refused by an undecided blind group on a shard (txn_group_arrive/txn_group_ready: under
+    // continuous multi-key writes one always was, and FLUSHALL waited until the load stopped), and
+    // drops it when it completes or its state is destroyed (flush.inc, txn_group.inc).
+    // STRICT11INFO: the census barrier. A claimed whole-scope reader (strict_broad: INFO keyspace,
+    // DBSIZE, KEYS, RANDOMKEY, SCAN; attempt >= kReadCollectAttempts) places its whole-shard read
+    // claim on an owner only once no other unit's undecided atomic group is linked there
+    // (txn_blind_scan). Under continuous multi-key writes one always was: the claims never placed,
+    // and the unit's registered cut kept every owner's version list growing (docs/strict/info11).
+    // While such a reader waits for its claims, bits 1..7 of snapshot_atomic_barrier_ count it
+    // (bit 0 stays the snapshot's): every admission refuses a NEW atomic group exactly as the
+    // snapshot barrier does (atomic_try_admit, atomic_can_admit, atomic_window_full_only,
+    // atomic_admit_over test the whole byte; txn_retry_held tests bit 0 only), the admitted groups
+    // decide, and the claims place. The reader lowers its count when its last claim is placed, or
+    // when it is destroyed first, and rings every IO parked behind the barrier when it can.
+    bool census_barrier_raise() {
+        uint8_t value = snapshot_atomic_barrier_.load(std::memory_order_relaxed);
+        do {
+            if ((value >> 1) == 127) return false;  // saturated: this reader waits without a count
+        } while (!snapshot_atomic_barrier_.compare_exchange_weak(value, static_cast<uint8_t>(value + 2),
+                                                                 std::memory_order_seq_cst,
+                                                                 std::memory_order_relaxed));
+        return true;
+    }
+    // Ring only from self_tid's own thread (its ring); a refused IO also re-checks on any credit
+    // retirement's doorbell and on its park timeout.
+    void census_barrier_lower(uint32_t self_tid, bool ring) {
+        snapshot_atomic_barrier_.fetch_sub(2, std::memory_order_seq_cst);
+        if (ring) atomic_ring_credit_waiters(self_tid, nullptr, true);
     }
     void atomic_retire_group(uint32_t owner_io, uint64_t admission_token) {
         AtomicAdmissionState& local = thread(owner_io).atomic_admission_state();
@@ -3189,13 +3342,30 @@ public:
     // load the safe watermark once; committers bear the synchronization cost.
     void restore_aof_ticket_floor(uint64_t floor);  // Boot only, before owners run.
     uint64_t atomic_commit_reserve(uint64_t tickets = 1) {
+#if TOMO_STRICT_BUILD
+        order::assert_draw("commit reserve");
+#endif
         if (!tickets) std::abort();
+#if TOMO_STRICT_BUILD && defined(TOMO_ORDER_COUNT_M)
+        return ord_commit_.reserve(tickets);
+#else
+#if !TOMO_STRICT_BUILD
         atomic_commit_inflight_.fetch_add(1, std::memory_order_seq_cst);
+#endif
         return commit_seq_.fetch_add(tickets, std::memory_order_seq_cst) + 1;
+#endif
     }
 #ifdef TOMO_PUBLISHFIX_TEST
     inline static void (*test_after_drawn)(Server&) = nullptr;
 #endif
+#if TOMO_STRICT_BUILD
+    void atomic_commit_publish() = delete;
+    void atomic_commit_publish(uint64_t first, uint64_t n = 1) {
+        if (ord_commit_.publish(first, n)) strict_iop_.m_advanced(order::current_owner);
+        else if (atomic_commit_safe_.load(std::memory_order_relaxed) < first + n - 1)
+            atomic_commit_windows_.fetch_add(1, std::memory_order_relaxed);
+    }
+#else
     void atomic_commit_publish() {
         // Loaded BEFORE the decrement on purpose: it is the value whose publication the count
         // still proves. Reading it after would let a ticket drawn by a newcomer ride in.
@@ -3226,6 +3396,7 @@ public:
             drawn = newer;
         }
     }
+#endif
     // Reserve consecutive tickets in one commit bracket. The callback must publish every
     // decision word before atomic_commit_publish advances the safe watermark. DEBUG
     // hop delay stalls before the first store (zero in production), widening this closed
@@ -3236,7 +3407,11 @@ public:
         const uint32_t stall = debug_hop_delay_.load(std::memory_order_relaxed);
         if (__builtin_expect(stall != 0, false)) debug_stall_us(stall);
         store_tickets(first);
+#if TOMO_STRICT_BUILD
+        atomic_commit_publish(first, tickets);
+#else
         atomic_commit_publish();
+#endif
         return first;
     }
     // The whole two-step for a group whose epoch word is `epoch`. `publish_members` lets a
@@ -3263,7 +3438,12 @@ public:
             epoch.compare_exchange_strong(undecided, ticket, std::memory_order_acq_rel);
         if (won) publish_members(ticket);
         // A cancelled attempt still reserved a ticket and opened a bracket.
+#if TOMO_STRICT_BUILD
+        order::record_current(ticket);
+        atomic_commit_publish(ticket);
+#else
         atomic_commit_publish();
+#endif
         return won ? ticket : 0;
     }
     void note_txn(uint32_t owner, TxnCounter counter, uint64_t count = 1) {
@@ -3345,9 +3525,26 @@ public:
     // regress behind them.
     uint64_t atomic_commit() {
         const uint64_t ticket = atomic_commit_reserve();
+#if TOMO_STRICT_BUILD
+        order::record_current(ticket);
+        atomic_commit_publish(ticket);
+#else
         atomic_commit_publish();
+#endif
         return ticket;
     }
+#if TOMO_STRICT_BUILD
+    void ord_configure(unsigned nthreads);
+    void ord_poll(unsigned owner) { strict_iop_.poll(owner, atomic_commit_safe_); }
+    bool ord_prepare_park(unsigned owner) { return strict_iop_.prepare_park(owner, atomic_commit_safe_); }
+    bool strict_m_wait(unsigned owner, uint64_t target) {
+        return strict_iop_.m_waiters().arm(owner, target, atomic_commit_safe_);
+    }
+    void strict_m_hold(bool on) { strict_iop_.hold_m(on, ord_commit_, order::current_owner); }
+    order::Iop& strict_iop() { return strict_iop_; }
+    const order::Iop& strict_iop() const { return strict_iop_; }
+    uint64_t order_commit_overflows() const { return ord_commit_.overflows.load(); }
+#endif
     uint64_t atomic_snapshot() const { return atomic_commit_safe_.load(std::memory_order_seq_cst); }
     uint64_t script_crossshard_max_bytes() const { return script_stage_bytes_; }
     uint64_t script_crossshard_workbench_bytes() const { return 2 * script_stage_bytes_; }
@@ -3552,6 +3749,12 @@ public:
     void publish_atomic_read_floor(uint32_t thread, uint64_t floor) {
         atomic_read_floors_[thread].store(floor, std::memory_order_seq_cst);
     }
+#if TOMO_STRICT_BUILD
+    // POOL20 (xshard.h): the IO thread's list of pools holding a finite floor, and the value it last
+    // stored in its slot. IO thread `thread` only (ScatterArenaPool::publish_snapshot_floor).
+    ScatterArenaPool*& strict_floor_pools(uint32_t thread) { return strict_floor_io_[thread].pools; }
+    uint64_t& strict_floor_slot(uint32_t thread) { return strict_floor_io_[thread].slot; }
+#endif
     void note_atomic_snapshot_complete(uint32_t thread) {
         atomic_snapshot_completions_[thread].fetch_add(1, std::memory_order_release);
     }
@@ -3621,12 +3824,30 @@ public:
     uint64_t atomic_window_stalls() const {
         return atomic_window_stalls_.load(std::memory_order_relaxed);
     }
+    // BUGS9 INFO witnesses: groups the full-window waiver admitted above the limit
+    // (atomic_admit_over), and connections that joined an IO's capacity FIFO (a frame refused by a
+    // full atomic window or a full owner inbox; IoLoop::capacity_wait_join).
+    uint64_t atomic_window_over() const {
+        uint64_t total = 0;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            total += thread(tid).atomic_admission_state().window_over.load(std::memory_order_relaxed);
+        return total;
+    }
+    uint64_t io_capacity_waits() const {
+        uint64_t total = 0;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            total += thread(tid).atomic_admission_state().capacity_waits.load(std::memory_order_relaxed);
+        return total;
+    }
     // TEST HOOK (DEBUG ATOMIC-DIRECT-DEFER). Number of extra owner passes a cross-shard RENAME's
     // destination task is held after its source hop is ready. Zero in production; its only reader
     // is xshard_prepare()'s already-cold direct-RENAME arm, so the disabled cost is nothing on any
     // other command. It widens -- deterministically -- the window in which a younger whole-owner
     // walker could overtake an older same-connection group on the destination shard.
     // DEBUG RL-DRAIN: cumulative per-worker scheduling observations.
+    StrictOrderCounters* strict_order_counters(uint32_t tid) const {
+        return strict_order_counters_ ? &strict_order_counters_[tid] : nullptr;
+    }
     RlDrainCounters& rl_drain_counters(uint32_t tid) { return rl_drain_counters_[tid]; }
     const RlDrainCounters& rl_drain_counters(uint32_t tid) const {
         return rl_drain_counters_[tid];
@@ -3689,12 +3910,14 @@ public:
             total += stat.counts[index].load(std::memory_order_relaxed);
         return total;
     }
+#if TOMO_SPLIT_BUILD  // split executors' capped-drain statistics (tomokv-split)
     struct alignas(64) SplitDrainStats {
         // Single owner writes; INFO reads. No atomic RMW on the command path.
         std::atomic<uint64_t> bounded{0}, max_tasks{0};
         uint64_t pass_tasks = 0; // Owner-only scratch, never read by INFO.
     };
     SplitDrainStats& split_drain_stats(uint32_t worker) { return split_drain_stats_[worker]; }
+#endif
     struct alignas(64) ScanSpreadStats {
         uint64_t sequence = 0; // Only this IFID producer advances it.
         std::atomic<uint64_t> walks{0}, spread{0}, split_drains{0};
@@ -4239,7 +4462,14 @@ private:
     AofManager aof_;
     // Declared after AOF so its destructor runs first and can detach an active rewrite callback.
     SnapshotManager snapshot_;
+#if TOMO_SPLIT_BUILD
     FlipController flipctl_;
+#else
+    // splitout: every FLIP-only member below is compiled out of the default build. Its bytes stay
+    // as inert padding of exactly the same size, so every other Server member keeps its offset
+    // (the split build static_asserts each size against the real members; I-2 checks offsets).
+    alignas(8) unsigned char flipctl_storage_[1752];
+#endif
 
     // Router is authoritative at bucket granularity. This commit-only derivative exists solely so
     // shard-granularity dispatch remains one flat-array load.
@@ -4251,10 +4481,15 @@ private:
     std::mutex shape_transition_mu_;
     std::atomic<FlipStage> flip_stage_{FlipStage::Idle};
     std::atomic<uint64_t> flip_epoch_{0};
+#if TOMO_SPLIT_BUILD
     std::atomic<uint64_t> flip_deadline_ns_{0};
     std::atomic<uint32_t> flip_target_io_{0};
     std::atomic<uint32_t> flip_target_ex_{0};
+#else
+    alignas(8) unsigned char flip_target_storage_[16];
+#endif
     std::atomic<uint64_t> flip_ack_[kMaxThreads] = {};
+#if TOMO_SPLIT_BUILD
     Role flip_convert_[kMaxThreads] = {};
     uint32_t flip_surviving_io_[kMaxThreads] = {};
     uint32_t flip_surviving_io_count_ = 0;
@@ -4273,13 +4508,21 @@ private:
     uint32_t flip_planned_client_transfers_ = 0;
     uint32_t flip_planned_shard_transfers_ = 0;
     uint32_t flip_coordinator_ = UINT32_MAX;
+#else
+    alignas(8) unsigned char flip_plan_storage_[9876];
+#endif
     uint32_t unix_owner_tid_ = UINT32_MAX;
+#if TOMO_SPLIT_BUILD
     std::atomic<bool> flip_failed_{false};
     // DEBUG FLIP-STAGE-HOLD defaults to zero; occupies padding after flip_failed_.
     std::atomic<uint16_t> debug_flip_stage_hold_us_{0};
+#else
+    unsigned char flip_failed_storage_[4];
+#endif
     // Diagnostic stale-stage refusals from flip_stage_owed; wraps at 2^32. Shares
     // the fixed padding after flip_failed_ with the stage-hold hook.
     mutable std::atomic<uint32_t> flip_stale_stage_refusals_{0};
+#if TOMO_SPLIT_BUILD
     mutable std::mutex flip_error_mu_;
     std::string flip_error_;
     std::atomic<uint64_t> flip_completed_{0};
@@ -4295,6 +4538,9 @@ private:
     std::atomic<uint64_t> flip_bucket_bytes_spread_after_{0};
     std::atomic<uint64_t> flip_conservation_checks_{0};
     std::atomic<uint64_t> flip_conservation_violations_{0};
+#else
+    alignas(8) unsigned char flip_error_storage_[176];
+#endif
 
     // The monitor publishes PlanReady; the IO coordinator alone starts drains.
     // EX movement uses FLIP quiescence; client movement pauses the selected
@@ -4404,6 +4650,13 @@ private:
     std::atomic<uint64_t> commit_seq_{0};
     std::atomic<uint64_t> atomic_commit_inflight_{0};
     std::atomic<uint64_t> atomic_commit_safe_{0};
+#if TOMO_STRICT_BUILD
+#ifndef TOMO_ORDER_M_BITS
+#define TOMO_ORDER_M_BITS 16
+#endif
+    order::Prefix ord_commit_{commit_seq_, atomic_commit_safe_, TOMO_ORDER_M_BITS, true};
+    order::Iop strict_iop_;
+#endif
     std::atomic<uint8_t> snapshot_atomic_barrier_{0};  // bit 0: snapshot
     AtomicApplySlot atomic_apply_slots_[kMaxThreads] = {};
     std::atomic<uint64_t> atomic_window_stalls_{0};
@@ -4418,7 +4671,11 @@ private:
     std::atomic<uint32_t> debug_atomic_fanout_defer_{0};
     ExWeaveStats ex_weave_stats_[kMaxThreads];
     ExChainStats ex_chain_stats_[kMaxThreads];
+#if TOMO_SPLIT_BUILD
     SplitDrainStats split_drain_stats_[kMaxThreads];
+#else
+    alignas(64) unsigned char split_drain_storage_[64 * kMaxThreads];  // inert, same offsets
+#endif
     ScanSpreadStats scan_spread_stats_[kMaxThreads];
     LongYieldStats long_yield_stats_[kMaxThreads];
     LongYieldStats long_yield_scan_stats_[kMaxThreads];
@@ -4447,6 +4704,17 @@ private:
     std::atomic<uint64_t> atomic_activity_{0};
     std::atomic<uint64_t> atomic_read_floors_[kMaxThreads] = {};
     std::atomic<uint64_t> atomic_snapshot_completions_[kMaxThreads] = {};
+#if TOMO_STRICT_BUILD
+    // POOL20: per IO thread, its list of pools holding a finite floor and the value it last stored
+    // in its slot; IO thread only. rel21: one cache line per IO (each IO writes its entry on every
+    // publication, so two packed arrays put eight IO threads' writes in one line).
+    struct alignas(64) StrictFloorIo {
+        ScatterArenaPool* pools = nullptr;
+        uint64_t slot = 0;  // set to UINT64_MAX at boot
+    };
+    static_assert(sizeof(StrictFloorIo) == 64, "one cache line per IO thread");
+    StrictFloorIo strict_floor_io_[kMaxThreads];
+#endif
     // Cross-script instrumentation is a cold Server tail. It is touched only by the staged engine;
     // ordinary command dispatch reads none of these cache lines.
     std::atomic<uint64_t> script_stage_owner_tasks_{0};
@@ -4560,6 +4828,7 @@ private:
         std::atomic<uint32_t> client_readers{0};  // cold record lifetime; absent when LB=0
     };
     std::unique_ptr<LbPlan> lb_plan_;                    // absent with both balancers off
+    // Listener records shared by FLIP (tomokv-split) and CONFIG port/bind rebinds (both builds).
     std::shared_ptr<FlipListenerState> flip_listeners_;  // first real FLIP; never on an operation
 
     // Transaction-only counters occupy the cold tail. Each slot has one physical
@@ -4593,6 +4862,7 @@ private:
     std::atomic<uint64_t> debug_script_stage_watch_tasks_{0};
 
     // Control-path diagnostics occupy the tail without shifting hot state.
+#if TOMO_SPLIT_BUILD
     alignas(64) std::atomic<uint64_t> flip_session_clients_transferred_{0};
     std::atomic<uint64_t> flip_refused_s2_{0};
     std::atomic<uint64_t> flip_refused_close_{0};
@@ -4600,6 +4870,9 @@ private:
     std::atomic<uint64_t> flip_output_transferred_{0};
     std::atomic<uint64_t> flip_skipped_class_[3]{};
     std::atomic<uint64_t> flip_refused_class_[3]{};
+#else
+    alignas(64) unsigned char flip_tail_storage_[88];
+#endif
 
     // DEBUG-only blocking-registration delay, consumed once in microseconds. It
     // widens the interval between the empty probe and registry add to test whether
@@ -4614,6 +4887,8 @@ private:
     std::unique_ptr<ScriptTimeState> script_time_state_;
     // Boot-only, absent at zero. Append to preserve all existing member offsets.
     std::unique_ptr<std::atomic<uint32_t>[]> accept_inflight_;
+    // No allocation at strict-order 0; no pre-existing Server offset changes.
+    std::unique_ptr<StrictOrderCounters[]> strict_order_counters_;
 };
 
 }  // namespace tomo

@@ -13,7 +13,7 @@ void require(bool yes, const char* what) {
 void unused(Shard&, Op&) { std::abort(); }
 CommandSpec spec(const char* name, unsigned id, unsigned length, uint32_t flags) {
     CommandSpec s(name, 1, -1, flags, unused, 1, 1, 1, unused);
-    s.id = id; s.length_class = length; return s;
+    s.id = id; s.set_length_class(length); return s;
 }
 }
 int main(int argc, char** argv) {

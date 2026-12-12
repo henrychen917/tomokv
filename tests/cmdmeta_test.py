@@ -8,6 +8,7 @@ import ast
 import contextlib
 import copy
 import io
+import json
 import os
 from pathlib import Path
 import random
@@ -19,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import gen_cmdmeta as generator
+import gen_cmddocs as docs_generator
 import cmdmeta_coverage as coverage_check
 
 REDIS = Path(os.environ.get("REDIS74_ROOT", "/tmp/claude-1000/redis74"))
@@ -83,7 +85,9 @@ class Peer:
             return [self.rows.get(name)]
         if sub == b"DOCS":
             if name == b"config|get":
-                return (b"tomokv compatible config|get command" if self.target else b"Returns the effective values")
+                # Both peers expose the approved Redis prose and argument metadata.
+                row = json.loads((REDIS / "src/commands/config-get.json").read_text())["GET"]
+                return docs_generator.wire({"config|get": docs_generator.docs(row)}, False).encode()
             if name not in self.rows:
                 return None if self.fault == "nil-docs" else []
             return [name, [b"summary", b"fixture"]]

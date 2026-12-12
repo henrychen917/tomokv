@@ -1,3 +1,4 @@
+#include "t_hash_readlocal.h"
 // t_hash.cc — Redis-compatible single-key hash commands.
 //
 // Compact hashes keep one length-delimited field/value pair per Compact entry. Expanded hashes
@@ -1515,6 +1516,33 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"HSCAN", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hscan)},
 };
 
+#define TOMO_RLH_READ_PAIR(fn) rl_hash_read_row<fn<false>>, 1, 1, 1, rl_hash_read_row<notify_handler<fn<true>>>
+#define TOMO_RLH_WRITE_PAIR(fn) rl_hash_write_row<fn<false>>, 1, 1, 1, rl_hash_write_row<notify_handler<fn<true>>>
+
+static const CommandSpec kReadLocalTable[] = {
+    // name          min max flags                handler             first last step
+    {"HSET", 4, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hset)},
+    {"HMSET", 4, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hset)},
+    {"HSETNX", 4, 4, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hsetnx)},
+    {"HGET", 3, 3, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hget)},
+    {"HMGET", 3, -1, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hmget)},
+    {"HDEL", 3, -1, CmdFlags::Write, TOMO_RLH_WRITE_PAIR(cmd_hdel)},
+    {"HLEN", 2, 2, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hlen)},
+    {"HEXISTS", 3, 3, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hexists)},
+    {"HSTRLEN", 3, 3, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hstrlen)},
+    {"HINCRBY", 4, 4, CmdFlags::Write | CmdFlags::DenyOom, TOMO_RLH_WRITE_PAIR(cmd_hincrby)},
+    {"HINCRBYFLOAT", 4, 4, CmdFlags::Write | CmdFlags::DenyOom,
+     TOMO_RLH_WRITE_PAIR(cmd_hincrbyfloat)},
+    {"HGETALL", 2, 2, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hgetall)},
+    {"HKEYS", 2, 2, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hkeys)},
+    {"HVALS", 2, 2, CmdFlags::Readonly | CmdFlags::ReadLocalHash, TOMO_RLH_READ_PAIR(cmd_hvals)},
+    {"HRANDFIELD", 2, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hrandfield)},
+    {"HSCAN", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_hscan)},
+};
+
+#undef TOMO_RLH_READ_PAIR
+#undef TOMO_RLH_WRITE_PAIR
+
 #undef TOMO_HANDLER_PAIR
 
 }  // namespace
@@ -1751,6 +1779,9 @@ SnapshotTypeHooks hash_snapshot_hooks() {
 }
 
 CommandTable hash_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }
+CommandTable hash_command_table_read_local() {
+    return {kReadLocalTable, sizeof(kReadLocalTable) / sizeof(kReadLocalTable[0])};
+}
 
 // SORT's `BY h_*->f` / `GET h_*->f` read a field on a key the command was NOT routed on, so it may
 // not go through hash_lookup(): that path reaps lapsed fields and, when the last one goes, erases

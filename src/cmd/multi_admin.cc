@@ -24,6 +24,28 @@ void multi_database_stats(Shard& shard, DatabaseStatsTable& stats, uint64_t cut,
             row.ttl += std::max<int64_t>(0, deadline - shard.now_ms());
         }
     };
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: the census from the owner's counters when they are the walk's answer. With no
+    // key deadline (expire_count) and no hash field TTL (field_expire_count) on this owner, every
+    // physical key no record names adds exactly one key to its database's row and nothing else, so
+    // the walk equals each database's physical key count (owner_database_keys), minus each
+    // record-named key's physical object, plus its visible version accounted in full
+    // (atomic_census_records). O(records) instead of O(keys): the walk held this owner (and, in a
+    // claimed attempt, every writer of the shard) for the whole table and recorded every key for
+    // validation. Validation is unchanged: a broad reader's certificate covers membership, TTL and
+    // field-TTL counts. A linked FLUSH range record keeps the walk.
+    if (store.expire_count() == 0 && store.field_expire_count() == 0) {
+        uint32_t dropped[256] = {};
+        if (store.atomic_census_records(
+                cut, [&](KvObj* physical) { ++dropped[physical->key_namespace()]; },
+                [&](KvObj* visible) { account(visible); })) {
+            for (unsigned db = 0; db < stats.size(); ++db)
+                stats[db].keys += store.owner_database_keys(static_cast<uint8_t>(db)) - dropped[db];
+            store.atomic_clear_read_epoch();
+            return;
+        }
+    }
+#endif
     store.for_each([&](KvObj* object) {
         const Slice key = object->key();
         const uint64_t hash = FlatStore::hash_key(key);

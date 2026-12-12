@@ -1447,6 +1447,15 @@ void cmd_pfcount(Shard& sh, Op& op) {
         reply_hll_corrupt(op);
         return;
     }
+#if TOMO_STRICT_BUILD
+    // A cut can resolve an older committed HLL while a newer version awaits M.
+    // Cache publication would replace that newer value with the old image.
+    // PFCOUNT is not an NB writer; leave versioned images immutable instead.
+    {
+        reply_int(op.sink(), static_cast<long long>(cardinality));
+        return;
+    }
+#endif
     std::string image;
     try {
         image.assign(current.p, current.n);

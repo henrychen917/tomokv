@@ -7,6 +7,7 @@ No sorting, timing tolerance, skipped arm, or event-order retry is permitted.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import select
 import time
@@ -51,7 +52,7 @@ def barrier(conn):
 
 
 class Peer:
-    def __init__(self, host, port, target=False, expected=None):
+    def __init__(self, host, port, target=False, expected=None, connect_cores=()):
         self.host, self.port, self.target = host, int(port), target
         self.admin = Conn(host, port, buffering=0, timeout=5)
         self.driver = None
@@ -76,11 +77,27 @@ class Peer:
             print('GEOMETRY observed=' + json.dumps(wanted), flush=True)
             ios = sorted(t for t, role in self.topo.roles.items() if role in ('io', 'fused'))
             coordinators = {ios[owner % len(ios)]: owner for owner in self.topo.owners}
+            # CPU-directed listeners can send every same-L3 SMT client to one IO.
+            # The caller may authorize server CPUs for the connect syscall only;
+            # still prove the resulting IO with the client-count witness below.
+            connect_cpus = []
+            if connect_cores:
+                thread_cpus = dict(tuple(map(int, item.split(':')))
+                                   for item in observed['thread_cpus'].split(','))
+                connect_cpus = [thread_cpus[tid] for tid in sorted(coordinators)
+                                if thread_cpus[tid] in connect_cores]
+                assert connect_cpus, 'no authorized connect CPU names a keyless coordinator'
             # Observe the accepted connection's IO in the actual boot. Hold rejected
             # connections until selection ends, so asynchronous closes cannot obscure +1.
             prior = {t.tid: t.clients for t in lbsignals(self.admin).threads}
             for attempt in range(64):
-                candidate = Conn(host, port, buffering=0, timeout=5)
+                affinity = os.sched_getaffinity(0)
+                try:
+                    if connect_cpus:
+                        os.sched_setaffinity(0, {connect_cpus[attempt % len(connect_cpus)]})
+                    candidate = Conn(host, port, buffering=0, timeout=5)
+                finally:
+                    os.sched_setaffinity(0, affinity)
                 equal(candidate.cmd('PING'), b'PONG', 'publisher readiness')
                 current = {t.tid: t.clients for t in lbsignals(self.admin).threads}
                 changed = [tid for tid in current if current[tid] == prior[tid] + 1]
@@ -409,11 +426,19 @@ def main():
     parser.add_argument('--engine', choices=('epoll', 'uring'), required=True)
     parser.add_argument('--atomic', type=int, choices=(0, 1), required=True)
     parser.add_argument('--read-local', type=int, choices=(0, 1), required=True)
+    parser.add_argument('--connect-cores', help='authorized CPUs for publisher connection placement')
     args = parser.parse_args()
+    connect_cores = set()
+    for part in (args.connect_cores or '').split(','):
+        if not part:
+            continue
+        bounds = [int(cpu) for cpu in part.split('-')]
+        assert len(bounds) in (1, 2) and bounds[-1] >= bounds[0], 'invalid connect CPU range'
+        connect_cores.update(range(bounds[0], bounds[-1] + 1))
     peers, failures = [], []
     try:
         peers.append(Peer(args.host, args.port, True,
-                          (args.mode, args.engine, args.atomic, args.read_local)))
+                          (args.mode, args.engine, args.atomic, args.read_local), connect_cores))
         peers.append(Peer(*args.oracle))
         if args.aof:
             aof_case(peers, args.aof)

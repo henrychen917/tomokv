@@ -8,14 +8,9 @@ CORES=${GATE_CORES:-224-231}
 NCORES=$(taskset -c "$CORES" nproc)
 if [ "$NCORES" -ge 8 ]; then RATIO=4:4
 else RATIO=$(((NCORES+1)/2)):$((NCORES-(NCORES+1)/2)); fi
-MODE_ARGS=(--ratio "$RATIO")
-case "${GATE_TXN_FUSED:-0}" in
-  0) ;;
-  1) MODE_ARGS=(--thread-mode fused);;
-  *) echo "GATE_TXN_FUSED must be 0 or 1" >&2; exit 2;;
-esac
 CLI=${REDIS_CLI:-redis-cli}
-BIN=${GATE_CANDIDATE_BINARY:-${TOMO_BIN:-./build/tomokv}}
+CANDIDATE_BINARY=${GATE_CANDIDATE_BINARY:-${TOMO_BIN:-./build/tomokv}}
+SPLIT_BINARY=${GATE_SPLIT_BINARY:-./build/split/tomokv-split}
 NET_IO=${NET_IO:-uring}
 ACTIVE_PID=
 # Shell clients and Python drivers inherit the assigned load CPUs; server boots override them.
@@ -84,6 +79,7 @@ stop_now() {
   ACTIVE_PID=
 }
 
+run_matrix() {
 normal_atomic1=
 for atomic in 0 1; do
   directory=$(mktemp -d "${TMPDIR:-/tmp}/gate-aof-rewrite-${atomic}.XXXXXX")
@@ -170,4 +166,18 @@ if taskset -c "$CORES" "$BIN" --databases 1 --port "$PORT" --bind 127.0.0.1 \
 fi
 grep -q "truncated AOF tail" "$interior/refusal.log"
 
-echo "AOF REWRITE MATRIX PASS: atomic=0/1 stages=3 corruptions=5"
+echo "AOF REWRITE MATRIX PASS: leg=$leg binary=$BIN atomic=0/1 stages=3 corruptions=5"
+}
+
+# Both complete recovery campaigns belong to the same gate row. A failure in
+# either leg exits this script; each leg gets fresh persistence directories.
+for leg in fused split; do
+  if [ "$leg" = fused ]; then
+    BIN=$CANDIDATE_BINARY; MODE_ARGS=(--thread-mode fused)
+  else
+    BIN=$SPLIT_BINARY; MODE_ARGS=(--thread-mode split --ratio "$RATIO")
+  fi
+  printf 'AOF REWRITE MATRIX BEGIN: leg=%s binary=%s args=' "$leg" "$BIN"
+  printf '%q ' "${MODE_ARGS[@]}"; printf '\n'
+  run_matrix
+done

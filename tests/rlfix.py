@@ -198,25 +198,14 @@ def deletes(host, port):
                     5 if broad else 1)
                 # The final GET is an exact same-connection RYOW witness, not
                 # an independent connection's eventual view of the deletion.
-                # Read-order fix 72884f6066 (rlorder F2): that GET goes to the owner and
-                # takes every still-pending lane GET of the connection with it in program
-                # order, so the precise form accounts exactly with the fence counters:
-                # local hits + order-fence fallbacks == the 4 other GETs. The broad form
-                # already sends all five GETs to the owner as in-flight-write fallbacks
-                # (fallbacks == inflight_write == 5 leaves no room for a fence read).
-                fence = 0
+                # A precise deletion preserves all four disjoint local reads.
+                # Broad multi-key deletion still has the existing conservative conflict.
+                fence = d.get(FENCE_COUNTERS[0], 0)
+                expect(fence, 0, "retired connection-wide fence")
+                expect(d.get(FENCE_COUNTERS[1], 0), 0, "retired fence opens")
                 if not broad:
-                    missing = [k for k in FENCE_COUNTERS if k not in fence_keys]
-                    assert not missing, ("INFO stats has no %s; the delete witness cannot "
-                                         "account for its lane GETs" % ", ".join(missing))
-                    fence = d.get(FENCE_COUNTERS[0], 0)
-                    opens = d.get(FENCE_COUNTERS[1], 0)
-                    expect(d.get("read_local_hits", 0) + fence, 4,
-                           "read_local_hits + read_local_fallback_order_fence")
-                    expect(d.get("read_local_keyspace_hits", 0) + fence, 4,
-                           "read_local_keyspace_hits + read_local_fallback_order_fence")
-                    assert (opens >= 1) if fence else (opens == 0), (
-                        f"read_local_order_fence_opens: got {opens} with {fence} fenced reads")
+                    expect(d.get("read_local_hits", 0), 4, "four disjoint local reads")
+                    expect(d.get("read_local_keyspace_hits", 0), 4, "four local hits")
                 counted(d, {**({"read_local_hits": 0,
                                 "read_local_keyspace_hits": 0} if broad else {}),
                             "read_local_keyspace_misses": 0,

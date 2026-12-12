@@ -1,6 +1,12 @@
 """Boot/stop helpers. Rules: caller-assigned CPUs and ports, LC_ALL=C,
 port check before every boot, pid file, stop by that pid (never pkill/killall)."""
 import os
+import hashlib
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from splitroute import route
 import re
 import signal
 import subprocess
@@ -47,7 +53,13 @@ class Server:
             argv = [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '',
                     '--appendonly', 'no', '--dir', self.dir, '--daemonize', 'no',
                     '--enable-debug-command', 'yes'] + args
+        argv = route(argv)
+        self.binary = os.path.realpath(argv[0])
         self.argv = ['taskset', '-c', CPUS, 'env', 'LC_ALL=C'] + argv
+        with open(self.binary, 'rb') as image:
+            digest = hashlib.sha256(image.read()).hexdigest()
+        with open(os.path.join(self.dir, 'command.json'), 'w') as evidence:
+            json.dump(dict(argv=self.argv, binary=self.binary, sha256=digest), evidence, indent=2)
         self.log = open(self.logpath, 'w')
         # taskset and env both exec(), so the Popen pid IS the server pid.
         self.proc = subprocess.Popen(self.argv, stdout=self.log, stderr=subprocess.STDOUT,
@@ -75,7 +87,7 @@ class Server:
 
     def _version(self):
         out = subprocess.run(['taskset', '-c', CPUS, 'env', 'LC_ALL=C',
-                              TOMOKV if self.kind == 'tomokv' else REDIS, '--version'],
+                              self.binary, '--version'],
                              capture_output=True, text=True).stdout.strip()
         return out
 
@@ -109,7 +121,7 @@ class Server:
                 exe = os.readlink('/proc/%d/exe' % pid)
             except OSError:
                 exe = ''
-            if exe and os.path.basename(exe) not in (os.path.basename(TOMOKV), 'redis-server'):
+            if exe and os.path.realpath(exe) != self.binary:
                 raise RuntimeError('pid %d is %s, not our server' % (pid, exe))
             os.kill(pid, signal.SIGTERM)
             try:

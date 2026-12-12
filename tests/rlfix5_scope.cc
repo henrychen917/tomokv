@@ -14,8 +14,8 @@ using namespace tomo;
 #define PARSER(name, args)                                                                \
     extern "C" int name(void*, Client*) asm("_ZN" NSM "6IoLoop18parse_and_dispatchI" args \
                                             "EEENS0_14DispatchResultEPNS_6ClientE")
-PARSER(parse_fused, "Lb0ELj32");
-PARSER(parse_split, "Lb0ELj0");
+PARSER(parse_fused, "Lb0ELj32ELb0");
+PARSER(parse_split, "Lb0ELj0ELb0");
 extern "C" void exec_split(void*, const Task*, unsigned) asm(
     "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void exec_fused(void*, const Task*, unsigned) asm(

@@ -43,25 +43,29 @@ if constexpr (Fused) {
                 return read_local_owner_command_touches_hash(owner, hash);
             });
         };
-        // A lane-eligible read consults EVERY unfinished older owner-routed read of its
-        // connection (rlorder): an overlapping one keeps its precise/broad attribution; any other
-        // one still sends this read to the owner, because a younger read served locally could
-        // take effect before the older owner-side read and observe an older state.
-        auto owner_conflict_or_order_fence_for_command = [&]() {
-            bool overlap = false;
+        // Only earlier commands touching this key set constrain local execution.
+        // Broad routes conservatively overlap every key; disjoint reads may pass.
+        auto owner_conflict_for_command = [&]() {
+            bool nonoverlap = false;
             bool broad = false;
-            const bool unfinished =
+            const bool conflict =
                 rob.read_local_owner_conflicts_before(rob.dispatch_id(), [&](const Op& owner) {
-                    if (read_local_commands_overlap(*op, owner)) {
-                        overlap = true;
+                    const bool overlaps = read_local_commands_overlap(*op, owner);
+                    if (overlaps)
                         broad |= !read_local_owner_command_is_precise(owner);
-                    }
-                    return true;
+                    else
+                        nonoverlap = true;
+#ifdef TOMO_RLKEY_NC_PARSE
+                    return false;
+#else
+                    return overlaps;
+#endif
                 });
-            return !unfinished ? ReadLocalFallbackReason::None
-                   : !overlap  ? ReadLocalFallbackReason::OrderFence
-                   : broad     ? ReadLocalFallbackReason::ContextRoute
-                               : ReadLocalFallbackReason::ContextOwnerKey;
+            if (nonoverlap && !conflict)
+                srv_->rl_drain_counters(self_->id()).note_key_admit();
+            return !conflict ? ReadLocalFallbackReason::None
+                   : broad  ? ReadLocalFallbackReason::ContextRoute
+                            : ReadLocalFallbackReason::ContextOwnerKey;
         };
 
         // Phase 2: stage write hazards and reserve any conflicting read demotion.
@@ -146,7 +150,9 @@ if constexpr (Fused) {
             } else {
                 read_local_commit_before_lowering = true;
             }
-        } else if ((spec->flags & CmdFlags::ReadLocalEligible) != 0) {
+        } else if ((spec->flags & CmdFlags::ReadLocalEligible) != 0 ||
+                   ((spec->flags & CmdFlags::ReadLocalHash) && point_route &&
+                    srv_->shard(op->shard).store().hash_view_present(op->hash))) {
             // Phase 3: evaluate local-read safety and capacity before admitting this read.
             const bool mget = command_is_read_local_mget(*spec);
             read_local_mget_candidate = mget;
@@ -164,7 +170,7 @@ if constexpr (Fused) {
                 read_local_lane_demand = std::min<uint32_t>(op->argc() - 1, srv_->nshards());
             } else if (!point_route)
                 std::abort();
-            read_local_owner_conflict_reason = owner_conflict_or_order_fence_for_command();
+            read_local_owner_conflict_reason = owner_conflict_for_command();
             read_local_owner_conflict =
                 read_local_owner_conflict_reason != ReadLocalFallbackReason::None;
             bool write_conflict = false;
@@ -275,19 +281,17 @@ if constexpr (Fused) {
                     // with any older pending local read, so the intersect set is empty.
                     if (!read_local_demotion->prepare(*this, c, 0, false, -1,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
-                                                     false, nullptr, nullptr, 0, op, true, true))
+                                                     false, nullptr, nullptr, 0, op, true))
                         break;
                     read_local_commit_before_lowering = true;
                 } else {
                     const bool reserve_owner_fenced_current =
                         read_local_owner_conflict &&
                         (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
-                    // This read goes to the owner: every still-pending lane read of the
-                    // connection (all older) goes with it, in program order (rlorder).
+                    // Move older overlapping lane reads before this owner-routed read.
                     if (!read_local_demotion->prepare(*this, c, op->hash, true, op->shard,
                                                      ReadLocalFallbackReason::ContextOwnerKey,
-                                                     reserve_owner_fenced_current, nullptr,
-                                                     nullptr, 0, nullptr, false, true))
+                                                     reserve_owner_fenced_current))
                         break;
                     read_local_commit_at_ordinary = true;
                 }
@@ -307,14 +311,12 @@ if constexpr (Fused) {
             const bool reserve_owner_fenced_current =
                 read_local_owner_conflict && point_route &&
                 (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
-            // An owner-routed read takes every still-pending lane read of the connection (all
-            // older) to the owner ahead of it: the owner could otherwise run it first (rlorder).
+            // Point reads move only overlapping predecessors; broad routes move all.
             if (!read_local_demotion->prepare(*this, c, point_route ? op->hash : 0, point_route,
                                              point_route ? op->shard : -1,
                                              point_route ? ReadLocalFallbackReason::ContextOwnerKey
                                                          : ReadLocalFallbackReason::ContextRoute,
-                                             reserve_owner_fenced_current, nullptr, nullptr, 0,
-                                             nullptr, false, true))
+                                             reserve_owner_fenced_current))
                 break;
             if (point_route)
                 read_local_commit_at_ordinary = true;

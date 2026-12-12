@@ -98,6 +98,7 @@ def probe(a):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--binary', type=Path, required=True)
+    p.add_argument('--split-binary', type=Path, required=True)
     p.add_argument('--oracle', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
@@ -122,6 +123,7 @@ def main():
         leg.output = a.output/f'{mode}-{engine}-db{db}-{policy}{suffix}'
         leg.output.mkdir()
         if oracle: leg.binary = a.oracle
+        elif mode == "2s": leg.binary = a.split_binary
         try:
             probe(leg); emit('pass', leg=leg.output.name)
         except Exception as error:

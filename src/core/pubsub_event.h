@@ -134,8 +134,16 @@ struct PubSubNotificationChain {
     uint32_t coordinator_io = 0;
     uint32_t index = 0;
     std::vector<PubSubNotificationItem> items;
+    // A strict EXEC tracking stage joins every recipient (and stale-route hop)
+    // before the next publication starts. Only pending is accessed cross-IO.
+    std::vector<PubSubEventItem> tracking_keys;
+    uint64_t tracking_writer = 0;
+    std::atomic<uint32_t> tracking_pending{0};
     void (*completed)(void*) = nullptr;
     void* completion = nullptr;
+    // Optional owning context. Chains discarded at shutdown release it without
+    // invoking a callback that would access an already stopped IO/client.
+    std::shared_ptr<void> completion_owner;
 };
 
 // Heap message owned by its producer until enqueued: IO posts via pubsub_post, EX via

@@ -188,6 +188,40 @@ def source_aliases(root):
     return aliases
 
 
+def split_build_view(source):
+    """splitout: the tomokv-split (TOMO_SPLIT_BUILD=1) view of a source, for frozen-PRE source proofs.
+
+    Keeps the branches a split build compiles (TOMO_SPLIT_BUILD conditionals evaluated with the
+    macro at 1; every other conditional and its lines kept as written) and spells the compile-time
+    mode test back as PRE did (thread_mode() == / != ThreadMode:: -> cfg_.thread_mode ...), which is
+    the same value in every boot either executable accepts.
+    """
+    out, stack = [], []
+    for line in str(source).split('\n'):
+        word = line.strip()
+        if word.startswith('#if'):
+            if 'TOMO_SPLIT_BUILD' in word:
+                expression = word[3:].replace('def', '', 1) if word.startswith('#ifdef') else word[3:]
+                stack.append(['split', not expression.strip().startswith('!')])
+                continue
+            stack.append(['other', None])
+        elif word.startswith('#elif') and stack and stack[-1][0] == 'split':
+            raise ValueError('split_build_view: #elif in a TOMO_SPLIT_BUILD conditional')
+        elif word.startswith('#else') and stack and stack[-1][0] == 'split':
+            stack[-1][1] = not stack[-1][1]
+            continue
+        elif word.startswith('#endif') and stack:
+            kind, _ = stack.pop()
+            if kind == 'split':
+                continue
+        if all(keep for kind, keep in stack if kind == 'split'):
+            out.append(line)
+    text = '\n'.join(out)
+    text = text.replace('thread_mode() == ThreadMode::', 'cfg_.thread_mode == ThreadMode::')
+    text = text.replace('thread_mode() != ThreadMode::', 'cfg_.thread_mode != ThreadMode::')
+    return Source(text, getattr(source, 'aliases', None))
+
+
 def read(path):
     path = Path(path)
     text = path.read_text()

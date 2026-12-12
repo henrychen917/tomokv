@@ -23,7 +23,11 @@ def pipeline(c):
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument('--binary',type=Path,required=True); p.add_argument('--output',type=Path,required=True)
-    args=p.parse_args(); args.binary=args.binary.resolve(); args.output=args.output.resolve(); args.port=24111
+    # recvstall: geometry options; defaults are the original fixed values.
+    p.add_argument('--port',type=int,default=24111); p.add_argument('--tls-port',type=int,default=24112)
+    p.add_argument('--modes',nargs='+',choices=['1s','2s'],default=['1s','2s']); p.add_argument('--cores',default='0-7')
+    p.add_argument('--extra',nargs=argparse.REMAINDER,default=[])
+    args=p.parse_args(); args.binary=args.binary.resolve(); args.output=args.output.resolve(); base_extra=list(args.extra)
     require(args.output.is_relative_to(ROOT/'build') and args.binary.is_relative_to(ROOT),'paths')
     args.output.mkdir(parents=True,exist_ok=False)
     data=args.output/'transport-data'; data.mkdir(parents=True,exist_ok=False)
@@ -34,20 +38,20 @@ def main():
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
                         '-keyout',str(key),'-out',str(cert)],check=True,stdout=log,stderr=log)
     results=[]
-    for mode in ('1s','2s'):
-        args.extra=['--tls-port','24112','--tls-cert-file',str(cert),'--tls-key-file',str(key),
+    for mode in args.modes:
+        args.extra=base_extra+['--tls-port',str(args.tls_port),'--tls-cert-file',str(cert),'--tls-key-file',str(key),
                     '--tls-auth-clients','no','--unixsocket',str(unix),'--pass-requests','1']
         with Server(args,mode,'auto') as server:
             context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); context.check_hostname=False; context.verify_mode=ssl.CERT_NONE
-            c=Conn.__new__(Conn); c.sock=context.wrap_socket(socket.create_connection(('127.0.0.1',24112),timeout=30),server_hostname='localhost'); c.file=c.sock.makefile('rb')
+            c=Conn.__new__(Conn); c.sock=context.wrap_socket(socket.create_connection(('127.0.0.1',args.tls_port),timeout=30),server_hostname='localhost'); c.file=c.sock.makefile('rb')
             with c: pipeline(c)
             c=Conn.__new__(Conn); c.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); c.sock.settimeout(30); c.sock.connect(str(unix)); c.file=c.sock.makefile('rb')
             with c: pipeline(c)
             snap=info(args.port); require(int(snap['tls_handshakes_completed'])>0,'TLS path did not fire')
             (server.out/'info.json').write_text(json.dumps(snap,indent=2))
             results.append(dict(mode=mode,tls_pairs=48,unix_pairs=48,status='PASS'))
-    for mode in ('1s','2s'):
-        args.extra=['--net-io','epoll','--pass-requests','-1']
+    for mode in args.modes:
+        args.extra=base_extra+['--net-io','epoll','--pass-requests','-1']
         # The generic boot check deliberately requires uring; this small epoll arm
         # owns startup itself and asserts the requested engine before touching data.
         server=Server(args,mode,'ringauto')

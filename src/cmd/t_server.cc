@@ -459,8 +459,9 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
 #endif
          true});
     g_config.push_back({"thread-mode", ConfigKind::Enum,
-                        cfg.thread_mode == ThreadMode::Fused ? "1s" : "2s", true});
+                        thread_mode_split(cfg.thread_mode) ? "2s" : "1s", true});
     g_config.push_back({"read-local", ConfigKind::Unsigned, std::to_string(cfg.read_local), true});
+    g_config.push_back({"strict-order", ConfigKind::Unsigned, std::to_string(cfg.strict_order), true});
     g_config.push_back(
         {"reorder", ConfigKind::Signed, std::to_string(static_cast<int32_t>(cfg.reorder)), true});
     g_config.push_back({"wb-policy", ConfigKind::Signed, std::to_string(cfg.wb_policy), true});
@@ -895,7 +896,7 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
         // established rejection; the standard config surface uses Redis text.
         if (item->immutable) {
             static constexpr const char* native[] = {
-                "net-io",         "thread-mode",   "read-local",         "reorder",
+                "net-io",         "thread-mode",   "read-local", "reorder", "strict-order",
                 "wb-policy",      "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us", "key-lb",
                 "key-lb-damping", "client-lb",     "flip-auto",          "accept-balance",
                 "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll"};
@@ -994,6 +995,14 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
             reply_err(op.sink(), msg.c_str());
             return false;
         }
+#if TOMO_STRICT_BUILD
+        // Reject the entire update before any fragment applies any parameter.
+        // This compiled image always runs strict order, including EXEC/scripts.
+        if (!std::strcmp(item->name, "atomic") && value == "0") {
+            reply_err(op.sink(), "ERR strict order requires atomic 1; cannot CONFIG SET atomic 0");
+            return false;
+        }
+#endif
         if (environment && g_server && !std::strcmp(item->name, "maxclients")) {
             uint64_t requested = 0;
             parse_u64(Slice(value.data(), value.size()), requested);
@@ -1250,6 +1259,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_int(op.sink(), static_cast<long long>(g_client->ifid_thread()));
         return;
     }
+#if TOMO_SPLIT_BUILD  // FLIP controller diagnostics: tomokv-split only
     if (eq_icase(subcommand, "flipctl") && op.argc() == 2) {
         if (!g_server) {
             reply_err(op.sink(), "ERR no server context");
@@ -1334,6 +1344,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
+#endif
     // The requesting connection's IO is the destination. Its own callback reserves
     // capacity; the source's ordinary LB tail retains every readiness/lifetime fence.
     if (eq_icase(subcommand, "client-lb") && op.argc() == 3) {
@@ -1717,6 +1728,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
+#if TOMO_SPLIT_BUILD  // FLIP stage diagnostics: tomokv-split only
     // flipfix5 window widener: hold an executor that already acknowledged ExInstall, before its
     // owed test, until the next FLIP is admitted (bounded). Production 0.
     if (eq_icase(subcommand, "flip-stage-hold") && op.argc() == 3) {
@@ -1733,6 +1745,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
+#endif
     // Window widener for the cross-owner script reservation regression. Parks every declared key's
     // GATHER task except the coordinator's own for N microseconds AFTER the reservation sub-wave
     // has armed every key and the cut has been chosen. A plain write landing in that park must be
@@ -1772,6 +1785,41 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         }
         g_server->set_debug_script_stage_defer(static_cast<uint32_t>(microseconds));
         reply_ok(op.sink());
+        return;
+    }
+#if TOMO_STRICT_BUILD
+    if (eq_icase(subcommand, "order") && op.argc() == 2 && g_server) {
+        std::string out;
+        append_strict_iop_info(out, *g_server);
+        reply_bulk(op.sink(), Slice(out.data(), out.size()));
+        return;
+    }
+    if (eq_icase(subcommand, "strict-hold") && op.argc() == 5 && g_server) {
+        uint64_t client = 0, shard = 0;
+        const bool on = eq_icase(op.arg(4), "on");
+        if (!parse_u64(op.arg(2), client) || !client || !parse_u64(op.arg(3), shard) ||
+            shard >= g_server->nshards() || (!on && !eq_icase(op.arg(4), "off"))) {
+            reply_err(op.sink(), "ERR expected client id, shard and on|off");
+            return;
+        }
+        g_server->strict_iop().hold(client, static_cast<uint32_t>(shard), on, order::current_owner);
+        reply_ok(op.sink());
+        return;
+    }
+    if (eq_icase(subcommand, "strict-m-hold") && op.argc() == 3 && g_server) {
+        const bool on = eq_icase(op.arg(2), "on");
+        if (!on && !eq_icase(op.arg(2), "off")) {
+            reply_err(op.sink(), "ERR expected on|off");
+            return;
+        }
+        g_server->strict_m_hold(on);
+        reply_ok(op.sink());
+        return;
+    }
+#endif
+    if (eq_icase(subcommand, "strict-order") && op.argc() == 2 && g_server) {
+        const std::string out = strict_order_debug(*g_server);
+        reply_bulk(op.sink(), Slice(out.data(), out.size()));
         return;
     }
     if (eq_icase(subcommand, "reorder-state") && op.argc() == 2 && g_server) {
@@ -1910,6 +1958,12 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
                        std::to_string(c.parser_drains.load(std::memory_order_relaxed));
                 out += " parser_entries " +
                        std::to_string(c.parser_entries.load(std::memory_order_relaxed));
+                if (g_server->read_local_enabled()) {
+                    out += " key_admits " + std::to_string(c.key_admits.load(std::memory_order_relaxed));
+                    out += " key_kept " + std::to_string(c.key_kept.load(std::memory_order_relaxed));
+                    out += " key_drain_admits " +
+                           std::to_string(c.key_drain_admits.load(std::memory_order_relaxed));
+                }
                 out += "\n";
             }
             reply_bulk(op.sink(), Slice(out.data(), out.size()));
@@ -2694,6 +2748,32 @@ void cmd_config(Shard& sh, Op& op) {
     if (server_tail_config_subcommand(op)) return;
 }
 
+// Only armed boots expose these fields. New monitoring values are atomic snapshots.
+struct HashViewInfo {
+    uint64_t hits = 0;
+    uint64_t fallback[ReadLocalHashStats::Count]{};
+    uint64_t owner[static_cast<unsigned>(HashViewCounter::Count)]{};
+    uint64_t live = 0, bytes = 0;
+};
+HashViewInfo hash_view_info(const Server& server) {
+    HashViewInfo out;
+    for (uint32_t t = 0; t < server.nthreads(); ++t) {
+        const auto& stats = server.thread(t).read_local_hash_stats();
+        out.hits += stats.hits.load(std::memory_order_relaxed);
+        for (unsigned i = 0; i < ReadLocalHashStats::Count; ++i)
+            out.fallback[i] += stats.fallback[i].load(std::memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < server.nshards(); ++i) {
+        const auto* cache = server.shard(i).store().hash_view_cache_stats();
+        if (!cache) continue;
+        out.live += cache->live.load(std::memory_order_relaxed);
+        out.bytes += cache->bytes.load(std::memory_order_relaxed);
+        for (unsigned c = 0; c < static_cast<unsigned>(HashViewCounter::Count); ++c)
+            out.owner[c] += cache->count(static_cast<HashViewCounter>(c));
+    }
+    return out;
+}
+
 // CONFIG RESETSTAT baseline. Every counter INFO reports here is a single-writer value owned by a
 // shard owner or an IO loop; zeroing them from the calling thread would be a write race on the hot
 // path. Instead RESETSTAT snapshots the aggregate and INFO subtracts it -- the reads are exactly
@@ -2716,6 +2796,8 @@ struct StatBaseline {
 
 std::mutex g_stat_baseline_mu;
 StatBaseline g_stat_baseline;
+// Separate cold baseline: disabled INFO keeps the public StatBaseline footprint.
+HashViewInfo g_hash_view_baseline;
 
 void add_read_local_stats(ReadLocalStats& total, const ReadLocalStats& local) {
     total.hits += local.hits;
@@ -2811,6 +2893,53 @@ inline uint64_t minus_baseline(uint64_t live, uint64_t base) {
     return live >= base ? live - base : 0;
 }
 
+// Hash and key-order telemetry does no work unless the local lane is armed.
+[[gnu::cold, gnu::noinline]] void append_read_local_extra_info(std::string& body,
+                                                           const Server& server) {
+    uint64_t admits = 0, kept = 0, drain_admits = 0;
+    for (uint32_t tid = 0; tid < server.nthreads(); ++tid) {
+        const auto& c = server.rl_drain_counters(tid);
+        admits += c.key_admits.load(std::memory_order_relaxed);
+        kept += c.key_kept.load(std::memory_order_relaxed);
+        drain_admits += c.key_drain_admits.load(std::memory_order_relaxed);
+    }
+    appendf(body, "read_local_order_key_admits:%llu\r\n"
+                  "read_local_order_key_kept:%llu\r\n"
+                  "read_local_order_key_drain_admits:%llu\r\n",
+            static_cast<unsigned long long>(admits),
+            static_cast<unsigned long long>(kept),
+            static_cast<unsigned long long>(drain_admits));
+    const auto view = hash_view_info(server);
+    HashViewInfo base;
+    {
+        std::lock_guard<std::mutex> lock(g_stat_baseline_mu);
+        base = g_hash_view_baseline;
+    }
+    appendf(body, "read_local_hash_hits:%llu\r\n",
+            static_cast<unsigned long long>(minus_baseline(view.hits, base.hits)));
+    static constexpr const char* reasons[] = {
+        "view", "typed", "expired", "atomic_pending", "seq_churn", "order_fence",
+        "inflight_write", "other"};
+    uint64_t fallbacks = 0;
+    for (unsigned i = 0; i < ReadLocalHashStats::Count; ++i) {
+        const uint64_t value = minus_baseline(view.fallback[i], base.fallback[i]);
+        fallbacks += value;
+        appendf(body, "read_local_hash_fallback_%s:%llu\r\n", reasons[i],
+                static_cast<unsigned long long>(value));
+    }
+    appendf(body, "read_local_hash_fallbacks:%llu\r\n",
+            static_cast<unsigned long long>(fallbacks));
+    static constexpr const char* counters[] = {
+        "views_built", "views_rebuilt", "dropped_write", "dropped_retire", "dropped_atomic",
+        "evicted_clock", "refused_cap", "refused_budget", "refused_unsafe", "refused_ttl", "refused_oom"};
+    static_assert(std::size(counters) == static_cast<unsigned>(HashViewCounter::Count));
+    for (unsigned i = 0; i < std::size(counters); ++i)
+        appendf(body, "read_local_hash_%s:%llu\r\n", counters[i],
+                static_cast<unsigned long long>(minus_baseline(view.owner[i], base.owner[i])));
+    appendf(body, "read_local_hash_view_count:%llu\r\nread_local_hash_view_bytes:%llu\r\n",
+            static_cast<unsigned long long>(view.live), static_cast<unsigned long long>(view.bytes));
+}
+
 uint64_t accounted_memory_bytes(uint64_t object_bytes, uint64_t keys) {
     constexpr uint64_t overhead = FlatStore::kSlotOverheadPerKey;
     if (keys > (std::numeric_limits<uint64_t>::max() - object_bytes) / overhead)
@@ -2831,6 +2960,7 @@ bool info_section(Op& op, const char* wanted, bool included_by_default = true) {
     return false;
 }
 
+#if TOMO_SPLIT_BUILD
 void cmd_flip(Shard&, Op& op) {
     if (!g_server) {
         reply_err(op.sink(), "ERR server is not initialized");
@@ -2870,6 +3000,7 @@ void cmd_flip(Shard&, Op& op) {
     reply_bulk(sink, Slice("moving", 6));
     reply_bool(sink, report.moving, op.resp3());
 }
+#endif
 
 void cmd_info(Shard&, Op& op) {
     // Match Redis's union of requested sections, including DEFAULT/ALL/EVERYTHING.
@@ -3172,6 +3303,11 @@ void cmd_info(Shard&, Op& op) {
             info_run_id(), static_cast<unsigned>(g_server ? g_server->cfg().port : 0),
             static_cast<unsigned long long>(uptime),
             static_cast<unsigned long long>(uptime / 86400), info_executable(), info_config_file());
+#if TOMO_STRICT_BUILD
+        body += "tomokv_engine:strict\r\n";
+        if (g_server) append_strict_iop_info(body, *g_server);
+#endif
+        if (g_server && g_server->cfg().strict_order) append_strict_order_info(body, *g_server);
         appendf(body, "uring_boot_fallback:%u\r\nuring_boot_errno:%d\r\n"
                 "uring_boot_reduced_rings:%u\r\n",
                 g_ring_boot_fallback ? 1u : 0u, g_ring_boot_errno, g_ring_boot_reduced_rings);
@@ -3202,6 +3338,7 @@ void cmd_info(Shard&, Op& op) {
         appendf(body, "hz:%u\r\nconfigured_hz:%u\r\n",
                 g_server ? g_server->client_hz() : ClientHz::kDefault,
                 g_server ? g_server->configured_hz() : ClientHz::kDefault);
+#if TOMO_SPLIT_BUILD
         appendf(body,
                 "key_lb:%u\r\nclient_lb:%u\r\nflip_auto:%u\r\n"
                 "flip_fingerprint_window:%u\r\nnet_io:%s\r\nhash:%s\r\nzc_min:%s\r\n"
@@ -3213,6 +3350,20 @@ void cmd_info(Shard&, Op& op) {
                 g_ring_epoll_mode ? "epoll" : "uring",
                 g_hash_kind == HashKind::SipHash12 ? "siphash" : "mix64", zc_min.c_str(),
                 g_server && g_server->cfg().pin_threads ? 1u : 0u);
+#else
+        // FLIP is compiled out of tomokv: flip_auto and flip_fingerprint_window keep reporting the
+        // accepted no-op knob's effective value, exactly as every fused boot reported them (the
+        // benchmark harness and the gate's geometry witnesses read them).
+        appendf(body,
+                "key_lb:%u\r\nclient_lb:%u\r\nflip_auto:0\r\n"
+                "flip_fingerprint_window:0\r\nnet_io:%s\r\nhash:%s\r\nzc_min:%s\r\n"
+                "pin_threads:%u\r\n",
+                g_server && g_server->key_lb_signals_enabled() ? 1u : 0u,
+                g_server && g_server->client_lb_signals_enabled() ? 1u : 0u,
+                g_ring_epoll_mode ? "epoll" : "uring",
+                g_hash_kind == HashKind::SipHash12 ? "siphash" : "mix64", zc_min.c_str(),
+                g_server && g_server->cfg().pin_threads ? 1u : 0u);
+#endif
         if (g_server) {
             // Boot homes stay immutable through FLIP/LB. Current owners come from dispatch's
             // authoritative acquire loads, so INFO never echoes a requested but unused map.
@@ -3240,6 +3391,7 @@ void cmd_info(Shard&, Op& op) {
         if (g_server && g_server->cfg().reorder)
             append_reorder_info(body, g_server->mode_schedule_stats(), g_server->nthreads(),
                                 g_server->held_owners());
+#if TOMO_SPLIT_BUILD
         if (g_server && g_server->thread_mode() == ThreadMode::Fused) {
             appendf(body,
                     "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n"
@@ -3258,7 +3410,27 @@ void cmd_info(Shard&, Op& op) {
                     flip.bucket_min, flip.bucket_max, flip.client_min, flip.client_max,
                     static_cast<unsigned long long>(flip.last_transfers), flip.moving ? 1u : 0u);
         }
+#else
+        // Fused is the only mode: the unavailable-FLIP witnesses keep the fused boot's values.
+        if (g_server)
+            appendf(body,
+                    "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n"
+                    "flip_available:0\r\nflip_unavailable_reason:threads_are_fused\r\n",
+                    g_server->nthreads(), g_server->client_serving_thread_count(),
+                    g_server->shard_owner_count());
+#endif
     }
+#if !TOMO_SPLIT_BUILD
+    // tomokv has no FLIP controller: the section keeps the fused boot's "unavailable" form.
+    if (info_section(op, "FLIPCTL") && g_server)
+        appendf(body,
+                "# Flipctl\r\nflipctl_state:unavailable\r\nflipctl_phase:fused\r\n"
+                "flipctl_available:0\r\nflipctl_thread_mode:1s\r\n"
+                "flipctl_reason:threads_are_fused\r\nflipctl_fused_threads:%u\r\n"
+                "flipctl_client_threads:%u\r\nflipctl_owner_threads:%u\r\n",
+                g_server->nthreads(), g_server->client_serving_thread_count(),
+                g_server->shard_owner_count());
+#else  // The live Flipctl report exists only in tomokv-split.
     if (info_section(op, "FLIPCTL")) {
         if (g_server && !g_server->flipctl_available()) {
             appendf(body,
@@ -3309,6 +3481,7 @@ void cmd_info(Shard&, Op& op) {
                     ctl.flip_ticks, ctl.refine_decision.c_str(), ctl.refine_steps);
         }
     }
+#endif
     if (info_section(op, "CLIENTS")) {
         uint64_t blocking_keys = 0, blocking_on_nokey = 0;
         if (g_server) blocking_key_counts(*g_server, blocking_keys, blocking_on_nokey);
@@ -3482,6 +3655,7 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(word_ttl),
                 static_cast<unsigned long long>(word_unaligned));
         if (g_server) {
+#if TOMO_SPLIT_BUILD  // split executors' capped-drain fields (tomokv-split)
             uint64_t bounded = 0, max_tasks = 0;
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
                 auto& stats = g_server->split_drain_stats(t);
@@ -3490,6 +3664,7 @@ void cmd_info(Shard&, Op& op) {
             }
             appendf(body, "split_drains_bounded:%llu\r\nsplit_drain_max_tasks:%llu\r\n",
                     (unsigned long long)bounded, (unsigned long long)max_tasks);
+#endif
             uint64_t walks = 0, spread = 0;
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
                 auto& stats = g_server->scan_spread_stats(t);
@@ -3588,6 +3763,7 @@ void cmd_info(Shard&, Op& op) {
             "atomic_deferred_waiting_hwm:%llu\r\n"
             "atomic_cleanup_fast:%llu\r\natomic_cleanup_slow:%llu\r\n"
             "atomic_promotions:%llu\r\natomic_window_stalls:%llu\r\n"
+            "atomic_window_over:%llu\r\nio_capacity_waits:%llu\r\n"
             "atomic_cut_window_refusals:%llu\r\n"
             "atomic_records_freed:%llu\r\natomic_entries:%llu\r\n"
             "atomic_gauge_underflows:%llu\r\n"
@@ -3713,6 +3889,8 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(atomic_cleanup_slow),
             static_cast<unsigned long long>(atomic_promotions),
             static_cast<unsigned long long>(g_server ? g_server->atomic_window_stalls() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->atomic_window_over() : 0),
+            static_cast<unsigned long long>(g_server ? g_server->io_capacity_waits() : 0),
             static_cast<unsigned long long>(g_server ? g_server->atomic_cut_window_refusals() : 0),
             static_cast<unsigned long long>(atomic_records_freed),
             static_cast<unsigned long long>(atomic_entries),
@@ -4059,6 +4237,7 @@ void cmd_info(Shard&, Op& op) {
             appendf(body, "%s:%llu\r\n", txn_fields[i],
                     static_cast<unsigned long long>(
                         g_server ? g_server->txn_counter(static_cast<TxnCounter>(i)) : 0));
+#if TOMO_SPLIT_BUILD  // FLIP maneuver counters (tomokv-split)
         appendf(
             body,
             "flip_completed:%llu\r\nflip_refused:%llu\r\n"
@@ -4093,6 +4272,12 @@ void cmd_info(Shard&, Op& op) {
                     g_server ? g_server->flip_session_clients_transferred() : 0),
                 static_cast<unsigned long long>(g_server ? g_server->flip_refused_s2() : 0),
                 static_cast<unsigned long long>(g_server ? g_server->flip_refused_close() : 0));
+#else
+        // The FLIP counters are tomokv-split fields; the shared stage protocol's stale-sample
+        // counter (database boundaries) stays.
+        appendf(body, "flip_stale_stage_refusals:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->flip_stale_stage_refusals() : 0));
+#endif
         appendf(body,
                 "foreign_read_unsafe_refs:%llu\r\n"
                 "foreign_read_occupied_cells:%llu\r\n"
@@ -4104,6 +4289,8 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(foreign_read_wildcard_cells),
                 static_cast<unsigned long long>(foreign_read_saturated_cells),
                 static_cast<unsigned long long>(foreign_read_poisoned_shards));
+        if (g_server && g_server->read_local_enabled())
+            append_read_local_extra_info(body, *g_server);
         appendf(body,
                 "read_local_hits:%llu\r\n"
                 "read_local_keyspace_hits:%llu\r\n"
@@ -4366,18 +4553,42 @@ const char* object_type(const KvObj* obj) {
 }
 
 // Every elapsed key a SCAN step visits is deleted, as Redis's SCAN does (kScanExpiresVisited).
+// STRICTFIX8: while the store has MVCC records (`versions`), a slot's key is reported only as the
+// command's read context resolves it, and TYPE tests that version (FlatStore::atomic_scan_visible);
+// scan_side_keys adds the visible keys that have no slot. Without records the walk is unchanged.
 struct ScanCommandVisitor {
     static constexpr bool kExpiresVisited = true;
     const Op& op;
     const Slice& type;
     const Slice& match;
     std::vector<Slice>& keys;
+    FlatStore* versions = nullptr;
     void operator()(KvObj* obj) const {
         if (obj->key_namespace() != op.physical_db) return;
-        if (type.n && !eq_icase(type, object_type(obj))) return;
+        const KvObj* visible = obj;
+        if (__builtin_expect(versions != nullptr, false) &&
+            !(visible = versions->atomic_scan_visible(obj)))
+            return;
+        if (type.n && !eq_icase(type, object_type(visible))) return;
         if (command_glob_match(match, obj->key())) keys.push_back(obj->key());
     }
 };
+
+// STRICTFIX8: the record-only keys of the step that walked [from, to): see
+// FlatStore::atomic_scan_side_keys. Cold: only while the store has records.
+[[gnu::noinline]] void scan_side_keys(FlatStore& store, const Op& op, uint64_t from, uint64_t to,
+                                      const Slice& type, const Slice& match,
+                                      std::vector<Slice>& keys) {
+    store.atomic_scan_side_keys(from, to, [&](Slice key) {
+        if (key.ns != op.physical_db) return;
+        if (type.n) {
+            const KvObj* visible =
+                store.atomic_resolve(FlatStore::hash_key(key), key, store.atomic_read_epoch());
+            if (!visible || !eq_icase(type, object_type(visible))) return;
+        }
+        if (command_glob_match(match, key)) keys.push_back(key);
+    });
+}
 
 }  // namespace
 
@@ -4388,9 +4599,12 @@ bool long_yield_scan_step(Shard& sh, Op& op, ScanYieldState& state) {
     keys.reserve(std::min<uint32_t>(std::min(count, state.limit), 1024));
     const Slice match(state.match.data(), state.match.size());
     const Slice type(state.type.data(), state.type.size());
+    FlatStore* versions = sh.store().atomic_has_records() ? &sh.store() : nullptr;
     const uint64_t inner = sh.store().scan(walk.position, count,
-                                          ScanCommandVisitor{op, type, match, keys}, true,
+                                          ScanCommandVisitor{op, type, match, keys, versions}, true,
                                           state.progress, state.limit);
+    if (__builtin_expect(versions != nullptr, false))
+        scan_side_keys(sh.store(), op, walk.position, inner, type, match, keys);
     // Copy before another owner task can replace, expire or delete these objects.
     for (Slice key : keys) state.keys.emplace_back(key.p, key.n);
     state.cursor = walk.next(inner, g_server->nshards());
@@ -4485,7 +4699,11 @@ void cmd_scan(Shard& sh, Op& op) {
 
     std::vector<Slice> keys;
     keys.reserve(std::min<uint32_t>(count, 1024));
-    inner = sh.store().scan(inner, count, ScanCommandVisitor{op, type, match, keys});
+    FlatStore* versions = sh.store().atomic_has_records() ? &sh.store() : nullptr;
+    const uint64_t from = inner;
+    inner = sh.store().scan(inner, count, ScanCommandVisitor{op, type, match, keys, versions});
+    if (__builtin_expect(versions != nullptr, false))
+        scan_side_keys(sh.store(), op, from, inner, type, match, keys);
     const uint64_t next = walk.next(inner, g_server->nshards());
 
     char cursor[24];
@@ -4501,6 +4719,15 @@ void cmd_transaction_control(Shard&, Op& op) {
     reply_err(op.sink(), "ERR internal transaction routing error");
 }
 
+#if TOMO_SPLIT_BUILD
+static constexpr uint32_t kFlipRowFlags = CmdFlags::FlipAsync;
+static constexpr auto kFlipRowHandler = cmd_flip;
+#else
+// tomokv keeps FLIP a known command (same name, arity and ACL categories) that replies with the
+// tomokv-split refusal; the FlipAsync IO arm and the report handler are compiled out.
+static constexpr uint32_t kFlipRowFlags = 0;
+static constexpr auto kFlipRowHandler = cmd_flip_unavailable;
+#endif
 static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     // name       min max flags                                                    handler        first last step
     {"PING", 1, 2, CmdFlags::ConnLocal, cmd_ping, 0, 0, 0},
@@ -4537,8 +4764,8 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
      0, 0},
     {"FLIP", 1, 3,
      CmdFlags::Write | CmdFlags::Admin | CmdFlags::ConnLocal | CmdFlags::OrderedLocal |
-         CmdFlags::NoScript | CmdFlags::NoMulti | CmdFlags::NoAsyncLoading | CmdFlags::FlipAsync,
-     cmd_flip, 0, 0, 0},
+         CmdFlags::NoScript | CmdFlags::NoMulti | CmdFlags::NoAsyncLoading | kFlipRowFlags,
+     kFlipRowHandler, 0, 0, 0},
     {"INFO", 1, -1, CmdFlags::ConfigRoute | CmdFlags::Admin, cmd_info, 0, 0, 0},
     {"SELECT", 2, 2, CmdFlags::ConnLocal, cmd_select, 0, 0, 0},
     {"MOVE", 3, 3, CmdFlags::Write | CmdFlags::MultiShard, cmd_xshard_only, 1, 1, 1},
@@ -4601,7 +4828,12 @@ DebugSleepResult debug_sleep_prepare(Server& server, Client& client, Op& op, uin
 }
 
 void cmd_flip_unavailable(Shard&, Op& op) {
+#if TOMO_SPLIT_BUILD
     reply_err(op.sink(), "ERR FLIP is unavailable with --thread-mode 1s: threads are fused");
+#else
+    reply_err(op.sink(), "ERR FLIP is unavailable: tomokv is fused (1s) only; split mode (2s) and "
+                         "FLIP live in the tomokv-split test build");
+#endif
 }
 
 bool debug_command_allowed(const Server& server, const Client* client) {
@@ -4719,6 +4951,8 @@ void command_config_resetstat() {
                      baseline.net_input_bytes, baseline.net_output_bytes);
     std::lock_guard<std::mutex> lock(g_stat_baseline_mu);
     g_stat_baseline = baseline;
+    if (g_server && g_server->read_local_enabled())
+        g_hash_view_baseline = hash_view_info(*g_server);
 }
 
 void command_bind_server(Server* server) {
@@ -5050,6 +5284,9 @@ bool command_validate_all_shards(Op& op) {
 }
 
 bool command_config_routes_all_shards(Op& op, bool execution_boundary) {
+#if TOMO_STRICT_BUILD
+    if (op.cmd_name().eq_icase("dbsize") && op.argc() == 1) return true;
+#endif
     // The conditional-scatter route: CONFIG SET fans out; DBSIZE NOW (owner request 2026-08-25)
     // is the exact-on-demand variant -- each owner counts its own store at execution time, so the
     // reply reflects everything already dispatched ahead of it on every shard, with none of the
@@ -5099,3 +5336,13 @@ void command_info_with_databases(Server& server, Op& op, const DatabaseStatsTabl
 CommandTable server_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }
 
 }  // namespace tomo
+
+#if !TOMO_SPLIT_BUILD && !TOMO_STRICT_BUILD
+// splitout: the compiled-out FLIP debug dump was this unit's only use of
+// std::string::replace(size_type, size_type, const char*, size_type), a libstdc++ COMDAT that the
+// executable exports. The linked strict engine's INFO helpers still use it, so keep the default
+// engine its owner: the strict engine then adds no dynamic symbol (the strict6single layout
+// contract checked by tools/strict_engine_layout.py). Cold; no default path calls it.
+template std::string& std::string::replace(std::string::size_type, std::string::size_type,
+                                           const char*, std::string::size_type);
+#endif

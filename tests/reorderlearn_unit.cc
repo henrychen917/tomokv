@@ -16,7 +16,7 @@ void require(bool yes, const char* what) {
 void handler(Shard&, Op&) { std::abort(); }
 CommandSpec spec(const char* name, unsigned id, unsigned length) {
     CommandSpec out(name, 1, -1, CmdFlags::Readonly, handler, 1, -1, 1, handler);
-    out.id = id; out.length_class = length; return out;
+    out.id = id; out.set_length_class(length); return out;
 }
 Task publish(Client& c, const CommandSpec& s, bool hazard = false) {
     const auto id = c.rob().dispatch_id(); auto* op = c.rob().acquire();

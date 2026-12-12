@@ -50,8 +50,10 @@ def main():
     admin = Conn('127.0.0.1', args.port, timeout=15)
     mode = admin.call('CONFIG', 'GET', 'thread-mode')[1].decode()
     assert args.case != 'flip' or mode == '2s', mode
+    # key_geometry: tornread's default ("cross"); 390c86431b added the field to choose_geometry
+    # without updating this caller (every tornhold progress/wait/flip row raised AttributeError).
     groups, _, geometry = choose_geometry(admin, SimpleNamespace(
-        groups=64, geometry='debug', read_mode='pipe'), 'hold:' + str(time.time_ns()))
+        groups=64, geometry='debug', read_mode='pipe', key_geometry='cross'), 'hold:' + str(time.time_ns()))
     for group in groups:
         assert admin.call('MSET', *[item for key in group for item in (key, b'init:0')]) == b'OK'
     stop = threading.Event()

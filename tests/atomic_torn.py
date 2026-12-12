@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Epoch-MVCC torn-read, overlapping-writer, window, and live-flip gate."""
 
+from contextlib import closing
 import socket
 import struct
 import sys
@@ -464,13 +465,40 @@ def rename_held_attempt(atomic, keys):
                                  "keys=%r routes=%r current_routes=%r" %
                                  (status, replies, keys, routes, current_routes))
         witness_s = time.monotonic() - hold_started
-        values = admin.cmd("MGET", *keys)
+        if strict_session:
+            # Certification can exhaust its two attempts and take read claims
+            # behind this undecided RENAME. Release the witnessed writer from
+            # an independent connection; the read must still return one whole
+            # image and finish. A claim wait is not a torn-read failure.
+            observer = Resp()
+            observed, read_errors = [], []
+            def observe():
+                try: observed.append(observer.cmd("MGET", *keys))
+                except Exception as exc: read_errors.append(str(exc))
+            reader = threading.Thread(target=observe, daemon=True)
+            reader.start(); reader.join(timeout=.05)
+            held = admin.cmd("DEBUG", "ATOMIC-OFF-HOP-STATUS")
+            if held != 2 or replies or errors:
+                raise AssertionError("hold expired before explicit release: %r/%r/%r" %
+                                     (held, replies, errors))
+            if not reader.is_alive() and observed != [[b"rename-value", None]]:
+                raise AssertionError("completed read exposed private hop: %r" % observed)
+            debug("ATOMIC-OFF-HOP-HOLD", 0)
+            reader.join(timeout=10)
+            if reader.is_alive() or read_errors or len(observed) != 1:
+                raise AssertionError("claimed reader failed after release: %r/%r" %
+                                     (observed, read_errors))
+            observer.close()
+            values = observed[0]
+        else:
+            values = admin.cmd("MGET", *keys)
         reads = 1
         invalid = values not in ([b"rename-value", None], [None, b"rename-value"])
         # The same physical source-first hop must be visible OFF and private ON. Check again
         # after the read so timeout/release cannot masquerade as a successful observation.
         expected = [b"rename-value", None] if atomic else [None, None]
-        if values != expected or admin.cmd("DEBUG", "ATOMIC-OFF-HOP-STATUS") != 2 or replies:
+        if (strict_session and invalid) or (not strict_session and
+                (values != expected or admin.cmd("DEBUG", "ATOMIC-OFF-HOP-STATUS") != 2 or replies)):
             raise AssertionError("held atomic=%d image=%r expected=%r replies=%r" %
                                  (atomic, values, expected, replies))
     except Exception as exc:
@@ -762,23 +790,42 @@ note("DEBUG SHARD/LBSIGNALS geometry resolved", True,
      "same_shard=%d source_owner=%d destination_owner=%d" %
      (geometry["source_shard"], geometry["source_owner"], geometry["destination_owner"]))
 
+# Strict executable keeps atomic grouping armed. Its OFF control is a required
+# refusal; all ON schedules below still run against this same strict server.
+with closing(_lib.Conn(HOST, PORT)) as strict_admin:
+    strict_session = _lib.info(strict_admin, "server").get("strict_order") == "1"
+
+
+def strict_off_refused():
+    with closing(_lib.Conn(HOST, PORT)) as admin:
+        error = admin.cmd("CONFIG", "SET", "atomic", 0)
+        return (isinstance(error, Exception) and "strict order requires atomic 1" in str(error)
+                and admin.must("CONFIG", "GET", "atomic") == [b"atomic", b"1"])
+
+
 # Gate-open proof: the OFF alias parks non-lead mutation owners, turning the former kernel-timing
 # lottery into one directed publication window. Always disarm because this is the same word used by
 # the ON commit-boundary hook below.
-debug("ATOMIC-OFF-HOP-DELAY", 100000)
-try:
-    off_torn, off_reads, off_errors, _, _, off_threads_still_alive = hammer(
-        "at:off", 0, seconds=1.0, writers=2, readers=4, keys=wide_keys)
-finally:
-    debug("ATOMIC-OFF-HOP-DELAY", 0)
-note("OFF control exposes torn MSET-8",
-     off_torn > 0 and off_reads > 0 and not off_errors and not off_threads_still_alive,
-     "torn=%d reads=%d errors=%r threads_still_alive=%r" %
-     (off_torn, off_reads, off_errors, off_threads_still_alive))
+if strict_session:
+    note("strict OFF control refuses atomic 0", strict_off_refused())
+else:
+    debug("ATOMIC-OFF-HOP-DELAY", 100000)
+    try:
+        off_torn, off_reads, off_errors, _, _, off_threads_still_alive = hammer(
+            "at:off", 0, seconds=1.0, writers=2, readers=4, keys=wide_keys)
+    finally:
+        debug("ATOMIC-OFF-HOP-DELAY", 0)
+    note("OFF control exposes torn MSET-8",
+         off_torn > 0 and off_reads > 0 and not off_errors and not off_threads_still_alive,
+         "torn=%d reads=%d errors=%r threads_still_alive=%r" %
+         (off_torn, off_reads, off_errors, off_threads_still_alive))
 
 # Main atomic arm. Hold ticket publication open on demand: this makes both the safe-cut hold and
 # predecessor lookup deterministic instead of asking ordinary cleanup timing to expose them.
 before = stats()
+with closing(_lib.Conn(HOST, PORT)) as strict_admin:
+    strict_before = _lib.info(strict_admin, "server")
+strict_session = strict_before.get("strict_order") == "1"
 required_stat(before, "atomic_predecessor_reads")
 required_stat(before, "atomic_commit_holds")
 required_stat(before, "atomic_promotions")
@@ -812,7 +859,39 @@ note("ON MSET-8/MGET-8 torn-free",
 # removing safe-cut holds, bypassing predecessor lookup, or disabling promotion. Each still
 # fails on ASAN with a zero delta. Fresh-connection retry bounds for the first two need their own
 # measured hit rates; the RENAME control's 5/6 measurement cannot calibrate a different window.
-note("ON commit-delay window held a read cut", hold_delta > 0, "delta=%d" % hold_delta)
+if strict_session and "strict_gate_checks" in strict_before:
+    # Current-M readers need no publication/pass-cut hold. Arm an actual M
+    # hole, install a complete later group, and require both prefix images.
+    with closing(_lib.Conn(HOST, PORT)) as ctl, closing(_lib.Conn(HOST, PORT)) as writer:
+        def order_counters():
+            return {k: v for k, v in (line.split(':', 1) for line in
+                    ctl.must('DEBUG', 'ORDER').decode().splitlines())}
+        ctl.must('MSET', *[x for key in wide_keys for x in (key, 'prefix-old')])
+        ctl.must('DEBUG', 'STRICT-M-HOLD', 'on')
+        try:
+            held = int(order_counters()['strict_m_hold_ticket'])
+            writer.raw(_lib.encode('MSET', *[x for key in wide_keys for x in (key, 'prefix-new')]))
+            deadline = time.monotonic() + 10
+            while int(order_counters()['strict_order_m_drawn']) <= held:
+                assert time.monotonic() < deadline, 'current-M group window never ARMED'
+                time.sleep(.001)
+            assert int(order_counters()['strict_order_m']) < held, 'M hole not ARMED'
+            assert ctl.must('MGET', *wide_keys) == [b'prefix-old'] * len(wide_keys)
+        finally:
+            ctl.must('DEBUG', 'STRICT-M-HOLD', 'off')
+        assert writer.read() == b'OK'
+        assert ctl.must('MGET', *wide_keys) == [b'prefix-new'] * len(wide_keys)
+    note("ON current-M group visibility window ARMED", True,
+         "complete old prefix during hold; complete new prefix after release")
+elif strict_session:
+    with closing(_lib.Conn(HOST, PORT)) as strict_admin:
+        strict_after = _lib.info(strict_admin, "server")
+    watermark_delta = (int(strict_after["strict_order_waits_watermark"]) -
+                       int(strict_before["strict_order_waits_watermark"]))
+    note("ON strict commit-delay window waited for visibility", watermark_delta > 0,
+         "watermark waits=%d (strict reads carry no pass cut)" % watermark_delta)
+else:
+    note("ON commit-delay window held a read cut", hold_delta > 0, "delta=%d" % hold_delta)
 note("ON exercised predecessor resolution", pred_delta > 0, "delta=%d" % pred_delta)
 note("ON exercised promotion", promo_delta > 0, "delta=%d" % promo_delta)
 release_note("ON promotion drains within release budget",
@@ -852,20 +931,21 @@ note("promotion leaves one exact final group",
 # A source-complete, release-controlled hop replaces the read-count/scheduling lottery.
 # OFF must expose the exact mixed image; ON must hide that SAME held hop. Keep the ordinary
 # ON hammer as well: it still checks repeated moves and the exact final one-image state.
-rename_off = rename_held(0, mover_pair)
+rename_off = None if strict_session else rename_held(0, mover_pair)
 rename_on = None
-if not rename_off[2] and not rename_off[4]:
+if strict_session or (not rename_off[2] and not rename_off[4]):
     held_on = rename_held(1, mover_pair)
     rename_on = rename_hammer("at:rename-on", 1, mover_pair, seconds=2.0)
     # Preserve the hammer's own nonempty-read witness; the held read is checked separately.
     rename_on = (rename_on[0] + held_on[0], rename_on[1],
                  rename_on[2] + held_on[2], rename_on[3] and held_on[3],
                  rename_on[4] or held_on[4])
-note("OFF control exposes torn RENAME",
-     rename_off[0] > 0 and rename_off[1] > 0 and not rename_off[2] and
-     rename_off[3] and not rename_off[4],
-     "invalid=%d reads=%d errors=%r threads_still_alive=%r %s" %
-     (rename_off[0], rename_off[1], rename_off[2], rename_off[4], rename_off[5]))
+if not strict_session:
+    note("OFF control exposes torn RENAME",
+         rename_off[0] > 0 and rename_off[1] > 0 and not rename_off[2] and
+         rename_off[3] and not rename_off[4],
+         "invalid=%d reads=%d errors=%r threads_still_alive=%r %s" %
+         (rename_off[0], rename_off[1], rename_off[2], rename_off[4], rename_off[5]))
 if rename_on is None:
     skip("ON RENAME/MGET has exactly one live image", "OFF discovery did not complete cleanly")
 else:
@@ -881,21 +961,23 @@ store_pair = mover_pair
 # The OFF control is probabilistic: preserve the last real result and re-roll only while it is
 # clean and every helper stopped. A genuine four-roll miss remains a failure.
 store_off = None
-for _roll in range(4):
-    store_off = sinterstore_hammer("at:store-off", 0, store_pair, seconds=2.5)
-    if store_off[0] > 0 or store_off[2] or store_off[4]:
-        break
+if not strict_session:
+    for _roll in range(4):
+        store_off = sinterstore_hammer("at:store-off", 0, store_pair, seconds=2.5)
+        if store_off[0] > 0 or store_off[2] or store_off[4]:
+            break
 store_on = None
-if not store_off[2] and not store_off[4]:
+if strict_session or (not store_off[2] and not store_off[4]):
     store_on = sinterstore_hammer("at:store-on", 1, store_pair, seconds=2.0)
-if store_off[0] == 0 and store_off[1] > 0 and not store_off[2] and not store_off[4]:
-    skip("OFF control exposes impossible SINTERSTORE image",
-         "clean run, no mixed image in %d reads (kernel-timing geometry)" % store_off[1])
-else:
-    note("OFF control exposes impossible SINTERSTORE image",
-         store_off[0] > 0 and store_off[1] > 0 and not store_off[2] and not store_off[4],
-         "invalid=%d reads=%d errors=%r threads_still_alive=%r" %
-         (store_off[0], store_off[1], store_off[2], store_off[4]))
+if not strict_session:
+    if store_off[0] == 0 and store_off[1] > 0 and not store_off[2] and not store_off[4]:
+        skip("OFF control exposes impossible SINTERSTORE image",
+             "clean run, no mixed image in %d reads (kernel-timing geometry)" % store_off[1])
+    else:
+        note("OFF control exposes impossible SINTERSTORE image",
+             store_off[0] > 0 and store_off[1] > 0 and not store_off[2] and not store_off[4],
+             "invalid=%d reads=%d errors=%r threads_still_alive=%r" %
+             (store_off[0], store_off[1], store_off[2], store_off[4]))
 if store_on is None:
     skip("ON SINTERSTORE image matches one source cut",
          "OFF discovery did not complete cleanly")
@@ -909,14 +991,15 @@ else:
 # Probe-to-pop races use an empty first key and one shrinking list on a different owner. OFF must
 # retain Redis's per-command accounting too; ON additionally exercises fresh-cut owner retries.
 pop_pair = mover_pair
-pop_off = lmpop_accounting("at:lmpop-off", 0, pop_pair)
+pop_off = None if strict_session else lmpop_accounting("at:lmpop-off", 0, pop_pair)
 pop_on = None
-if not pop_off[2] and not pop_off[4]:
+if strict_session or (not pop_off[2] and not pop_off[4]):
     pop_on = lmpop_accounting("at:lmpop-on", 1, pop_pair)
-note("OFF LMPOP racers preserve element accounting",
-     pop_off[0] and not pop_off[4],
-     "popped=%d remaining=%d errors=%r threads_still_alive=%r" %
-     (pop_off[1], pop_off[3], pop_off[2], pop_off[4]))
+if not strict_session:
+    note("OFF LMPOP racers preserve element accounting",
+         pop_off[0] and not pop_off[4],
+         "popped=%d remaining=%d errors=%r threads_still_alive=%r" %
+         (pop_off[1], pop_off[3], pop_off[2], pop_off[4]))
 if pop_on is None:
     skip("ON LMPOP racers pop every element exactly once",
          "OFF discovery did not complete cleanly")
@@ -930,44 +1013,46 @@ else:
 # installed its source image privately; abandonment must keep every such candidate invisible.
 # Both sources share one executor and the destination belongs to another. The explicit OFF-only
 # park makes the phase-one/phase-two race deterministic without changing atomic-ON scheduling.
-renamenx_off = conditional_races(
+renamenx_off = None if strict_session else conditional_races(
     "at:renamenx-off", 0, "RENAMENX", conditional_sources,
     conditional_destination, rounds=64, conditional_defer_us=100000)
 renamenx_on = None
-if not renamenx_off[1] and not renamenx_off[2]:
+if strict_session or (not renamenx_off[1] and not renamenx_off[2]):
     renamenx_on = conditional_races(
         "at:renamenx-on", 1, "RENAMENX", conditional_sources,
         conditional_destination, rounds=64)
 
-copy_off = conditional_races(
+copy_off = None if strict_session else conditional_races(
     "at:copy-off", 0, "COPY", conditional_sources,
     conditional_destination, rounds=64, conditional_defer_us=100000)
 copy_on = None
-if not copy_off[1] and not copy_off[2]:
+if strict_session or (not copy_off[1] and not copy_off[2]):
     copy_on = conditional_races(
         "at:copy-on", 1, "COPY", conditional_sources,
         conditional_destination, rounds=64)
 
-if renamenx_off[0] == 0 and not renamenx_off[1] and not renamenx_off[2]:
-    skip("OFF control exposes RENAMENX losing race",
-         "clean run, losing race never manifested (kernel-timing geometry)")
-else:
-    note("OFF control exposes RENAMENX losing race",
-         renamenx_off[0] > 0 and not renamenx_off[1] and not renamenx_off[2],
-         "anomalies=%d errors=%r threads_still_alive=%r" % renamenx_off)
+if not strict_session:
+    if renamenx_off[0] == 0 and not renamenx_off[1] and not renamenx_off[2]:
+        skip("OFF control exposes RENAMENX losing race",
+             "clean run, losing race never manifested (kernel-timing geometry)")
+    else:
+        note("OFF control exposes RENAMENX losing race",
+             renamenx_off[0] > 0 and not renamenx_off[1] and not renamenx_off[2],
+             "anomalies=%d errors=%r threads_still_alive=%r" % renamenx_off)
 if renamenx_on is None:
     skip("ON RENAMENX loser is invisible", "OFF discovery did not complete cleanly")
 else:
     note("ON RENAMENX loser is invisible",
          renamenx_on[0] == 0 and not renamenx_on[1] and not renamenx_on[2],
          "anomalies=%d errors=%r threads_still_alive=%r" % renamenx_on)
-if copy_off[0] == 0 and not copy_off[1] and not copy_off[2]:
-    skip("OFF control exposes COPY losing race",
-         "clean run, losing race never manifested (kernel-timing geometry)")
-else:
-    note("OFF control exposes COPY losing race",
-         copy_off[0] > 0 and not copy_off[1] and not copy_off[2],
-         "anomalies=%d errors=%r threads_still_alive=%r" % copy_off)
+if not strict_session:
+    if copy_off[0] == 0 and not copy_off[1] and not copy_off[2]:
+        skip("OFF control exposes COPY losing race",
+             "clean run, losing race never manifested (kernel-timing geometry)")
+    else:
+        note("OFF control exposes COPY losing race",
+             copy_off[0] > 0 and not copy_off[1] and not copy_off[2],
+             "anomalies=%d errors=%r threads_still_alive=%r" % copy_off)
 if copy_on is None:
     skip("ON COPY loser is invisible", "OFF discovery did not complete cleanly")
 else:
@@ -977,7 +1062,7 @@ else:
 
 # Separate admission liveness from live credit reconfiguration/accounting. Both use the
 # production bound and must actually enter their window; a clean miss is re-armed, never skipped.
-from atomicwindow import held_burst
+from atomicwindow import StrictReconfigureSkipped, held_burst
 config("atomic", 1)
 try:
     witness = held_burst(HOST, PORT, whole_window=True)
@@ -990,6 +1075,8 @@ except Exception as exc:
 try:
     witness = held_burst(HOST, PORT, whole_window=True, reconfigure=True)
     note("atomic reconfiguration preserves derived bound and reclaims leases", True, witness)
+except StrictReconfigureSkipped as exc:
+    skip("atomic reconfiguration preserves derived bound and reclaims leases", str(exc))
 except Exception as exc:
     note("atomic reconfiguration preserves derived bound and reclaims leases", False, str(exc))
 
@@ -1018,7 +1105,9 @@ def flip_writer():
 thread = threading.Thread(target=flip_writer, daemon=True)
 thread.start()
 for i in range(40):
-    if not config("atomic", i & 1):
+    if strict_session and not (i & 1):
+        if not strict_off_refused(): flip_errors.append("strict atomic OFF was not refused")
+    elif not config("atomic", i & 1):
         flip_errors.append("CONFIG SET failed")
 flip_stop.set()
 thread.join(timeout=15)
@@ -1028,7 +1117,7 @@ flip_keys = ["at:flip:k%d" % i for i in range(8)]
 mset(check, flip_keys, "flip:final")
 flip_final = signature(check.cmd("MGET", *flip_keys))
 check.close()
-note("CONFIG SET atomic flip under load", not thread.is_alive() and not flip_errors and
+note("CONFIG SET atomic strict refusals under load" if strict_session else "CONFIG SET atomic flip under load", not thread.is_alive() and not flip_errors and
      flip_final == b"flip:final", "errors=%r final=%r" % (flip_errors, flip_final))
 
 # Connection churn is a direct lifetime arm for group entries: the Op and its read-buffer pins may

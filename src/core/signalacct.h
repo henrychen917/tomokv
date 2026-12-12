@@ -117,7 +117,9 @@ private:
         const uint64_t busy = elapsed - asleep;
         if (__builtin_expect(sig_.busy_ns > std::numeric_limits<uint64_t>::max() - busy, false))
             invalid();
-        sig_.busy_ns += busy;
+        // BUGS9 (TSAN): Server::lb_fold_signals samples this owner-only counter with a relaxed
+        // load; a relaxed store is the same mov on x86-64 and makes the sample well-defined.
+        __atomic_store_n(&sig_.busy_ns, sig_.busy_ns + busy, __ATOMIC_RELAXED);
         idle_cut_ = idle;
         cut_ = next;
     }

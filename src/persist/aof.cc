@@ -468,6 +468,20 @@ std::string aof_file_path(const Config& config) {
     return aof_directory_path(config) + "/" + aof_segment_name(filename, 1);
 }
 
+#if TOMO_STRICT_BUILD
+namespace {
+// strict13aof: the open commit-order unit of this owner thread (at most one: a unit spans one
+// command's AOF epilogue on one producer). Trivially constructible, so no TLS init hook.
+struct AofUnitState {
+    const AofProducer* producer;
+    uint32_t records;
+    uint32_t staged;  // the unit's chunks sealed into staged_ (the last items there)
+    uint64_t slot;
+};
+thread_local constinit AofUnitState aof_unit{nullptr, 0, 0, 0};
+}  // namespace
+#endif
+
 void AofProducer::init(AofManager* manager, int32_t sid, uint32_t next_sequence) {
     manager_ = manager;
     sid_ = sid;
@@ -687,6 +701,11 @@ bool AofProducer::record_group_post_image_impl(FlatStore& store, uint64_t hash, 
             if (!first.post_sequence || first.post_sequence > plain_ticket + 1)
                 first.post_sequence = plain_ticket + 1;
         }
+#if TOMO_STRICT_BUILD
+        // strict13aof test seam (TOMO_AOF_ACK_WINDOW + DEBUG only): a fragment of a
+        // persistfix:window: key holds this owner before its pass posts, like a plain record.
+        if (ok) manager_->debug_arm_ack_window(manager_->server_->worker_of_shard(sid_), key);
+#endif
         return ok;
     };
     KvObj* object = physical ? store.aof_physical(hash, key) : store.find(hash, key);
@@ -820,6 +839,9 @@ bool AofProducer::seal(uint32_t flags, AofOwnerContext* context) {
         } else {
             staged_.emplace_back();
             staged_.back().plain = std::move(build_);
+#if TOMO_STRICT_BUILD
+            if (aof_unit.producer == this && aof_unit.records) aof_unit.staged++;
+#endif
         }
     } catch (const std::bad_alloc&) {
         manager_->fail("out of memory retaining ordered AOF chunk");
@@ -916,7 +938,39 @@ bool AofProducer::record_bytes(AofRecordKind kind, uint8_t type, uint8_t encodin
     }
     const uint64_t total = kRecordHeaderBytes + static_cast<uint64_t>(key.n) + payload_len;
     const bool large = total > kAofChunkBytes;
+#if TOMO_STRICT_BUILD
+    uint64_t ticket = staging_ticket(kind, type, key);
+    // strict13aof: a plain record (Put/Del/Flush/DatabaseMap) takes its commit-order slot here,
+    // while its command still holds this owner: before the write is performed for its connection
+    // (wake_successor follows the epilogue) and before any later task of this owner can read it.
+    // The slot travels in the record's group field, which plain records never used (0). Inside a
+    // unit every record takes the unit's slot, marked joined; the unit's end marker carries it.
+    uint64_t slot = 0;
+    const bool unit_end = kind == AofRecordKind::Timestamp && type == kAofUnitEndType;
+    if (aof_unit.producer == this && (unit_end || (!group && kind != AofRecordKind::Timestamp))) {
+        if (!aof_unit.records && !unit_end) {
+            // A unit starts in a chunk of its own, so one rank can cover all of its chunks.
+            if (build_ && !seal(0, context)) return false;
+            aof_unit.slot = manager_->reserve_order_slot();
+        }
+        if (unit_end) {
+            slot = group;
+        } else {
+            aof_unit.records++;
+            group = aof_unit.slot | kAofUnitJoined;
+        }
+        // Inside a unit a rank change raises the unit chunk's rank instead of sealing it.
+        if (build_ && build_->post_sequence != ticket) {
+            ticket = std::max(build_->post_sequence, ticket);
+            build_->post_sequence = ticket;
+        }
+    } else if (!group && kind != AofRecordKind::Timestamp) {
+        slot = manager_->reserve_order_slot();
+        group = slot;
+    }
+#else
     const uint64_t ticket = staging_ticket(kind, type, key);
+#endif
     if (build_ && build_->post_sequence != ticket && !seal(0, context)) return false;
     if (large) {
         if (!seal(0, context)) return false;
@@ -982,6 +1036,17 @@ bool AofProducer::record_bytes(AofRecordKind kind, uint8_t type, uint8_t encodin
     }
 
     if (context && kind != AofRecordKind::Timestamp && !receipt(context->client_id)) return false;
+#if TOMO_STRICT_BUILD
+    if (slot) {
+        if (!build_) return false;
+        try {
+            build_->slots.push_back(slot);  // the chunk holding the record's last byte
+        } catch (const std::bad_alloc&) {
+            manager_->fail("out of memory retaining an AOF order slot");
+            return false;
+        }
+    }
+#endif
     if (large) {
         if (!build_) return false;
         build_->records = 1;
@@ -1077,6 +1142,35 @@ bool AofProducer::record_group_database_map(const uint8_t* mapping) {
            record_group_bytes(*active_group_, AofRecordKind::GroupDatabaseMap, 0, 0, Slice(), -1,
                               nullptr, nullptr, mapping, DatabaseMap::kPayloadBytes);
 }
+
+#if TOMO_STRICT_BUILD
+void AofProducer::begin_unit() { aof_unit = AofUnitState{this, 0, 0, 0}; }
+
+bool AofProducer::end_unit(AofOwnerContext* context) {
+    if (aof_unit.producer != this) return true;
+    bool ok = true;
+    if (aof_unit.records && enabled()) {
+        // The end marker completes the unit and carries its slot (the chunk holding it is the
+        // last chunk of the unit, so the slot is written only once every record is).
+        ok = record_bytes(AofRecordKind::Timestamp, kAofUnitEndType, 0, Slice(), -1, aof_unit.slot,
+                          nullptr, 0, nullptr, nullptr, context);
+        if (ok && context) ok = receipt(context->client_id);
+        if (ok && aof_unit.staged && aof_unit.staged <= staged_.size()) {
+            // Equal ranks keep the unit's chunks adjacent through resolve_groups' stable sort.
+            uint64_t rank = build_ ? build_->post_sequence : 0;
+            const size_t first = staged_.size() - aof_unit.staged;
+            for (size_t index = first; index < staged_.size(); index++)
+                if (staged_[index].plain)
+                    rank = std::max(rank, staged_[index].plain->post_sequence);
+            for (size_t index = first; index < staged_.size(); index++)
+                if (staged_[index].plain) staged_[index].plain->post_sequence = rank;
+            if (build_) build_->post_sequence = rank;
+        }
+    }
+    aof_unit = AofUnitState{nullptr, 0, 0, 0};
+    return ok;
+}
+#endif
 
 bool AofProducer::flush(AofOwnerContext& context) {
     if (!manager_) return true;
@@ -1323,6 +1417,11 @@ bool aof_commit_group(AofManager& manager, const std::shared_ptr<AofGroupDecisio
         chunk->sid = -1;
         chunk->group = group;
         chunk->group_commit = true;
+#if TOMO_STRICT_BUILD
+        // Not reserved before the decision (a path without aof_prepare_commit): its slot is
+        // drawn now, after the ticket, as the GCMT's post sequence was before strict13aof.
+        chunk->slots.push_back(manager.reserve_order_slot());
+#endif
         if (!manager.attach_receipt(*chunk, group->client_id)) return false;
     } catch (const std::bad_alloc&) {
         manager.fail("out of memory allocating AOF GCMT");
@@ -1336,6 +1435,47 @@ bool aof_commit_group(AofManager& manager, const std::shared_ptr<AofGroupDecisio
     }
     return true;
 }
+
+#if TOMO_STRICT_BUILD
+bool aof_prepare_commit(AofManager& manager, const std::shared_ptr<AofGroupDecision>& group,
+                        AofOwnerContext& context) {
+    if (!group || group->aborted.load(std::memory_order_acquire) ||
+        group->ticket.load(std::memory_order_acquire))
+        return true;
+    bool expected = false;
+    if (!group->commit_enqueued.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return true;
+    std::unique_ptr<AofChunk> chunk;
+    try {
+        chunk = std::make_unique<AofChunk>();
+        chunk->sid = -1;
+        chunk->group = group;
+        chunk->group_commit = true;
+        // The group's commit-order slot: drawn before its ticket, so every write that can see
+        // the group (or follow it on its connection) draws a larger slot.
+        chunk->slots.push_back(manager.reserve_order_slot());
+        if (!manager.attach_receipt(*chunk, group->client_id)) return false;
+    } catch (const std::bad_alloc&) {
+        manager.fail("out of memory allocating AOF GCMT");
+        return false;
+    }
+    while (!manager.post_chunk(context.producer, chunk, *context.ring, *context.signals)) {
+        if (manager.failed()) return false;
+        manager.drain_for_producer(context.producer, *context.ring);
+        context.ring->submit_and_reap();
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void aof_abort_prepared(AofManager& manager, const std::shared_ptr<AofGroupDecision>& group,
+                        Ring& ring) {
+    if (!group) return;
+    aof_abort_group(group);
+    if (group->commit_enqueued.load(std::memory_order_acquire) && manager.recording())
+        manager.nudge_writer(ring);
+}
+#endif
 
 void AofManager::reply_write_error(Op& op, bool transaction) const {
     char message[512];
@@ -1537,6 +1677,16 @@ bool AofManager::bind_writer(ThreadCtx& writer, Ring& ring, std::string& error) 
         }
         routing_upgrade_ = false;
     }
+#if TOMO_STRICT_BUILD
+    // strict13aof: open this session's order domain before any frame of it. No slot is drawn
+    // before recording_ is published below, so every slot of the session is >= this origin.
+    if (!write_order_origin(writer, ring, fd_, posted_sequence_.load(std::memory_order_acquire) + 1,
+                            file_offset_)) {
+        error = "could not write AOF order origin";
+        fail(error.c_str());
+        return false;
+    }
+#endif
     last_good_offset_ = file_offset_;
     const uint64_t current = base_size() + file_offset_;
     current_size_.store(current, std::memory_order_relaxed);
@@ -1910,7 +2060,20 @@ bool AofManager::rewrite_mark(ThreadCtx& writer, Ring& ring, uint64_t snapshot_e
         error = "invalid AOF rewrite mark owner";
         return false;
     }
-    for (uint32_t pass = 0; (pending_chunks() || stream_owner_.large_token()) && pass < 100000;
+#if TOMO_STRICT_BUILD
+    // strict13aof: the new increment opens an order domain at the written frontier + 1, so the
+    // old increment must hold every slot drawn before the switch and none after it: wait until the
+    // written frontier is the drawn frontier (owners are frozen and posted everything at Freeze).
+    const auto unordered = [&] {
+        return written_sequence_.load(std::memory_order_acquire) !=
+               posted_sequence_.load(std::memory_order_acquire);
+    };
+#endif
+    for (uint32_t pass = 0; (pending_chunks() || stream_owner_.large_token()
+#if TOMO_STRICT_BUILD
+                             || unordered()
+#endif
+                                 ) && pass < 100000;
          pass++) {
         const uint32_t work = writer_pass(writer, ring, true);
         if (engine_ == PersistIoEngine::Uring) {
@@ -1923,6 +2086,12 @@ bool AofManager::rewrite_mark(ThreadCtx& writer, Ring& ring, uint64_t snapshot_e
         error = "timed out draining AOF at rewrite mark";
         return false;
     }
+#if TOMO_STRICT_BUILD
+    if (unordered()) {
+        error = "timed out ordering AOF at rewrite mark";
+        return false;
+    }
+#endif
     if (stream_owner_.large_token()) {
         error = "timed out closing AOF large record at rewrite mark";
         return false;
@@ -1952,9 +2121,18 @@ bool AofManager::rewrite_mark(ThreadCtx& writer, Ring& ring, uint64_t snapshot_e
     fd_ = new_fd;
     file_offset_ = 0;
     last_good_offset_ = 0;
+#if TOMO_STRICT_BUILD
+    const bool header_ok = (engine_ == PersistIoEngine::Normal
+                                ? write_header_normal()
+                                : write_header_uring(writer, ring, new_fd, file_offset_)) &&
+                           write_order_origin(writer, ring, new_fd,
+                                              written_sequence_.load(std::memory_order_acquire) + 1,
+                                              file_offset_);
+#else
     const bool header_ok = engine_ == PersistIoEngine::Normal
                                ? write_header_normal()
                                : write_header_uring(writer, ring, new_fd, file_offset_);
+#endif
     const bool new_ok =
         header_ok && (engine_ == PersistIoEngine::Normal ? ::fdatasync(new_fd) == 0
                                                          : wait_control_sync(writer, ring, new_fd));
@@ -2188,6 +2366,12 @@ void AofManager::append_function_journal(Slice payload) {
         chunk_in_[writer_tid_].function_journal.push_back(std::move(chunk));
         chunk_in_[writer_tid_].function_journal.back()->post_sequence = sequence =
             posted_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+#if TOMO_STRICT_BUILD
+        // strict13aof: the FUNCTION record's slot, also in its expire field (1.1.7 ignores it).
+        AofChunk& journal = *chunk_in_[writer_tid_].function_journal.back();
+        journal.slots.push_back(sequence);
+        snapshot_put_u64(journal.bytes.data() + 24, sequence);
+#endif
         pending_chunks_.fetch_add(1, std::memory_order_release);
     }
     if (Client* client = command_local_client()) note_client_sequence(client->id(), sequence);
@@ -2211,9 +2395,18 @@ bool AofManager::post_chunk(uint32_t producer, std::unique_ptr<AofChunk>& chunk,
         return false;
     }
     if (!chunk->post_sequence) {
+#if TOMO_STRICT_BUILD
+        // strict13aof: the chunk's slots were reserved when its records were staged (or its GCMT
+        // was reserved); posting draws nothing. post_sequence only marks the receipts as noted.
+        uint64_t last = 0;
+        for (uint64_t slot : chunk->slots) last = std::max(last, slot);
+        chunk->post_sequence = last ? last : UINT64_MAX;
+        for (uint64_t id : chunk->receipt_clients) note_client_sequence(id, last, true);
+#else
         chunk->post_sequence = posted_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
         for (uint64_t id : chunk->receipt_clients)
             note_client_sequence(id, chunk->post_sequence, true);
+#endif
     }
     AofChunk* raw = chunk.get();
     if (!chunk_in_[producer].push(raw, signals)) return false;
@@ -2330,6 +2523,49 @@ bool AofManager::mark_post_submitted(uint64_t sequence) {
     submitted_sequence_.store(frontier, std::memory_order_release);
     return true;
 }
+
+#if TOMO_STRICT_BUILD
+bool AofManager::mark_slots_written(const AofChunk& chunk) {
+    for (uint64_t slot : chunk.slots)
+        if (!mark_post_written(slot)) return false;
+    return true;
+}
+
+bool AofManager::mark_slots_submitted(const AofChunk& chunk) {
+    for (uint64_t slot : chunk.slots)
+        if (!mark_post_submitted(slot)) return false;
+    return true;
+}
+
+void AofManager::nudge_writer(Ring& producer_ring) {
+    Ring* target = writer_ring_.load(std::memory_order_acquire);
+    // The writer's own thread runs its pass before it parks again.
+    if (!target || target == &producer_ring) return;
+    while (!producer_ring.msg_to(*target, ur_tag(UrKind::Wake, nullptr)))
+        producer_ring.submit_and_reap();
+}
+
+bool AofManager::write_order_origin(ThreadCtx& writer, Ring& ring, int fd, uint64_t origin,
+                                    uint64_t& offset) {
+    uint8_t frame[kFrameHeaderBytes + kRecordHeaderBytes] = {};
+    uint8_t* record = frame + kFrameHeaderBytes;
+    snapshot_put_u32(record, kRecordTag);
+    record[4] = static_cast<uint8_t>(AofRecordKind::OrderOrigin);
+    record[7] = 1;
+    snapshot_put_u32(record + 12, kRecordHeaderBytes);
+    snapshot_put_u64(record + 24, static_cast<uint64_t>(now_realtime_ms()));  // diagnostic
+    snapshot_put_u64(record + 32, origin);
+    snapshot_put_u32(frame, kFrameTag);
+    snapshot_put_u32(frame + 4, UINT32_MAX);  // physical control stream
+    snapshot_put_u32(frame + 16, kRecordHeaderBytes);
+    snapshot_put_u32(frame + 20, kFrameHeaderBytes);
+    snapshot_put_u64(frame + 24, snapshot_checksum(record, kRecordHeaderBytes));
+    snapshot_put_u64(frame + 32, snapshot_checksum(frame, 32));
+    static_assert(sizeof(frame) <= kFileHeaderBytes, "wait_control_write bound");
+    if (engine_ == PersistIoEngine::Normal) return write_counted(fd, frame, sizeof(frame), offset);
+    return wait_control_write(writer, ring, fd, frame, sizeof(frame), offset);
+}
+#endif
 
 bool AofManager::mark_post_durable(uint64_t sequence) {
     if (!sequence) return false;
@@ -2452,7 +2688,11 @@ uint32_t AofManager::maybe_sync(ThreadCtx& writer, Ring& ring, io_uring_sqe* las
         try {
             request->sync_sequences.reserve(write->chunks.size());
             for (const auto& chunk : write->chunks)
+#if TOMO_STRICT_BUILD
+                for (uint64_t slot : chunk->slots) request->sync_sequences.push_back(slot);
+#else
                 request->sync_sequences.push_back(chunk->post_sequence);
+#endif
         } catch (const std::bad_alloc&) {
             delete request;
             fail("out of memory retaining AOF sync batch");
@@ -2544,13 +2784,21 @@ void AofManager::on_io_complete(ThreadCtx& writer, Ring& ring, void* opaque, int
         if (request->chunks.empty()) return;
         for (const auto& chunk : request->chunks) {
             if (!chunk->group_commit) note_group_fragment(*chunk);
+#if TOMO_STRICT_BUILD
+            if (!mark_slots_written(*chunk)) {
+#else
             if (!mark_post_written(chunk->post_sequence)) {
+#endif
                 fail("AOF post frontier did not advance");
                 break;
             }
             records_written_.fetch_add(chunk->group_commit ? 1 : chunk->records,
                                        std::memory_order_relaxed);
-            if (chunk->group_commit && chunk->group)
+            if (chunk->group_commit && chunk->group
+#if TOMO_STRICT_BUILD
+                && !chunk->group->aborted.load(std::memory_order_acquire)
+#endif
+            )
                 groups_committed_.fetch_add(1, std::memory_order_relaxed);
         }
         current_size_.store(base_size() + file_offset_, std::memory_order_relaxed);
@@ -2677,6 +2925,25 @@ bool AofManager::group_dependencies_ready(const AofGroupDecision& group) const {
 }
 
 bool AofManager::prepare_group_commit(const OpenStreamToken&, AofChunk& chunk, uint8_t* header) {
+#if TOMO_STRICT_BUILD
+    // strict13aof: a GCMT reserved before its decision (aof_prepare_commit) whose group aborted
+    // becomes a GroupAbort record in the same slot: no fragment of an aborted group is ever posted
+    // (resolve_groups drops them), so the record names only the ticket (0 when none was drawn).
+    if (chunk.group && chunk.group->aborted.load(std::memory_order_acquire)) {
+        try {
+            chunk.bytes.assign(kRecordHeaderBytes, 0);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        uint8_t* record = chunk.bytes.data();
+        snapshot_put_u32(record, kRecordTag);
+        record[4] = static_cast<uint8_t>(AofRecordKind::GroupAbort);
+        record[7] = 1;
+        snapshot_put_u32(record + 12, kRecordHeaderBytes);
+        snapshot_put_u64(record + 24, chunk.slots.empty() ? UINT64_MAX : chunk.slots.front());
+        snapshot_put_u64(record + 32, chunk.group->ticket.load(std::memory_order_acquire));
+    } else
+#endif
     if (chunk.group) {
         if (!chunk.group || !group_dependencies_ready(*chunk.group)) return false;
         const uint64_t ticket = chunk.group->ticket.load(std::memory_order_acquire);
@@ -2693,7 +2960,12 @@ bool AofManager::prepare_group_commit(const OpenStreamToken&, AofChunk& chunk, u
         record[7] = 1;
         snapshot_put_u32(record + 12, kRecordHeaderBytes);
         snapshot_put_u64(record + 16, payload_len);
+#if TOMO_STRICT_BUILD
+        // strict13aof: the GCMT's commit-order slot in the expire field (1.1.7 ignores it here).
+        snapshot_put_u64(record + 24, chunk.slots.empty() ? UINT64_MAX : chunk.slots.front());
+#else
         snapshot_put_u64(record + 24, static_cast<uint64_t>(-1));
+#endif
         snapshot_put_u64(record + 32, ticket);
         snapshot_put_u32(record + kRecordHeaderBytes,
                          static_cast<uint32_t>(chunk.group->dependencies.size()));
@@ -2728,7 +3000,12 @@ bool AofManager::write_group_commit_normal(const OpenStreamToken& stream, AofChu
     last_good_offset_ = file_offset_;
     current_size_.store(base_size() + file_offset_, std::memory_order_relaxed);
     records_written_.fetch_add(1, std::memory_order_relaxed);
-    if (chunk.group) groups_committed_.fetch_add(1, std::memory_order_relaxed);
+#if TOMO_STRICT_BUILD
+    if (chunk.group && !chunk.group->aborted.load(std::memory_order_acquire))
+#else
+    if (chunk.group)
+#endif
+        groups_committed_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -2757,7 +3034,11 @@ bool AofManager::submit_prepared_frame_uring(std::unique_ptr<AofChunk> chunk,
     std::memcpy(header.data(), prepared_header, header.size());
 
     const uint32_t flags = chunk->flags;
+#if TOMO_STRICT_BUILD
+    const bool slots_submitted = mark_slots_submitted(*chunk);
+#else
     const uint64_t post_sequence = chunk->post_sequence;
+#endif
     const bool group_commit = chunk->group_commit;
     const size_t frame_bytes = kFrameHeaderBytes + chunk->bytes.size();
     try {
@@ -2777,7 +3058,11 @@ bool AofManager::submit_prepared_frame_uring(std::unique_ptr<AofChunk> chunk,
     else if (stream_owner_.open_token())
         last_good_offset_ = file_offset_;
     if (group_commit) last_good_offset_ = file_offset_;
+#if TOMO_STRICT_BUILD
+    if (!slots_submitted) {
+#else
     if (!mark_post_submitted(post_sequence)) {
+#endif
         fail("AOF submitted frontier did not advance");
         return true;
     }
@@ -2826,7 +3111,14 @@ uint32_t AofManager::drain_pending_commits(const OpenStreamToken& stream, uint32
     uint32_t written = 0;
     for (size_t index = 0; index < pending_commits_.size() && budget;) {
         AofChunk& chunk = *pending_commits_[index];
+#if TOMO_STRICT_BUILD
+        // A reserved GCMT waits for its decision; an aborted one is written at once.
+        if (chunk.group && !chunk.group->aborted.load(std::memory_order_acquire) &&
+            (!chunk.group->ticket.load(std::memory_order_acquire) ||
+             !group_dependencies_ready(*chunk.group))) {
+#else
         if (chunk.group && !group_dependencies_ready(*chunk.group)) {
+#endif
             index++;
             continue;
         }
@@ -2839,7 +3131,11 @@ uint32_t AofManager::drain_pending_commits(const OpenStreamToken& stream, uint32
             return written;
         }
         if (engine_ == PersistIoEngine::Normal) {
+#if TOMO_STRICT_BUILD
+            if (!mark_slots_written(chunk)) {
+#else
             if (!mark_post_written(chunk.post_sequence)) {
+#endif
                 fail("AOF post frontier did not advance");
                 return written;
             }
@@ -2889,7 +3185,11 @@ bool AofManager::drain_producer(uint32_t producer, uint32_t& budget, uint32_t& c
         }
         if (valid && engine_ == PersistIoEngine::Normal) note_group_fragment(*chunk);
         if (valid && engine_ == PersistIoEngine::Normal)
+#if TOMO_STRICT_BUILD
+            valid = mark_slots_written(*chunk);
+#else
             valid = mark_post_written(chunk->post_sequence);
+#endif
         if (valid && engine_ == PersistIoEngine::Uring) {
             std::unique_ptr<AofChunk> owned(chunk);
             valid = submit_data_frame_uring(std::move(owned), ring, last_write);
@@ -3019,12 +3319,36 @@ void AofManager::note_buffered(int32_t sid) {
 
 bool AofManager::/* TOMO_TOOL_BIND defer_completion */ defer_completion(uint32_t producer, Op& op,
                                                                         Client* client) {
+#if TOMO_STRICT_BUILD
+    if (!configured_ ||
+        (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) && !op.has_multi_state()))
+        return false;  // EXEC's public spec is ConnLocal|Transaction
+    // BUGS15 (strict engine only since rel21, owner decision 3): every policy holds a write's
+    // completion until its records are handed to the kernel (always: the durable frontier, as
+    // before; everysec and no: the written frontier, write(2) completed, completion_gate_ready).
+    // The IO send gate alone took its target once and served completions that joined its batch
+    // later: acknowledged writes were lost at a process crash. Everysec/no without recording (off,
+    // or after an AOF failure) holds nothing.
+    if (fsync_policy() != AppendFsyncPolicy::Always) {
+        if (!recording()) return false;
+    } else if (failed()) {
+        // Also covers changing appendfsync to always after an earlier no/everysec
+        // error: no new completion may enter a permanently failed receipt queue.
+        fail("cannot acknowledge writes after an AOF failure");
+    }
+#else
+    // rel21 (owner decision 3): the default engine holds a write's completion under appendfsync
+    // always only (the durable frontier), as before bugs15. Under everysec and no its reply can
+    // leave before the record's write(2) (the IO send gate takes its target once, and a completion
+    // can be published before its owner posts the chunk holding the record), so a process crash
+    // can lose an acknowledged write (README "Differences from Redis"). The strict engine holds.
     if (!configured_ || fsync_policy() != AppendFsyncPolicy::Always ||
         (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) && !op.has_multi_state()))
         return false;  // EXEC's public spec is ConnLocal|Transaction
     // Also covers changing appendfsync to always after an earlier no/everysec
     // error: no new completion may enter a permanently failed receipt queue.
     if (failed()) fail("cannot acknowledge writes after an AOF failure");
+#endif
     // Blocking completion can be offered by the last task and by a registry wake.
     // Only that path needs a claim. Ordinary completions retain their single-owner
     // release store: no added RMW on SET. Both states pin the ROB slot and Client.
@@ -3061,9 +3385,39 @@ uint32_t AofManager::finish_completions(uint32_t producer, bool all_posted, void
         channel.published.store(channel.buffered.load(std::memory_order_relaxed),
                                 std::memory_order_release);
     if (failed()) {
+#if TOMO_STRICT_BUILD
+        if (fsync_policy() == AppendFsyncPolicy::Always) {
+            fail("cannot complete writes after an AOF failure");
+            return 0;
+        }
+        // BUGS15 (strict engine): everysec/no after an AOF failure release what they held (replies
+        // were not gated once recording stopped before; later writes are refused with MISCONF).
+        if (channel.pending.empty() && channel.completions.empty()) return 0;
+        uint32_t released = 0;
+        Server::ClientWorkScope client_work(*server_, producer);
+        const auto release = [&](std::vector<Completion>& entries) {
+            std::vector<Completion> ready;
+            ready.swap(entries);  // detach before callbacks, as below
+            for (const Completion& completion : ready) {
+                completion.op->state.store(OpState::Done, std::memory_order_release);
+                notify(context, completion.client);
+                ++released;
+            }
+        };
+        release(channel.pending);
+        channel.pending_remote = false;
+        while (!channel.completions.empty()) {
+            CompletionBatch ready = std::move(channel.completions.front());
+            channel.completions.pop_front();
+            release(ready.entries);
+        }
+        return released;
+#else
+        // rel21 (owner decision 3): the default engine holds always-policy completions only.
         if (fsync_policy() == AppendFsyncPolicy::Always)
             fail("cannot complete writes after an AOF failure");
         return 0;
+#endif
     }
     if (all_posted && !channel.pending.empty()) {
         try {
@@ -3087,6 +3441,19 @@ uint32_t AofManager::finish_completions(uint32_t producer, bool all_posted, void
         }
     }
     if (channel.completions.empty()) return 0;
+#if TOMO_STRICT_BUILD
+    // BUGS15 (strict engine): the owner completion gate. Always waits for the durable frontier (as
+    // before); everysec and no wait for the written frontier: every record posted up to the target
+    // was handed to the kernel (write(2) completed), so a process crash cannot lose the
+    // acknowledged write. (reply_gate_ready, the IO send gate, keeps its rules: no holds nothing.)
+    const auto completion_gate_ready = [this](uint64_t target) {
+        if (!recording() || target == 0) return true;
+        const uint64_t frontier = fsync_policy() == AppendFsyncPolicy::Always
+                                      ? durable_sequence_.load(std::memory_order_acquire)
+                                      : written_sequence_.load(std::memory_order_acquire);
+        return frontier >= target;
+    };
+#endif
     uint32_t work = 0;
     // sweep() and snapshot-control callers need the same Client lifetime bracket
     // as execute(): Done can let the IO owner start its deferred-close grace.
@@ -3104,12 +3471,23 @@ uint32_t AofManager::finish_completions(uint32_t producer, bool all_posted, void
             front.target = posted_sequence();  // ONE frontier per pass, no per-op sequence stamp
             front.dependencies.reset();
         }
+#if TOMO_STRICT_BUILD
+        if (!completion_gate_ready(front.target)) {
+            register_send_gate_wait(producer);
+            // Register before the second acquire: a writer racing this registration
+            // either wakes us or has already published the frontier we now observe.
+            if (!completion_gate_ready(front.target)) break;
+        }
+#else
+        // rel21 (owner decision 3): the default engine's deferred (always) completions wait on the
+        // IO send gate's rule, reply_gate_ready, as before bugs15.
         if (!reply_gate_ready(front.target)) {
             register_send_gate_wait(producer);
             // Register before the second acquire: a writer racing this registration
             // either wakes us or has already published the frontier we now observe.
             if (!reply_gate_ready(front.target)) break;
         }
+#endif
         CompletionBatch ready = std::move(front);
         channel.completions.pop_front();
         // Detach before callbacks: a fused notification can retire the Op and
@@ -3437,6 +3815,19 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
             return nullptr;
         }
         try {
+            // strict13aof: an OrderOrigin control frame opens an order domain at the current end
+            // of every stream (control records are never inside a large record).
+            if (control && length >= kRecordHeaderBytes &&
+                snapshot_get_u32(file.data() + pos) == kRecordTag &&
+                file[pos + 4] == static_cast<uint8_t>(AofRecordKind::OrderOrigin)) {
+                AofOrderDomain domain;
+                domain.origin = snapshot_get_u64(file.data() + pos + 32);
+                domain.control_start = plan->control_section.size();
+                domain.section_start.reserve(plan->shard_count);
+                for (const auto& section : plan->sections)
+                    domain.section_start.push_back(section.size());
+                plan->order_domains.push_back(std::move(domain));
+            }
             std::vector<uint8_t>& section = control ? plan->control_section : plan->sections[sid];
             section.insert(section.end(), file.data() + pos, file.data() + pos + length);
         } catch (const std::bad_alloc&) {
@@ -3473,8 +3864,36 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
     }
     ::close(fd);
 
+    // strict13aof: records after an OrderOrigin belong to its order domain. A slotted record
+    // (a strict plain record's group field, a strict GCMT/abort/FUNCTION record's expire field)
+    // is replayed only inside its domain's contiguous slot run [origin, frontier], or below the
+    // origin. Unslotted records and every record of a file without OrderOrigin keep the rules
+    // below unchanged, so files of the default engine and of 1.1.7 load exactly as before.
+    struct ControlEntry {
+        uint64_t ticket = 0;  // GCMT ticket (0: a FUNCTION journal entry)
+        size_t domain = SIZE_MAX;
+        uint64_t slot = 0;
+        size_t payload = 0;
+        uint64_t length = 0;
+    };
+    std::vector<ControlEntry> entries;
+    std::unordered_set<uint64_t> gcmt_tickets;
+    auto& domains = plan->order_domains;
+    for (auto& domain : domains) {
+        if (!domain.origin) {
+            error = "invalid AOF order origin";
+            return nullptr;
+        }
+    }
+    const auto in_domain = [&](size_t domain, uint64_t slot) {
+        return domain != SIZE_MAX && slot && slot != UINT64_MAX;
+    };
+    size_t control_domain = SIZE_MAX;
     size_t control_pos = 0;
     while (control_pos < plan->control_section.size()) {
+        while (control_domain + 1 < domains.size() &&
+               domains[control_domain + 1].control_start <= control_pos)
+            control_domain++;
         AofRecordKind kind;
         uint8_t type = 0, encoding = 0;
         uint32_t key_len = 0;
@@ -3485,14 +3904,41 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
                                  payload_len, expire, group, next, error))
             return nullptr;
         const size_t payload_pos = control_pos + kRecordHeaderBytes + key_len;
+        const uint64_t slot = static_cast<uint64_t>(expire);
+        if (kind == AofRecordKind::OrderOrigin) {
+            if (key_len || payload_len || !group || control_domain == SIZE_MAX ||
+                domains[control_domain].control_start != control_pos) {
+                error = "invalid AOF order origin";
+                return nullptr;
+            }
+            control_pos = next;
+            continue;
+        }
+        if (kind == AofRecordKind::GroupAbort) {
+            if (key_len || payload_len || control_domain == SIZE_MAX ||
+                !in_domain(control_domain, slot)) {
+                error = "invalid AOF group abort record";
+                return nullptr;
+            }
+            domains[control_domain].slots.push_back(slot);
+            if (group != UINT64_MAX) plan->ticket_floor = std::max(plan->ticket_floor, group);
+            plan->replayed_records++;
+            control_pos = next;
+            continue;
+        }
         if (kind == AofRecordKind::FunctionRestore) {
             if (key_len || group || payload_len > UINT32_MAX) {
                 error = "invalid AOF FUNCTION record";
                 return nullptr;
             }
-            plan->function_journal.emplace_back(
-                reinterpret_cast<const char*>(plan->control_section.data() + payload_pos),
-                payload_len);
+            const size_t domain = in_domain(control_domain, slot) ? control_domain : SIZE_MAX;
+            if (domain != SIZE_MAX) domains[domain].slots.push_back(slot);
+            try {
+                entries.push_back({0, domain, slot, payload_pos, payload_len});
+            } catch (const std::bad_alloc&) {
+                error = "out of memory reading AOF control records";
+                return nullptr;
+            }
             plan->replayed_records++;
             control_pos = next;
             continue;
@@ -3515,8 +3961,16 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
                 return nullptr;
             }
         }
-        if (!plan->committed_groups.insert(group).second) {
+        if (!gcmt_tickets.insert(group).second) {
             error = "duplicate AOF GCMT ticket";
+            return nullptr;
+        }
+        const size_t domain = in_domain(control_domain, slot) ? control_domain : SIZE_MAX;
+        if (domain != SIZE_MAX) domains[domain].slots.push_back(slot);
+        try {
+            entries.push_back({group, domain, slot, 0, 0});
+        } catch (const std::bad_alloc&) {
+            error = "out of memory reading AOF control records";
             return nullptr;
         }
         plan->ticket_floor = std::max(plan->ticket_floor, group);
@@ -3524,10 +3978,23 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
         control_pos = next;
     }
 
+    const auto plain_kind = [](AofRecordKind kind) {
+        return kind == AofRecordKind::Put || kind == AofRecordKind::Del ||
+               kind == AofRecordKind::Flush || kind == AofRecordKind::DatabaseMap;
+    };
+    // A unit (records of one command on one shard) is joined records followed by its end
+    // marker, adjacent in its shard stream; one left open at a stream's end is torn: replay none.
+    constexpr uint64_t kJoined = uint64_t{1} << 63;
+    if (!domains.empty()) plan->order_torn_start.assign(plan->shard_count, SIZE_MAX);
     for (uint32_t sid = 0; sid < plan->shard_count; sid++) {
         const auto& section = plan->sections[sid];
         size_t record_pos = 0;
+        size_t domain = SIZE_MAX;
+        uint64_t open_unit = 0;
+        size_t open_start = 0;
         while (record_pos < section.size()) {
+            while (domain + 1 < domains.size() && domains[domain + 1].section_start[sid] <= record_pos)
+                domain++;
             AofRecordKind kind;
             uint8_t type = 0, encoding = 0;
             uint32_t key_len = 0;
@@ -3552,13 +4019,102 @@ std::unique_ptr<AofReplayPlan> aof_read_plan(const char* path, uint32_t expected
                 error = "AOF group fragment has no ticket";
                 return nullptr;
             }
+            const bool unit_end = kind == AofRecordKind::Timestamp && type == kAofUnitEndType;
+            if (domain != SIZE_MAX && group && (plain_kind(kind) || unit_end)) {
+                const uint64_t slot = group & ~kJoined;
+                if (plain_kind(kind) && (group & kJoined)) {
+                    if (open_unit != slot) {
+                        if (open_unit) {
+                            error = "interleaved AOF commit-order units";
+                            return nullptr;
+                        }
+                        open_unit = slot;
+                        open_start = record_pos;
+                    }
+                } else {
+                    if (unit_end) {
+                        if (open_unit != slot) {
+                            error = "AOF commit-order unit end without its records";
+                            return nullptr;
+                        }
+                        open_unit = 0;
+                    } else if (open_unit) {
+                        error = "interleaved AOF commit-order units";
+                        return nullptr;
+                    }
+                    try {
+                        domains[domain].slots.push_back(slot);  // a slot, not a ticket
+                    } catch (const std::bad_alloc&) {
+                        error = "out of memory reading AOF order slots";
+                        return nullptr;
+                    }
+                }
+            } else {
+                plan->ticket_floor = std::max(plan->ticket_floor, group);
+            }
+            plan->replayed_records++;
+            record_pos = next;
+        }
+        if (open_unit) plan->order_torn_start[sid] = open_start;
+    }
+
+    // Each domain's frontier: the end of the contiguous slot run that starts at its origin.
+    for (auto& domain : domains) {
+        std::sort(domain.slots.begin(), domain.slots.end());
+        domain.frontier = domain.origin - 1;
+        for (uint64_t slot : domain.slots) {
+            if (slot <= domain.frontier) continue;
+            if (slot != domain.frontier + 1) break;
+            domain.frontier = slot;
+        }
+        std::vector<uint64_t>().swap(domain.slots);
+    }
+    const auto kept = [&](size_t domain, uint64_t slot) {
+#ifdef TOMO_AOF13_NC_NO_CUT
+        // Negative-control image only: replay every record, as before strict13aof.
+        (void)domain;
+        (void)slot;
+        return true;
+#else
+        return domain == SIZE_MAX || slot < domains[domain].origin ||
+               slot <= domains[domain].frontier;
+#endif
+    };
+    try {
+        for (const ControlEntry& entry : entries) {
+            if (!kept(entry.domain, entry.slot)) {
+                plan->order_cut_records++;
+                continue;
+            }
+            if (entry.ticket)
+                plan->committed_groups.insert(entry.ticket);
+            else
+                plan->function_journal.emplace_back(
+                    reinterpret_cast<const char*>(plan->control_section.data() + entry.payload),
+                    entry.length);
+        }
+    } catch (const std::bad_alloc&) {
+        error = "out of memory reading AOF control records";
+        return nullptr;
+    }
+    for (uint32_t sid = 0; sid < plan->shard_count; sid++) {
+        const auto& section = plan->sections[sid];
+        size_t record_pos = 0;
+        size_t domain = SIZE_MAX;
+        while (record_pos < section.size()) {
+            while (domain + 1 < domains.size() && domains[domain + 1].section_start[sid] <= record_pos)
+                domain++;
+            const uint8_t* h = section.data() + record_pos;
+            const AofRecordKind kind = static_cast<AofRecordKind>(h[4]);
+            const uint64_t group = snapshot_get_u64(h + 32);
             if ((kind == AofRecordKind::GroupPut || kind == AofRecordKind::GroupDel ||
                  kind == AofRecordKind::GroupDatabaseMap || kind == AofRecordKind::GroupFlush) &&
                 !plan->committed_groups.count(group))
                 plan->groups_skipped++;
-            plan->ticket_floor = std::max(plan->ticket_floor, group);
-            plan->replayed_records++;
-            record_pos = next;
+            if (domain != SIZE_MAX && group && plain_kind(kind) &&
+                (!kept(domain, group & ~kJoined) || record_pos >= plan->order_torn_start[sid]))
+                plan->order_cut_records++;
+            record_pos += kRecordHeaderBytes + snapshot_get_u32(h + 8) + snapshot_get_u64(h + 16);
         }
     }
     if (plan->ticket_floor == UINT64_MAX) {
@@ -3595,6 +4151,11 @@ bool aof_read_recovery(const Config& config, uint32_t expected_shards,
                                   exists, local_warning, error);
         if (!error.empty()) return false;
         if (!local_warning.empty()) warning = local_warning;
+        if (plan && plan->order_cut_records) {
+            if (!warning.empty()) warning += "; ";
+            warning += "commit-order cut: " + std::to_string(plan->order_cut_records) +
+                       " records past the order frontier were not replayed";
+        }
         if (plan) increments.push_back(std::move(plan));
         return true;
     }
@@ -3655,6 +4216,13 @@ bool aof_read_recovery(const Config& config, uint32_t expected_shards,
             if (!warning.empty()) warning += "; ";
             warning += entry.second + ": " + local_warning;
         }
+        if (plan->order_cut_records) {
+            // strict13aof: records written past a gap in the strict commit order.
+            if (!warning.empty()) warning += "; ";
+            warning += entry.second + ": commit-order cut: " +
+                       std::to_string(plan->order_cut_records) +
+                       " records past the order frontier were not replayed";
+        }
         increments.push_back(std::move(plan));
     }
     increments.back()->replayed_records = replayed;
@@ -3679,10 +4247,36 @@ bool aof_load_shard(const AofReplayPlan& plan, Server& server, Shard& shard, std
     const int64_t now = now_realtime_ms();
     shard.set_cached_now_ms(now);
     const RecoverySections sources(plan.routing_version, plan.shard_count, shard);
+    const auto& domains = plan.order_domains;
     for (uint32_t source = sources.first; source < sources.end; ++source) {
         const std::vector<uint8_t>& section = plan.sections[source];
         size_t pos = 0;
+        size_t domain = SIZE_MAX;
         while (pos < section.size()) {
+            // strict13aof: a plain record slotted in an order domain past the domain's
+            // frontier is not replayed (aof_read_plan); everything else as before.
+            while (domain + 1 < domains.size() && domains[domain + 1].section_start[source] <= pos)
+                domain++;
+            if (domain != SIZE_MAX && section.size() - pos >= kRecordHeaderBytes) {
+                const uint8_t* h = section.data() + pos;
+                const AofRecordKind plain = static_cast<AofRecordKind>(h[4]);
+                const uint64_t slot = snapshot_get_u64(h + 32) & ~(uint64_t{1} << 63);
+#ifdef TOMO_AOF13_NC_NO_CUT
+                const bool cut = false;  // negative-control image only
+#else
+                const bool cut = true;
+#endif
+                // Past the frontier, or a unit torn at the stream's end (no end marker).
+                if (cut && slot &&
+                    (plain == AofRecordKind::Put || plain == AofRecordKind::Del ||
+                     plain == AofRecordKind::Flush || plain == AofRecordKind::DatabaseMap) &&
+                    ((slot >= domains[domain].origin && slot > domains[domain].frontier) ||
+                     (source < plan.order_torn_start.size() &&
+                      pos >= plan.order_torn_start[source]))) {
+                    pos += kRecordHeaderBytes + snapshot_get_u32(h + 8) + snapshot_get_u64(h + 16);
+                    continue;
+                }
+            }
             AofRecordKind kind;
             uint8_t type = 0, encoding = 0;
             uint32_t key_len = 0;
@@ -3796,6 +4390,11 @@ bool aof_record_local_op(Shard& shard, Op& op, AofOwnerContext& context) {
     if (!step || first >= op.argc()) return true;
     last = std::min(last, op.argc() - 1);
     bool ok = true;
+#if TOMO_STRICT_BUILD
+    // strict13aof: a command's records on this shard replay whole or not at all.
+    const bool unit = last - first >= step;
+    if (unit) shard.store().aof().begin_unit();
+#endif
     for (uint32_t arg = first; arg <= last; arg += step) {
         const Slice key = op.arg(arg);
         const uint64_t hash =
@@ -3803,6 +4402,9 @@ bool aof_record_local_op(Shard& shard, Op& op, AofOwnerContext& context) {
         ok &= shard.store().aof().record_post_image(shard.store(), hash, key, context);
         if (last - arg < step) break;
     }
+#if TOMO_STRICT_BUILD
+    if (unit) ok &= shard.store().aof().end_unit(&context);
+#endif
     return ok;
 }
 

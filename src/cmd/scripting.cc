@@ -39,9 +39,9 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
 extern "C" {
-#if TOMO_SINGLE_DATABASE
-// The boot-selected variants share the Lua implementation, but own their C++
-// contexts, stores and callbacks. Only the primary TU emits Lua's C symbols.
+#if TOMO_SINGLE_DATABASE || TOMO_STRICT_ENGINE
+// The boot-selected variants (and the strict engine) share the Lua implementation, but own their
+// C++ contexts, stores and callbacks. Only the primary default TU emits Lua's C symbols.
 #include "../../third_party/lua/lua.h"
 #include "../../third_party/lua/lauxlib.h"
 #include "../../third_party/lua/lualib.h"
@@ -61,7 +61,7 @@ int luaopen_cjson(lua_State*);
 int luaopen_cmsgpack(lua_State*);
 int luaopen_bit(lua_State*);
 int luaopen_struct(lua_State*);
-#if !TOMO_SINGLE_DATABASE
+#if !TOMO_SINGLE_DATABASE && !TOMO_STRICT_ENGINE
 // Keep the small stack rotation at its caller, as in the isolated scripting
 // POST. The larger cache must not turn it into an extra VM API round trip.
 __attribute__((always_inline)) void lua_insert(lua_State*, int);
@@ -545,9 +545,9 @@ bool command_name_is(const CommandSpec& spec, const char* expected) {
 bool script_command_allowed(const CommandSpec& spec, const Op& nested) {
     const uint32_t argc = nested.argc();
     // A workbench retains value encoding but not owner eviction clocks/policy.
-    if (spec.script_extended && command_name_is(spec, "OBJECT") && argc > 1 &&
+    if (spec.script_extended() && command_name_is(spec, "OBJECT") && argc > 1 &&
         (nested.arg(1).eq_icase("idletime") || nested.arg(1).eq_icase("freq"))) return false;
-    if (!spec.script_allowed) return false;
+    if (!spec.script_allowed()) return false;
     // These direct handlers accept a variadic key range. Until nested multi-key
     // accounting is implemented, only their one-key form may run.
     if (spec.flags & CmdFlags::MultiShard) return argc == 2;
@@ -803,7 +803,7 @@ __attribute__((noinline)) void script_monitor_context(ScriptContext& context) {
 
 __attribute__((always_inline)) inline void script_nested_handler(ScriptContext& context, Op& nested,
                                                                  const CommandSpec& spec) {
-    if (spec.script_extended && command_name_is(spec, "TIME")) {
+    if (spec.script_extended() && command_name_is(spec, "TIME")) {
         // All owner handlers use this activation's pinned millisecond cut. Do
         // not sample CLOCK_REALTIME again on either the owner or workbench.
         const uint64_t ms = static_cast<uint64_t>(context.shard->now_ms());
@@ -815,7 +815,7 @@ __attribute__((always_inline)) inline void script_nested_handler(ScriptContext& 
         script_cost_note(4);
         return;
     }
-    if (spec.script_extended) script_cost_note(3);
+    if (spec.script_extended()) script_cost_note(3);
     spec.handler(*context.shard, nested);
 }
 

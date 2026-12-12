@@ -346,8 +346,8 @@ inline void prepare(Op& op) {
     op.wb_route_shard = kNoShard;
 }
 inline void command(Op& op, const CommandSpec& spec) {
-    op.wb_class = spec.wb_class;
-    if (spec.wb_class == Multi && spec.first_key > 0 && spec.first_key < 4 &&
+    op.wb_class = spec.wb_class();
+    if (spec.wb_class() == Multi && spec.first_key > 0 && spec.first_key < 4 &&
         spec.key_step > 0 && spec.key_step < 4 && spec.last_key < 16)
         op.wb_key_range = spec.first_key | (spec.key_step << 2) |
                           (std::max<int>(spec.last_key, 0) << 4);

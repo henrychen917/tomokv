@@ -213,10 +213,25 @@ public:
     // ---- producer side (the parser / io thread) ------------------------------------------------
     uint64_t dispatch_id() const { return dispatch_.load(std::memory_order_relaxed); }
     uint64_t flush_id() const { return flush_.load(std::memory_order_acquire); }
+#if TOMO_STRICT_BUILD
+    uint64_t strict_flush_id() const { return flush_.load(std::memory_order_seq_cst); }
+#endif
 
     uint32_t in_flight() const { return static_cast<uint32_t>(dispatch_id() - flush_id()); }
     bool full() const { return in_flight() >= Capacity; }
     bool quiesced() const { return dispatch_id() == flush_id(); }
+
+    // Ordinary strict admission maintains at most one unfinished op, the youngest.
+    // A busy escape completing behind it holds BarrierOwner::BusyEscape until a
+    // full-prefix scan proves completion; it cannot use this shortcut alone.
+    // Done/AofWait are monotone until retirement. Acquire orders effect publication
+    // before the subsequent drawn-then-safe watermark loads.
+    bool strict_all_finished() const {
+        const uint64_t end = dispatch_id();
+        if (end == flush_id()) return true;
+        const OpState state = at(end - 1).state.load(std::memory_order_acquire);
+        return state == OpState::Done || state == OpState::AofWait;
+    }
     PlainReadHold& plain_hold() { return plain_hold_; }
 
     // Claim the next slot to fill. Null when the window is full — the caller must stop parsing and
@@ -275,7 +290,12 @@ public:
     // Publish the slot claimed by acquire(). RELEASE: everything written into the slot must be
     // visible to the consumer before it can observe the new dispatch_id. Separate from acquire()
     // because the parser may abandon a half-built op without advancing the ROB.
-    void publish() { dispatch_.store(dispatch_id() + 1, std::memory_order_release); }
+    void publish() {
+#if TOMO_STRICT_BUILD
+        order::classify_local_completion(at(dispatch_id()));
+#endif
+        dispatch_.store(dispatch_id() + 1, std::memory_order_release);
+    }
 
     // Undo the last publish(). Only legal while the op is still un-dispatched, i.e. no worker can
     // have marked it Done -- which is exactly the refused-dispatch path. Safe even if a sender has
@@ -715,9 +735,18 @@ public:
         const uint64_t d = rob_drain_cut.rob == this ? std::min(dispatched, rob_drain_cut.end) : dispatched;
         uint64_t f = flush_.load(std::memory_order_relaxed);
         uint32_t n = 0;
+#if TOMO_STRICT_BUILD
+        // Consume this thread's strict authorization: every reply it admitted
+        // must be classified and inside M when it actually retires here.
+        const order::RetireCut cut = order::retire_cut.rob == this ? order::retire_cut : order::RetireCut{};
+        if (cut.rob) order::retire_cut = {};
+#endif
         while (f != d) {
             Op& op = *slot(static_cast<uint32_t>(f) & kMask, false);
             if (op.state.load(std::memory_order_acquire) != OpState::Done) break;
+#if TOMO_STRICT_BUILD
+            if (f < cut.end) order::assert_retired(op, cut.m);
+#endif
             sink(op);  // the acquire above orders the reply bytes
 #ifdef TOMO_TXNORDER_DEBUG
             txn_debug_writer_retire(&op);

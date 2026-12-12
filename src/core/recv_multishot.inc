@@ -27,7 +27,9 @@
 //  - Backpressure: the first parked slice cancels the request, so the socket buffer and TCP
 //    flow control hold the rest, as when the single-shot path leaves its recv unarmed. Parked
 //    bytes are delivered in flush_ready before its re-parse; the request is re-armed from
-//    arm_recv once the FIFO is empty. ENOBUFS (empty ring) ends a request the same way.
+//    arm_recv once the FIFO is empty. ENOBUFS (empty ring) ends a request the same way, and its
+//    connection then takes one single-shot recv into its read buffer before multishot again
+//    (msr_bridge): re-arming multishot alone can lose the buffer race on every pass.
 //  - Parked slices never cross threads: a transfer copies them into the read buffer first
 //    (the ROB is quiescent, so the buffer may grow to the query-buffer limit).
     static_assert(RecvBufferRing::kNoSlice == Client::kMsrNone, "one 'no parked slice' id");
@@ -269,17 +271,28 @@
         // Adaptive single-shot state: back to multishot only after kRecvAdaptiveStreak small
         // single-shot receives in a row, onto an empty read buffer (so the first multishot
         // completion does not find unparsed input and switch straight back), and while the ring
-        // has a buffer.
+        // has a buffer. The ENOBUFS bridge takes exactly one single-shot receive, then returns.
         if (__builtin_expect(c->msr_single(), false)) {
-            if (c->msr_streak() < kRecvAdaptiveStreak || c->rlen() != c->rpos() ||
-                msr_buffers(c).pinned() >= msr_buffers(c).count())
-                return true;
-            c->set_msr_streak(0);
-            c->msr_clear(Client::kMsrSingle | Client::kMsrEnded);  // a switch, not a re-arm
-            RecvMultishotCounters::bump(msr_stats_->to_multishot);
+            const uint8_t streak = c->msr_streak();
+            if (streak == kRecvBridgeArmed) return true;
+            if (streak == kRecvBridgeDone) {
+                c->set_msr_streak(0);
+                c->msr_clear(Client::kMsrSingle);  // the bridge ended its turn: a re-arm
+            } else {
+                if (streak < kRecvAdaptiveStreak || c->rlen() != c->rpos() ||
+                    msr_buffers(c).pinned() >= msr_buffers(c).count())
+                    return true;
+                c->set_msr_streak(0);
+                c->msr_clear(Client::kMsrSingle | Client::kMsrEnded);  // a switch, not a re-arm
+                RecvMultishotCounters::bump(msr_stats_->to_multishot);
+            }
         }
-        // Every buffer is pinned by parked bytes: an armed request could end in ENOBUFS.
-        if (__builtin_expect(msr_buffers(c).pinned() >= msr_buffers(c).count(), false)) return false;
+        // Every buffer is pinned by parked bytes: an armed request could end in ENOBUFS. Bridge
+        // instead of waiting for other connections to release them.
+        if (__builtin_expect(msr_buffers(c).pinned() >= msr_buffers(c).count(), false)) {
+            msr_bridge(c);
+            return true;
+        }
         io_uring_sqe* s = ring_.sqe();
         if (!s) {
             self_->sig().sqe_starved++;
@@ -339,6 +352,10 @@
     // unparsed input) restarts the count of small receives.
     [[gnu::noinline]] void msr_single_recv(Client* c, int res) {
         if (!c->msr_single()) return;
+        if (__builtin_expect(c->msr_streak() == kRecvBridgeArmed, false)) {
+            c->set_msr_streak(kRecvBridgeDone);  // the bridge received; the next arm is multishot
+            return;
+        }
         RecvMultishotCounters::bump(msr_stats_->single_recvs);
         if (static_cast<uint32_t>(res) >= kRecvAdaptiveBytes || c->rlen() != c->rpos())
             c->set_msr_streak(0);
@@ -393,9 +410,26 @@
             return false;
         }
         // Final data (CQ overflow), backpressure/rollback cancellation or an empty ring: re-armed
-        // from flush_ready's arm_recv once nothing is parked.
+        // from flush_ready's arm_recv once nothing is parked; an empty ring through the bridge.
+        // (A connection already switching to single-shot keeps that adaptive state.)
+        if (res == -ENOBUFS && !c->msr_single()) msr_bridge(c);
         mark_active(c);
         return true;
+    }
+
+    // The ENOBUFS bridge. After the CQ drain this loop returns every buffer at once, then re-arms
+    // the connections whose requests ended; the kernel issues those arms in submission order, and
+    // one request keeps taking buffers while its socket stays non-empty (up to 32 per issue), so
+    // the first one or two arms with queued input take the whole ring and every later arm of the
+    // batch ends in ENOBUFS again. Completion order then decides the next batch's order, so a
+    // connection could lose this race on every pass for seconds while its socket holds data (and
+    // its client, having sent its whole pipeline, sends nothing that would change the order).
+    // One plain recv into the read buffer needs no provided buffer, so it always makes progress;
+    // the arm after its completion is multishot again (msr_arm). Parked bytes still go first:
+    // msr_arm arms nothing while the FIFO holds bytes.
+    [[gnu::cold, gnu::noinline]] void msr_bridge(Client* c) {
+        c->msr_set(Client::kMsrSingle);
+        c->set_msr_streak(kRecvBridgeArmed);
     }
 
     // Completion for a connection whose transfer waits on this ring. The final completion, not

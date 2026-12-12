@@ -40,6 +40,10 @@
 // hash again before masking. Hash tags reject mismatches before loading key bytes.
 #pragma once
 #include "../core/exec1s.h"
+#if TOMO_STRICT_BUILD
+#include "../core/order_watermark.h"
+#include "strict_reads.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include "../base/tomo_assert.h"
@@ -64,6 +68,7 @@
 #include "atomic_mvcc.h"
 #include "foreign_read_safety.h"
 #include "read_local_reclaim.h"
+#include "hash_read_view.h"
 #include "../snapshot/format.h"
 #include "../persist/aof.h"
 
@@ -600,7 +605,10 @@ struct ReadLocalStoreState {
     std::unique_ptr<ResizeRetirement> resize_retirement;
     uint32_t table_mutation_depth = 0;
     uint32_t pending_count = 0;
+    HashViewCache* hash_views_owner = nullptr;  // existing line-23 padding; owner only
     ForeignReadSafety foreign_reads{};
+    HashViewCache* hash_views = nullptr;  // boot-latched reader directory, away from owner writes
+    ~ReadLocalStoreState() { delete hash_views_owner; }
 };
 static_assert(std::is_standard_layout_v<ReadLocalStoreState>);
 static_assert(offsetof(ReadLocalStoreState, atomic) == 0);
@@ -615,7 +623,9 @@ static_assert(offsetof(ReadLocalStoreState, resize_retirement) == 1400 + 64);
 static_assert(offsetof(ReadLocalStoreState, table_mutation_depth) == 1408 + 64);
 static_assert(offsetof(ReadLocalStoreState, pending_count) == 1412 + 64);
 static_assert(offsetof(ReadLocalStoreState, foreign_reads) == 1472 + 64);
-static_assert(sizeof(ReadLocalStoreState) == 1472 + 64 + sizeof(ForeignReadSafety));
+static_assert(offsetof(ReadLocalStoreState, hash_views_owner) == 1480);
+static_assert(offsetof(ReadLocalStoreState, hash_views) == 1536 + sizeof(ForeignReadSafety));
+static_assert(sizeof(ReadLocalStoreState) == 1536 + sizeof(ForeignReadSafety) + 64);
 
 // Hash-field TTLs, defined in src/cmd/t_hash_ttl.cc. The store owns the ATTENTION (which keys carry
 // field deadlines, and the bounded cycle that revisits them); the hash lane owns the reap itself,
@@ -791,6 +801,14 @@ public:
             std::free(tab_[0]);
             throw std::bad_alloc();
         }
+#if TOMO_STRICT_BUILD
+        // Boot-owned sidecar, transferred with the store on shard migration.
+        if (!atomic_ensure_pending()) {
+            destroy_storesize();
+            std::free(tab_[0]);
+            throw std::bad_alloc();
+        }
+#endif
     }
     ~FlatStore() {
         // At process teardown no reader survives. Collapse pending entries first so the ordinary
@@ -848,6 +866,8 @@ public:
         ReadLocalTableGuard ownership_change(*this);
         read_local_store_state_required().retire_sink = sink;
     }
+    #include "flatstore_hashview.inc"
+
     bool read_local_enabled() const { return read_local_enabled_; }
     bool read_retirement_available() const {
         if (!read_local_enabled_) return true;
@@ -1041,6 +1061,10 @@ public:
             // the old-table match/stopper is the last word that decided the complete lookup.
             if (old_slot) slot = old_slot;
         }
+#if TOMO_STRICT_BUILD
+        if (object && strict_local_ttl_refused(object))
+            return {ReadLocalProbeResult::AtomicPending, nullptr, nullptr, state};
+#endif
 #if defined(TOMO_CORE_CONCURRENCY_TEST) || defined(TOMO_PROBEADAPTER_TEST)
         if (test_read_local_captured) test_read_local_captured(*this);
 #endif
@@ -1077,6 +1101,12 @@ public:
     bool published_field_ttl_attention() const noexcept;
     uint64_t published_avg_deadline(uint8_t physical = 0) const;
     uint64_t published_database_counts(uint8_t physical) const;
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: one database's (namespace's) physical key count on this owner, exact at every
+    // owner instant (storesize_replace keeps the owner rows; size() in the one-database image).
+    // Owner thread only. The census's counter path (atomic_census_records) starts from it.
+    uint32_t owner_database_keys(uint8_t physical) const;
+#endif
     [[gnu::noinline]] void publish_database_counts() const noexcept;
     // Hashes in this shard carrying at least one field deadline. THE gate for the whole hash-field
     // TTL feature: a shard that has never seen HEXPIRE reads zero here and every hash command pays
@@ -1211,6 +1241,9 @@ public:
     // is serialized incrementally and marked with kTombBit; traversal clears the mark and
     // skips the post-cut value. Pending keeps the caller from mutating that object yet.
     SnapshotWriteResult snapshot_prepare_write(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+        strict_mark_key(h);
+#endif
         if (__builtin_expect(read_local_enabled_, false))
             return snapshot_prepare_write_read_local(h, key);
         if (!snapshot_active_) return SnapshotWriteResult::Ready;
@@ -1322,13 +1355,27 @@ public:
     }
 
     KvObj* find(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD && !defined(NDEBUG)
+        order::assert_read_context(atomic_read_epoch_);
+#endif
         // Lookup must not inherit a resize's QSBR retirement wait. Both tables remain searchable;
         // mutations and owner maintenance advance rehashing, including its final table retirement.
         KvObj* found = nullptr;
+#if TOMO_STRICT_BUILD
+        bool strict_observed = false;  // atomic_resolve records its own observation
+#endif
         if (__builtin_expect(atomic_pending_ != nullptr, false) &&
             __builtin_expect(atomic_pending_->live != 0, false)) {
             found = atomic_resolve(h, key, atomic_read_epoch_);
+#if TOMO_STRICT_BUILD
+            strict_observed = true;
+#endif
         } else {
+#if TOMO_STRICT_BUILD
+            strict_mark_lookup(h);
+            order::resolved_ticket = 0;
+            order::resolved_versioned = false;
+#endif
             if (KvObj* o = find_in(0, h, key)) found = live_or_expire(0, h, key, o);
             if (rehashing()) {
                 if (!found)
@@ -1339,15 +1386,27 @@ public:
         // CLIENT NO-TOUCH rides INSIDE that branch -- with maxmemory off (the default) the
         // no-touch byte is never even loaded, because && short-circuits.
         if (__builtin_expect(maxmemory_enabled_ && !no_touch_, false) && found) touch(found);
+#if TOMO_STRICT_BUILD
+        // The mark is read after the lookup, including any reap it performed.
+        if (!strict_observed)
+            order::observe_read(this, h, key, found, atomic_read_epoch_, order::resolved_ticket,
+                                strict_key_mark(h));
+#endif
         return found;
     }
 
     KvObj* find_notify(uint64_t h, Slice key, FlatNotifySink* sink) {
+#if TOMO_STRICT_BUILD
+        strict_mark_lookup(h);
+#endif
         KvObj* candidate = find_in(0, h, key);
         if (!candidate && rehashing()) candidate = find_in(1, h, key);
         const bool expired = candidate && deadline_elapsed(h, candidate, cached_now_ms_) &&
                              !(snapshot_active_ && candidate == find_in(1, h, key));
         if (expired && !client_pause_expiry_held() && !notify_read_resolves_versions() &&
+#if TOMO_STRICT_BUILD
+            !strict_expiry_pinned(h) &&
+#endif
             read_retirement_available())
             notify_emit(sink, NOTIFY_EXPIRED, NotifyEventId::Expired, candidate->key());
         KvObj* found = find(h, key);
@@ -1372,6 +1431,9 @@ public:
     // Frozen snapshot objects and transaction/script predecessors always use replacement.
     OverwriteResult try_external_patch(uint64_t h, Slice key, Slice bytes, uint32_t offset,
                                        uint32_t length, bool preserve_ttl) {
+#if TOMO_STRICT_BUILD
+        strict_mark_key(h);
+#endif
 #ifdef TOMO_VALCOST_PRE
         return OverwriteResult::NotPossible;
 #endif
@@ -1416,6 +1478,9 @@ public:
     // than "new <= old" because good_size() is recomputed from the header — letting the real
     // allocation and the implied one diverge would silently break the resident estimate.
     OverwriteResult try_overwrite(uint64_t h, Slice key, Slice val) {
+#if TOMO_STRICT_BUILD
+        strict_mark_key(h);
+#endif
         if (__builtin_expect(read_local_enabled_, false))
             return try_overwrite_read_local(h, key, val);
         KvObj* o = find_without_touch(h, key);
@@ -1692,11 +1757,19 @@ public:
     uint8_t published_lru_clock() const { return cached_lru_clock_; }
     // OBJECT must not count as an access: reporting idle time through find() would reset the very
     // metadata being reported. Redis solves the same problem with LOOKUP_NOTOUCH.
-    KvObj* find_no_touch(uint64_t h, Slice key) { return find_without_touch(h, key); }
+    KvObj* find_no_touch(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+        strict_mark_lookup(h);
+#endif
+        return find_without_touch(h, key);
+    }
     // MEMORY USAGE asks what an entry costs, not whether it is readable. Redis answers it from a
     // raw dictionary lookup with no expire check, so an elapsed-but-unreaped key still reports its
     // footprint -- which is the honest answer, since those bytes are still resident.
     KvObj* find_resident(uint64_t h, Slice key) const {
+#if TOMO_STRICT_BUILD
+        strict_mark_lookup(h);
+#endif
         if (KvObj* object = find_in(0, h, key)) return object;
         return rehashing() ? find_in(1, h, key) : nullptr;
     }
@@ -1708,6 +1781,10 @@ public:
     }
     bool deadline_elapsed(uint64_t h, const KvObj* object, int64_t now_ms) const {
         const int64_t at = deadline(h, object);
+#if TOMO_STRICT_BUILD
+        if (at >= 0 && at < now_ms)
+            const_cast<FlatStore*>(this)->strict_expired(now_ms);
+#endif
         return at >= 0 && at < now_ms;  // Redis keyIsExpired(): now > at; live at now == at
     }
     // The deadline WATCH pins on an armed key. Redis probes the key with LOOKUP_NOTOUCH and does
@@ -1838,6 +1915,9 @@ public:
     TtlResult try_publish_deadline(uint64_t h, KvObj* object, int64_t value);
 
     TtlResult set_expire(uint64_t h, Slice key, int64_t expire_at_ms) {
+#if TOMO_STRICT_BUILD
+        strict_mark_member(h);  // TTL membership (INFO keyspace expires)
+#endif
         if (__builtin_expect(read_local_enabled_, false))
             return set_expire_read_local(h, key, expire_at_ms);
         KvObj* old = find(h, key);
@@ -1855,6 +1935,9 @@ public:
     }
 
     TtlResult set_expire_notify(uint64_t h, Slice key, int64_t expire_at_ms, FlatNotifySink* sink) {
+#if TOMO_STRICT_BUILD
+        strict_mark_member(h);  // TTL membership (INFO keyspace expires)
+#endif
         if (__builtin_expect(read_local_enabled_, false))
             return set_expire_notify_read_local(h, key, expire_at_ms, sink);
         KvObj* old = find_notify(h, key, sink);
@@ -1872,6 +1955,9 @@ public:
     }
 
     TtlResult persist(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+        strict_mark_member(h);  // TTL membership (INFO keyspace expires)
+#endif
         KvObj* old = find(h, key);
         if (!old) return TtlResult::Missing;
         if (deadline(h, old) < 0) return TtlResult::NoChange;
@@ -1884,6 +1970,9 @@ public:
     }
 
     TtlResult persist_notify(uint64_t h, Slice key, FlatNotifySink* sink) {
+#if TOMO_STRICT_BUILD
+        strict_mark_member(h);  // TTL membership (INFO keyspace expires)
+#endif
         KvObj* old = find_notify(h, key, sink);
         if (!old) return TtlResult::Missing;
         if (deadline(h, old) < 0) return TtlResult::NoChange;
@@ -1902,6 +1991,10 @@ public:
     // Finding an object from its full hash follows only that hash's FlatStore probe run; it never
     // scans the table or keyspace.
     uint32_t active_expire(uint32_t budget) {
+#if TOMO_STRICT_BUILD
+        // F4: a whole-shard pin stops the pass; key pins skip only their keys.
+        if (strict_expiry_pinned_shard()) return 0;
+#endif
         // Expiry after the cut is a post-cut deletion.  Leaving the object physically present lets
         // traversal serialize its absolute deadline; find() still reports it logically absent.
         if (snapshot_active_) return 0;
@@ -1926,6 +2019,9 @@ public:
                 return;
             }
             if (at >= cached_now_ms_) return;  // Redis active expiry reaps only once now > at
+#if TOMO_STRICT_BUILD
+            if (strict_expiry_pinned(h)) return;
+#endif
             if (!read_retirement_available()) {
                 removed++;
                 return;
@@ -1950,6 +2046,9 @@ public:
     // degenerate into a keyspace walk. Reaping is the ex thread touching its own shard, so it is
     // legal here for exactly the reason active_expire() is.
     uint32_t active_expire_fields(uint32_t budget) {
+#if TOMO_STRICT_BUILD
+        if (strict_expiry_pinned_shard()) return 0;
+#endif
         if (snapshot_active_) return 0;
         uint32_t removed = 0;
         field_expires_.sample(budget, [&](uint64_t h) {
@@ -1965,6 +2064,9 @@ public:
                 return;
             }
             if (atomic_has_record(h, o->key())) return;
+#if TOMO_STRICT_BUILD
+            if (strict_expiry_pinned(h)) return;
+#endif
             if (!read_retirement_available()) {
                 removed++;
                 return;
@@ -1973,6 +2075,9 @@ public:
             const size_t before = kvobj_size(o);
             const bool empty = hash_ttl_active_reap(*this, o, cached_now_ms_, reaped);
             if (!reaped && !empty) return;
+#if TOMO_STRICT_BUILD
+            strict_mark_key(h);  // in-place field reap
+#endif
             const Slice key = o->key();
             notify_flat_store_emit(this, NOTIFY_HASH, NotifyEventId::Hexpired, key);
             field_expired_ += reaped;
@@ -2035,6 +2140,9 @@ public:
     // Armed calls delegate to release publication/QSBR. Failed leaves o with the caller;
     // MaxmemoryOom reports admission refusal, which may already have evicted other keys.
     InsertResult insert(uint64_t h, KvObj* o) {
+#if TOMO_STRICT_BUILD
+        StrictMemberMark strict_mark(*this, h);
+#endif
         if (__builtin_expect(read_local_enabled_, false)) return insert_read_local(h, o);
         const bool capturing = rehashing() && snapshot_active_;
         if (rehashing()) {
@@ -2098,6 +2206,9 @@ public:
     }
 
     bool erase(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+        StrictMemberMark strict_mark(*this, h);
+#endif
         if (__builtin_expect(read_local_enabled_, false)) return erase_read_local(h, key);
         if (rehashing() && !snapshot_active_) rehash_step();
         bool expired = false;
@@ -2118,6 +2229,9 @@ public:
     // FLUSH use this owner-only path: no expiry event, AOF DEL, or expiry count.
     // erase_in retains the ordinary snapshot/QSBR retirement rules.
     bool erase_resident(uint64_t h, Slice key) {
+#if TOMO_STRICT_BUILD
+        StrictMemberMark strict_mark(*this, h);
+#endif
         if (erase_in(0, h, key) || (rehashing() && erase_in(1, h, key))) {
             maybe_start_shrink();
             return true;
@@ -2152,6 +2266,9 @@ public:
     // FLUSH is intentionally proportional to the table capacity it discards. Borrowed string
     // values move to the borrow retirement list, so a send already in flight remains valid.
     void clear() {
+#if TOMO_STRICT_BUILD
+        strict_mark_epoch();
+#endif
         if constexpr (kSingleDatabase) {
             // A new volatile population must never inherit the flushed sample.
             StoreSizeState* state;
@@ -2194,6 +2311,9 @@ public:
     // allocations and their slot numbering until the capture walker releases its cursor; turn all
     // live entries into ordinary tombstones instead of freeing the tables as clear() does.
     void clear_during_snapshot() {
+#if TOMO_STRICT_BUILD
+        strict_mark_epoch();
+#endif
         if constexpr (kSingleDatabase) {
             // Capture retains table slots, but the monitoring population is gone.
             StoreSizeState* state;
@@ -2856,6 +2976,9 @@ private:
     // notification callbacks are outside that allocation/back-pressure guarantee.
     template <bool ProtectKey = true>
     KvObj* choose_victim(Slice protected_key) {
+#if TOMO_STRICT_BUILD
+        if (strict_expiry_pinned()) return nullptr;
+#endif
         if (__builtin_expect(read_local_enabled_, false))
             return choose_victim_read_local<ProtectKey>(protected_key);
         KvObj* best = nullptr;
@@ -3319,6 +3442,9 @@ private:
 
     friend struct FlatStoreLayoutLock;
     friend class AofProducer;
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+    friend struct CoreConcurrencyTest;
+#endif
 #ifdef TOMO_STORE_REGRESSION_TEST
     friend struct FlatStoreRegressionTest;
 #endif

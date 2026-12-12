@@ -1,9 +1,9 @@
 // Exercise the real executor's local continuation and H3 service boundary.
 #define TOMO_CORE_CONCURRENCY_TEST
 #define TOMO_STORE_REGRESSION_TEST
-#define main txn_chain_core_unused_main
+#define TOMO_CORE_CONCURRENCY_EMBED
 #include "tests/core_concurrency_unit.cc"
-#undef main
+#undef TOMO_CORE_CONCURRENCY_EMBED
 #define main txn_chain_atomic_unused_main
 #include "tests/atomic_survivors_unit.cc"
 #undef main

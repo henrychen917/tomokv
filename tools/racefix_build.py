@@ -6,6 +6,11 @@ import source_tokens as cpp
 import shutil
 
 
+MAKEFILE_TOOLS = ('assert_map.py', 'strictorder_tools.mk', 'strict_engine_ldscript.py', 'strict_engine_layout.py',
+                  'strict_boot_link.py', 'lbstall_artifacts.py',
+                  'source_tokens.py')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
@@ -17,7 +22,11 @@ def main():
     for directory in ('src', 'third_party'):
         shutil.copytree(root / directory, output / directory, dirs_exist_ok=True)
     (output / 'tools').mkdir(exist_ok=True)
-    shutil.copy2(root / 'tools/assert_map.py', output / 'tools/assert_map.py')
+    # Exactly what the copied Makefile's `all` reads: the assert map generator, the
+    # strictorder_tools.mk include, the strict-boot linker script ($(BIN)), the two
+    # post-compile ELF adapters (db0 strict_boot.o and main.o) and the modules they import.
+    for name in MAKEFILE_TOOLS:
+        shutil.copy2(root / 'tools' / name, output / 'tools' / name)
     (output / 'tests').mkdir(exist_ok=True)
     shutil.copy2(root / 'tests/racefix_hook.h', output / 'tests/racefix_hook.h')
     shutil.copy2(root / 'Makefile', output / 'Makefile')

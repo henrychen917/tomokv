@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
     const std::string kind = argv[1];
     const bool transfer = kind == "transfer", client = kind == "client";
     auto owner = std::make_unique<ThreadCtx>();
-    owner->init(1, Role::Ifid, 2, 0, 0);
+    owner->init(1, Role::Ifid, 2, 0);
     if (!owner->init_task_inbox_local_fused()) return 2;
     auto& mask = client     ? owner->client_notify_
                  : transfer ? owner->transfer_notify_

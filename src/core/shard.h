@@ -120,10 +120,25 @@ public:
     void set_stream_limits(const StreamLimits& value) { stream_limits_ = value; }
 
     void set_cached_now_ms(int64_t now_ms, uint8_t lru_clock = 0) {
+#if TOMO_STRICT_BUILD
+        // STRICT4MK: a task start, poll or maintenance pass is not a change;
+        // certificates use per-key marks, so nothing is counted here.
+        now_ms = std::max(now_ms, store_.strict_expired_through());
+#endif
         now_ms_ = now_ms;
         store_.set_cached_now_ms(now_ms);
         store_.set_cached_lru_clock(lru_clock);
     }
+#if TOMO_STRICT_BUILD
+    // Cleanup that only inspects retained records is not a value change. A
+    // collapse changes the visible ticket and goes through the physical
+    // exchange, which marks the key.
+    void strict_cleanup_now_ms(int64_t now_ms, uint8_t lru_clock) {
+        now_ms_ = std::max(now_ms, store_.strict_expired_through());
+        store_.set_cached_now_ms(now_ms_);
+        store_.set_cached_lru_clock(lru_clock);
+    }
+#endif
     // Install an OPERATION-WIDE expiry cut for the duration of one fan-out fragment, leaving the
     // LRU clock exactly as the executor published it for this pass. Separate from
     // set_cached_now_ms because that one's lru_clock parameter defaults to 0, and a fragment that
@@ -397,7 +412,10 @@ public:
     void note_lb_sample(uint64_t hash, uint32_t rate) {
         const uint32_t bucket = bucket_of(hash);
         if (!lb_bucket_samples_ || !owns(bucket)) return;
-        lb_bucket_samples_[bucket - bucket_begin_] += rate;
+        // BUGS9 (TSAN): owner-only, read by lb_bucket_samples() with a relaxed load from the LB
+        // controller; the relaxed store is the same mov on x86-64 (sampled visits only).
+        uint32_t& samples = lb_bucket_samples_[bucket - bucket_begin_];
+        __atomic_store_n(&samples, samples + rate, __ATOMIC_RELAXED);
     }
     uint32_t lb_bucket_samples(uint32_t bucket) const {
         if (!lb_bucket_samples_ || !owns(bucket)) return 0;
@@ -437,6 +455,10 @@ public:
 
     // Called by the executing worker on every op. `worker_domain` is that thread's L3 domain.
     // Cheap by construction: one compare and one increment, no atomics — the shard is single-owner.
+    // BUGS9 (TSAN, documented, unchanged): Server::lb_fold_signals samples stats_.ops with a
+    // relaxed load while this owner increments it plainly: a benign single-writer sampling
+    // counter (aligned 8-byte stores do not tear on x86-64; the controller uses deltas). A
+    // relaxed store would change every command's execution path, so it is left as is.
     void note_execution(uint32_t worker_domain) {
         stats_.ops++;
         if (home_domain_ == kNoDomain) {

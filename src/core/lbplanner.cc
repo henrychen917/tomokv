@@ -202,7 +202,7 @@ bool Server::/* TOMO_TOOL_BIND lb_controller_tick */ lb_controller_tick(uint32_t
             lb_fold_signals(now_ms * 1000000);
             plan_flip_epoch = flip_epoch();
             plan_lb_epoch = lb_epoch();
-            if (cfg_.thread_mode == ThreadMode::Fused) {
+            if (thread_mode() == ThreadMode::Fused) {
                 if (key_enabled) executors = placement_.ex_threads();
                 if (client_enabled) ios = placement_.ifid_threads();
             } else {
@@ -477,7 +477,7 @@ bool Server::/* TOMO_TOOL_BIND lb_controller_tick */ lb_controller_tick(uint32_t
 // timeout.
 __attribute__((cold, noinline)) bool Server::lb_debug_move_client(uint64_t id, uint32_t destination,
                                                                   std::string& error) {
-    if (cfg_.thread_mode != ThreadMode::Split || !client_lb_signals_enabled()) {
+    if (thread_mode() != ThreadMode::Split || !client_lb_signals_enabled()) {
         error = "ERR DEBUG CLIENT-LB requires split mode and client-lb 1";
         return false;
     }
@@ -590,7 +590,11 @@ bool Server::/* TOMO_TOOL_BIND lb_consume_plan */ lb_consume_plan(uint32_t coord
 // event.
 void Server::/* TOMO_TOOL_BIND monitor_controllers */ monitor_controllers() {
     // INFO sampling uses this cold thread even when both controllers are off.
+#if TOMO_SPLIT_BUILD
     uint64_t next_lb_ms = 0, next_flip_ms = 0, next_info_ms = 0;
+#else
+    uint64_t next_lb_ms = 0, next_info_ms = 0;  // no FLIP controller (tomokv-split only)
+#endif
     // This thread publishes automatic FLIPs and LB plans to a coordinator IO that may be parked,
     // and owns no ring to wake it with. A wake-only ring (msg_ring under io_uring; the target's
     // mailbox under epoll) is created at the first such publication; a failed init leaves the
@@ -626,6 +630,7 @@ void Server::/* TOMO_TOOL_BIND monitor_controllers */ monitor_controllers() {
                 break;
             }
         }
+#if TOMO_SPLIT_BUILD
         const uint64_t flip_now_ms = now_ns() / 1000000;
         if (flipctl_enabled() && flip_now_ms >= next_flip_ms) {
             const uint64_t flip_epoch_before = flip_epoch();
@@ -634,11 +639,16 @@ void Server::/* TOMO_TOOL_BIND monitor_controllers */ monitor_controllers() {
             if (flip_epoch() != flip_epoch_before) wake(flip_coordinator());
             next_flip_ms = now_ns() / 1000000 + flipctl_wait_ms();
         }
+#endif
         if (shutting_down().load(std::memory_order_relaxed)) break;
         const uint64_t finished_ms = now_ns() / 1000000;
+#if TOMO_SPLIT_BUILD
         uint32_t wait_ms = flipctl_enabled()
                                ? (next_flip_ms > finished_ms ? next_flip_ms - finished_ms : 0)
                                : lb_tick_ms();
+#else
+        uint32_t wait_ms = lb_tick_ms();
+#endif
         if (lb_controller_enabled())
             wait_ms = std::min<uint64_t>(wait_ms,
                                          next_lb_ms > finished_ms ? next_lb_ms - finished_ms : 0);
@@ -680,7 +690,7 @@ bool Server::/* TOMO_TOOL_BIND lb_controller_tick_pad */ lb_controller_tick_pad(
         }
         std::vector<uint32_t> executors;
         std::vector<uint32_t> ios;
-        if (cfg_.thread_mode == ThreadMode::Fused) {
+        if (thread_mode() == ThreadMode::Fused) {
             if (key_enabled) executors = placement_.ex_threads();
             if (client_enabled) ios = placement_.ifid_threads();
         } else {
@@ -1054,7 +1064,8 @@ uint32_t IoLoop::/* TOMO_TOOL_BIND lb_control_pass_pad */ lb_control_pass_pad() 
 }
 
 void Server::/* TOMO_TOOL_BIND monitor_controllers_pad */ monitor_controllers_pad() {
-    if (cfg_.thread_mode == ThreadMode::Fused) return;  // The fused twin has no monitor work.
+    if (thread_mode() == ThreadMode::Fused) return;  // The fused twin has no monitor work.
+#if TOMO_SPLIT_BUILD
     if (flipctl_enabled()) {
         while (!shutting_down().load(std::memory_order_relaxed)) {
             databases().monitor(*this);
@@ -1063,6 +1074,7 @@ void Server::/* TOMO_TOOL_BIND monitor_controllers_pad */ monitor_controllers_pa
             (void)signal_doorbell_wait(flipctl_wait_ms());
         }
     }
+#endif
 }
 
 }  // namespace tomo

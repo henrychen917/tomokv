@@ -492,6 +492,11 @@ def committed_group_tickets(data):
                     validate_function_journal(data[record + 40:next_record])
                     record = next_record
                     continue
+                if kind in (12, 13) and key_len == 0:
+                    # strict13aof (strict engine files): GroupAbort fills an aborted group's
+                    # commit-order slot, OrderOrigin opens a writer session; neither commits.
+                    record = next_record
+                    continue
                 if kind != 7 or key_len != 0 or ticket == 0:
                     raise AssertionError("invalid AOF group commit record")
                 tickets.add(ticket)

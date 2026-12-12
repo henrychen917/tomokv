@@ -10,6 +10,12 @@ from unittest import mock
 import reorder_scope as scope
 
 
+def continuous_source():
+    # Pin the R7 interface this archived PRE-only observer was written to reject.
+    return subprocess.check_output(
+        ["git", "show", "c862246cde:src/core/ex_loop.h"], cwd=scope.ROOT, text=True)
+
+
 class ScopeTest(unittest.TestCase):
     def row(self, command="GET", path="eligible", ns_log2=7, count=10, **kw):
         result = dict(mode="1s", rl=1, atomic=1, key_lb=1, client_lb=1, reorder=1, overlap=1,
@@ -84,13 +90,14 @@ class ScopeTest(unittest.TestCase):
     def test_continuous_scope_requires_explicit_pre(self):
         path = scope.ROOT / "build" / "r7-scope-rejection-fixture"
         self.assertFalse(path.exists())
-        with self.assertRaisesRegex(ValueError, "shared probe measures the PRE"):
+        with mock.patch.object(Path, "read_text", return_value=continuous_source()), \
+             self.assertRaisesRegex(ValueError, "shared probe measures the PRE"):
             scope.prepare(path)
         self.assertFalse(path.exists())
 
     def test_committed_continuous_scope_also_rejects_old_gather_hooks(self):
         path = scope.ROOT / "build" / "r7-scope-committed-rejection-fixture"
-        original = (scope.ROOT / "src/core/ex_loop.h").read_text()
+        original = continuous_source()
         self.assertFalse(path.exists())
         with mock.patch.object(scope.subprocess, "check_output",
                                side_effect=["committed-r7\n", original]):

@@ -167,6 +167,8 @@ def boot(a, label, read_local, databases):
             '--client-lb', '0', '--net-io', a.engine]
     if a.mode == '2s':
         argv += ['--ratio', a.ratio, '--flip-auto', '0']
+    if a.strict_order:  # INT10A: the strict engine (lean on in an integrated image)
+        argv += ['--strict-order', '1']
     (out / f'{label}-argv.json').write_text(json.dumps(argv) + '\n')
     log = (out / f'{label}-server.log').open('w')
     process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
@@ -238,6 +240,8 @@ def repetition(a, read_local, databases, rep):
         admin = wait_ready('127.0.0.1', a.port, process=process, timeout=60)
         server = info(admin, 'server')
         expected = dict(thread_mode=a.mode, atomic='1', shards='16', hz='1')
+        if a.strict_order:
+            expected['strict_order'] = '1'
         for field, value in expected.items():
             if server.get(field) != value:
                 raise AssertionError(f'INFO server {field}={server.get(field)!r}, wanted {value!r}')
@@ -357,6 +361,8 @@ def main():
     p.add_argument('--hogs', type=int, default=4, help='hog connections per non-probe IO thread (>= 4)')
     p.add_argument('--max-ms', type=float, default=20.0)
     p.add_argument('--min-share', type=float, default=.25)
+    p.add_argument('--strict-order', type=int, choices=(0, 1), default=0,
+                   help='boot the strict engine (--strict-order 1; lean in an integrated image)')
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     if a.hogs < 4:
@@ -375,11 +381,11 @@ def main():
                     'probe_share', 'probe_max_ms', 'probe_p99_ms', 'probe_batches_ge_20ms',
                     'reasons')}), flush=True)
     passed = all(row['passed'] for row in legs) and bool(legs)
-    document = dict(mode=a.mode, engine=a.engine, binary=str(a.binary), ratio=a.ratio,
+    document = dict(mode=a.mode, engine=a.engine, strict_order=a.strict_order, binary=str(a.binary), ratio=a.ratio,
                     seconds=a.seconds, hogs=a.hogs, max_ms=a.max_ms, min_share=a.min_share,
                     passed=passed, legs=legs)
     (a.output / 'result.json').write_text(json.dumps(document, indent=2) + '\n')
-    print(json.dumps(dict(mode=a.mode, engine=a.engine, passed=passed,
+    print(json.dumps(dict(mode=a.mode, engine=a.engine, strict_order=a.strict_order, passed=passed,
                           failed=[row['label'] for row in legs if not row['passed']])), flush=True)
     return 0 if passed else 1
 

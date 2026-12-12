@@ -73,12 +73,14 @@ class LruClockBattery(unittest.TestCase):
                 eviction_polls += 1
                 return 1513 if eviction_polls <= publication_lag else 1514
             return {'read_local': 1, 'read_local_keyspace_hits': lane_hits,
+                    'used_memory': 1048576,
                     'evicted_keys': 1514 if pressure else 0}[field]
 
         def sleep(seconds):
             elapsed[0] += seconds
 
         env = dict(cmd=cmd, must=cmd, cmd_on=cmd_on, fill=fill, info_num=info_num,
+                   dbsize=lambda: len(meta),
                    open_conn=lambda: (Mock(), None), as_int=lambda reply: int(reply[1:]),
                    check=lambda name, ok, detail='': checks.append((name, bool(ok))),
                    alive=lambda prefix, indices: 49 if indices.start < 150 else 25,

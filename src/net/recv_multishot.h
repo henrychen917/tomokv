@@ -66,6 +66,15 @@ static_assert(kRecvBufCount >= 1 && kRecvBufCount <= 32768 &&
 inline constexpr uint32_t kRecvAdaptiveBytes = 2048;
 inline constexpr uint8_t kRecvAdaptiveStreak = 4;
 
+// ENOBUFS bridge (recv_multishot.inc, msr_bridge): a request that ended for lack of a provided
+// buffer, or an arm refused because parked bytes pin every buffer, is followed by ONE plain
+// single-shot recv into the connection's read buffer; the arm after its completion is multishot
+// again. The bridge reuses kMsrSingle with these two streak values (never reached by the adaptive
+// count, which stops at kRecvAdaptiveStreak) and leaves the adaptive counters alone.
+inline constexpr uint8_t kRecvBridgeArmed = 0xfe;  // the next receive is the bridge's recv
+inline constexpr uint8_t kRecvBridgeDone = 0xff;   // the bridge received; the next arm is multishot
+static_assert(kRecvAdaptiveStreak < kRecvBridgeArmed, "bridge marks lie outside the adaptive count");
+
 // Contract: the indexed IO issuer is the only writer and updates with relaxed load/store (no
 // RMW). INFO samples live values; the shutdown report reads after join. Cache-line alignment
 // keeps adjacent issuers apart. Everything stays zero on threads whose ring has no buffers.

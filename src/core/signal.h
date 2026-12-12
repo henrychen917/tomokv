@@ -205,7 +205,9 @@ private:
 class Span {
 public:
     explicit Span(uint64_t& sink) : sink_(sink), t0_(now_ns()) {}
-    ~Span() { sink_ += now_ns() - t0_; }
+    // BUGS9 (TSAN): the idle sinks are owner-only counters that Server::lb_fold_signals samples
+    // with relaxed loads; the relaxed store is the same mov on x86-64 (once per span, never per op).
+    ~Span() { __atomic_store_n(&sink_, sink_ + (now_ns() - t0_), __ATOMIC_RELAXED); }
     uint64_t start_ns() const { return t0_; }
     Span(const Span&) = delete;
     Span& operator=(const Span&) = delete;

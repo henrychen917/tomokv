@@ -158,6 +158,15 @@ uint64_t FlatStore::published_avg_deadline(uint8_t physical) const {
             .avg_deadline.load(std::memory_order_relaxed);
 }
 
+#if TOMO_STRICT_BUILD
+uint32_t FlatStore::owner_database_keys(uint8_t physical) const {
+    if constexpr (kSingleDatabase)
+        return physical == 0 ? size() : 0;
+    else
+        return static_cast<const MultiStoreSizeState*>(storesize_state())->owner[physical].keys;
+}
+#endif
+
 uint64_t FlatStore::published_database_counts(uint8_t physical) const {
     if constexpr (kSingleDatabase)
         return 0;

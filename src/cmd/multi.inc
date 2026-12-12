@@ -258,6 +258,20 @@ struct MultiStatePool {
 
 inline constexpr size_t kExecArenaRetain = 128 * 1024;
 
+#if TOMO_STRICT_BUILD
+// The keys a frame (older or younger, same connection) may touch, classified and hashed once for
+// every lean reader it is compared with: Opaque (may touch any key), None (touches no key: a keyless
+// command that writes nothing), Exact (the hashed keys below), Wide (exact, more than kFrameKeys
+// keys: hashed per comparison). (Defined here for MultiSession::StrictLeanFrameMemo.)
+struct StrictLeanFrameKeys {
+    // MKOPT3 item 3: frames of up to 64 keys are hashed once (prototype A: 16).
+    static constexpr uint32_t kFrameKeys = 64;
+    enum Kind : uint8_t { Opaque, None, Exact, Wide } kind = Opaque;
+    uint32_t count = 0;
+    uint64_t hashes[kFrameKeys];
+};
+#endif
+
 struct MultiSession {
     bool active = false;
     bool queue_error = false;
@@ -289,10 +303,52 @@ struct MultiSession {
     }
     std::vector<MultiWatchedKey> watched;
     MultiExecState* pending = nullptr;  // prepared, but not yet published to owner queues
+#if TOMO_STRICT_BUILD
+    // Item 4: op id of the keyed multi-key reader whose keys hold younger frames
+    // (UINT64_MAX: none). Cleared once that op has retired. IO-private.
+    uint64_t strict_hold_op = UINT64_MAX;
+    // MKOPT item 1: every unfinished lean reader (MGET, EXISTS, TOUCH) of this connection holds
+    // the younger frames that may touch one of its keys, until it is Done. Several may be in
+    // flight at once (disjoint lean readers pass each other). IO-private; up to kInlineKeys key
+    // hashes are kept, a wider reader is compared by hashing its own arguments.
+    struct StrictLeanHold {
+        static constexpr uint32_t kInlineKeys = 16;
+        // STRICT10EFF item 2: a 1024-bit key filter (was 64 bits): one bit per key hash, indexed
+        // by its top 10 bits (the former 64-bit filter's 6 bits refined). A clear bit proves the
+        // key is not named; with 32 keys about 3% of other hashes pass (64 bits: about 39%).
+        static constexpr uint32_t kFilterWords = 16;
+        uint64_t op = 0;
+        uint64_t filter[kFilterWords] = {};
+        uint32_t count = 0;
+        bool wide = false;
+        uint64_t hashes[kInlineKeys];
+        // MKOPT3 item 3: a wide reader's key hashes, hashed once and sorted (binary search).
+        // Empty for a narrow reader, or when the allocation failed (the reader's arguments are
+        // then hashed per comparison, as before).
+        std::vector<uint64_t> sorted;
+    };
+    std::vector<StrictLeanHold> strict_lean_holds;
+    // STRICT10EFF item 1: the classified key hashes of this connection's recent DISPATCHED ops,
+    // by op id (slot = id % kLeanMemo; an op id names one dispatched frame forever, so a slot
+    // whose id matches holds that frame's keys). Filled by the older-op check of a lean reader
+    // and by the reader's own dispatch; a miss just classifies the frame again. IO-private,
+    // allocated on first use (no memory: every check classifies, as before).
+    static constexpr uint32_t kLeanMemo = 16;
+    struct StrictLeanFrameMemo {
+        uint64_t op = UINT64_MAX;
+        StrictLeanFrameKeys keys;
+    };
+    std::unique_ptr<StrictLeanFrameMemo[]> strict_lean_memo;
+    // The op a lean decision (hold or precondition) parked the current frame behind; the frame
+    // is re-parsed once that op is Done (strict_order_still_held). UINT64_MAX: no lean park.
+    uint64_t strict_lean_park_op = UINT64_MAX;
+#endif
 };
 
 #include "flip_session.inc"
+#if TOMO_SPLIT_BUILD  // FLIP connection liveness and output holds (tomokv-split)
 #include "flip_liveness.inc"
+#endif
 
 // One participant's owner-private progress and retry links never share a line
 // with another participant or the IO-prepared command/claim vectors.
@@ -363,6 +419,36 @@ struct alignas(64) MultiExecState : SnapshotCut {
     // only shape that pays for a cut.  A write-only or single-owner transaction registers nothing.
     bool exec_read_fanout = false;
     bool read_only = true;
+#if TOMO_STRICT_BUILD
+    bool strict_single_reply = false;
+    BlockingState* strict_blocking_origin = nullptr;
+    bool strict_blocking_repark = false;
+    uint64_t strict_claim_cut = 0; // snapshot remains the immutable registered GC floor
+    std::unique_ptr<order::ReadCollect[]> strict_reads;
+    std::atomic<uint32_t> strict_collect_pending{0}, strict_validate_pending{0};
+    std::atomic<bool> strict_collect_failed{false};
+    // STRICT4MK: whole-owner readers validate membership; certificate arrays
+    // (and their per-key vectors' capacity) survive recycling and retries.
+    bool strict_broad = false;
+    // STRICT11INFO: this claimed whole-scope reader holds one count of the census barrier
+    // (Server::census_barrier_raise) until its last claim is placed or it is destroyed.
+    std::atomic<bool> census_barrier{false};
+    uint32_t strict_reads_capacity = 0;
+    std::unique_ptr<order::ReadCollect[]> strict_reads_spare;
+    uint32_t strict_reads_spare_capacity = 0;
+    // F6: an unpublished synthetic state belongs to exactly one frame.
+    uint8_t strict_pending_kind = 0;  // 1 = parsed reader, 2 = blocking XREAD wake
+    uint64_t strict_pending_op = UINT64_MAX;
+    // SWAPDB: epoch of the database map the unit was routed with.
+    uint32_t strict_map_epoch = 0;
+    // MKOPTFIX: a lean reader's claim fallback (multi_task_strict_lean_fallback, multi.h). Set by
+    // strict_lean_fallback, kept by multi_rebuild_attempt; recycling constructs it false.
+    bool strict_lean_fallback = false;
+    // STRICT14 LEANWIN: this claim fallback inherited its reader's window slot: its read cut is
+    // registered without the window test (the slot it holds becomes the cut). Set by
+    // strict_lean_fallback, kept by multi_rebuild_attempt (every attempt of the fallback).
+    bool strict14_window_inherited = false;
+#endif
     // Empty map retains the cold WATCH/cleanup fixture identity indexing.
     // Execute states discover slots before publication; owners only read it.
     std::vector<uint8_t> shard_slots;
@@ -567,8 +653,19 @@ void recycle_multi_state(MultiExecState* state) {
     auto keep_spare_commands = std::move(state->spare_commands);
     auto keep_spare_claims = std::move(state->spare_claims);
     auto keep_spare_shard_commands = std::move(state->spare_shard_commands);
+#if TOMO_STRICT_BUILD
+    const bool keep_active = state->strict_reads != nullptr;
+    const uint32_t keep_strict_capacity =
+        keep_active ? state->strict_reads_capacity : state->strict_reads_spare_capacity;
+    auto keep_strict_reads = keep_active ? std::move(state->strict_reads)
+                                         : std::move(state->strict_reads_spare);
+#endif
     state->~MultiExecState();
     new (state) MultiExecState;
+#if TOMO_STRICT_BUILD
+    state->strict_reads_spare = std::move(keep_strict_reads);
+    state->strict_reads_spare_capacity = keep_strict_capacity;
+#endif
     state->participants = std::move(keep_participants);
     state->bind_participants();
     state->participant_capacity = keep_participant_capacity;
@@ -627,6 +724,28 @@ void multi_ring_participants(MultiExecState& state, uint32_t caller, bool change
         state.server->note_txn(caller, TxnCounter::ExecWaveBells);
     }
 }
+
+#if TOMO_STRICT_BUILD
+#include "strict_reads.inc"
+#if TOMO_STRICT_BUILD
+// F4: the claims list is immutable after publication, so pin and unpin walk
+// the same entries. A store without marks falls back to a whole-shard pin.
+void strict_expiry_pin_claims(MultiExecState& state, Shard& shard, bool pin) {
+    auto& store = shard.store();
+    const auto& claims = state.claims[state.slot(shard.id())];
+    bool whole = !store.strict_marks_usable();
+    for (const auto& claim : claims) whole |= claim.key.empty();
+    if (whole) {
+        if (pin) store.strict_expiry_pin(); else store.strict_expiry_unpin();
+        return;
+    }
+    for (const auto& claim : claims) {
+        if (pin) (void)store.strict_expiry_pin_key(claim.hash);
+        else store.strict_expiry_unpin_key(claim.hash);
+    }
+}
+#endif
+#endif
 
 void multi_enqueue_node(Server& server, uint32_t io, MultiRetryNode& node) {
     auto& lane = server.multi_retry_lane(io);
@@ -865,6 +984,32 @@ void destroy_multi_children(MultiExecState& state) {
     // Child destruction above already releases every child whose references are zero.
 }
 
+#if TOMO_STRICT_BUILD
+// STRICT11INFO: a unit that places a whole-shard claim (a claimed whole-scope reader: INFO keyspace,
+// DBSIZE, KEYS, RANDOMKEY, SCAN in its claimed attempt; or a write EXEC holding one of them) raises
+// the census barrier (Server::census_barrier_raise) only once its attempt is PUBLISHED to its owners
+// (IO thread, right after multi_dispatch_attempt succeeded): a refused publication leaves the frame
+// waiting for admission (atomic backpressure), which its own barrier would refuse forever. The count
+// is dropped exactly once, by whichever comes first of its last claim's placement (an owner) and its
+// destruction (exchange on census_barrier).
+bool strict_whole_shard_claims(const MultiExecState& state) {
+    if (!multi_uses_claims(state)) return false;
+    for (const auto& shard_claims : state.claims)
+        for (const auto& claim : shard_claims)
+            if (claim.key.empty()) return true;
+    return false;
+}
+void strict_census_barrier_raise(Server& server, MultiExecState& state) {
+    if (state.census_barrier.load(std::memory_order_acquire) || !strict_whole_shard_claims(state))
+        return;
+    if (!server.census_barrier_raise()) return;  // saturated: this reader waits without a count
+    // An owner that already placed the last claim found no count: the count then lives until the
+    // reader is destroyed (its census is under way).
+    if (state.census_barrier.exchange(true, std::memory_order_acq_rel))
+        server.census_barrier_lower(0, false);  // unreachable (one IO thread raises): keep one count
+}
+#endif
+
 void destroy_multi_state(MultiExecState* state) {
     if (!state) return;
     if (__builtin_expect(atomic_tripwire_enabled(), false)) atomic_tripwire_forget_scope(state);
@@ -874,6 +1019,13 @@ void destroy_multi_state(MultiExecState* state) {
     // floor is pinned to a dead transaction, so cleanup would stop advancing server-wide. That is
     // an engine invariant, not an input condition; make it loud rather than silently degrading.
     if (state->snapshot_registered) std::abort();
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: a reader destroyed before its last claim was placed drops its barrier count.
+    // No ring here (the destroying thread's identity is not known): a refused IO re-checks on the
+    // next credit retirement's doorbell or its park timeout.
+    if (state->census_barrier.exchange(false, std::memory_order_acq_rel))
+        state->server->census_barrier_lower(0, false);
+#endif
     notify_discard_batch(state->notify.exchange(nullptr, std::memory_order_acq_rel));
     destroy_multi_children(*state);
     release_admission(*state);
@@ -1131,6 +1283,9 @@ bool normalize_multi_blocking_pop(MultiCommand& command) {
 }
 
 MultiCommandKind classify_multi_command(MultiCommand& command) {
+#if TOMO_STRICT_BUILD
+    if (command.op->cmd_name().eq_icase("dbsize")) return MultiCommandKind::Unsupported;
+#endif
     if (multi_subscription(command.queued.verb)) return MultiCommandKind::IoLocal;
     if ((command.queued.verb == MultiVerb::V_swapdb)) return MultiCommandKind::Swapdb;
     if ((command.queued.verb == MultiVerb::V_ping)) return MultiCommandKind::Ping;
@@ -1191,7 +1346,36 @@ bool state_writes_key(const MultiExecState& state, const MultiWatchedKey& watche
     return false;
 }
 
+#if TOMO_STRICT_BUILD
+bool strict_command_writes(const MultiCommand& command) {
+    if (command.queued.verb == MultiVerb::V_pfcount) return false;
+    // command_key_args includes SORT's STORE destination, respecting BY/GET grammar.
+    if (command.queued.verb == MultiVerb::V_sort && command.key_args.size() == 1) return false;
+    return command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite);
+}
+#endif
+#if TOMO_STRICT_BUILD
+// F3: strict_command_writes only exempts PFCOUNT and SORT without STORE; a
+// loader child (DEBUG RELOAD/LOADAOF) and every atomic group stay writers.
+bool strict_multi_command_writes(const MultiCommand& command) {
+    const auto* child = command.scatter;
+    const bool loader =
+        child && (child->kind == Kind::DebugReload || child->kind == Kind::DebugLoadAof);
+#ifdef TOMO_STRICT4MK_NC_LOADER_READONLY
+    return strict_command_writes(command) &&
+           ((command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) ||
+            (child && child->atomic_group) || loader); // negative-control: the audited F3 defect
+#else
+    return (strict_command_writes(command) &&
+            (command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) ||
+           (child && child->atomic_group) || loader;
+#endif
+}
+#endif
 void add_write_key(MultiExecState& state, const MultiCommand& command, uint32_t index) {
+#if TOMO_STRICT_BUILD
+    if (!strict_command_writes(command)) return;
+#endif
     if (!(command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) return;
     if (command.kind == MultiCommandKind::Unsupported) return;
     const uint32_t arg = command.key_args[index];
@@ -1298,8 +1482,13 @@ void prepare_claims(MultiExecState& state) {
         const bool loader =
             child && (child->kind == Kind::DebugReload || child->kind == Kind::DebugLoadAof);
         const bool writes =
+#if TOMO_STRICT_BUILD
+            strict_multi_command_writes(*command) || loader
+#else
             (command->queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) ||
-            (child && child->atomic_group) || loader;
+            (child && child->atomic_group) || loader
+#endif
+            ;
         state.read_only &= !writes;
         const auto mode = writes ? TxnClaimMode::Write : TxnClaimMode::Read;
         for (size_t i = 0; i < command->key_args.size(); ++i)
@@ -1355,6 +1544,10 @@ bool prepare_commands(Server& server, MultiExecState& state,
         state.commands.reserve(queue.size());
         state.write_key_set.reserve(queue.size());
         auto routing_map = server.databases().capture();
+#if TOMO_STRICT_BUILD
+        // The logical-to-physical database map this unit is routed with.
+        state.strict_map_epoch = routing_map.epoch;
+#endif
         const bool swaps =
             !kSingleDatabase && std::any_of(queue.begin(), queue.end(), [](const auto& queued) {
                 return (queued.verb == MultiVerb::V_swapdb);
@@ -1626,6 +1819,33 @@ bool prepare_commands(Server& server, MultiExecState& state,
         prepare_claims(state);
         allocate_participant_state(state, state.claims.size());
         if (state.read_only && state.shards.size() > 1) state.exec_read_fanout = true;
+#if TOMO_STRICT_BUILD
+        if (state.read_only && state.kind == MultiStateKind::Execute) {
+            const auto needed = static_cast<uint32_t>(state.claims.size());
+            if (state.strict_reads_spare && state.strict_reads_spare_capacity >= needed) {
+                state.strict_reads = std::move(state.strict_reads_spare);
+                state.strict_reads_capacity = state.strict_reads_spare_capacity;
+                state.strict_reads_spare_capacity = 0;
+                for (uint32_t i = 0; i < needed; ++i) state.strict_reads[i].reset_attempt();
+            } else {
+                state.strict_reads_spare.reset();
+                state.strict_reads_spare_capacity = 0;
+                state.strict_reads = std::make_unique<order::ReadCollect[]>(needed);
+                state.strict_reads_capacity = needed;
+            }
+            state.strict_broad = false;
+            for (const auto& command : state.commands) {
+                const auto* child = command->scatter;
+                if (command->kind == MultiCommandKind::Scan ||
+                    (child && (child->kind == Kind::AllShards || child->kind == Kind::RandomKey ||
+                               child->kind == Kind::DatabaseInfo || child->kind == Kind::DbsizeExact ||
+                               child->kind == Kind::Keys)))
+                    state.strict_broad = true;
+            }
+            state.strict_collect_pending.store(state.shards.size(), std::memory_order_relaxed);
+            state.strict_validate_pending.store(state.shards.size(), std::memory_order_relaxed);
+        }
+#endif
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -1694,6 +1914,9 @@ MultiExecState* allocate_state(Server& server, Client& client, uint32_t owner_io
 bool multi_state_may_install(const MultiExecState& state) {
     for (const auto& command : state.commands) {
         if (!command_has_owner_work(*command)) continue;
+#if TOMO_STRICT_BUILD
+        if (!strict_command_writes(*command)) continue;
+#endif
         if (command->queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) return true;
     }
     return false;
@@ -1801,6 +2024,9 @@ void set_state_reply(MultiExecState& state, Op& public_op) {
                   "EXECABORT Transaction discarded because of an execution error.");
         return;
     }
+#if TOMO_STRICT_BUILD
+    if (!state.strict_single_reply)
+#endif
     reply_array_header(public_op.sink(), state.commands.size());
     for (const auto& command : state.commands)
         public_op.reply.append(command->op->reply.data(), command->op->reply.size());
@@ -1838,7 +2064,11 @@ std::atomic<uint64_t> g_exec_order_late{0};
 
 bool multi_touch_key(MultiExecState& state, Shard& shard, uint64_t hash, Slice key, bool,
                      bool wildcard = false) {
+#if TOMO_STRICT_BUILD
+    if (!multi_uses_claims(state)) return true;
+#else
     if (state.read_only) return true;
+#endif
     if (state.decision.aborted.load(std::memory_order_acquire)) return false;
     Server& server = *state.server;
     bool ready = true;
@@ -1865,7 +2095,14 @@ bool multi_touch_key(MultiExecState& state, Shard& shard, uint64_t hash, Slice k
             if (entry.origin_conn_id == state.origin_conn_id)
                 g_exec_order_late.fetch_add(1, std::memory_order_relaxed);
             ready = false;
-        } else if (entry.origin_conn_id != state.origin_conn_id &&
+        } else if (
+#if TOMO_STRICT_BUILD
+                   // A claimed reader chooses the visible prefix after every
+                   // claim is held. Decided records above M retain its old
+                   // versions; waiting for them would obstruct an unrelated read.
+                   !state.strict_reads &&
+#endif
+                   entry.origin_conn_id != state.origin_conn_id &&
                    epoch > server.atomic_snapshot()) {
             server.note_txn(server.worker_of_shard(shard.id()), TxnCounter::Waits);
             ready = false;
@@ -2027,7 +2264,11 @@ bool command_has_owner_work(const MultiCommand& command) {
 
 bool prepare_local_write_keys(Server& server, MultiExecState& state, MultiCommand& command,
                               Shard& shard, uint32_t owner_thread_id) {
+#if TOMO_STRICT_BUILD
+    if (!strict_command_writes(command)) return true;
+#else
     if (!(command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) return true;
+#endif
     auto prepare = [&](uint32_t arg) {
         const Slice key = command.op->arg(arg);
         const MultiPrepareWrite result = prepare_write_key(
@@ -2084,6 +2325,10 @@ bool prepare_local_write_keys(Server& server, MultiExecState& state, MultiComman
 // Read-only units borrow MGET's registered cut. Write units read newest committed
 // under their claims and enforce the publication watermark through rule P.
 uint64_t multi_read_cut(const MultiExecState& state) {
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_READ_PUBLICATION_CUT)
+    if (state.read_only)
+        return order::read_collect ? order::read_collect->cut : state.server->atomic_snapshot();
+#endif
     return state.read_only ? state.snapshot : UINT64_MAX;
 }
 
@@ -2150,7 +2395,13 @@ __attribute__((always_inline)) inline bool execute_local_command(Server& server,
                                                                  MultiCommand& command,
                                                                  Shard& shard,
                                                                  uint32_t owner_thread_id) {
-    if (!(command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) {
+    if (
+#if TOMO_STRICT_BUILD
+        !strict_command_writes(command)
+#else
+        !(command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))
+#endif
+    ) {
         if ((command.queued.verb == MultiVerb::V_scan)) {
             if (!multi_touch_key(state, shard, 0, {}, false, true)) return false;
         } else
@@ -2470,7 +2721,12 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
         return false;
     };
     if (state.watch_shard_done[state.slot(static_cast<uint32_t>(shard.id()))]) return true;
-    if (state.kind == MultiStateKind::Execute && !state.read_only &&
+    if (state.kind == MultiStateKind::Execute &&
+#if TOMO_STRICT_BUILD
+        multi_uses_claims(state) &&
+#else
+        !state.read_only &&
+#endif
         state.final_reply != MultiFinalReply::ExecAbort &&
         !state.decision.aborted.load(std::memory_order_acquire)) {
         uint8_t& noted = state.execution_noted[state.slot(shard.id())];
@@ -2524,6 +2780,18 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
             claim.unit_kind = 1;
             if (!shard.watch_place_unit(state.claims[state.slot(shard.id())], claim, promoter))
                 return waiting(ExecPollWait::OlderUnit);
+#if TOMO_STRICT_BUILD
+            if (state.strict_reads && !state.strict_reads[state.slot(shard.id())].expiry_hold) {
+                // F4: pin expiry/eviction for the claimed keys only; a whole-owner
+                // claim (broad reader) pins the shard.
+                strict_expiry_pin_claims(state, shard, true);
+                state.strict_reads[state.slot(shard.id())].expiry_hold = true;
+                // Freeze this owner's dependencies before the last placer
+                // chooses the common cut. Ordinary D1 writers may otherwise
+                // pass a placed-but-not-started read participant.
+                noted |= 8u;
+            }
+#endif
             noted |= 16u;  // placed, including a subsequent WATCH validation wait
         }
     }
@@ -2552,7 +2820,14 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
                     &state, !state.read_only))
                 return waiting(ExecPollWait::Watch);
         }
-        if (state.client->watch_dirty()) {
+        if (state.client->watch_dirty()
+#if TOMO_STRICT_BUILD
+            && !state.strict_single_reply
+#endif
+        ) {
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_WATCH_NO_X)
+            state.client->rob().at(state.exec_op_id).ord_record_x(state.server->atomic_commit_drawn());
+#endif
             state.watch_failed.store(true, std::memory_order_release);
             state.decision.aborted.store(true, std::memory_order_release);
         }
@@ -2573,8 +2848,36 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
         }
     }
     if (state.kind != MultiStateKind::Execute) shard.clear_txn_boundary_notes(Shard::TxnWatchNote);
+#if TOMO_STRICT_BUILD
+    if (strict_read_fallback(state) && !state.decision.aborted.load(std::memory_order_acquire))
+        for (const auto& claim : state.claims[state.slot(shard.id())])
+            if (!multi_touch_key(state, shard, claim.hash, txn_claim_slice(claim), false,
+                                 claim.key.empty())) return waiting(ExecPollWait::Dependency);
+#endif
     state.watch_shard_done[state.slot(static_cast<uint32_t>(shard.id()))] = 1;
     if (state.watch_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if TOMO_STRICT_BUILD
+        if (strict_read_fallback(state)) {
+            // All claims now exist: this is the fallback read's single instant.
+            const auto instant = strict_claim_instant(*state.server, [&] {
+                auto now = order::read_wall_ms();
+                for (int32_t sid : state.shards)
+                    now = std::max(now, state.server->shard(sid).store().strict_expired_through());
+                return now;
+            });
+            state.strict_claim_cut = instant.first;
+            state.now_cut_ms = instant.second;
+            for (const auto& command : state.commands)
+                if (command->scatter) {
+                    command->scatter->snapshot = state.strict_claim_cut;
+                    command->scatter->now_cut_ms = state.now_cut_ms;
+                }
+        }
+        // STRICT11INFO: every claim is placed; new atomic groups may be admitted again (they meet
+        // the claims). This owner thread rings the IOs parked behind the census barrier.
+        if (state.census_barrier.exchange(false, std::memory_order_acq_rel))
+            state.server->census_barrier_lower(state.server->worker_of_shard(shard.id()), true);
+#endif
         if (state.kind == MultiStateKind::Execute &&
             state.final_reply != MultiFinalReply::ExecAbort) {
             // Even a placement error must close the phase: a concurrent wound
@@ -2606,6 +2909,12 @@ execute_watch_phase(MultiExecState& state, Shard& shard,
 __attribute__((always_inline)) inline void finalize_reservations(
     MultiExecState& state, Shard& shard, const MultiRetryPromoter* promoter = nullptr) {
     if (state.final_shard_done[state.slot(static_cast<uint32_t>(shard.id()))]) return;
+#if TOMO_STRICT_BUILD
+    if (state.strict_reads && state.strict_reads[state.slot(shard.id())].expiry_hold) {
+        state.strict_reads[state.slot(shard.id())].expiry_hold = false;
+        strict_expiry_pin_claims(state, shard, false);
+    }
+#endif
     if (state.place_blockers) state.place_blockers[state.slot(shard.id())].clear();
     // A claim-skipped serve needs another owner sweep after either decision.
     // The periodic blocking beat alone does not revisit clean registries.
@@ -2707,7 +3016,12 @@ __attribute__((noinline)) void multi_collect_database_stats(MultiExecState& stat
         group.error = WorkError::Oom;
         return;
     }
-    multi_database_stats(shard, *group.aux->database_stats, command.scatter->snapshot,
+    multi_database_stats(shard, *group.aux->database_stats,
+#if TOMO_STRICT_BUILD
+                         multi_read_cut(state),
+#else
+                         command.scatter->snapshot,
+#endif
                          state.origin_conn_id);
 }
 
@@ -3131,9 +3445,22 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
             for (const auto& queued : session->queue) swaps |= (queued.verb == MultiVerb::V_swapdb);
         if (swaps && !server.database_boundary_begin(client, owner_io, client.rob().dispatch_id()))
             return MultiIoAction::Backpressure;
-        if (!server.atomic_can_admit(owner_io, true)) return MultiIoAction::Backpressure;
+#if TOMO_STRICT_BUILD
+        // STRICT7STARVE: as the scatter groups, an EXEC waits while its connection holds
+        // kLeanGroupsPerConnection admitted groups.
+        if (strict_lean_group_cap(&client)) return MultiIoAction::Backpressure;
+#endif
+        // BUGS9: as the scatter groups (atomic_window_waiver, scatter_engine.inc), an EXEC of a
+        // connection with no admitted group is not refused by a full window (bounded overshoot).
+        // INT10A: the same predicate and bound in every engine (the lean engine's own unbounded
+        // form, strict_lean_admit_over, is gone; Server::atomic_admit_over keeps its telemetry).
+        const bool over_ok = !client.has_atomic_group_io();
+        if (!server.atomic_can_admit(owner_io, true) &&
+            !(over_ok && server.atomic_window_full_only(true) && server.atomic_over_room()))
+            return MultiIoAction::Backpressure;
         uint64_t generation = 0;
-        if (!server.atomic_try_admit(owner_io, generation, true))
+        if (!server.atomic_try_admit(owner_io, generation, true) &&
+            !(over_ok && server.atomic_admit_over(owner_io, generation, true)))
             return MultiIoAction::Backpressure;
         MultiExecState* state = allocate_state(server, client, owner_io, MultiStateKind::Execute);
         if (!state) {
@@ -3338,7 +3665,13 @@ bool multi_dispatch_attempt(Server& server, ThreadCtx& self, ScatterArenaPool& p
         // Newly dispatched EXEC readers share the plain-cut FIFO. A retry of an already
         // published transaction keeps its existing progress rule: it is completing the
         // admitted unit, and must not queue behind a younger frame of its own connection.
-        if ((server.multi_retry_lane(self.id()).cut_waiting || !pool.can_register_snapshot()) &&
+        // STRICT14 LEANWIN: a lean reader's claim fallback registers its cut in the slot it
+        // inherited from the reader (no window test), so fallbacks never wait for one another.
+        if (
+#if TOMO_STRICT_BUILD
+            !dispatch->strict14_window_inherited &&
+#endif
+            (server.multi_retry_lane(self.id()).cut_waiting || !pool.can_register_snapshot()) &&
             !(op_id == client.rob().dispatch_id()
                   ? cut_window_wait(server, pool, self.id(), &client)
                   : pool.can_register_snapshot())) {
@@ -3362,6 +3695,20 @@ bool multi_dispatch_attempt(Server& server, ThreadCtx& self, ScatterArenaPool& p
         server.note_atomic_exec_read_cut();
         for (const auto& command : dispatch->commands)
             if (command->scatter) command->scatter->snapshot = multi_read_cut(*dispatch);
+#if TOMO_STRICT_BUILD && !defined(TOMO_POOL20_NC_LAST_WRITER)
+        // POOL20: the transaction's cut, registered above on this IO, is at or below every cut its
+        // children read at (the stamp above, an owner's collect cut, the claim cut, or the newest),
+        // so it now protects them. A child's own cut was drawn at prepare (strict RANDOMKEY and
+        // PFCOUNT children, in the private pool); the IO's floor slot honours every pool since
+        // POOL20, so release that older cut here instead of pinning the slot below the
+        // transaction's for the rest of its life. Children of a transaction that takes no cut keep
+        // theirs (their only protection) until xshard_destroy.
+        if (dispatch->scatter_pool)
+            for (const auto& command : dispatch->commands)
+                if (command->scatter && command->scatter->snapshot_registered)
+                    dispatch->scatter_pool->unregister_snapshot(server, command->scatter,
+                                                                dispatch->owner_io);
+#endif
         // TEST HOOK arming, after the participant set exists so a lead shard can be named. Only a
         // transaction carrying a multi-owner read arms it -- the writer transaction the battery
         // races must stay free to run and publish its ticket inside the window.
@@ -3428,7 +3775,9 @@ MultiTrackingView multi_tracking_view(const MultiExecState& state) {
     return {state.snapshot, state.kind == MultiStateKind::Execute,
             state.kind == MultiStateKind::Execute && state.final_reply == MultiFinalReply::Exec &&
                 !state.watch_failed.load(std::memory_order_acquire) &&
-                !state.decision.aborted.load(std::memory_order_acquire)};
+                !state.decision.aborted.load(std::memory_order_acquire),
+            state.server->cfg().strict_order && state.has_publication &&
+                state.io_cursor == state.commands.size()};
 }
 
 void multi_tracking_children(MultiExecState& state, void* context,
@@ -3439,8 +3788,22 @@ void multi_tracking_children(MultiExecState& state, void* context,
               command->io_effect_done, command->notify_order_base);
 }
 
+#if TOMO_STRICT_BUILD
+void strict_pending_discard_mismatch(Client& client, uint8_t kind, uint64_t op);
+bool strict_key_hold_blocks(Client& client, const Op& frame);
+void strict_order_park(Client& client);
+#endif
 template <bool IofusedPrivateQueue>
 bool multi_dispatch_entry_impl(IoLoop& loop, Client& client, Op& op, uint32_t consumed) {
+#if TOMO_STRICT_BUILD
+    // F6: a pending synthetic state is dispatched only for its own frame.
+    strict_pending_discard_mismatch(client, 1, client.rob().dispatch_id());
+    // Item 4: transactions and every other frame here also respect the key hold.
+    if (strict_key_hold_blocks(client, op)) {
+        strict_order_park(client);
+        return true;
+    }
+#endif
     // RESET is immediate even inside MULTI. Use the existing owner-routed
     // WATCH cleanup before the ordinary connection-local RESET handler.
     if (op.cmd_name().eq_icase("reset")) {
@@ -3492,9 +3855,15 @@ bool multi_dispatch_entry_impl(IoLoop& loop, Client& client, Op& op, uint32_t co
             loop.touched_list_, loop.ntouched_, [&] {
                 if (loop.climon_local_trackers_) loop.tracking_prepare_multi(client, *dispatch);
                 client.atomic_group_started();
+#if TOMO_STRICT_BUILD
+                order::mark_barrier(op);
+#endif
                 client.rob().publish();
             }))
         return true;
+#if TOMO_STRICT_BUILD
+    strict_census_barrier_raise(*loop.srv_, *dispatch);  // a write EXEC holding a whole-scope reader
+#endif
     LoopSignals& sig = loop.self_->sig();
     loop.self_->note_command(op.spec->id);
     loop.flip_fingerprint_note(*op.spec, op);
@@ -3512,6 +3881,764 @@ bool multi_dispatch_entry_impl(IoLoop& loop, Client& client, Op& op, uint32_t co
 bool multi_dispatch_entry(IoLoop& loop, Client& client, Op& op, uint32_t consumed) {
     return multi_dispatch_entry_impl<false>(loop, client, op, consumed);
 }
+
+#if TOMO_STRICT_BUILD
+// F6: an unpublished synthetic state carries the kind (1 parsed reader, 2
+// blocking XREAD wake) and op id of the frame that prepared it.
+bool strict_pending_reusable(const MultiExecState& state, uint8_t kind, uint64_t op) {
+    return state.strict_pending_kind == kind && state.strict_pending_op == op;
+}
+void strict_pending_discard_mismatch(Client& client, uint8_t kind, uint64_t op) {
+    MultiSession* session = client.multi_session();
+    if (!session || !session->pending) return;
+    MultiExecState* state = session->pending;
+    if (state->published || !state->strict_single_reply || strict_pending_reusable(*state, kind, op))
+        return;
+    session->pending = nullptr;
+    multi_abandon_unpublished(state);
+}
+
+// Item 4, key-scoped hold. A keyed reader's argument list is a superset of its
+// key set (option words only add false overlaps). Hashes ignore the database:
+// equal names in different databases also count as overlapping.
+uint64_t strict_hold_hash(Slice key) { return FlatStore::hash_key(Slice(key.p, key.n)); }
+bool strict_reader_names(const Op& reader, uint64_t hash) {
+    for (uint32_t i = 1; i < reader.argc(); ++i)
+        if (strict_hold_hash(reader.arg(i)) == hash) return true;
+    return false;
+}
+// May `frame` (older or younger, same connection) run independently of the keyed
+// reader? Only a point command whose key the reader does not name, or a keyless
+// command that writes nothing. Every multi-key command (including atomic MSET
+// groups, which could meet a claimed reader's whole-shard claims), broad,
+// cursor, script, blocking, stream, transaction, pub/sub and admin routes, and
+// every multi-key reader are treated as overlapping.
+bool strict_frame_disjoint(const Op& reader, const Op& frame) {
+    const CommandSpec* spec = frame.spec;
+    if (!spec) return false;
+    if (spec->id < 256 && strict_reader_classes[spec->id] != StrictReaderClass::None) return false;
+    constexpr uint32_t opaque = CmdFlags::AllShards | CmdFlags::RandomShard | CmdFlags::CursorShard |
+                                CmdFlags::ConfigRoute | CmdFlags::ScriptRoute | CmdFlags::Blocking |
+                                CmdFlags::Transaction | CmdFlags::StreamRoute | CmdFlags::SubcmdRoute |
+                                CmdFlags::PubSub | CmdFlags::Admin;
+    if (spec->flags & opaque) return false;
+    if (spec->first_key <= 0)
+        return !(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite | CmdFlags::MultiShard));
+#ifdef TOMO_STRICT4MK_NC_HOLD_IGNORES_KEYS
+    if (read_local_command_is_precise_point(frame)) return true; // negative-control
+#endif
+    if (read_local_command_is_precise_point(frame))
+        return frame.argc() > uint32_t(spec->first_key) &&
+               !strict_reader_names(reader, strict_hold_hash(frame.arg(uint32_t(spec->first_key))));
+    return false;
+}
+// Precondition replacing the empty ROB: every older op that may overlap the
+// reader is Done (this includes pending read-local reads, which stay Issued in
+// the ROB until their lane executes them).
+bool strict_older_overlap_unfinished(Client& client, const Op& reader) {
+    auto& rob = client.rob();
+    for (uint64_t id = rob.flush_id(); id < rob.dispatch_id(); ++id) {
+        const Op& older = rob.at(id);
+        if (older.state.load(std::memory_order_acquire) == OpState::Done) continue;
+        if (!strict_frame_disjoint(reader, older)) return true;
+    }
+    return false;
+}
+// ---- MKOPT item 1: the key-overlap hold of lean readers ----
+// A lean reader (MGET, EXISTS, TOUCH) holds a younger frame of its connection, and waits for an
+// older one, only when that frame may touch one of the reader's keys: a point command on one of
+// its keys, a simple multi-key command (MGET, EXISTS, TOUCH, DEL, UNLINK, MSET, MSETNX) naming
+// one of its keys, or any frame whose keys are not known exactly (broad, cursor, script,
+// blocking, stream, transaction, pub/sub, admin routes, other multi-key commands, keyless
+// writers). Disjoint MGETs and MSETs pass each other. Broad and pattern readers keep their
+// full-connection hold (unchanged). Hashes ignore the database (equal names overlap).
+// STRICT10EFF item 2: the filter bit of a key hash (its top 10 bits: word, bit).
+inline uint32_t strict_lean_filter_bit(uint64_t hash) { return static_cast<uint32_t>(hash >> 54); }
+inline void strict_lean_filter_set(MultiSession::StrictLeanHold& hold, uint64_t hash) {
+    const uint32_t bit = strict_lean_filter_bit(hash);
+    hold.filter[bit >> 6] |= uint64_t{1} << (bit & 63);
+}
+inline bool strict_lean_filter_has(const MultiSession::StrictLeanHold& hold, uint64_t hash) {
+    const uint32_t bit = strict_lean_filter_bit(hash);
+    return hold.filter[bit >> 6] & (uint64_t{1} << (bit & 63));
+}
+void strict_lean_hold_build(MultiSession::StrictLeanHold& hold, const Op& reader, uint64_t op) {
+    hold.op = op;
+    std::memset(hold.filter, 0, sizeof(hold.filter));
+    hold.count = 0;
+    hold.wide = reader.argc() - 1 > MultiSession::StrictLeanHold::kInlineKeys;
+    hold.sorted.clear();
+    if (hold.wide) {
+        // MKOPT3 item 3: hash every key once; a failed allocation keeps the per-comparison path.
+        try {
+            hold.sorted.reserve(reader.argc() - 1);
+        } catch (const std::bad_alloc&) {
+            hold.sorted = std::vector<uint64_t>{};
+        }
+    }
+    const bool sorted = hold.wide && hold.sorted.capacity() >= reader.argc() - 1;
+    for (uint32_t i = 1; i < reader.argc(); ++i) {
+        const uint64_t hash = strict_hold_hash(reader.arg(i));
+#ifdef TOMO_MKOPT_NC_STRICT10_FILTER
+        if (i == 1)  // negative-control: the filter records only the reader's first key
+#endif
+        strict_lean_filter_set(hold, hash);
+        if (!hold.wide) hold.hashes[hold.count++] = hash;
+        else if (sorted) hold.sorted.push_back(hash);  // reserved: cannot throw
+    }
+    if (sorted) std::sort(hold.sorted.begin(), hold.sorted.end());
+}
+bool strict_lean_hold_names(const MultiSession::StrictLeanHold& hold, const Op& reader,
+                            uint64_t hash) {
+#ifdef TOMO_MKOPT_NC_HOLD_IGNORES_KEYS
+    (void)hold; (void)reader; (void)hash;
+    return false;  // negative-control: the hold ignores a shared key
+#else
+    // A clear filter bit proves no key of the reader has this hash (every reader hash set its
+    // bit in strict_lean_hold_build); a set bit falls through to the exact comparison below.
+    if (!strict_lean_filter_has(hold, hash)) return false;
+    if (hold.wide) {
+        if (!hold.sorted.empty())
+            return std::binary_search(hold.sorted.begin(), hold.sorted.end(), hash);
+        return strict_reader_names(reader, hash);
+    }
+    for (uint32_t i = 0; i < hold.count; ++i)
+        if (hold.hashes[i] == hash) return true;
+    return false;
+#endif
+}
+// StrictLeanFrameKeys: defined before MultiSession (its frame memo holds them).
+void strict_lean_frame_keys(const Op& frame, StrictLeanFrameKeys& keys) {
+    keys.kind = StrictLeanFrameKeys::Opaque;
+    keys.count = 0;
+    const CommandSpec* spec = frame.spec;
+    if (!spec) return;
+    const uint8_t shape = spec->id < 256 ? strict_lean_shapes[spec->id] : 0;
+    if (shape) {
+        if ((frame.argc() - 1 + shape - 1) / shape > StrictLeanFrameKeys::kFrameKeys) {
+            keys.kind = StrictLeanFrameKeys::Wide;
+            return;
+        }
+        for (uint32_t i = 1; i < frame.argc(); i += shape)
+            keys.hashes[keys.count++] = strict_hold_hash(frame.arg(i));
+        keys.kind = StrictLeanFrameKeys::Exact;
+        return;
+    }
+    if (spec->id < 256 && strict_reader_classes[spec->id] != StrictReaderClass::None) return;
+    constexpr uint32_t opaque = CmdFlags::AllShards | CmdFlags::RandomShard | CmdFlags::CursorShard |
+                                CmdFlags::ConfigRoute | CmdFlags::ScriptRoute | CmdFlags::Blocking |
+                                CmdFlags::Transaction | CmdFlags::StreamRoute | CmdFlags::SubcmdRoute |
+                                CmdFlags::PubSub | CmdFlags::Admin;
+    if (spec->flags & opaque) return;
+    if (spec->first_key <= 0) {
+        if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite | CmdFlags::MultiShard)))
+            keys.kind = StrictLeanFrameKeys::None;
+        return;
+    }
+    if (read_local_command_is_precise_point(frame) && frame.argc() > uint32_t(spec->first_key)) {
+        keys.hashes[keys.count++] = strict_hold_hash(frame.arg(uint32_t(spec->first_key)));
+        keys.kind = StrictLeanFrameKeys::Exact;
+    }
+}
+// May a frame with `keys` touch a key of the lean reader `hold`?
+bool strict_lean_overlaps(const MultiSession::StrictLeanHold& hold, const Op& reader, const Op& frame,
+                          const StrictLeanFrameKeys& keys) {
+    switch (keys.kind) {
+        case StrictLeanFrameKeys::None: return false;
+        case StrictLeanFrameKeys::Exact:
+            for (uint32_t i = 0; i < keys.count; ++i)
+                if (strict_lean_hold_names(hold, reader, keys.hashes[i])) return true;
+            return false;
+        case StrictLeanFrameKeys::Wide: {
+            const uint8_t shape = strict_lean_shapes[frame.spec->id];
+            for (uint32_t i = 1; i < frame.argc(); i += shape)
+                if (strict_lean_hold_names(hold, reader, strict_hold_hash(frame.arg(i)))) return true;
+            return false;
+        }
+        case StrictLeanFrameKeys::Opaque: break;
+    }
+    return true;
+}
+bool strict_lean_overlaps(const MultiSession::StrictLeanHold& hold, const Op& reader,
+                          const Op& frame) {
+    StrictLeanFrameKeys keys;
+    strict_lean_frame_keys(frame, keys);
+    return strict_lean_overlaps(hold, reader, frame, keys);
+}
+bool strict_lean_hold_live(Client& client, const MultiSession::StrictLeanHold& hold) {
+    auto& rob = client.rob();
+    return hold.op >= rob.flush_id() && hold.op < rob.dispatch_id() &&
+           rob.at(hold.op).state.load(std::memory_order_acquire) != OpState::Done;
+}
+// A younger frame waits (backpressure, frame unconsumed) while an unfinished lean reader of its
+// connection may share a key with it. Finished readers are dropped here. Returns the holding
+// reader's op id (UINT64_MAX: not held).
+uint64_t strict_lean_holds_block(Client& client, MultiSession& session, const Op& frame) {
+    auto& holds = session.strict_lean_holds;
+    uint64_t blocker = UINT64_MAX;
+    size_t kept = 0;
+    StrictLeanFrameKeys keys;
+    bool classified = false;
+    for (size_t i = 0; i < holds.size(); ++i) {
+        if (!strict_lean_hold_live(client, holds[i])) continue;
+        if (blocker == UINT64_MAX) {
+            if (!classified) {
+                strict_lean_frame_keys(frame, keys);  // the frame's keys are hashed once
+                classified = true;
+            }
+            if (strict_lean_overlaps(holds[i], client.rob().at(holds[i].op), frame, keys))
+                blocker = holds[i].op;
+        }
+        if (kept != i) holds[kept] = std::move(holds[i]);
+        ++kept;
+    }
+    holds.resize(kept);
+    return blocker;
+}
+// The lean reader's precondition: every older op of the connection that may touch one of its
+// keys is Done (this includes pending read-local reads, Issued until their lane runs them).
+// Returns the first such unfinished op's id (UINT64_MAX: none).
+// STRICT10EFF item 1: the classified keys of DISPATCHED op `id` (rob.at(id), id in [flush_id,
+// dispatch_id)) from the connection's memo, classifying it on a miss. An op id names one dispatched
+// frame for good (ids are never reused, a dispatched frame's spec and arguments do not change), so a
+// slot holding `id` holds exactly what strict_lean_frame_keys(rob.at(id)) returns. nullptr: no
+// memory for the memo (the caller classifies, as before).
+const StrictLeanFrameKeys* strict_lean_memo_keys(MultiSession& session, uint64_t id, const Op& frame) {
+    if (!session.strict_lean_memo) {
+        session.strict_lean_memo.reset(
+            new (std::nothrow) MultiSession::StrictLeanFrameMemo[MultiSession::kLeanMemo]);
+        if (!session.strict_lean_memo) return nullptr;
+    }
+    auto& slot = session.strict_lean_memo[id % MultiSession::kLeanMemo];
+    if (slot.op != id) {
+        strict_lean_frame_keys(frame, slot.keys);
+#ifdef TOMO_MKOPT_NC_STRICT10_MEMO
+        slot.keys.kind = StrictLeanFrameKeys::Exact;  // negative-control: the memo forgets the keys
+        slot.keys.count = 0;
+#endif
+        slot.op = id;
+    }
+    return &slot.keys;
+}
+uint64_t strict_lean_older_overlap_unfinished(Client& client, const MultiSession::StrictLeanHold& hold,
+                                              const Op& reader, MultiSession* memo = nullptr) {
+    auto& rob = client.rob();
+    for (uint64_t id = rob.flush_id(); id < rob.dispatch_id(); ++id) {
+        const Op& older = rob.at(id);
+        if (older.state.load(std::memory_order_acquire) == OpState::Done) continue;
+        // STRICT10EFF item 1: each older op is hashed once for all the readers that check it.
+        if (const StrictLeanFrameKeys* keys = memo ? strict_lean_memo_keys(*memo, id, older) : nullptr) {
+            if (strict_lean_overlaps(hold, reader, older, *keys)) return id;
+            continue;
+        }
+        if (strict_lean_overlaps(hold, reader, older)) return id;
+    }
+    return UINT64_MAX;
+}
+// A younger frame waits (backpressure, frame not consumed) while the held
+// keyed reader is unretired and the frame may overlap it.
+bool strict_key_hold_blocks(Client& client, const Op& frame) {
+    MultiSession* session = client.multi_session();
+    if (session) {
+        session->strict_lean_park_op = UINT64_MAX;
+        if (!session->strict_lean_holds.empty()) {
+            session->strict_lean_park_op = strict_lean_holds_block(client, *session, frame);
+            if (session->strict_lean_park_op != UINT64_MAX) return true;
+        }
+    }
+    if (!session || session->strict_hold_op == UINT64_MAX) return false;
+    auto& rob = client.rob();
+    if (session->strict_hold_op < rob.flush_id()) {
+        session->strict_hold_op = UINT64_MAX;  // the reader retired
+        return false;
+    }
+    return !strict_frame_disjoint(rob.at(session->strict_hold_op), frame);
+}
+// STRICT4FIX: the current frame waits for its own connection's order (the key-scoped hold or a
+// strict reader's older-op precondition). It stays unconsumed under atomic backpressure; the
+// mark tells script_window_resume that re-parsing it needs no cut room (see there).
+void strict_order_park(Client& client) {
+    client.set_atomic_backpressure(true);
+#ifndef TOMO_STRICT4FIX_NC_CUT_GATE
+    client.set_strict_order_parked(true);
+#endif
+}
+// STRICT4FIX: true while an order-parked frame is certainly still held: a keyed reader of its
+// connection is unretired. Every order-parked frame overlaps that reader (the hold parks only
+// overlapping frames; the precondition parks only readers, which overlap every reader).
+bool strict_order_still_held(Client& client) {
+    // MKOPT: a frame a lean decision parked waits exactly for the op it was parked behind; once
+    // that op is Done the frame is re-parsed and re-evaluated (it may park behind another).
+    if (MultiSession* lean = client.multi_session(); lean && lean->strict_lean_park_op != UINT64_MAX) {
+        const uint64_t id = lean->strict_lean_park_op;
+        auto& rob = client.rob();
+        if (id >= rob.flush_id() && id < rob.dispatch_id() &&
+            rob.at(id).state.load(std::memory_order_acquire) != OpState::Done)
+            return true;
+        lean->strict_lean_park_op = UINT64_MAX;
+        return false;
+    }
+    const MultiSession* session = client.multi_session();
+    return session && session->strict_hold_op != UINT64_MAX &&
+           session->strict_hold_op >= client.rob().flush_id();
+}
+// MKOPT: dispatch one lean reader as an ordinary read scatter (no MultiExecState, no cut slot):
+// the IO's non-atomic scatter arm, plus the reader's key hold. Called by
+// strict_read_dispatch_entry on the connection's IO thread (an IoLoop friend, like it).
+bool strict_lean_dispatch(IoLoop& loop, Client& client, Op& op, uint32_t consumed) {
+    auto* session = ensure_multi_session(client);
+    auto out_of_memory = [&] {
+        reply_err(op.sink(), "ERR out of memory");
+        client.advance_parse(consumed);
+        loop.finish_prebuilt(&client, op);
+        return true;
+    };
+    if (!session) return out_of_memory();
+    auto& rob = client.rob();
+    const uint64_t op_id = rob.dispatch_id();
+    // F6: a refused synthetic publication belongs to its own frame only.
+    strict_pending_discard_mismatch(client, 1, op_id);
+    MultiSession::StrictLeanHold hold;
+    strict_lean_hold_build(hold, op, op_id);
+#ifndef TOMO_STRICT4MK_NC_CONNECTION_HOLD
+    const uint64_t older = strict_lean_older_overlap_unfinished(client, hold, op, session);
+#else
+    const uint64_t older = rob.in_flight() ? rob.flush_id() : UINT64_MAX;
+#endif
+    if (older != UINT64_MAX) {
+        session->strict_lean_park_op = older;
+        strict_order_park(client);
+        return true;
+    }
+    try {
+        session->strict_lean_holds.reserve(session->strict_lean_holds.size() + 1);
+    } catch (const std::bad_alloc&) {
+        return out_of_memory();
+    }
+    Server& server = *loop.srv_;
+    const uint32_t self_id = loop.self_->id();
+    ScatterDispatch dispatch;
+    order::strict_lean_request = true;
+    const ScatterPrepare prepared =
+        xshard_prepare(server, op, loop.scatter_pool_, self_id, client.id(), dispatch, false, &client);
+    order::strict_lean_request = false;
+    if (prepared == ScatterPrepare::Error) {
+        client.advance_parse(consumed);
+        loop.finish_prebuilt(&client, op);
+        return true;
+    }
+    if (prepared == ScatterPrepare::Backpressure) {
+        client.set_atomic_backpressure(true);
+        return true;
+    }
+    if (prepared != ScatterPrepare::Ready || !dispatch.state || !dispatch.state->strict_lean ||
+        dispatch.barrier || dispatch.atomic_write) {
+        if (dispatch.state) xshard_abandon_unpublished(dispatch.state, loop.scatter_pool_, self_id);
+        return false;  // not a lean scatter (unreachable for MGET/EXISTS/TOUCH): ordinary path
+    }
+    ScatterState& state = *dispatch.state;
+    uint32_t* const needed = loop.dispatch_needed_;
+    uint32_t participants[kMaxThreads];
+    uint32_t nparticipants = 0;
+    for (uint32_t i = 0; i < dispatch.nshards; i++) {
+        const uint32_t tid = server.worker_of_shard(xshard_dispatch_shard(dispatch, i));
+        if (needed[tid]++ == 0) participants[nparticipants++] = tid;
+    }
+    bool room = true;
+    for (uint32_t p = 0; p < nparticipants; p++)
+        if (server.thread(participants[p]).task_free_slots(self_id) < needed[participants[p]]) {
+            room = false;
+            break;
+        }
+    for (uint32_t p = 0; p < nparticipants; p++) needed[participants[p]] = 0;
+    if (!room) {
+        xshard_abandon_unpublished(&state, loop.scatter_pool_, self_id);
+        client.set_atomic_backpressure(true);
+        return true;
+    }
+    state.strict_lean->client = &client;
+    state.strict_lean->op = op_id;
+    state.strict_lean->attempt = 1;
+    op.attach_scatter_state(&state);
+    rob.publish();
+    for (uint32_t i = 0; i < dispatch.nshards; i++) {
+        const int32_t sid = xshard_dispatch_shard(dispatch, i);
+        const uint32_t tid = server.worker_of_shard(sid);
+        ThreadCtx& owner = server.thread(tid);
+        if (loop.wb_group_policy()) wblat::route(client, op, op_id, owner.id(), true);
+        if (!owner.post_task_quiet(self_id, Task{&client, op_id, sid, &state}, loop.self_->sig()))
+            std::abort();
+        if (!loop.touched_[tid]) {
+            loop.touched_[tid] = true;
+            loop.touched_list_[loop.ntouched_++] = tid;
+        }
+    }
+    session->strict_lean_holds.push_back(std::move(hold));  // reserved above: cannot throw
+    strict_order_note(server, self_id, StrictOrderEvent::MkreadAttempts);
+    loop.self_->note_command(op.spec->id);
+    loop.flip_fingerprint_note(*op.spec, op);
+    client.advance_parse(consumed);
+    ++loop.self_->sig().ops;
+    loop.mark_active(&client);
+    return true;
+}
+
+// MKOPTFIX2: the first op of the connection older than the lean reader `reader` that is not
+// Done (UINT64_MAX: every older op is Done). strict_lean_fallback dispatches the claim fallback
+// only when it is UINT64_MAX.
+//
+// Why. The lean reader's precondition and hold compare keys exactly, so the reader dispatched
+// while older MSETs/MGETs of its connection on other keys were still in flight, and younger ones
+// passed it. Today's keyed synthetic EXEC never meets such a unit: its precondition and hold treat
+// every multi-key command as overlapping (strict_frame_disjoint). The claim fallback is that
+// synthetic EXEC, but it inherited the lean rules, and its tagged fragments count as touching
+// every key of their shard for program order (for_each_task_key). Dispatched with an older MSET W
+// of its connection still in flight, a fallback fragment on a shard where W has keys is deferred
+// behind W (R6 in strict_gate_or_park, or has_parked_predecessor) for as long as W waits at the
+// write gate for its own predecessors or for another unit's read claim; and while that fragment is
+// deferred, EVERY younger task of the connection on that shard queues behind it (R6 again: the
+// deferred fragment touches the whole shard), whatever its keys: the later lean readers and
+// MSETs that passed the hold. With 32-key commands spanning most shards, one fallback stalled its
+// whole pipeline behind the connection's oldest gated write (docs/mkopt/fix2: at c16 depth 32
+// 9:1 the fast-lane fix alone still showed gate deferrals of 1.4 s at p90 and 11.8 s at most;
+// with this wait, 113 ms p50, 230 ms max, the run's queueing latency).
+// Dispatching only after every older op is Done means no older task of the connection is deferred
+// on any owner, so no fallback fragment is ever deferred and none holds a younger task. Nothing
+// older can wait for the reader (it holds no claim, install or ticket while waiting; older ops
+// wait only for older ops, the gate, retirement of older ops, and other connections' units), so
+// the wait is bounded. Younger frames never order the fallback (R6 and the parked-predecessor
+// rule look only at older tasks) and the fallback skips the own-undecided park (MKOPTFIX). The
+// contract is unchanged: the fallback reads under read claims at one instant, later at most.
+uint64_t strict_lean_fallback_waits_for(Client& client, uint64_t reader) {
+#ifdef TOMO_MKOPTFIX2_NC_NO_WAIT
+    (void)client; (void)reader;
+    return UINT64_MAX;  // negative-control: the fallback dispatches with older ops in flight
+#else
+    auto& rob = client.rob();
+    for (uint64_t id = rob.flush_id(); id < reader; ++id)
+        if (rob.at(id).state.load(std::memory_order_acquire) != OpState::Done) return id;
+    return UINT64_MAX;
+#endif
+}
+
+// MKOPT: the claim fallback of a lean reader whose optimistic attempts failed (or whose
+// database map changed): today's synthetic read-only EXEC for the same frame, dispatched under
+// read claims at once (attempt = kReadCollectAttempts). Runs in the owning IO's retry-lane pass.
+// The Op stays unfinished throughout, so the reader's key hold continues. MKOPTFIX2: it waits
+// (a later pass retries) until every older op of the connection is Done.
+bool strict_lean_fallback(IoLoop& loop, ScatterState& lean) {
+    Server& server = *loop.srv_;
+    const uint32_t self_id = loop.self_->id();
+    Client& client = *lean.strict_lean->client;
+    const uint64_t op_id = lean.strict_lean->op;
+    Op& op = client.rob().at(op_id);
+    if (client.closing() || client.dead()) {
+        op.detach_scatter_state();
+        xshard_destroy(&lean, loop.scatter_pool_, self_id);
+        reply_err(op.sink(), "ERR connection closing");
+        op.state.store(OpState::Done, std::memory_order_release);
+        loop.mark_active(&client);
+        return true;
+    }
+    if (strict_lean_fallback_waits_for(client, op_id) != UINT64_MAX) {
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+        order::test_strict_lean_fallback_waits.fetch_add(1, std::memory_order_relaxed);
+#endif
+        multi_enqueue_node(server, self_id, lean.strict_lean->node);  // a later pass retries
+        return false;
+    }
+    auto* state = allocate_state(server, client, self_id, MultiStateKind::Execute);
+    if (state) {
+        state->strict_single_reply = true;
+        state->strict_lean_fallback = true;  // MKOPTFIX: no own-undecided park (multi.h)
+        MultiQueuedCommand queued;
+        std::vector<MultiQueuedCommand> queue;
+        bool ok = queued_copy(op, queued);
+        try { if (ok) queue.push_back(std::move(queued)); }
+        catch (...) { ok = false; }
+        if (!ok || !prepare_commands(server, *state, queue)) {
+            destroy_multi_state(state);
+            state = nullptr;
+        }
+    }
+    if (!state) {
+        multi_enqueue_node(server, self_id, lean.strict_lean->node);  // a later pass retries
+        return false;
+    }
+    const auto count = state->shards.size();
+    state->watch_pending.store(count, std::memory_order_relaxed);
+    state->lists_pending.store(count, std::memory_order_relaxed);
+    state->tasks_pending.store(count, std::memory_order_relaxed);
+    state->attempt = order::kReadCollectAttempts;  // read claims at once
+#if !defined(TOMO_STRICT14_NC_LEANWIN_NO_INHERIT)
+    // STRICT14 LEANWIN: the fallback inherits the reader's slot. Its cut is registered without the
+    // window test (multi_dispatch_attempt) and the reader's slot is freed only once the dispatch
+    // succeeded (xshard_destroy below); a refused dispatch keeps the reader's slot. So a fallback
+    // never waits for a slot, and no set of fallbacks can hold every slot while each waits for one.
+    // (TOMO_STRICT14_NC_LEANWIN_NO_INHERIT, the negative-control: the fallback needs a second slot.)
+    // WIN19: a reader narrower than order::kLeanWindowMinKeys bypassed the window and holds no
+    // slot: its fallback inherits nothing and passes the window test like any other cut (the rule
+    // every lean fallback followed before strict14). Liveness: while it waits it holds nothing
+    // (no slot, no cut; its synthetic EXEC is destroyed before any claim is taken and re-queued),
+    // so no window entry waits for it; every entry's holder (a cut, or a wide reader's slot, whose
+    // fallback inherits it) completes without a second entry, so slots keep freeing, and the
+    // waiting fallback, retried on every pass of its IO, takes the next free one (a retry of a
+    // published unit does not queue behind the cut FIFO). (TOMO_STRICT14_NC_LEANWIN_BYPASS_INHERIT,
+    // the negative-control: the bypassing reader's fallback skips the window test too.)
+#if defined(TOMO_STRICT14_NC_LEANWIN_BYPASS_INHERIT)
+    state->strict14_window_inherited = true;
+#else
+    state->strict14_window_inherited = lean.strict_lean->window_slot;
+#endif
+#endif
+    op.detach_scatter_state();
+    // The Op stops being a scatter: wblat must not read its zc_ptr as a ScatterState
+    // (xshard_wb_queued) once it carries the MultiExecState.
+    const uint16_t wb_route_shard = op.wb_route_shard;
+    op.wb_route_shard &= static_cast<uint16_t>(~wblat::kScatter);
+    if (!multi_dispatch_attempt<false>(server, *loop.self_, loop.scatter_pool_, client, op, state,
+                                       op_id, loop.touched_, loop.touched_list_, loop.ntouched_,
+                                       [&] {
+                                           if (loop.climon_local_trackers_)
+                                               loop.tracking_prepare_multi(client, *state);
+                                           client.atomic_group_started();
+                                           order::mark_barrier(op);
+                                       })) {
+        op.attach_scatter_state(&lean);
+        op.wb_route_shard = wb_route_shard;
+        destroy_multi_state(state);
+        multi_enqueue_node(server, self_id, lean.strict_lean->node);  // a later pass retries
+        return false;
+    }
+    xshard_destroy(&lean, loop.scatter_pool_, self_id);
+    loop.flush_ifid_posts();
+    loop.mark_active(&client);
+    return true;
+}
+// STRICT14 R2IO: the lean reader's round 2 on its coordinator IO (proof: strict14_lean_complete in
+// scatter_engine.inc). Runs in this IO's retry-lane pass on a StrictLeanRound2 node, which the
+// owner that completed the wave's last fragment queued. strict_lean_round2 is today's function:
+// the remote check, a retry wave or an owner validation wave posted from this IO, or the claim
+// fallback hand-off (its node is queued on this same lane: a later pass dispatches it). On Accept
+// this IO publishes Done (release; the reply is assembled at retirement from the values) and
+// serves the connection now, as the retry lane's other finishers do; the reader's window slot,
+// if it holds one, is freed first (STRICT14 LEANWIN). A lean reader is a read-only row, so none of
+// the owner's finish hooks applies (no AOF completion, no NB successor, no notification: an armed
+// notification row keeps round 2 on its owner).
+void strict14_round2_io(IoLoop& loop, ScatterState& lean) {
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+    order::test_strict14_round2_io.fetch_add(1, std::memory_order_relaxed);
+#endif
+    Server& server = *loop.srv_;
+    Client& client = *lean.strict_lean->client;
+    const uint64_t op_id = lean.strict_lean->op;
+#if defined(TOMO_STRICT14_NC_R2IO_EARLY)
+    // Negative-control image only: the early check (scatter_engine.inc) of the groups sampled so
+    // far; the last completer releases the reply with no check if this one accepted.
+    if (lean.strict_lean->nc_early == 3) {
+        int64_t instant = 0;
+        lean.strict_lean->nc_early = strict_lean_remote_check(lean, instant) ? 1 : 2;
+        return;
+    }
+#endif
+    if (strict_lean_round2<false>(server, *loop.self_, loop.ring_, lean) == StrictLeanStep::Waiting)
+        return;
+    loop.scatter_pool_.lean_slot_release(&lean);
+    Op& op = client.rob().at(op_id);
+    op.state.store(OpState::Done, std::memory_order_release);
+    if (!client.dead()) loop.enqueue_serve(&client);
+    loop.mark_active(&client);
+}
+// Reuse EXEC's owner queues, claim arbitration, cancellation, lifetime and IO
+// retry path for a single-event reader. The public reply remains the command's
+// own RESP value. The connection barrier retains all its positions on retry.
+bool strict_read_dispatch_entry(IoLoop& loop, Client& client, Op& op, uint32_t consumed) {
+    // Item 4: a frame overlapping a held keyed reader waits, unconsumed.
+    if (__builtin_expect(client.multi_session() != nullptr, false) && strict_key_hold_blocks(client, op)) {
+        strict_order_park(client);
+        return true;
+    }
+    // Item 5: one predictable table test for every non-reader row.
+    const auto reader = op.spec && op.spec->id < 256 ? strict_reader_classes[op.spec->id]
+                                                     : StrictReaderClass::None;
+    if (__builtin_expect(reader == StrictReaderClass::None, true)) return false;
+    bool selected = reader == StrictReaderClass::Keyed || reader == StrictReaderClass::Whole;
+    if (reader == StrictReaderClass::Sort) {
+        SortOptions options;
+        // The ordinary parser owns syntax errors. A STORE is already a claimed writer.
+        selected = parse_sort_options(op, options) && !options.store;
+        if (!selected && op.reply.size()) {
+            client.advance_parse(consumed);
+            loop.finish_prebuilt(&client, op);
+            return true;
+        }
+    }
+    if (reader == StrictReaderClass::Xread) selected = !blocking_wants_dispatch(op);
+    if (reader == StrictReaderClass::Routed) selected = command_config_routes_all_shards(op, true);
+    if (!selected) return false;
+    // MKOPT: MGET, EXISTS and TOUCH take the lean optimistic path (scatter + round 2).
+    if (reader == StrictReaderClass::Keyed && strict_lean_shapes[op.spec->id] == 1)
+        return strict_lean_dispatch(loop, client, op, consumed);
+    // Item 4: a keyed reader waits only for older ops that may overlap it; other
+    // readers keep the empty-ROB precondition and the connection hold.
+    const bool keyed = reader == StrictReaderClass::Keyed;
+#ifndef TOMO_STRICT4MK_NC_CONNECTION_HOLD
+    if (keyed ? strict_older_overlap_unfinished(client, op) : client.rob().in_flight()) {
+#else
+    if (client.rob().in_flight()) {
+#endif
+        strict_order_park(client);
+        return true;
+    }
+    auto* session = ensure_multi_session(client);
+    if (!session) {
+        reply_err(op.sink(), "ERR out of memory");
+        client.advance_parse(consumed);
+        loop.finish_prebuilt(&client, op);
+        return true;
+    }
+    // F6: a refused publication leaves its state for the SAME frame only.
+    strict_pending_discard_mismatch(client, 1, client.rob().dispatch_id());
+    auto* state = session->pending;
+    if (!state) {
+        state = allocate_state(*loop.srv_, client, loop.self_->id(), MultiStateKind::Execute);
+        if (state) {
+            state->strict_single_reply = true;
+            state->strict_pending_kind = 1;
+            state->strict_pending_op = client.rob().dispatch_id();
+            MultiQueuedCommand queued;
+            std::vector<MultiQueuedCommand> queue;
+            bool ok = queued_copy(op, queued);
+            try { if (ok) queue.push_back(std::move(queued)); }
+            catch (...) { ok = false; }
+#if TOMO_STRICT_BUILD
+            // BUGS15: a standalone RANDOMKEY's first attempt probes one owner (randomkey.inc).
+            StrictRandomProbeScope random_probe(
+                op.cmd_name().eq_icase("randomkey") ? strict_random_probe_pick(*loop.srv_, op) : -1);
+#endif
+            if (!ok || !prepare_commands(*loop.srv_, *state, queue)) {
+                destroy_multi_state(state);
+                state = nullptr;
+            }
+        }
+        if (!state) {
+            reply_err(op.sink(), "ERR out of memory");
+            client.advance_parse(consumed);
+            loop.finish_prebuilt(&client, op);
+            return true;
+        }
+        const auto count = state->shards.size();
+        state->watch_pending.store(count, std::memory_order_relaxed);
+        state->lists_pending.store(count, std::memory_order_relaxed);
+        state->tasks_pending.store(count, std::memory_order_relaxed);
+        session->pending = state;
+    }
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: a whole-scope reader's optimistic attempts certify only an owner whose M did
+    // not move while it read (or that had no version record at either end): while any atomic
+    // group or version record exists anywhere they fail, after an O(keys) walk per owner that also
+    // recorded every key it read (KEYS and RANDOMKEY: ~1.5 s at 4 M keys). Such a reader takes its
+    // claimed attempt at once (as the lean MGET's claim fallback does) and, once published, raises
+    // the census barrier; with no atomic work in flight it stays optimistic and holds no writer. Only the
+    // all-owner scatter readers (INFO keyspace, DBSIZE, KEYS, RANDOMKEY): a SCAN step keeps its
+    // optimistic attempts, which certify it under multi-key write load (1-4 ms per step measured;
+    // its claimed attempt cost 270 ms, docs/strict/info11).
+    const auto census_reader = [&] {
+        if (!state->strict_broad || state->shards.size() < 2) return false;
+        for (const auto& command : state->commands) {
+            const auto* child = command->scatter;
+            if (!child || (child->kind != Kind::DatabaseInfo && child->kind != Kind::DbsizeExact &&
+                           child->kind != Kind::Keys && child->kind != Kind::RandomKey))
+                return false;
+        }
+        return true;
+    };
+    if (state->attempt == 0 && census_reader() && loop.srv_->atomic_work_active())
+        state->attempt = order::kReadCollectAttempts;
+#endif
+    const uint64_t reader_id = client.rob().dispatch_id();
+    if (!multi_dispatch_attempt<false>(*loop.srv_, *loop.self_, loop.scatter_pool_, client,
+            op, state, reader_id, loop.touched_, loop.touched_list_,
+            loop.ntouched_, [&] {
+                if (loop.climon_local_trackers_) loop.tracking_prepare_multi(client, *state);
+                client.atomic_group_started();
+                order::mark_barrier(op);
+                client.rob().publish();
+            })) return true;
+#if TOMO_STRICT_BUILD
+    strict_census_barrier_raise(*loop.srv_, *state);
+#endif
+    loop.self_->note_command(op.spec->id);
+    loop.flip_fingerprint_note(*op.spec, op);
+    client.advance_parse(consumed);
+    ++loop.self_->sig().ops;
+#ifndef TOMO_STRICT4MK_NC_CONNECTION_HOLD
+    if (keyed)
+        session->strict_hold_op = reader_id;  // younger frames on other keys proceed
+    else
+#endif
+        loop.barrier_arm(&client, BarrierOwner::Exec);
+    loop.mark_active(&client);
+    return true;
+}
+
+// A blocking XREAD readiness observation chooses its resolved cursors; the
+// resumed command must recollect ALL streams at one instant. Keeping one old
+// wake payload while gathering its peers at a newer cut can tear an atomic unit.
+bool strict_blocking_read_dispatch(Server& server, ThreadCtx& self, Ring& ring, Client& client,
+                                  Op& op, uint64_t id, BlockingState& block, ScatterArenaPool& pool) {
+    auto* session = ensure_multi_session(client);
+    if (!session) return false;
+    // F6: reuse only this blocked op's own unpublished state.
+    strict_pending_discard_mismatch(client, 2, id);
+    auto* state = session->pending;
+    if (!state) {
+        state = allocate_state(server, client, self.id(), MultiStateKind::Execute);
+        if (!state) return false;
+        state->strict_single_reply = true;
+        state->strict_pending_kind = 2;
+        state->strict_pending_op = id;
+        try {
+            std::vector<std::string> args{"XREAD"};
+            if (block.count) { args.push_back("COUNT"); args.push_back(std::to_string(block.count)); }
+            args.push_back("STREAMS");
+            for (const auto& key : block.keys) args.push_back(key.key);
+            for (const auto& key : block.keys)
+                args.push_back(std::to_string(key.cursor.ms) + "-" + std::to_string(key.cursor.seq));
+            Op normalized; normalized.spec = op.spec;
+            for (const auto& arg : args)
+                if (!normalized.push_arg(Slice(arg.data(), arg.size()))) throw std::bad_alloc();
+            MultiQueuedCommand queued;
+            if (!queued_copy(normalized, queued)) throw std::bad_alloc();
+            std::vector<MultiQueuedCommand> queue; queue.push_back(std::move(queued));
+            if (!prepare_commands(server, *state, queue)) throw std::bad_alloc();
+        } catch (const std::bad_alloc&) {
+            destroy_multi_state(state); return false;
+        }
+        const auto count = state->shards.size();
+        state->watch_pending.store(count); state->lists_pending.store(count); state->tasks_pending.store(count);
+        session->pending = state;
+    }
+    bool touched[kMaxThreads] = {}; uint32_t list[kMaxThreads], count = 0;
+    if (!multi_dispatch_attempt<false>(server, self, pool, client, op, state, id,
+            touched, list, count, [&] {
+                state->strict_blocking_origin = &block;
+                block.phase.store(BlockingPhase::Transferred, std::memory_order_release);
+                client.atomic_group_started();
+            })) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        server.thread(list[i]).flush_task_notify(self.id(), ring, self.sig());
+    return true;
+}
+
+void strict_finish_blocking_read(MultiExecState& state, Client& client) {
+    if (!state.strict_blocking_origin) return;
+    // Reuse the existing Blocking barrier, count and lifetime release.
+    ScatterState release;
+    release.blocking_origin = std::exchange(state.strict_blocking_origin, nullptr);
+    blocking_scatter_retire(*state.server, client, release);
+}
+#endif
 
 void multi_retire_entry(IoLoop& loop, Client& client, Op& op) {
     command_set_local_context(&client, loop.self_);
@@ -3560,6 +4687,22 @@ MultiExecState* multi_rebuild_attempt(MultiExecState& previous) {
         // until their independent record-retirement fences complete.
         for (const auto& command : previous.commands) queue.push_back(command->queued);
         next->watched = previous.watched;
+#if TOMO_STRICT_BUILD
+        if (previous.strict_reads) {
+            next->strict_reads_spare = std::move(previous.strict_reads);
+            next->strict_reads_spare_capacity = previous.strict_reads_capacity;
+            previous.strict_reads_capacity = 0;
+        }
+        // BUGS15: a standalone RANDOMKEY whose probe missed tries another drawn owner while its
+        // attempts are optimistic; the claimed attempt is the census (full walk, nil if empty).
+        const bool random_probe_retry =
+            previous.strict_single_reply && previous.commands.size() == 1 &&
+            previous.commands[0]->scatter && previous.commands[0]->op &&
+            previous.commands[0]->scatter->kind == Kind::RandomKey &&
+            previous.attempt + 1 < order::kReadCollectAttempts;
+        StrictRandomProbeScope random_probe(
+            random_probe_retry ? strict_random_probe_pick(server, *previous.commands[0]->op) : -1);
+#endif
         if (!prepare_commands(server, *next, queue)) throw std::bad_alloc();
         for (const auto& key : next->watched) add_state_shard(*next, key.shard);
         if ((!next->write_keys.empty() || next->database_publish) && server.aof().recording()) {
@@ -3581,9 +4724,23 @@ MultiExecState* multi_rebuild_attempt(MultiExecState& previous) {
     next->decision.age_io = previous.decision.age_io;
     next->decision.age_seq = previous.decision.age_seq;
     next->attempt = previous.attempt + 1;
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: a held census barrier count moves to the next attempt of the same reader (the
+    // retry lane raises one after the next attempt is published, strict_census_barrier_raise).
+    next->census_barrier.store(previous.census_barrier.exchange(false, std::memory_order_acq_rel),
+                               std::memory_order_relaxed);
+    next->strict_single_reply = previous.strict_single_reply;
+    next->strict_blocking_origin = previous.strict_blocking_origin;
+    next->strict_lean_fallback = previous.strict_lean_fallback;
+    next->strict14_window_inherited = previous.strict14_window_inherited;
+#endif
     next->exec_op_id = previous.exec_op_id;
     next->watch_generation = previous.watch_generation;
+#if TOMO_STRICT_BUILD
+    next->reset_watch = previous.reset_watch;
+#else
     next->reset_watch = true;
+#endif
     next->final_reply = MultiFinalReply::Exec;
     const auto count = static_cast<uint32_t>(next->shards.size());
     next->watch_pending.store(count, std::memory_order_relaxed);
@@ -3610,6 +4767,22 @@ void multi_io_child_completed(void* raw) {
 }
 
 bool multi_exec_io_commands(IoLoop& loop, MultiExecState& state) {
+#if TOMO_STRICT_BUILD
+    // STRICTFIX8 3(c): the IO phase reveals the committed unit's writes: a PUBLISH is causally
+    // after every write before it in the transaction, and the tracking chains below invalidate its
+    // keys. The unit decided at its ticket, but M covers that ticket only later, and until then a
+    // reader resolves without the writes: a subscriber that receives the message and then reads
+    // would miss them (MP over pub/sub), and a tracker invalidated now could re-read the old value
+    // and keep it. Start no IO effect before M covers the ticket. The retry lane polls: requeue
+    // (counted as IO work, so the loop does not park on its own inbox) until M passes it.
+    if (state.io_cursor < state.commands.size()) {
+        const uint64_t ticket = state.decision.epoch.load(std::memory_order_acquire);
+        if (ticket && ticket != kAtomicCancelledEpoch && state.server->atomic_snapshot() < ticket) {
+            multi_enqueue_retry(state);
+            return false;
+        }
+    }
+#endif
     auto wb_slow = loop.wb_slow_scope(state.io_cursor < state.commands.size());
     // Reuse the post-commit publication phase. Subscription homes acknowledge
     // each child before the next IO effect starts, while EXEC retains its ROB
@@ -3627,6 +4800,21 @@ bool multi_exec_io_commands(IoLoop& loop, MultiExecState& state) {
             chain->completion = &state;
             loop.pubsub_notification_enqueue(std::move(chain));
             return false;
+        }
+        if (state.server->cfg().strict_order) {
+            notify_tracking_commit(client.rob().at(state.exec_op_id));
+            // Retire this child's tracking read receipt at its program position.
+            // A later child write must invalidate that enrollment before PUBLISH.
+            if (clientcompat_post())
+                loop.tracking_retire_exec_read(client, *command.op,
+                    state.notify.load(std::memory_order_acquire), command.notify_order_base, true);
+            if (auto chain = notify_tracking_multi_chain(
+                    state.notify.load(std::memory_order_acquire), client.id(), command.notify_order_base)) {
+                chain->completed = multi_io_child_completed;
+                chain->completion = &state;
+                loop.pubsub_notification_enqueue(std::move(chain));
+                return false;
+            }
         }
         ++state.io_cursor;
         if (command.kind == MultiCommandKind::Ping) {
@@ -3702,6 +4890,18 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
         while (pending) {
             auto* node = pending;
             pending = node->next;
+#if TOMO_STRICT_BUILD
+            if (node->kind == MultiRetryNode::Kind::StrictLean) {
+                strict_lean_fallback(loop, *static_cast<ScatterState*>(node->unit));
+                ++work;
+                continue;
+            }
+            if (node->kind == MultiRetryNode::Kind::StrictLeanRound2) {
+                strict14_round2_io(loop, *static_cast<ScatterState*>(node->unit));
+                ++work;
+                continue;
+            }
+#endif
             if (node->kind == MultiRetryNode::Kind::Group) {
                 auto& previous = *static_cast<ScatterState*>(node->unit);
                 const auto& attempt = *previous.group_attempt();
@@ -3731,8 +4931,25 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
             ++work;
             Client& client = *previous->client;
             Op& op = client.rob().at(previous->exec_op_id);
+#if TOMO_STRICT_BUILD
+            if (previous->strict_blocking_repark) {
+                try { loop.multi_deferred_.reserve(loop.multi_deferred_.size() + 1); }
+                catch (const std::bad_alloc&) { multi_enqueue_retry(*previous); continue; }
+                if (previous->snapshot_registered)
+                    loop.scatter_pool_.unregister_snapshot(*loop.srv_, previous, loop.self_->id());
+                auto* block = std::exchange(previous->strict_blocking_origin, nullptr);
+                op.clear_reply(); op.attach_blocking_state(block);
+                block->phase.store(BlockingPhase::RemapRequested, std::memory_order_release);
+                client.atomic_group_finished();
+                release_admission(*previous); previous->retired = true;
+                if (multi_records_done(*previous)) destroy_multi_state(previous);
+                else loop.multi_deferred_.push_back(previous);
+                loop.mark_active(&client);
+                continue;
+            }
+#endif
             if (previous->finalized.load(std::memory_order_acquire) && !previous->doomed) {
-                if (previous->has_subscription) {
+                if (previous->has_subscription || loop.srv_->cfg().strict_order) {
                     if (multi_exec_io_commands(loop, *previous)) {
                         op.state.store(OpState::Done, std::memory_order_release);
                         loop.enqueue_serve(&client);  // mark_active alone waits for the backstop
@@ -3825,6 +5042,9 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
                 multi_enqueue_retry(*previous);
                 continue;
             }
+#if TOMO_STRICT_BUILD
+            strict_census_barrier_raise(*loop.srv_, *next);
+#endif
             if (__builtin_expect(loop.srv_->latency_tracking(), false))
                 for (size_t i = 0; i < previous->commands.size(); ++i)
                     latency_tracking_retry(*previous->commands[i]->op, *next->commands[i]->op);
@@ -3833,6 +5053,9 @@ __attribute__((noinline)) uint32_t multi_owner_pass_entry_impl(IoLoop& loop) {
                     previous->commands[i]->slow_ns.load(std::memory_order_relaxed),
                     std::memory_order_relaxed);
             previous->watched.clear();
+#if TOMO_STRICT_BUILD
+            previous->strict_blocking_origin = nullptr; // ownership moved only after publication
+#endif
             previous->retired = true;
             loop.multi_deferred_.push_back(previous);
             loop.srv_->note_txn(loop.self_->id(), TxnCounter::Retries);
@@ -3898,7 +5121,9 @@ void multi_close_entry(IoLoop& loop, Client& client) {
     // A pinned close refuses a reversible FLIP before any cleanup is prepared.
     // After commitment the same pin defers cleanup until Idle. Keep this cold:
     // the ordinary command dispatch and close_client bodies gain no instruction.
+#if TOMO_SPLIT_BUILD
     if (loop.flip_close_pin_ && loop.flip_session_close_held()) return;
+#endif
     // AT4.12: leave the per-IO script FIFO here. close_client calls this on EVERY non-dead entry,
     // before mark_dead; QUIT, CLIENT KILL of self and the parse-error/receive-limit arms mark the
     // connection closing first and reach close_client later from flush_ready, so a removal under
@@ -3958,6 +5183,19 @@ void multi_shutdown_entry(IoLoop& loop) {
         while (pending) {
             auto* node = pending;
             pending = node->next;
+#if TOMO_STRICT_BUILD
+            if (node->kind == MultiRetryNode::Kind::StrictLean
+                || node->kind == MultiRetryNode::Kind::StrictLeanRound2  // STRICT14: round 2 owed
+            ) {
+                // MKOPT: a lean reader handed over for its fallback; nothing will run it now.
+                auto& lean = *static_cast<ScatterState*>(node->unit);
+                Op& op = lean.strict_lean->client->rob().at(lean.strict_lean->op);
+                op.detach_scatter_state();
+                op.state.store(OpState::Done, std::memory_order_relaxed);
+                xshard_destroy(&lean, loop.scatter_pool_, loop.self_->id());
+                continue;
+            }
+#endif
             if (node->kind == MultiRetryNode::Kind::Group) {
                 txn_group_shutdown(*static_cast<ScatterState*>(node->unit), loop.scatter_pool_);
                 continue;
@@ -4049,6 +5287,18 @@ bool multi_task_owns_epoch(const Task& task, const void* group_epoch) {
     const auto* state = reinterpret_cast<const MultiExecState*>(tagged & ~kMultiTaskTag);
     return state && multi_state_owns_epoch(*state, group_epoch);
 }
+#if TOMO_STRICT_BUILD
+bool multi_task_strict_lean_fallback(const Task& task) {
+#ifdef TOMO_MKOPTFIX_NC_OWN_PARK
+    (void)task;
+    return false;  // negative-control: the claim fallback keeps the own-undecided park
+#else
+    const uintptr_t tagged = reinterpret_cast<uintptr_t>(task.scatter);
+    const auto* state = reinterpret_cast<const MultiExecState*>(tagged & ~kMultiTaskTag);
+    return state && state->strict_lean_fallback;
+#endif
+}
+#endif
 
 // INFO atomic_exec_order_late. Defined HERE, outside this file's anonymous namespace, because
 // t_server.cc calls it through multi.h: inside, it would be internal-linkage and the reference
@@ -4150,6 +5400,34 @@ bool multi_exec_wait_ready(const Task& task, uint32_t owner, bool event) {
     case ExecPollWait::Decision:
         ready = state.finalized.load(std::memory_order_acquire);
         break;
+#if TOMO_STRICT_BUILD
+    case ExecPollWait::Stage:
+        // STRICT4MK: a participant parked at the certificate join is not re-run
+        // every owner pass; the last collector/validator rings it.
+        if (state.strict_reads) {
+            const uint32_t slot = state.slot(task.shard);
+            if (state.strict_reads[slot].collected) {
+                ready = strict_multi_read_join_ready(state, slot);
+                break;
+            }
+            // A cross-owner reader command finished on this owner and waits for
+            // its other fragments: the last fragment rings the participants.
+            const auto& list = state.shard_commands[slot];
+            const uint32_t cursor = state.shard_cursors[slot];
+            if (!state.decision.aborted.load(std::memory_order_acquire) && cursor < list.size()) {
+                // Every kind publishes stage/finished and rings its participants
+                // when the last fragment advances it (finish_command, Xshard).
+                const MultiCommand& command = *state.commands[list[cursor]];
+                const uint32_t stage = command.stage.load(std::memory_order_acquire);
+                const uint8_t done =
+                    command.shard_done[command.shard_done.size() == 1 ? 0 : task.shard];
+                ready = command.finished.load(std::memory_order_acquire) || done != stage + 1;
+                break;
+            }
+        }
+        if (!event) exec_wait_note(counters.wait_backstops);
+        return true;
+#endif
     default:
         if (!event) exec_wait_note(counters.wait_backstops);
         return true;
@@ -4264,7 +5542,9 @@ MultiTaskResult name(Server& server, const Task& task, Shard& shard, \
     return multi_execute_task_mode<arrival>(server, task, shard, owner_thread_id, \
                                             owner_domain, aof_context, promoter); \
 }
+#if TOMO_SPLIT_BUILD  // split executors (tomokv-split)
 TOMO_MULTI_ENTRY(multi_execute_task_split, true)
+#endif
 #ifdef TOMO_EXECONEWAVE_RESTORE_ARRIVAL
 TOMO_MULTI_ENTRY(multi_execute_task_fused, true)
 #else
@@ -4275,11 +5555,16 @@ TOMO_MULTI_ENTRY(multi_execute_task_fused, false)
 MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shard,
                                   uint32_t owner_thread_id, uint32_t owner_domain,
                                   AofOwnerContext* aof_context, const MultiRetryPromoter* promoter) {
+#if TOMO_SPLIT_BUILD
     if (server.thread_mode() == ThreadMode::Fused)
         return multi_execute_task_fused(server, task, shard, owner_thread_id,
                                        owner_domain, aof_context, promoter);
     return multi_execute_task_split(server, task, shard, owner_thread_id,
                                    owner_domain, aof_context, promoter);
+#else
+    return multi_execute_task_fused(server, task, shard, owner_thread_id, owner_domain,
+                                    aof_context, promoter);
+#endif
 }
 
 void multi_retire(Client& client, Op& op, std::vector<MultiExecState*>& deferred) {
@@ -4322,6 +5607,9 @@ void multi_retire(Client& client, Op& op, std::vector<MultiExecState*>& deferred
         for (const auto& command : state->commands)
             latency_tracking_retire(state->owner_io, *command->op);
     set_state_reply(*state, op);
+#if TOMO_STRICT_BUILD
+    strict_finish_blocking_read(*state, client);
+#endif
     op.detach_scatter_state();
     client.atomic_group_finished();
     if (state->reset_watch) {
@@ -4381,6 +5669,22 @@ void multi_session_destroy(MultiSession* session) {
         multi_abandon_unpublished(session->pending);
     delete session;
 }
+
+#if TOMO_STRICT_BUILD
+bool multi_session_writes(const Client& client) {
+    const auto* session = client.multi_session();
+    if (!session) return false;
+    for (const auto& queued : session->queue) {
+        if (!queued.spec) continue;
+        if (queued.spec->flags & CmdFlags::Write) return true;
+        if ((queued.spec->flags & CmdFlags::ScriptRoute) &&
+            std::strcmp(queued.spec->name, "EVAL_RO") &&
+            std::strcmp(queued.spec->name, "EVALSHA_RO") &&
+            std::strcmp(queued.spec->name, "FCALL_RO")) return true;
+    }
+    return false;
+}
+#endif
 
 bool multi_session_active(const Client& client) {
     const MultiSession* session = client.multi_session();
@@ -4697,10 +6001,25 @@ bool Shard::watch_add(Slice key, Client* client, uint64_t generation, uint16_t d
     const std::string owned = watch_key_name(key);
     if (!watch_write_ready(key)) return false;
     bool pending = false;
+#if TOMO_STRICT_BUILD
+    // STRICTFIX8: a version decided at a ticket above M is not visible yet. A WATCH registered
+    // now observes the key at a cut <= M, without that version, while the version takes effect
+    // before the transaction's own later ticket; no reservation names this watcher (reservations
+    // are placed at install, for the watchers registered then), so EXEC would commit over it (a
+    // lost update). Wait, as for an undecided group, until M covers every decided version of the
+    // key (group, transaction or plain record); the WATCH then observes the key with it.
+    const uint64_t cut = server_ ? server_->atomic_snapshot() : UINT64_MAX;
+#endif
     store_.atomic_visit_unit_records(FlatStore::hash_key(key), key, false, [&](AtomicEntry& e) {
         if (e.group && e.group_epoch && !e.group_epoch->load(std::memory_order_acquire) &&
             !(e.group_aborted && e.group_aborted->load(std::memory_order_acquire)))
             pending = true;
+#if TOMO_STRICT_BUILD
+        // atomic_epoch: 0 while undecided or cancelled; an aborted unit never becomes visible.
+        if (atomic_epoch(e) > cut &&
+            !(e.group_aborted && e.group_aborted->load(std::memory_order_acquire)))
+            pending = true;
+#endif
     });
     if (pending) return false;  // F8: WATCH cannot miss an installed group's eventual write
     watch_prune_stale(owned);
@@ -5164,6 +6483,9 @@ void multi_shutdown_discard(Server& server, WbEngine& wb, Client& client, Op& op
     if (!state) return;
     multi_shutdown_return_tls_borrows(server, wb, client, *state);
     if (state->snapshot_registered) pool.unregister_snapshot(server, state, owner_io);
+#if TOMO_STRICT_BUILD
+    strict_finish_blocking_read(*state, client);
+#endif
     op.detach_scatter_state();
     client.atomic_group_finished();
     release_admission(*state);

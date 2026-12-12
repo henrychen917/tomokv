@@ -254,7 +254,7 @@ def source_labels(gate, tier="full"):
     label_functions = {"evictcap_label": helpers[0]}
     # Standalone case helpers delimit the preceding job too. In particular,
     # hang11_case is defined after job_scriptfix4 but only called by partial jobs.
-    starts = list(re.finditer(r"^(job_\w+|feature_\w+_job|flipfix7_live|frontrun11_case|hang11_case)\(\)\{",
+    starts = list(re.finditer(r"^(candidate_identity|job_\w+|feature_\w+_job|flipfix7_live|frontrun11_case|hang11_case)\(\)\{",
                              gate, re.M))
     bodies = {match[1]: gate[match.end():starts[i + 1].start() if i + 1 < len(starts)
                             else gate.index("\n# ---- 0. preflight:", match.end())]
@@ -360,7 +360,11 @@ def source_labels(gate, tier="full"):
     require('program_state "$EXPECT_QUICK"' in gate[quick:gate.index("\nfi", quick)],
             "quick gate inventory boundary changed")
     last = quick if tier == "quick" else gate.index("\n# Every worker has reaped", quick)
-    return evaluate(declarations(gate[first:last]), dict(global_values), collect, label_functions)
+    require('candidate_identity' in gate[quick:gate.index("\nfi", quick)] and
+            'candidate_identity\nphase end\nprogram_state "$((EXPECT_FULL+NIC_CHECKED))"' in gate,
+            "candidate guard must precede both final tallies")
+    return (evaluate(declarations(gate[first:last]), dict(global_values), collect, label_functions) +
+            evaluate(declarations(bodies['candidate_identity']), dict(global_values), collect, label_functions))
 
 
 def check(gate, labels):
@@ -491,8 +495,12 @@ class FixtureControls(unittest.TestCase):
     def test_quick_boundary_and_count_cannot_drift(self):
         quick = source_labels(self.gate, "quick")
         full = source_labels(self.gate)
-        self.assertEqual(full[:len(quick)], quick)
-        self.assertEqual(quick[-1], "tailgen client-lb outstanding bound")
+        # The candidate guard closes each tier after its last correctness job.
+        # Every preceding quick row remains the exact prefix of the full tier.
+        self.assertEqual(full[:len(quick) - 1], quick[:-1])
+        self.assertEqual(quick[-2], "tailgen client-lb outstanding bound")
+        self.assertEqual(quick[-1], "candidate image unchanged during gate")
+        self.assertEqual(full[-1], quick[-1])
         self.assertEqual(len(full) - len(quick), 17)
         mutated = re.sub(r"^EXPECT_QUICK=\d+", f"EXPECT_QUICK={len(quick) + 1}", self.gate, flags=re.M)
         with self.assertRaisesRegex(ValueError, "quick source declarations="):
@@ -530,12 +538,22 @@ class FixtureControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'hang11 loadtimeout"):
             check(changed, self.labels)
 
-    def test_removed_guards_expose_25_missing_rows(self):
+    def test_removed_guards_expose_37_missing_rows(self):
         unguarded = '\n'.join(line for line in self.gate.splitlines()
                               if '|| continue' not in line)
         for tier in ('quick', 'full'):
             with self.subTest(tier=tier):
-                self.assertEqual(len(source_labels(unguarded, tier)) - len(source_labels(self.gate, tier)), 25)
+                extra = Counter(source_labels(unguarded, tier)) - Counter(source_labels(self.gate, tier))
+                # The strict-order grid adds twelve forbidden split read-local /
+                # reorder combinations to the original 25 guarded declarations.
+                strict = Counter({label: count for label, count in extra.items()
+                                  if label.startswith('strict session order ')})
+                expected = Counter(f'strict session order 2s-rl{rl}-ro{ro}-at{at}-{net}: probes or required boot refusal'
+                                   for rl, ro in ((0, 1), (1, 0), (1, 1))
+                                   for at in (0, 1) for net in ('uring', 'epoll'))
+                self.assertEqual(strict, expected)
+                self.assertEqual(sum((extra - strict).values()), 25)
+                self.assertEqual(sum(extra.values()), 37)
         with self.assertRaisesRegex(ValueError, 'Missing fixture labels: .+atomfix6 MSET'):
             check(unguarded, self.labels)
 

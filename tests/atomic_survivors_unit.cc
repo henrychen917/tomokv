@@ -313,7 +313,8 @@ void write_latest(Server& server) {
     const auto hash = FlatStore::hash_key(slice(key));
     require(store.atomic_script_pin(hash, slice(key)), "counter intent pinned");
     const auto cut = server.atomic_snapshot();
-    require(server.atomic_commit_reserve() > cut, "unrelated reservation drawn");
+    const auto held_ticket = server.atomic_commit_reserve();
+    require(held_ticket > cut, "unrelated reservation drawn");
     require(local(server, {"INCR", key}, 101) == ":1\r\n", "first connection increment");
     require(server.atomic_snapshot() == cut && store.atomic_has_record(hash, slice(key)),
             "safe watermark held behind a completed write");
@@ -328,7 +329,11 @@ void write_latest(Server& server) {
             "local multi-key conditional writer sees the newest committed key");
     store.atomic_script_unpin(fresh_hash, slice(fresh));
     store.atomic_script_unpin(hash, slice(key));
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(held_ticket);
+#else
     server.atomic_commit_publish();
+#endif
     release_records(server);
 }
 void txn_intents(Server& server) {
@@ -583,7 +588,11 @@ void txn_group(Server& server) {
                 "group does not obstruct a reader");
         const uint64_t ticket = server.atomic_commit_reserve();
         require(txn_group_decide(state, ticket), "immune group commits by CAS");
-        server.atomic_commit_publish();
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(ticket);
+#else
+    server.atomic_commit_publish();
+#endif
         require(server.atomic_can_admit(0, true), "group placement never blocks admission");
         xshard_cleanup_shard_at(server.shard(0), UINT64_MAX, UINT64_MAX, 256);
         xshard_cleanup_shard_at(server.shard(1), UINT64_MAX, UINT64_MAX, 256);
@@ -656,7 +665,11 @@ void txn_help(Server& server) {
         store.atomic_install_plain(FlatStore::hash_key(slice(key)), slice(key), entry, tombstone,
                                    last);
         store.atomic_clear_read_epoch();
-        server.atomic_commit_publish();
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(last);
+#else
+    server.atomic_commit_publish();
+#endif
         require(server.atomic_snapshot() < first, "open publication bracket holds the watermark");
         Client client{-1};
         client.set_id(889);
@@ -665,14 +678,22 @@ void txn_help(Server& server) {
         state->read_only = false;
         require(!multi_touch_key(*state, shard, FlatStore::hash_key(slice(key)), slice(key), false),
                 "Rule P waits while a real publisher still holds the bracket");
-        server.atomic_commit_publish();
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(first);
+#else
+    server.atomic_commit_publish();
+#endif
         require(multi_touch_key(*state, shard, FlatStore::hash_key(slice(key)), slice(key), false),
                 "Rule P resumes after the last publisher catches up");
         require(server.atomic_snapshot() == last, "quiescent publication caught up");
-        (void)server.atomic_commit_reserve();
+        const auto later = server.atomic_commit_reserve();
         require(server.atomic_snapshot() == last,
                 "Rule P cannot advance across an open commit bracket");
-        server.atomic_commit_publish();
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(later);
+#else
+    server.atomic_commit_publish();
+#endif
         finalize_reservations(*state, shard);
         release_records(server);
         destroy_multi_state(state);
@@ -734,7 +755,11 @@ void txn_help(Server& server) {
     require(visible && visible->str_value() == Slice("new", 3),
             "writer clone sees the helped child");
     store.atomic_clear_read_epoch();
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(ticket);
+#else
     server.atomic_commit_publish();
+#endif
     MultiDecision cancelled;
     cancelled.epoch.store(kAtomicCancelledEpoch);
     const auto before = server.atomic_snapshot();
@@ -785,7 +810,11 @@ void script_apply(Server& server) {
     require(run.state->script_conflict.load() && run.state->aborted.load(),
             "APPLY rejects stale BS");
     require(!store.atomic_has_script_intent(hash, slice(x)), "APPLY released the retained intent");
+#if TOMO_STRICT_BUILD
+    server.atomic_commit_publish(run.state->script_ticket);
+#else
     server.atomic_commit_publish();
+#endif
     require(local(server, {"GET", x}) == "$2\r\nBW\r\n", "foreign APPEND survives rejected APPLY");
 }
 void watch_cycle(Server& server) {
@@ -980,7 +1009,9 @@ void watch_oom(Server& server) {
             saw_rollback |= session && session->watched.capacity() != 0;
             require(!session || session->watched.empty(),
                     "failed WATCH did not leave a phantom session key");
+#if TOMO_SPLIT_BUILD  // FLIP's transfer predicate (tomokv-split)
             require(c.flip_migration_protocol_idle(), "WATCH OOM leaves no phantom transfer pins");
+#endif
             watch.op.clear_reply();
             require(multi_handle_io(server, c, watch.op, 0, state) == MultiIoAction::Dispatch,
                     "successful retry posts real WATCH work");
@@ -997,15 +1028,21 @@ void watch_oom(Server& server) {
                     "one exact logical key, no duplicate namespace alias");
             namespaces[alias.ns] = true;
         }
+#if TOMO_SPLIT_BUILD
         require(!c.flip_migration_protocol_idle(), "prepared WATCH stays on source IO");
+#endif
         multi_dispatch_started(c, state);
         for (const auto shard_id : state->shards)
             require(execute_watch_phase(*state, server.shard(shard_id)),
                     "retry registered owner watcher");
+#if TOMO_SPLIT_BUILD
         require(c.flip_migration_protocol_idle(),
                 "all installed WATCH aliases exactly match session");
+#endif
         c.watch_ref();
+#if TOMO_SPLIT_BUILD
         require(!c.flip_migration_protocol_idle(), "transient WATCH pin still blocks transfer");
+#endif
         c.watch_unref();
         server.shard(sid(server, key)).watch_write_committed(slice(key));
         require(c.watch_dirty(), "foreign mutation dirties the successfully retried WATCH");
@@ -1016,7 +1053,9 @@ void watch_oom(Server& server) {
         require(c.safe_to_release(), "every alias releases its client reference");
         c.multi_session()->pending = nullptr;
         c.multi_session()->watched.clear();
+#if TOMO_SPLIT_BUILD
         require(c.flip_migration_protocol_idle(), "WATCH cleanup restores zero-alias readiness");
+#endif
         destroy_multi_state(state);
         if (reached_success) break;
     }
@@ -1091,6 +1130,11 @@ void stage_flag(Server& server) {
 #include "atomiccollapse_checks.inc"
 #include "atomic_plain_checks.inc"
 #include "txnorder_checks.inc"
+#include "strict3mget_checks.inc"
+#include "strict4mk_checks.inc"
+#include "strict3fix_blocking_checks.inc"
+#include "mkopt_checks.inc"
+#include "strict11info_checks.inc"
 
 
 static void wordpub_commands(Server& server) {
@@ -1235,6 +1279,13 @@ int main(int argc, char** argv) {
     cfg.even_ex = 2;
     cfg.key_lb = cfg.client_lb = 0;
     cfg.flip_auto = 0;
+#if TOMO_STRICT_BUILD
+    if (name.starts_with("strict3mget-") || name.starts_with("strict3fix-") ||
+        name.starts_with("strict4mk-") || name.starts_with("mkopt-") ||
+        name.starts_with("strict11info-"))
+        cfg.strict_order = true;
+    if (name == "strict4mk-f3") cfg.enable_debug_command = DebugCommandMode::Yes;
+#endif
     cfg_process_store(cfg, cfg_process_find(Slice("busy-reply-threshold")), "50");
     // Exercise terminal time-budget failure, including caught errors.
     Server server;
@@ -1243,7 +1294,15 @@ int main(int argc, char** argv) {
     command_bind_server(&server);
     std::string acl_error;
     require(acl_initialize(server, cfg, acl_error), "default ACL initialized");
-    if (name == "wordpub_commands")
+    if (false) {}
+#if TOMO_STRICT_BUILD
+    else if (name.starts_with("strict3mget-")) strict3mget_certificate(server, name);
+    else if (name.starts_with("strict4mk-")) strict4mk_checks(server, name);
+    else if (name.starts_with("strict3fix-")) strict3fix_blocking(server, name);
+    else if (name.starts_with("strict11info-")) strict11info_checks(server, name);
+    else if (name.starts_with("mkopt-")) mkopt_checks(server, name);
+#endif
+    else if (name == "wordpub_commands")
         wordpub_commands(server);
     else if (name.starts_with("txnorder_"))
         txnorder_checks(server, name);

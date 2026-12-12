@@ -52,6 +52,7 @@ import socket
 import sys
 import time
 import select
+import exec_dispatch
 
 
 HOST, PORT = sys.argv[1], int(sys.argv[2])
@@ -206,6 +207,8 @@ def round_trip(keys, witness, group, second_conn=False, probes=0, admin=None, fo
                     assert conn.command("SET", key, "before") == b"OK"
             barrier = group[0] == "MSETNX"
             before = msetnx_witness(admin) if barrier else holds(admin)
+            exec_dispatch.control(HOST, PORT)
+            exec_before = exec_dispatch.calls(admin.command)
             entries = int(stats(admin)["atomic_entries"])
             assert admin.command("DEBUG", "ATOMIC-COMMIT-HOLD", "1") == b"OK"
             armed = True
@@ -227,10 +230,12 @@ def round_trip(keys, witness, group, second_conn=False, probes=0, admin=None, fo
             if armed:
                 deadline = time.monotonic() + 10
                 while (int(stats(admin)["atomic_entries"]) < entries + len(keys)
-                       if barrier else holds(admin) == before):
+                       if barrier else int(stats(admin)["atomic_pending_entries"]) == 0):
                     assert time.monotonic() < deadline, "held predecessor never armed ordering witness"
                     time.sleep(.005)
                 assert int(stats(admin)["atomic_pending_entries"]) > 0
+                if not barrier:
+                    exec_dispatch.require_held(admin.command, conn.sock, exec_before)
                 assert not select.select([conn.sock], [], [], 0)[0], "predecessor escaped hold"
                 assert admin.command("DEBUG", "ATOMIC-COMMIT-HOLD", "0") == b"OK"
                 armed = False

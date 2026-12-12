@@ -39,6 +39,9 @@
 #include "rob.h"
 #include "resp.h"
 #include "../base/slice.h"
+#if TOMO_STRICT_BUILD
+#include "../core/order_watermark.h"
+#endif
 
 namespace tomo {
 
@@ -68,11 +71,12 @@ struct Session {
 
 // Independent mechanisms hold bits in the parse barrier; each release clears its own claim.
 // Blocking dispatch requires an empty ROB and ends parsing, so no older/younger op surrounds it;
-// the other barrier-producing dispatches also stop the parse pass. Separate owner bits preserve
+// unconditional barrier-producing dispatches also stop the pass. Separate owner bits preserve
 // outstanding claims even if those dispatch guards change or a debug hold overlaps quiescence.
-// The mask is one byte, and testing whether any claim remains is a comparison against zero.
+// The mask shares the existing packed IO flag run. Publish is a conditional owner:
+// the parser may admit another publication, but holds every other valid command.
 // A new owner needs a distinct bit acquired where it parks the connection, not another owner's bit.
-enum class BarrierOwner : uint8_t {
+enum class BarrierOwner : uint16_t {
     Scatter = 1u << 0,   // two-hop store / all-shards fan-out; io_loop.h nonblocking_dispatch
     Blocking = 1u << 1,  // BLPOP-family, and the move scatter blocking_resume_move converts it into
     Wait = 1u << 2,      // deferred WAIT parked on its own deadline
@@ -80,13 +84,13 @@ enum class BarrierOwner : uint8_t {
     PubSub = 1u << 4,    // (P|S)(UN)SUBSCRIBE transition awaiting its channel homes
     Climon = 1u << 5,    // CLIENT UNBLOCK (remote owner), CLIENT LIST / CLIENT KILL fan-out
     Sleep = 1u << 6,     // deferred DEBUG SLEEP connection timer
-    // Client is footprint-locked. Seven production bits are assigned; an eighth production owner
-    // needs a real layout decision, not a wider field.
-    //
     // Test-only, and deliberately NOT released by the quiescence backstop -- it exists to hold the
     // barrier PAST ROB quiescence, which is the state no production sequence can currently produce
     // and the one the owner-scoped release must survive. Armed only by DEBUG BARRIER-HOLD.
     Debug = 1u << 7,
+    Broad = 1u << 8,    // relaxed asynchronous broad command; retirement backstop
+    Publish = 1u << 9,  // relaxed publication batch; released by its last home result
+    BusyEscape = 1u << 10, // strict escape completed behind an unfinished prefix
 };
 
 enum class SegmentKind : uint8_t { Buf = 0, Borrow = 1, Static = 2 };
@@ -320,10 +324,20 @@ private:
 // use unchecked malloc). safe_to_release is only one part of the lifetime fence described below.
 class Client {
 public:
+#if TOMO_STRICT_BUILD
+    uint64_t& strict_last_nb() { return strict_last_nb_; }
+    std::atomic<uint64_t>& strict_progress() { return strict_progress_; }
+    std::atomic<uint64_t>& strict_sleepers(unsigned word) { return strict_sleepers_[word]; }
+    static constexpr size_t strict_progress_offset();
+    static constexpr size_t strict_tail_offset();
+#endif
     // IO-owned ROB-slot hints; executors never inspect or modify this word.
     uint64_t& reorder_long_slots() { return reorder_long_slots_; }
     void reorder_mark_long(uint64_t id) { reorder_long_slots_ |= uint64_t{1} << (id & 63); }
     explicit Client(int fd) : fd_(fd) {
+#if TOMO_STRICT_BUILD
+        strict_reset();
+#endif
         rbuf_ = static_cast<char*>(std::malloc(kRbufInitial));
         rcap_ = kRbufInitial;
     }
@@ -775,19 +789,29 @@ public:
     // cleared at ROB quiescence — the scatter is necessarily the newest op, since nothing parses
     // behind it. Same-client read-your-own-writes hazard: a sanctioned stall.
     //
-    // The parse loop tests the one-byte owner mask against zero; see BarrierOwner.
-    bool scatter_barrier() const { return barrier_owners_ != 0; }
+    // Unconditional parse waits exclude the conditional Publish owner; see BarrierOwner.
+    bool scatter_barrier() const {
+        // Publish only fences non-publish frames after decoding. Keep buffered
+        // publish pipelines eligible for the existing parse/receive retry paths.
+        return (barrier_owners_ & ~static_cast<uint16_t>(BarrierOwner::Publish)) != 0;
+    }
+    bool busy_service_barrier() const {
+        // A strict escape temporarily breaks the youngest-unfinished invariant.
+        // More escape controls may run in the busy hook; ordinary parsing waits.
+        return (barrier_owners_ & ~(static_cast<uint16_t>(BarrierOwner::Publish) |
+                                   static_cast<uint16_t>(BarrierOwner::BusyEscape))) != 0;
+    }
     bool barrier_held_by(BarrierOwner who) const {
-        return (barrier_owners_ & static_cast<uint8_t>(who)) != 0;
+        return (barrier_owners_ & static_cast<uint16_t>(who)) != 0;
     }
     void barrier_acquire(BarrierOwner who) {
-        barrier_owners_ = static_cast<uint8_t>(barrier_owners_ | static_cast<uint8_t>(who));
+        barrier_owners_ = static_cast<uint16_t>(barrier_owners_ | static_cast<uint16_t>(who));
     }
     // Drops one owner's claim. Returns TRUE when this release was the last one — i.e. when the
     // connection is actually released. False means another owner still holds the barrier;
     // callers count that overlap so tests can witness a release that must keep parsing parked.
     bool barrier_release(BarrierOwner who) {
-        barrier_owners_ = static_cast<uint8_t>(barrier_owners_ & ~static_cast<uint8_t>(who));
+        barrier_owners_ = static_cast<uint16_t>(barrier_owners_ & ~static_cast<uint16_t>(who));
         return barrier_owners_ == 0;
     }
     // The backstop, at ROB quiescence: with nothing in flight every PRODUCTION owner has completed
@@ -795,12 +819,12 @@ public:
     // exempt, and only because holding past quiescence is the whole point of it.
     void barrier_release_quiesced() {
         barrier_owners_ =
-            static_cast<uint8_t>(barrier_owners_ & static_cast<uint8_t>(BarrierOwner::Debug));
+            static_cast<uint16_t>(barrier_owners_ & static_cast<uint16_t>(BarrierOwner::Debug));
     }
     // Parse backpressure is deliberately distinct from the semantic scatter barrier. Each owner
     // parks this connection's unconsumed head frame without publishing a ROB slot, and clears only
     // its own reason. The byte is a mask because atomic admission and FLIP can overlap.
-    bool parse_backpressure() const { return parse_backpressure_ != 0; }
+    bool parse_backpressure() const { return (parse_backpressure_ & (kAtomicBackpressure | kFlipBackpressure)) != 0; }
     bool atomic_backpressure() const { return parse_backpressure_ & kAtomicBackpressure; }
     void set_atomic_backpressure(bool v) {
         if (v)
@@ -808,6 +832,18 @@ public:
         else
             parse_backpressure_ &= static_cast<uint8_t>(~kAtomicBackpressure);
     }
+#if TOMO_STRICT_BUILD
+    // STRICT4FIX: the frame under atomic backpressure waits for an order condition of its own
+    // connection (the key-scoped hold or a strict reader's older-op precondition), not for a
+    // shared admission resource; script_window_resume re-admits it without the cut-room gate.
+    bool strict_order_parked() const { return parse_backpressure_ & kStrictOrderParked; }
+    void set_strict_order_parked(bool v) {
+        if (v)
+            parse_backpressure_ |= kStrictOrderParked;
+        else
+            parse_backpressure_ &= static_cast<uint8_t>(~kStrictOrderParked);
+    }
+#endif
     bool flip_backpressure() const { return parse_backpressure_ & kFlipBackpressure; }
     void set_flip_backpressure(bool v) {
         if (v)
@@ -815,8 +851,17 @@ public:
         else
             parse_backpressure_ &= static_cast<uint8_t>(~kFlipBackpressure);
     }
-    bool subscriber_mode() const { return subscriber_mode_; }
-    void set_subscriber_mode(bool v) { subscriber_mode_ = v; }
+    // BUGS9: this connection waits in its IO's capacity FIFO (IoLoop::capacity_wait_join): its
+    // head frame was refused by a full atomic window or a full owner inbox. IO-private; the IO
+    // clears it before a migration or close takes the connection out of its FIFO.
+    bool capacity_wait() const { return (parse_backpressure_ & kCapacityWait) != 0; }
+    void set_capacity_wait(bool v) {
+        parse_backpressure_ = v ? parse_backpressure_ | kCapacityWait : parse_backpressure_ & ~kCapacityWait;
+    }
+    bool subscriber_mode() const { return (parse_backpressure_ & kSubscriberMode) != 0; }
+    void set_subscriber_mode(bool v) {
+        parse_backpressure_ = v ? parse_backpressure_ | kSubscriberMode : parse_backpressure_ & ~kSubscriberMode;
+    }
     bool blocked() const { return connection_flags_ & kBlocked; }
     void set_blocked(bool value) {
         if (value)
@@ -850,6 +895,9 @@ public:
     // The IO owner captures the atomic-group status into Op before dispatch. Executor admission
     // uses that snapshot, keeping per-operation Client atomic bookkeeping off its shared tail line.
     bool has_atomic_group_io() const { return atomic_groups_io_ != 0; }
+#if TOMO_STRICT_BUILD
+    uint32_t atomic_groups_io() const { return atomic_groups_io_; }  // STRICT7STARVE
+#endif
     void atomic_group_started() { ++atomic_groups_io_; }
     void atomic_group_finished() {
         if (!atomic_groups_io_) std::abort();
@@ -900,6 +948,7 @@ public:
                atomic_groups_io_ == 0 && !blocked() && multi_session_ == nullptr &&
                nothing_to_write();
     }
+#if TOMO_SPLIT_BUILD
     // FLIP alone may carry durable session/WATCH state after the global drains.
     // Definitions live beside MultiSession; LB uses its separate, stricter migration predicate.
     bool flip_migration_protocol_idle() const;
@@ -916,6 +965,7 @@ public:
                !retire_queued_.load(std::memory_order_acquire) && barrier_owners_ == 0 &&
                atomic_groups_io_ == 0 && !blocked() && nothing_to_write();
     }
+#endif
 
     // Set by a worker before it tells the owning IO thread this client has ops to retire; cleared by
     // that IO thread when it picks the client up. Without it, a pipelined burst of N completions
@@ -972,14 +1022,17 @@ private:
     bool in_active_ = false;
     bool closing_ = false;
     bool dead_ = false;
-    // One-byte BarrierOwner mask in the packed 48..55 flag run. connection_flags_ is locked at
-    // offset 55; widening this mask can displace it and grow the aligned Client. The seven
-    // production claims and the debug hold use all eight bits.
-    uint8_t barrier_owners_ = 0;
+    // 52..53: independent barrier owners. Subscriber mode moves into a free
+    // parse_backpressure_ bit so offset 55 and every following field stay fixed.
+    uint16_t barrier_owners_ = 0;
     static constexpr uint8_t kAtomicBackpressure = 1u << 0;
     static constexpr uint8_t kFlipBackpressure = 1u << 1;
+    static constexpr uint8_t kSubscriberMode = 1u << 2;  // never copied into Op route flags
+#if TOMO_STRICT_BUILD
+    static constexpr uint8_t kStrictOrderParked = 1u << 3;  // with kAtomicBackpressure only
+#endif
+    static constexpr uint8_t kCapacityWait = 1u << 4;  // BUGS9: member of the IO capacity FIFO
     uint8_t parse_backpressure_ = 0;
-    bool subscriber_mode_ = false;  // IO-owned; inside the packed flag run
     // Blocked, RESP3 and NO-TOUCH share one byte in the full 48..55 flag run. Keeping them
     // together preserves the placement of following fields in the 64-byte-aligned Client.
     static constexpr uint8_t kBlocked = 1u << 7;
@@ -1048,6 +1101,25 @@ private:
     bool authenticated_ = false;      // 1973: requirepass state
     uint32_t acl_user_idx_ = 0;       // 1976: ACL user handle
     uint32_t tls_slot_ = kNoTlsSlot;  // 1980: out-of-line TlsConn handle
+#if TOMO_STRICT_BUILD
+    // This tail travels with the Client: two lines. Only IO touches last_nb (its own line).
+    // STRICT5POLL: the pipeline's progress word and the sleeper mask share the second line, which
+    // carries nothing else (owners write it; IO reads it only in the post-drain backstop).
+    // progress = (op id of the latest applied NB write + 1) << 1 | 1 while an owner may be asleep
+    // on this connection. The owner that applies an NB write publishes it with one exchange that
+    // also clears and returns the sleeper flag (a late completer restores the larger value);
+    // pollers only load it. sleepers names the owners that registered before sleeping (one bit
+    // per owner thread).
+    alignas(64) uint64_t strict_last_nb_ = UINT64_MAX;
+    alignas(64) std::atomic<uint64_t> strict_progress_{0};
+    std::atomic<uint64_t> strict_sleepers_[2]{};
+    void strict_reset() {
+        strict_last_nb_ = UINT64_MAX;
+        strict_progress_.store(0, std::memory_order_relaxed);
+        strict_sleepers_[0].store(0, std::memory_order_relaxed);
+        strict_sleepers_[1].store(0, std::memory_order_relaxed);
+    }
+#endif
 };
 
 constexpr size_t Client::wb_rob_offset() { return offsetof(Client, rob_); }
@@ -1094,6 +1166,17 @@ static_assert(Client::atomic_groups_io_offset() / 64 == 1,
 // Client is resident per connection and its IO-hot head is layout-sensitive. The 1984-byte lock
 // includes persistent zero-copy send state (segment queue, iovec window, msghdr) required across
 // send CQEs; layout changes require a separate review of cache placement and idle memory.
+#if TOMO_STRICT_BUILD
+// The strict tail: the IO line (last NB) and the owner line (progress, sleepers), as in the
+// measured polling gate; the park-and-wake slot waiters (2 KiB) and parked mask are gone.
+static_assert(sizeof(Client) == 2112, "strict Client: the default layout plus two strict lines");
+constexpr size_t Client::strict_tail_offset() { return offsetof(Client, strict_last_nb_); }
+constexpr size_t Client::strict_progress_offset() { return offsetof(Client, strict_progress_); }
+static_assert(Client::strict_tail_offset() == 1984);
+static_assert(Client::strict_progress_offset() == 2048);
+static_assert(sizeof(std::atomic<uint8_t>) == 1 && std::atomic<uint8_t>::is_always_lock_free);
+#else
 static_assert(sizeof(Client) == 1984, "Client grew: re-check the io-hot line packing and idle RSS");
+#endif
 
 }  // namespace tomo

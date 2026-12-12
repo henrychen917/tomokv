@@ -328,6 +328,7 @@ void lbsignals_info_section(Server& srv, std::string& out) {
                    "lb_ex_occupancy_min:%.4f\r\nlb_ex_occupancy_max:%.4f\r\n",
                    io_occ_min, io_occ_max, ex_occ_min, ex_occ_max);
     }
+#if TOMO_SPLIT_BUILD  // FLIP plan spreads (tomokv-split)
     appendf_lb(out,
                "lb_flip_bucket_weight_spread_before:%.3f\r\n"
                "lb_flip_bucket_weight_spread_after:%.3f\r\n"
@@ -339,6 +340,7 @@ void lbsignals_info_section(Server& srv, std::string& out) {
                srv.flip_bucket_weight_spread_before(), srv.flip_bucket_weight_spread_after(),
                srv.flip_client_weight_spread_before(), srv.flip_client_weight_spread_after(),
                srv.flip_bucket_bytes_spread_before(), srv.flip_bucket_bytes_spread_after());
+#endif
     appendf_lb(out,
                "tomokv_keylb_enabled:%u\r\n"
                "tomokv_clientlb_enabled:%u\r\n"

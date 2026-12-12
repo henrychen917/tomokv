@@ -202,7 +202,8 @@ quiet_stop(){ :; }
     def test_actual_equivalence_loop_runs_every_frozen_failure_stream(self):
         directory, out, completed = self.run_part('equivalence')
         fanout.finish(self.plan, 'equivalence', out, **completed)
-        self.assertEqual(fanout.check_equivalence(self.plan, out), 64)
+        # Two frozen seeds across the ten supported execution/knob cells.
+        self.assertEqual(fanout.check_equivalence(self.plan, out), 2 * 10)
         self.assertFalse((directory / 'boots').exists(), 'equivalence part booted an unused oracle')
         rows = json.loads((out / 'mode-equivalence-20/results.json').read_text())
         (out / 'mode-equivalence-20/results.json').write_text(json.dumps(rows[:-1]))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Epoch-MVCC per-connection ordering and mixed-write semantics gate."""
 
+from contextlib import closing
 import socket
 import sys
 import threading
@@ -220,11 +221,16 @@ note("abandoned MSETNX candidates are never observable",
 # Observe multiple disjoint groups in flight on exactly one fresh connection. A connection
 # barrier cannot satisfy this witness, even though the production credit limit exceeds its ROB.
 from atomicwindow import held_burst
+import _lib
+with closing(_lib.Conn(HOST, PORT)) as strict_admin:
+    strict = _lib.info(strict_admin, "server").get("strict_order") == "1"
+overlap_label = ("strict cross-key atomics serialize on one connection" if strict else
+                 "cross-key atomics on one connection overlap")
 try:
     witness = held_burst(HOST, PORT, whole_window=False)
-    note("cross-key atomics on one connection overlap", True, witness)
+    note(overlap_label, True, witness)
 except Exception as exc:
-    note("cross-key atomics on one connection overlap", False, str(exc))
+    note(overlap_label, False, str(exc))
 
 # Rate comparison uses a separate, unheld burst after the witness has fully drained.
 c = Resp()

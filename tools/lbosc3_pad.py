@@ -61,7 +61,8 @@ def outside_parkwake_wakes(text):
 def source_proof():
     def old(path):
         return subprocess.check_output(["git", "show", BASE + ":" + path], cwd=ROOT, text=True)
-    planner = cpp.read(ROOT / "src/core/lbplanner.cc")
+    # splitout: the proofs compare the tomokv-split view (tomokv folds the split branches away).
+    planner = cpp.split_build_view(cpp.read(ROOT / "src/core/lbplanner.cc"))
     def outside_config_transition(text, expected):
         # cfgfix adds the same cold admission exclusion to both policy arms.
         # Verify exactly those gates, then retain the original complete-body

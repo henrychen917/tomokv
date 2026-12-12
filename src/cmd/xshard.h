@@ -78,6 +78,18 @@ enum class ScatterFinish : uint8_t { Waiting, Retry, CommitQueued, Final };
 // thread's ScatterArenaPool.  Factoring the four bookkeeping fields out of ScatterState lets a
 // transaction (MultiExecState) hold a cut through the same pool and the same exact-minimum
 // arithmetic, instead of being locked out of the machinery because it carries a pool of its own.
+// POOL20 (strict engine): that "one writer" did not hold. An EXEC state's private scatter_pool
+// (multi.inc, MultiExecState::scatter_pool) registers its children's cuts (strict RANDOMKEY and
+// PFCOUNT children, the strict synthetic readers' too) and published its own minimum into the SAME
+// slot, last writer wins: a private pool's newer cut, or its drain to UINT64_MAX, overwrote a
+// lower floor the IO pool (or another private pool) still needed, and the IO pool republishes only
+// when its own minimum changes. A claimed strict reader relies on that floor: it reads at its claim
+// cut without waiting for decided records above M (multi.inc, multi_touch_key: "Decided records
+// above M retain its old versions"), and only the floor keeps collapse off those old versions once
+// M passes them. In the strict engine every pool of an IO now publishes through one per-IO list,
+// and the slot holds the minimum over all of them (forced rows pool20-floor-*; negative-control
+// TOMO_POOL20_NC_LAST_WRITER restores the last-writer slot). The default engine registers no cut in a
+// private pool (a forced child needs one only as a script; EXEC lowers EVAL as Scan): unchanged.
 struct SnapshotCut {
     uint64_t snapshot = UINT64_MAX;
     uint32_t snapshot_slot = std::numeric_limits<uint32_t>::max();  // owning IO's unresolved set
@@ -98,7 +110,7 @@ public:
 
 private:
     friend ScatterPrepare xshard_prepare_flush(Server&, Op&, ScatterArenaPool&, uint32_t, uint64_t,
-                                               ScatterDispatch&, bool);
+                                               ScatterDispatch&, bool, Client*);
     friend ScatterPrepare xshard_prepare(Server&, Op&, ScatterArenaPool&, uint32_t, uint64_t,
                                          ScatterDispatch&, bool, Client*);
     template <bool ScriptOnly>
@@ -121,6 +133,16 @@ public:
     uint32_t refresh_snapshot_floor(Server& server, uint32_t owner_io);
     // `limit` is the per-IO-thread snapshot window; the script engine passes its own.
     bool can_register_snapshot(uint32_t limit = 8) const;
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: admission-only slots of lean strict readers in the same per-IO window as
+    // the cuts (can_register_snapshot counts both). A slot holds no snapshot and pins no floor.
+    // IO thread only, like every other member. take: false on allocation failure (nothing held);
+    // release: idempotent (no-op when the reader holds none).
+    bool lean_slot_take(ScatterState* reader);
+    void lean_slot_release(ScatterState* reader);
+    uint32_t lean_slots_held() const { return static_cast<uint32_t>(lean_slots_.size()); }
+    uint32_t unresolved_cuts() const { return static_cast<uint32_t>(unresolved_snapshots_.size()); }
+#endif
     // CALLER CONTRACT: both run on the IO thread that owns this pool, `owner_io` is that thread's
     // id, and the bracket must enclose every fragment that resolves under the cut -- register
     // before the tasks are posted, unregister only after the last one has answered.  register may
@@ -153,7 +175,27 @@ private:
     // Only unresolved cuts participate in the floor. Atomic work bounds this set at eight; in a
     // read-only interval it is ROB-bounded instead, so the cached minimum/count below make insert
     // and arbitrary removal O(1) without weakening the exact published floor.
-    std::vector<SnapshotCut*> unresolved_snapshots_;
+    // LAT16: each entry keeps the exclusive floor its cut was counted under. A registered state's
+    // snapshot can move up after registration: a single-shard read-only unit samples its cut on
+    // its owner and stamps it into its children (multi_execute.inc), the EXEC dispatch stamps its
+    // cut into children that registered their own at prepare (multi.inc), a strict fallback stamps
+    // its claim cut, and a non-atomic pop's retry takes a new cut (publish_pop_retry). The cached
+    // minimum's refs were counted with the old value, so a removal that recomputed the cut from the
+    // moved snapshot missed the decrement and left this IO's published floor pinned until an
+    // unrelated recount (strict RANDOMKEY probes held the cleanup floor 25-50 ms). Counting, removal
+    // and the exact recount use the registered value; the floor it protects is that value, at or
+    // below the cut the reader now uses. Both engines. (One vector of pairs, not a second vector:
+    // the pool, and the IoLoop that embeds it, keep their layout.)
+    struct RegisteredCut {
+        SnapshotCut* state;
+        uint64_t cut;  // the exclusive floor it was counted under
+    };
+    std::vector<RegisteredCut> unresolved_snapshots_;
+    // The floor slot `slot` was counted under (the negative-control TOMO_LAT16_NC_RECOMPUTE
+    // recomputes it from the snapshot, as before lat16), and the exact recount of the cached
+    // minimum over every unresolved cut. IO thread only.
+    uint64_t counted_cut(size_t slot) const;
+    void recount_snapshot_floor();
     std::vector<ScatterState*> deferred_destroy_;
     size_t deferred_cursor_ = 0;
     uint32_t deferred_last_examined_ = 0;
@@ -161,6 +203,18 @@ private:
     uint64_t unresolved_snapshot_floor_ = UINT64_MAX;
     uint32_t unresolved_floor_refs_ = 0;
     uint64_t published_snapshot_floor_ = UINT64_MAX;
+#if TOMO_STRICT_BUILD
+    // POOL20: this pool's node in its IO's list of pools holding a finite floor (head and the last
+    // stored slot value live in Server::strict_floor_io_, one cache line per IO). The IO thread is
+    // the only writer of the list, of these links and of the slot (atomics_glue.inc,
+    // publish_snapshot_floor). Strict engine only: the default engine keeps its layout.
+    ScatterArenaPool* floor_next_ = nullptr;
+    ScatterArenaPool* floor_prev_ = nullptr;
+    Server* floor_server_ = nullptr;
+    uint32_t floor_io_ = 0;
+    bool floor_linked_ = false;
+    void floor_unlink();
+#endif
     PlainReadHolds holds_;
 #ifdef TOMO_TORNREG_PER_READ
     // Negative-control image only. Production uses the ROB's two bounded buckets.
@@ -168,6 +222,9 @@ private:
     std::vector<PerReadHold> per_read_holds_;
 #endif
     uint64_t confirmed_snapshot_cut_ = 0;
+#if TOMO_STRICT_BUILD
+    std::vector<ScatterState*> lean_slots_;  // STRICT14 LEANWIN: readers holding a slot
+#endif
 };
 
 // The already-bound carrier distinguishes opaque blocking payloads. Task identity
@@ -188,6 +245,14 @@ inline uint32_t xshard_weave_keys(const Task& task, const Op& op, int32_t shard,
     return xshard_weave_keys_impl(task, op, shard, keys, cap, keyless);
 }
 
+#if TOMO_STRICT_BUILD
+// STRICT10EFF item 1: before the weave copies a strict batch's MGET/MSET fragment metadata, warm
+// it in stages across the whole batch (task -> state header -> shard group -> key order -> key
+// refs and argument slots), so the dependent misses of different fragments overlap instead of
+// queueing one fragment after another. Prefetches and reads only; no state is changed.
+void xshard_weave_warm(const Task* batch, uint32_t n, uint32_t self_id, const Server& server);
+#endif
+
 struct ScatterDispatch {
     ScatterState* state = nullptr;
     uint32_t nshards = 0;
@@ -202,7 +267,7 @@ ScatterPrepare xshard_prepare(Server& server, Op& op, ScatterArenaPool& pool, ui
                               bool force_atomic = false, Client* origin_client = nullptr);
 [[gnu::cold, gnu::noinline]] ScatterPrepare xshard_prepare_flush(Server&, Op&, ScatterArenaPool&,
                                                                  uint32_t, uint64_t,
-                                                                 ScatterDispatch&, bool);
+                                                                 ScatterDispatch&, bool, Client*);
 [[gnu::cold, gnu::noinline]] bool xshard_flush_command(const Op&);
 uint32_t xshard_flush_snapshot_progress(Server&, ThreadCtx&);
 int32_t xshard_dispatch_shard(const ScatterDispatch& dispatch, uint32_t index);

@@ -1,3 +1,5 @@
+# Since splitout 906d18b57e the candidate boots fused on each cell's cores.
+# The ratio column describes the stored split reference geometry; references are unchanged.
 # name        cores  ratio  shards pipe lg      t   conns rw   ref_ops
 # The gate's ONLY performance content (owner rule): a p1 regression cell and the p128 pair.
 #

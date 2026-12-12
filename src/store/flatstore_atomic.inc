@@ -90,6 +90,214 @@ bool atomic_has_records() const {
     return atomic_pending_ &&
            (atomic_pending_->live != 0 || atomic_pending_->script_intent_count != 0);
 }
+#if TOMO_STRICT_BUILD
+// The reserved census words are strict-only: [0] unused (the former
+// invocation-counting activity serial), [1] expired-through watermark, [2]
+// whole-shard expiry pins, [3] the owner-local change marks (pointer), [4]
+// marks allocation failure (every certificate then fails). No offset or size
+// changes, including in the read-local extension. Only the watermark has
+// foreign readers. Boot conversion to the extended sidecar is quiescent and
+// copies these words.
+order::KeyMarks* strict_marks() const {
+    // MKOPT: a lean MGET's coordinator reads the pointer from another thread (acquire pairs with
+    // the release below; the owner allocates the marks once and frees them only at teardown).
+    return atomic_pending_ ? reinterpret_cast<order::KeyMarks*>(
+                                 std::atomic_ref<uint64_t>(atomic_pending_->census_reserved[3])
+                                     .load(std::memory_order_acquire))
+                           : nullptr;
+}
+order::KeyMarks* strict_marks_ensure() const {
+    if (!atomic_pending_) return nullptr;
+    if (auto* marks = strict_marks()) return marks;
+    if (atomic_pending_->census_reserved[4]) return nullptr;
+    auto* marks = new (std::nothrow) order::KeyMarks;
+    if (!marks) {
+        atomic_pending_->census_reserved[4] = 1;
+        return nullptr;
+    }
+    std::atomic_ref<uint64_t>(atomic_pending_->census_reserved[3])
+        .store(reinterpret_cast<uint64_t>(marks), std::memory_order_release);
+    return marks;
+}
+// A store whose marks cannot exist accepts no certificate.
+bool strict_marks_usable() const { return strict_marks_ensure() != nullptr; }
+void strict_marks_destroy() {
+    if (!atomic_pending_) return;
+    delete strict_marks();
+    atomic_pending_->census_reserved[3] = 0;
+}
+// Every physical change of a key: insert, overwrite, erase on every path
+// (commands, lazy and active expiry, eviction, blocking probes), TTL changes,
+// MVCC install and collapse.
+void strict_mark_key(uint64_t hash) const {
+#ifndef TOMO_STRICT4MK_NC_NO_PHYSICAL_MARK
+#ifdef TOMO_MKOPT_NC_LATE_MARK
+    if (auto* marks = strict_marks_ensure()) marks->defer(order::KeyMarks::index(hash));
+#else
+    if (auto* marks = strict_marks_ensure()) order::KeyMarks::bump(marks->bucket[order::KeyMarks::index(hash)]);
+#endif
+#else
+    (void)hash; // negative-control: the former invocation serial no longer exists
+#endif
+}
+// A lookup outside a declared read may precede an in-place edit of the
+// returned object (HSET, LPUSH, INCR, SETRANGE ...): count it as a change.
+void strict_mark_lookup(uint64_t hash) const {
+#ifndef TOMO_STRICT4MK_NC_NO_INPLACE_MARK
+    if (!order::lookup_read_depth) strict_mark_key(hash);
+#else
+    (void)hash; // negative-control: in-place edits leave the mark unchanged
+#endif
+}
+// Creation, deletion, expiry, eviction and TTL membership.
+void strict_mark_member(uint64_t hash) const {
+    strict_mark_key(hash);
+#ifndef TOMO_STRICT4MK_NC_OLD_SERIAL
+    if (auto* marks = strict_marks_ensure()) ++marks->membership;
+#endif
+}
+// FLUSH, SWAPDB, DEBUG RELOAD/LOADAOF and writes with undeclared keys.
+void strict_mark_epoch() const {
+    if (auto* marks = strict_marks_ensure()) {
+        order::KeyMarks::bump(marks->epoch);
+        ++marks->membership;
+    }
+}
+uint64_t strict_key_mark(uint64_t hash) const {
+#ifdef TOMO_MKOPT_NC_LATE_MARK
+    if (auto* late = strict_marks()) late->publish_late();
+#endif
+    const auto* marks = strict_marks();
+    return marks ? order::KeyMarks::load(marks->bucket[order::KeyMarks::index(hash)],
+                                         std::memory_order_relaxed)
+                 : 0;
+}
+uint64_t strict_membership() const {
+    const auto* marks = strict_marks();
+    return marks ? marks->membership : 0;
+}
+uint64_t strict_epoch() const {
+    const auto* marks = strict_marks();
+    return marks ? order::KeyMarks::load(marks->epoch, std::memory_order_relaxed) : 0;
+}
+// MKOPT remote reads (any thread): see order::KeyMarks and strict_lean_remote_check.
+static uint64_t strict_remote_mark(const order::KeyMarks& marks, uint64_t hash) {
+    return order::KeyMarks::load(marks.bucket[order::KeyMarks::index(hash)],
+                                 std::memory_order_acquire);
+}
+static uint64_t strict_remote_epoch(const order::KeyMarks& marks) {
+    return order::KeyMarks::load(marks.epoch, std::memory_order_acquire);
+}
+// MKOPT3 item 1: forced-check accessors of the per-key index (owner thread or quiescent).
+uint32_t atomic_index_bucket(uint64_t hash) const {
+    const AtomicKeyIndex* index = atomic_index_ready();
+    return index ? index->bucket_of(hash) : UINT32_MAX;
+}
+uint64_t atomic_index_nodes() const {
+    const AtomicKeyIndex* index = atomic_index();
+    return index ? index->nodes : 0;
+}
+bool atomic_index_valid() const { return atomic_index_ready() != nullptr; }
+uint64_t atomic_index_audit() const { return atomic_index_audit_impl(); }
+// STRICT10EFF item 1: warm the two strict per-key side words a batched task will touch for a key
+// hash, beside the table slot, object and value lines the weave already warms: the key's change
+// mark (every strict lookup reads it, every physical change bumps it) and the head of the key's
+// version-index chain (resolve, own-undecided check, promotion, index link and collapse walk it).
+// Owner thread only (the index is owner-local); a hint: it reads no pointer it does not own and
+// changes nothing.
+void strict_prefetch_side(uint64_t hash) const {
+    if (!atomic_pending_) return;
+    if (const auto* marks = strict_marks())
+        __builtin_prefetch(&marks->bucket[order::KeyMarks::index(hash)], 0, 3);
+    if (const AtomicKeyIndex* index = atomic_index_ready())
+        __builtin_prefetch(&index->buckets[index->bucket_of(hash)], 0, 3);
+}
+// The next level, once the bucket line warmed above can be read: the chain's first node.
+void strict_prefetch_side_chain(uint64_t hash) const {
+    if (!atomic_pending_) return;
+    if (const AtomicKeyIndex* index = atomic_index_ready())
+        if (const AtomicIndexNode* node = index->buckets[index->bucket_of(hash)].head)
+            __builtin_prefetch(node, 0, 3);
+}
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+// Fixture images only: every reader and collapse takes the list walk while set (the reference
+// arm of the equivalence checks); the index itself stays maintained.
+void atomic_index_test_bypass(bool on) {
+    if (AtomicKeyIndex* index = atomic_index()) index->test_bypass = on;
+}
+#endif
+// Physical membership delta of one primitive (live counts of both tables).
+struct StrictMemberMark {
+    const FlatStore& store;
+    uint64_t hash;
+    uint64_t live;
+    StrictMemberMark(const FlatStore& owner, uint64_t key_hash)
+        : store(owner), hash(key_hash), live(uint64_t(owner.live_[0]) + owner.live_[1]) {
+        store.strict_mark_key(hash);
+    }
+    ~StrictMemberMark() {
+        if (uint64_t(store.live_[0]) + store.live_[1] != live) store.strict_mark_member(hash);
+    }
+};
+int64_t strict_expired_through() const {
+    return static_cast<int64_t>(std::atomic_ref<uint64_t>(
+        atomic_pending_->census_reserved[1]).load(std::memory_order_acquire));
+}
+void strict_expired(int64_t now) {
+    if (now <= strict_expired_through()) return;
+    // Also invalidate a read-local capture taken before this expired answer.
+    // The existing topology bracket is nestable; it never waits for readers.
+    ReadLocalTableGuard publication(*this, read_local_enabled_);
+    std::atomic_ref<uint64_t>(atomic_pending_->census_reserved[1])
+        .store(static_cast<uint64_t>(now), std::memory_order_release);
+}
+bool strict_local_ttl_refused(const KvObj* object) const {
+    const auto flags = object->read_local_flags();
+    if (!(flags & KvObjFlags::HasTtl)) return false;
+    const auto at = object->read_local_expire_at_ms(flags);
+    if (at < 0) return false;
+    // Fresh clock sampling bounds quantization, not scheduler suspension.
+    // The sticky owner watermark handles arbitrarily lagging cached clocks.
+    return at < strict_expired_through() ||
+           at <= order::read_wall_ms() + order::kExpirySkewMarginMs;
+}
+// Whole-shard pins (broad readers, scripts) and key pins (claimed fallback
+// readers, F4). A key pin is a counting cell: a collision only delays a reap.
+void strict_expiry_pin() { ++atomic_pending_->census_reserved[2]; }
+void strict_expiry_unpin() {
+    auto& pins = atomic_pending_->census_reserved[2];
+    if (!pins) std::abort();
+    --pins;
+}
+bool strict_expiry_pin_key(uint64_t hash) {
+    auto* marks = strict_marks_ensure();
+    if (!marks) {
+        strict_expiry_pin();
+        return false; // caller unpins the whole shard
+    }
+    ++marks->pins[order::KeyMarks::pin_index(hash)];
+    ++marks->pin_total;
+    return true;
+}
+void strict_expiry_unpin_key(uint64_t hash) {
+    auto* marks = strict_marks();
+    if (!marks || !marks->pin_total || !marks->pins[order::KeyMarks::pin_index(hash)]) std::abort();
+    --marks->pins[order::KeyMarks::pin_index(hash)];
+    --marks->pin_total;
+}
+// Any pin at all (used by paths without a key, e.g. read-side field reaps).
+bool strict_expiry_pinned() const {
+    if (atomic_pending_->census_reserved[2] != 0) return true;
+    const auto* marks = strict_marks();
+    return marks && marks->pin_total;
+}
+bool strict_expiry_pinned(uint64_t hash) const {
+    if (atomic_pending_->census_reserved[2] != 0) return true;
+    const auto* marks = strict_marks();
+    return marks && marks->pin_total && marks->pins[order::KeyMarks::pin_index(hash)];
+}
+bool strict_expiry_pinned_shard() const { return atomic_pending_->census_reserved[2] != 0; }
+#endif
 // self=true is a scatter writer: ordinary group records have no cancellation effect.
 // Plain writers must still visit those groups (including namespace ranges).
 bool atomic_cancel_walk_needed(bool self) {
@@ -256,6 +464,9 @@ bool atomic_has_script_pin(uint64_t hash, Slice key) const {
 // Unit nodes follow the PIN prefix. A wildcard uses an impossible namespace
 // so atomic_has_script_intent's key predicate does not match it.
 int atomic_unit_pin(const UnitRef& unit, uint64_t hash, Slice key, bool wildcard = false) {
+#if TOMO_STRICT_BUILD
+    order::assert_install("unit intent install");
+#endif
     if (!atomic_ensure_pending()) return -1;
     AtomicScriptIntent** insertion = &atomic_pending_->script_intents;
     while (*insertion && (*insertion)->kind == 0) insertion = &(*insertion)->next;
@@ -448,6 +659,29 @@ bool atomic_group_has_own_undecided(const ScatterState* group, uint32_t count,
     if (!atomic_pending_ || !group || !count) return false;
     if (!membership)
         for (uint32_t i = 0; i < count; i++) membership |= atomic_membership_bit(key_at(i).first);
+#if TOMO_STRICT_BUILD
+    // MKOPT3: with a valid index and no range linked, the same question from the keys' chains (a
+    // linked record of this connection is in its connection bucket and, holding the key, in the
+    // key's chain): an undecided, unaborted record of another unit of this connection on a key.
+    if (const AtomicKeyIndex* index = atomic_index_ready(); index && !atomic_pending_->ranges) {
+        for (uint32_t i = 0; i < count; i++) {
+            const auto [hash, key] = key_at(i);
+            if (!(membership & atomic_membership_bit(hash))) continue;
+            for (const AtomicIndexNode* node = index->chain(hash); node; node = node->next) {
+                const AtomicEntry* entry = node->entry;
+                if (node->hash != hash || !entry->group_epoch ||
+                    entry->origin_conn_id != origin_conn_id || entry->group == group ||
+                    !(entry->membership & membership))
+                    continue;
+                if (entry->group_epoch->load(std::memory_order_acquire) != 0) continue;
+                if (entry->group_aborted && entry->group_aborted->load(std::memory_order_acquire))
+                    continue;
+                if (atomic_entry_key(*entry, node->index).key_eq(key)) return true;
+            }
+        }
+        return false;
+    }
+#endif
     const uint32_t bucket = static_cast<uint32_t>(mix64(origin_conn_id)) & 63;
     for (AtomicEntry* entry = atomic_pending_->conn_heads[bucket]; entry;
          entry = entry->conn_next) {
@@ -583,6 +817,9 @@ void atomic_discard_group(void*& opaque) {
 // whole pass, so the table exchange cannot fail. `value == nullptr` is the physical erase used
 // by DEL/UNLINK.
 KvObj* atomic_install_group(void* opaque, uint64_t hash, Slice key, KvObj* value) {
+#if TOMO_STRICT_BUILD
+    order::assert_install("group candidate install");
+#endif
     auto* entry = static_cast<AtomicEntry*>(opaque);
     if (!entry || entry->count >= entry->capacity) std::abort();
     const uint32_t index = entry->count;
@@ -771,6 +1008,13 @@ void* atomic_acquire_value_block(size_t allocation) {
         auto* block = atomic_pending_->free_values[cls];
         if (block->allocation != allocation) std::abort();
         atomic_pending_->free_values[cls] = block->next;
+#if TOMO_STRICT_BUILD
+        // STRICT10EFF item 4: an MSET owner pass takes one recycled block per key; the cached
+        // blocks are cold (recycled at collapse), so each pop missed on the next block's header.
+        // Warm the next one (write intent: its header is read here, then the object is built in
+        // it) while this key's object is built. A hint: the list is owner-local.
+        if (block->next) __builtin_prefetch(block->next, 1, 3);
+#endif
         atomic_pending_->cached_value_bytes -= allocation;
         return block;
     }
@@ -831,6 +1075,9 @@ bool atomic_prepare_transaction(Slice key, uint64_t hash, uint64_t origin_conn_i
 void atomic_discard_plain(void*& opaque) { atomic_discard_group(opaque); }
 
 void atomic_install_plain(uint64_t hash, Slice key, void*& opaque, KvObj*& value, uint64_t epoch) {
+#if TOMO_STRICT_BUILD
+    order::assert_install("plain candidate install");
+#endif
     auto* entry = static_cast<AtomicEntry*>(opaque);
     opaque = nullptr;
     if (!entry || !entry->plain() || entry->key_len != key.n ||
@@ -849,6 +1096,9 @@ void atomic_install_plain(uint64_t hash, Slice key, void*& opaque, KvObj*& value
 }
 
 KvObj* atomic_install_transaction(uint64_t hash, Slice key, void*& opaque, KvObj*& value) {
+#if TOMO_STRICT_BUILD
+    order::assert_install("transaction candidate install");
+#endif
     auto* entry = static_cast<AtomicEntry*>(opaque);
     opaque = nullptr;
     if (!entry || !entry->plain() || !entry->group_epoch || entry->key_len != key.n ||
@@ -870,7 +1120,15 @@ void atomic_finish_plain() {
 }
 
 KvObj* atomic_resolve(uint64_t hash, Slice key, uint64_t snapshot) {
+#if TOMO_STRICT_BUILD
+    strict_mark_lookup(hash);
+    auto* value = atomic_resolve_internal(hash, key, snapshot, true).value;
+    order::observe_read(this, hash, key, value, snapshot, order::resolved_ticket,
+                        strict_key_mark(hash));
+    return value;
+#else
     return atomic_resolve_internal(hash, key, snapshot, true).value;
+#endif
 }
 
 // A scatter owner hoists atomic_has_records() once before its per-key read loop. Like find(),
@@ -899,12 +1157,216 @@ bool atomic_has_physical(uint64_t hash, Slice key) const {
     return atomic_find_physical(hash, key) != nullptr;
 }
 
+#if TOMO_STRICT_BUILD
+// STRICT11INFO: the distinct keys of the pending list in O(occurrences). The former walk (kept
+// below as atomic_unique_pairwise) compared every occurrence with every later record: quadratic in
+// the list length. A loaded strict owner's census (INFO keyspace, DBSIZE, RANDOMKEY, KEYS and SCAN
+// side keys, FLUSH tombstones) ran for tens of seconds once its list held ~10^5 occurrences, and
+// the census's registered cut kept every list growing meanwhile (docs/strict/info11).
+// Same reports in the same order: an occurrence is reported iff no LATER occurrence of its key
+// (full hash and key bytes) sits in a record whose membership word holds the key's bit (the former
+// rule; a record's membership holds the bit of every key it names, so each key is reported once, at
+// its last occurrence), in list order. Pass 0 counts the occurrences `want` accepts (SCAN's cursor
+// range; every occurrence of a key has its hash); pass 1 records, per distinct key, the ordinal of
+// its last masked-in occurrence (owner-local open addressing on the full hash, keys compared by
+// bytes); pass 2 reports. Up to 32 occurrences the table lives on the stack; without memory for a
+// larger one the pairwise walk runs (same reports, former cost). Owner thread; reads the list only.
+struct AtomicUniqueSlot {
+    uint64_t hash;
+    const AtomicEntry* entry;  // the key's first occurrence (key bytes); nullptr: free slot
+    uint32_t index;
+    uint32_t last;  // 1 + ordinal of the key's last masked-in occurrence; 0: none
+};
+template <typename Want, typename Fn>
+void atomic_unique_pairwise(Want&& want, Fn&& fn) {
+    if (!atomic_pending_) return;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        for (uint32_t i = 0; i < entry->count; i++) {
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            if (!want(hash)) continue;
+            const Slice key = atomic_entry_key(*entry, i);
+            bool later = false;
+            for (AtomicEntry* scan = entry; scan && !later; scan = scan->next) {
+                const uint32_t first = scan == entry ? i + 1 : 0;
+                if (!(scan->membership & atomic_membership_bit(hash))) continue;
+                for (uint32_t j = first; j < scan->count; j++)
+                    if (atomic_entry_hash(*scan, j) == hash &&
+                        atomic_entry_key(*scan, j).key_eq(key)) {
+                        later = true;
+                        break;
+                    }
+            }
+            if (!later) fn(hash, key);
+        }
+    }
+}
+template <typename Want, typename Fn>
+void atomic_unique_occurrences(Want&& want, Fn&& fn) {
+#ifdef TOMO_STRICT11INFO_NC_PAIRWISE
+    return atomic_unique_pairwise(want, fn);  // negative-control: the former quadratic walk
+#endif
+    if (!atomic_pending_) return;
+    uint64_t wanted = 0;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next)
+        for (uint32_t i = 0; i < entry->count; i++) wanted += want(atomic_entry_hash(*entry, i));
+    if (!wanted) return;
+    constexpr size_t kInlineSlots = 64;
+    unsigned bits = 4;
+    while ((uint64_t{1} << bits) < 2 * wanted && bits < 40) ++bits;
+    const size_t capacity = size_t{1} << bits;
+    AtomicUniqueSlot inline_slots[kInlineSlots];
+    uint32_t inline_slot_of[kInlineSlots / 2];
+    std::unique_ptr<AtomicUniqueSlot[]> heap_slots;
+    std::unique_ptr<uint32_t[]> heap_slot_of;
+    AtomicUniqueSlot* slots = inline_slots;
+    uint32_t* slot_of = inline_slot_of;
+    if (capacity > kInlineSlots) {
+        if (wanted >= (uint64_t{1} << 31)) return atomic_unique_pairwise(want, fn);
+        heap_slots.reset(new (std::nothrow) AtomicUniqueSlot[capacity]);
+        heap_slot_of.reset(new (std::nothrow) uint32_t[wanted]);
+        if (!heap_slots || !heap_slot_of) return atomic_unique_pairwise(want, fn);
+        slots = heap_slots.get();
+        slot_of = heap_slot_of.get();
+    }
+    for (size_t s = 0; s < capacity; ++s) slots[s].entry = nullptr;
+    const size_t mask = capacity - 1;
+    uint32_t ordinal = 0;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        for (uint32_t i = 0; i < entry->count; i++) {
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            if (!want(hash)) continue;
+            const Slice key = atomic_entry_key(*entry, i);
+            size_t s = static_cast<size_t>((hash * 0x9e3779b97f4a7c15ULL) >> (64 - bits));
+            while (slots[s].entry &&
+                   (slots[s].hash != hash ||
+                    !atomic_entry_key(*slots[s].entry, slots[s].index).key_eq(key)))
+                s = (s + 1) & mask;
+            if (!slots[s].entry) slots[s] = AtomicUniqueSlot{hash, entry, i, 0};
+            if (entry->membership & atomic_membership_bit(hash)) slots[s].last = ordinal + 1;
+            slot_of[ordinal++] = static_cast<uint32_t>(s);
+        }
+    }
+    ordinal = 0;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        for (uint32_t i = 0; i < entry->count; i++) {
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            if (!want(hash)) continue;
+            const uint32_t at = ordinal++;
+            if (at + 1 >= slots[slot_of[at]].last) fn(hash, atomic_entry_key(*entry, i));
+        }
+    }
+}
+#endif
+
 template <typename Fn>
 void atomic_for_each_side_key(uint64_t snapshot, Fn&& fn) {
     if (!atomic_pending_) return;
     atomic_for_each_unique_key([&](uint64_t hash, Slice key) {
         if (!atomic_find_physical(hash, key) && atomic_resolve(hash, key, snapshot)) fn(key);
     });
+}
+
+#if TOMO_STRICT_BUILD
+// STRICT11INFO: the record part of a census at `snapshot`, for callers that take the physical part
+// from the table's counters (size(), expire_count(), field_expire_count()) instead of walking it.
+// The census walks (multidb_size, multi_database_stats) count every physical key no record names
+// as its physical object (elapsed or not), every record-named key as its version visible at the
+// cut, and add the record-only keys (atomic_for_each_side_key). So the census equals the physical
+// census, minus `drop(physical)` for the physical object of every distinct record-named key, plus
+// `keep(visible)` for its visible version, whenever no namespace-range record (FLUSH) is linked
+// (a range record names no key: it changes what every physical key resolves to). O(occurrences).
+// Returns false, calling nothing, when a range record is linked: the caller walks the table.
+template <typename Drop, typename Keep>
+bool atomic_census_records(uint64_t snapshot, Drop&& drop, Keep&& keep) {
+    if (atomic_pending_ && atomic_pending_->live && atomic_pending_->ranges) return false;
+    atomic_for_each_unique_key([&](uint64_t hash, Slice key) {
+        if (KvObj* physical = atomic_find_physical(hash, key)) drop(physical);
+        if (KvObj* visible = atomic_resolve(hash, key, snapshot)) keep(visible);
+    });
+    return true;
+}
+#endif
+
+// STRICTFIX8. The table slot is not a version: an atomic install exchanges its pending version
+// into the slot (atomic_install_group/_transaction -> atomic_exchange_physical) before the unit is
+// decided and, in strict mode, before M covers its ticket; a pending erase empties the slot while
+// the cut still sees the predecessor. The two readers that answered from the slot, SCAN and
+// MEMORY USAGE, resolve through these instead, at the store's read context (atomic_read_epoch_
+// and atomic_read_origin_conn_id_: the cut and connection every other read of the command uses).
+// Callers reach them only while the store has records, so a store without records keeps its
+// former path unchanged.
+//
+// A physical candidate's reported object: the candidate itself when no record names its key,
+// else the version visible at the cut (nullptr: invisible at the cut, or elapsed). KEYS, DBSIZE
+// and RANDOMKEY filter the same way (atomic_physical_key_visible).
+[[gnu::noinline]] const KvObj* atomic_scan_visible(KvObj* object) {
+    const Slice key = object->key();
+    const uint64_t hash = hash_key(key);
+    if (!atomic_key_pending(hash, key)) return object;
+    return atomic_resolve(hash, key, atomic_read_epoch_);
+}
+
+// MEMORY USAGE: the resident object for a key no record names (elapsed but unreaped included, as
+// Redis reports it), else the version visible at the cut. The one difference from the slot answer
+// for a versioned key: its visible version, when elapsed, reports no bytes (the resolver applies
+// the expiry filter), as GET does at that instant.
+[[gnu::noinline]] KvObj* atomic_resident_visible(uint64_t hash, Slice key) {
+    if (!atomic_key_pending(hash, key)) return find_resident(hash, key);
+    return atomic_resolve(hash, key, atomic_read_epoch_);
+}
+
+// SCAN's record-only keys: visible at the read context and without a table slot (a pending erase).
+// FlatStore::scan visits homes in bit-reversed order and a key's home in a table of any size is
+// the low bits of its mixed hash, so for every table size the walk met, the step that walked from
+// cursor `from` to cursor `to` (0: through the end of the walk) visited exactly the homes whose
+// bit-reversed index lies in [reverse(from & mask), reverse(to)), i.e. the keys whose bit-reversed
+// mixed hash lies there (both bounds are multiples of the table's home granularity). Consecutive
+// steps partition the reversed space (a shrink between steps can only lower the next lower bound:
+// duplicates, never gaps), so a record-only key is reported by the step that visits its home, as
+// a physical key is. The range filter precedes the duplicate walk; each key is reported once, at
+// its last occurrence (atomic_for_each_unique_key's rule).
+template <typename Fn>
+void atomic_scan_side_keys(uint64_t from, uint64_t to, Fn&& fn) {
+    if (!atomic_pending_ || !atomic_pending_->live) return;
+    uint64_t mask = mask_[0];
+    if (rehashing() && mask_[1] > mask) mask = mask_[1];
+    const uint64_t low = scan_cursor_reverse_bits(from & mask);
+    const uint64_t high = scan_cursor_reverse_bits(to);
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: the step's range, then the linear duplicate rule (atomic_unique_occurrences).
+    atomic_unique_occurrences(
+        [&](uint64_t hash) {
+            const uint64_t at = scan_cursor_reverse_bits(mix64(hash));
+            return at >= low && (!to || at < high);
+        },
+        [&](uint64_t hash, Slice key) {
+            if (!atomic_find_physical(hash, key) && atomic_resolve(hash, key, atomic_read_epoch_))
+                fn(key);
+        });
+#else
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        for (uint32_t i = 0; i < entry->count; i++) {
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            const uint64_t at = scan_cursor_reverse_bits(mix64(hash));
+            if (at < low || (to && at >= high)) continue;
+            const Slice key = atomic_entry_key(*entry, i);
+            bool later = false;
+            for (AtomicEntry* scan = entry; scan && !later; scan = scan->next) {
+                const uint32_t first = scan == entry ? i + 1 : 0;
+                if (!(scan->membership & atomic_membership_bit(hash))) continue;
+                for (uint32_t j = first; j < scan->count; j++)
+                    if (atomic_entry_hash(*scan, j) == hash &&
+                        atomic_entry_key(*scan, j).key_eq(key)) {
+                        later = true;
+                        break;
+                    }
+            }
+            if (!later && !atomic_find_physical(hash, key) &&
+                atomic_resolve(hash, key, atomic_read_epoch_))
+                fn(key);
+        }
+    }
+#endif
 }
 
 uint64_t atomic_resolved_size(uint64_t snapshot) {
@@ -926,6 +1388,28 @@ template <typename KeyAt>
 bool atomic_promote_keys(uint32_t count, uint64_t membership, uint64_t floor,
                          uint64_t cleanup_cutoff, KeyAt&& key_at) {
     if (!count || !atomic_pending_ || !atomic_pending_->live) return false;
+#if TOMO_STRICT_BUILD
+    // MKOPT3 item 1: the same predicate from the span's own chains. The walk below collapses iff
+    // some record whose membership meets `membership` holds an occurrence whose bit is in
+    // `membership` and whose hash and key equal a span key's; such an occurrence is a node of
+    // that span key's chain. An empty mask (plain read groups) can meet no record.
+    if (const AtomicKeyIndex* index = atomic_index_ready()) {
+        if (!membership) return false;
+        for (uint32_t j = 0; j < count; j++) {
+            const auto [hash, key] = key_at(j);
+            if (!(membership & atomic_membership_bit(hash))) continue;
+            for (const AtomicIndexNode* node = index->chain(hash); node; node = node->next) {
+#ifndef TOMO_MKOPT3_NC_INDEX_ANY_KEY
+                if (node->hash != hash || !(node->entry->membership & membership) ||
+                    !atomic_entry_key(*node->entry, node->index).key_eq(key))
+                    continue;
+#endif
+                return atomic_collapse(floor, cleanup_cutoff);
+            }
+        }
+        return false;
+    }
+#endif
     for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
         if (!(entry->membership & membership)) continue;
         for (uint32_t i = 0; i < entry->count; i++) {
@@ -1294,6 +1778,10 @@ void atomic_destroy_pending() {
             free_sized(entry, entry->allocation);
         }
     }
+#if TOMO_STRICT_BUILD
+    strict_marks_destroy();
+    atomic_index_destroy();
+#endif
     if (read_local_extended)
         delete reinterpret_cast<ReadLocalStoreState*>(atomic_pending_);
     else
@@ -1317,9 +1805,213 @@ Slice atomic_entry_key(const AtomicEntry& entry, uint32_t index) const {
     return Slice(entry.group_key_data() + begin, end - begin, entry.key_ns);
 }
 
+#if TOMO_STRICT_BUILD
+// ---- MKOPT3 item 1: the per-key index of the pending list (AtomicKeyIndex, atomic_mvcc.h) ----
+// Owner-only, like the list it indexes. Census word 0 (unused in strict builds) holds the
+// pointer; the boot conversion to the read-local sidecar copies the census words while no
+// record is linked, and the index moves with its store on a shard transfer. The index is
+// COMPLETE (every linked keyed occurrence has exactly one node) whenever it is valid: it starts
+// (or restarts after an allocation failure) only when the list is empty, every link adds the
+// record's nodes before the record is linked, and every collapse removes a record's nodes before
+// the record's group pin can drop (its grouped keys live in the ScatterState, as for
+// read_local_pending_unpublish). Range records (FLUSH) carry no key and get no node.
+AtomicKeyIndex* atomic_index() const {
+    return atomic_pending_ ? reinterpret_cast<AtomicKeyIndex*>(atomic_pending_->census_reserved[0])
+                           : nullptr;
+}
+// The index a lookup may use instead of the list walk (nullptr: walk the list).
+const AtomicKeyIndex* atomic_index_ready() const {
+    const AtomicKeyIndex* index = atomic_index();
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+    if (index && index->test_bypass) return nullptr;
+#endif
+    return index && index->valid && index->buckets ? index : nullptr;
+}
+AtomicIndexNode* atomic_index_take(AtomicKeyIndex& index) {
+    if (!index.free) {
+        auto* slab = new (std::nothrow) AtomicKeyIndex::Slab;
+        if (!slab) return nullptr;
+        slab->next = index.slabs;
+        index.slabs = slab;
+        for (uint32_t i = 0; i < AtomicKeyIndex::Slab::kNodes; ++i) {
+            slab->nodes[i].next = index.free;
+            index.free = &slab->nodes[i];
+        }
+    }
+    AtomicIndexNode* node = index.free;
+    index.free = node->next;
+    return node;
+}
+void atomic_index_give(AtomicKeyIndex& index, AtomicIndexNode* node) {
+    node->entry = nullptr;
+    node->next = index.free;
+    index.free = node;
+}
+// Doubles the bucket array (or allocates the first one). Every old chain is re-chained in order,
+// so the nodes of one hash keep their relative order. false: no memory (the old array stays).
+bool atomic_index_grow(AtomicKeyIndex& index) {
+    const uint32_t bits = index.bits ? index.bits + 1 : AtomicKeyIndex::kInitialBits;
+    if (bits > AtomicKeyIndex::kMaxBits) return false;
+    auto* fresh = new (std::nothrow) AtomicKeyIndex::Bucket[size_t{1} << bits];
+    if (!fresh) return false;
+    AtomicKeyIndex::Bucket* old = index.buckets;
+    const size_t old_count = old ? size_t{1} << index.bits : 0;
+    index.buckets = fresh;
+    index.bits = bits;
+    for (size_t b = 0; b < old_count; ++b) {
+        for (AtomicIndexNode* node = old[b].head; node;) {
+            AtomicIndexNode* next = node->next;
+            node->next = nullptr;
+            AtomicKeyIndex::Bucket& to = fresh[index.bucket_of(node->hash)];
+            if (to.tail)
+                to.tail->next = node;
+            else
+                to.head = node;
+            to.tail = node;
+            node = next;
+        }
+    }
+    delete[] old;
+    return true;
+}
+// Returns every node to the free list (the list is empty: a restart, or a stale invalid index).
+void atomic_index_clear(AtomicKeyIndex& index) {
+    const size_t count = index.buckets ? size_t{1} << index.bits : 0;
+    for (size_t b = 0; b < count; ++b) {
+        for (AtomicIndexNode* node = index.buckets[b].head; node;) {
+            AtomicIndexNode* next = node->next;
+            atomic_index_give(index, node);
+            node = next;
+        }
+        index.buckets[b] = AtomicKeyIndex::Bucket{};
+    }
+    index.nodes = 0;
+}
+// atomic_link_entry, BEFORE the record is linked (live counts the records already linked).
+[[gnu::noinline]] void atomic_index_link(AtomicEntry& entry) {
+    if (!entry.count) return;  // a range record carries no key
+    AtomicKeyIndex* index = atomic_index();
+    if (atomic_pending_->live == 0) {
+        // Nothing is linked: the index (re)starts empty, hence complete.
+        if (!index) {
+            index = new (std::nothrow) AtomicKeyIndex;
+            if (!index) return;  // no index: every lookup walks the list
+            atomic_pending_->census_reserved[0] = reinterpret_cast<uint64_t>(index);
+        }
+        if (!index->valid || index->nodes) atomic_index_clear(*index);
+        index->valid = index->buckets != nullptr || atomic_index_grow(*index);
+    }
+    if (!index || !index->valid) return;
+    // STRICT10EFF item 4: the link below writes each key's bucket tail node (tail->next), a cold
+    // line from an older record; warm every key's tail first so those misses overlap. A hint.
+    if (entry.count > 1)
+        for (uint32_t i = 0; i < entry.count; ++i)
+            if (const AtomicIndexNode* tail =
+                    index->buckets[index->bucket_of(atomic_entry_hash(entry, i))].tail)
+                __builtin_prefetch(tail, 1, 3);
+    for (uint32_t i = 0; i < entry.count; ++i) {
+        AtomicIndexNode* node = atomic_index_take(*index);
+        if (!node) {
+            index->valid = false;  // incomplete from here on: lookups walk until the list empties
+            return;
+        }
+        node->next = nullptr;
+        node->entry = &entry;
+        node->hash = atomic_entry_hash(entry, i);
+        node->index = i;
+        AtomicKeyIndex::Bucket& bucket = index->buckets[index->bucket_of(node->hash)];
+        if (bucket.tail)
+            bucket.tail->next = node;
+        else
+            bucket.head = node;
+        bucket.tail = node;
+        ++index->nodes;
+    }
+    // A failed growth only lengthens the chains.
+    if (index->nodes > (uint64_t{2} << index->bits)) (void)atomic_index_grow(*index);
+}
+// Collapse, for each record it frees, before the record's group pin can drop.
+[[gnu::noinline]] void atomic_index_unlink(const AtomicEntry& entry) {
+    AtomicKeyIndex* index = atomic_index();
+    if (!index || !index->valid || !entry.count) return;
+    for (uint32_t i = 0; i < entry.count; ++i) {
+        AtomicKeyIndex::Bucket& bucket = index->buckets[index->bucket_of(atomic_entry_hash(entry, i))];
+        AtomicIndexNode* previous = nullptr;
+        AtomicIndexNode* node = bucket.head;
+        while (node && !(node->entry == &entry && node->index == i)) {
+            previous = node;
+            node = node->next;
+        }
+        if (!node) std::abort();  // a valid index holds every linked occurrence
+        if (previous)
+            previous->next = node->next;
+        else
+            bucket.head = node->next;
+        if (bucket.tail == node) bucket.tail = previous;
+        atomic_index_give(*index, node);
+        --index->nodes;
+    }
+}
+void atomic_index_destroy() {
+    AtomicKeyIndex* index = atomic_index();
+    if (!index) return;
+    delete[] index->buckets;
+    while (index->slabs) {
+        AtomicKeyIndex::Slab* next = index->slabs->next;
+        delete index->slabs;
+        index->slabs = next;
+    }
+    delete index;
+    atomic_pending_->census_reserved[0] = 0;
+}
+// Forced-check audit (atomic_index_audit, public): the index is complete and ordered, i.e.
+// walking the list and walking each key's chain visit the same occurrences in the same order.
+// Returns the occurrences checked, or UINT64_MAX on a mismatch.
+uint64_t atomic_index_audit_impl() const {
+    const AtomicKeyIndex* index = atomic_index_ready();
+    if (!index || !atomic_pending_) return 0;
+    uint64_t occurrences = 0;
+    for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
+        for (uint32_t i = 0; i < entry->count; ++i) {
+            ++occurrences;
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            const Slice key = atomic_entry_key(*entry, i);
+            // The k-th occurrence of this key in list order must be the k-th matching node.
+            uint32_t rank = 0;
+            for (AtomicEntry* scan = atomic_pending_->head; scan != entry->next; scan = scan->next)
+                for (uint32_t j = 0; j < scan->count && !(scan == entry && j > i); ++j)
+                    rank += atomic_entry_hash(*scan, j) == hash &&
+                            atomic_entry_key(*scan, j).key_eq(key);
+            const AtomicIndexNode* node = index->chain(hash);
+            for (uint32_t seen = 0; node; node = node->next) {
+                if (node->hash != hash || !atomic_entry_key(*node->entry, node->index).key_eq(key))
+                    continue;
+                if (++seen == rank) break;
+            }
+            if (!node || node->entry != entry || node->index != i) return UINT64_MAX;
+        }
+    }
+    return occurrences == index->nodes ? occurrences : UINT64_MAX;
+}
+#endif
+
 bool atomic_key_pending(uint64_t hash, Slice key) const {
     if (!atomic_pending_ || !atomic_pending_->live) return false;
     const uint64_t bit = atomic_membership_bit(hash);
+#if TOMO_STRICT_BUILD
+    // MKOPT3 item 1: with no range record linked every candidate is a keyed occurrence.
+    if (const AtomicKeyIndex* index = atomic_index_ready(); index && !atomic_pending_->ranges) {
+        for (const AtomicIndexNode* node = index->chain(hash); node; node = node->next) {
+#ifndef TOMO_MKOPT3_NC_INDEX_ANY_KEY
+            if (node->hash != hash || !(node->entry->membership & bit) ||
+                !atomic_entry_key(*node->entry, node->index).key_eq(key))
+                continue;
+#endif
+            return true;
+        }
+        return false;
+    }
+#endif
     for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
         if (!(entry->membership & bit)) continue;
         if (__builtin_expect(!entry->count, false)) {
@@ -1335,6 +2027,9 @@ bool atomic_key_pending(uint64_t hash, Slice key) const {
 
 [[gnu::always_inline]] void atomic_link_entry(AtomicEntry& entry) {
     if (entry.linked) std::abort();
+#if TOMO_STRICT_BUILD
+    atomic_index_link(entry);  // MKOPT3 item 1: before live counts the record
+#endif
     const bool first = atomic_pending_->live == 0 && atomic_pending_->script_intent_count == 0;
     entry.prev = atomic_pending_->tail;
     if (atomic_pending_->tail)
@@ -1390,6 +2085,15 @@ AtomicResolved atomic_resolve_internal(uint64_t hash, Slice key, uint64_t snapsh
                                        bool count_predecessor) {
     // Phase 1: select the physical fast path or range-aware resolver.
     KvObj* physical_value = atomic_find_physical(hash, key);
+#if TOMO_STRICT_BUILD
+    // Range resolution (FLUSH lifetimes) does not expose a version identity.
+    order::resolved_ticket = atomic_pending_ && atomic_pending_->live && atomic_pending_->ranges
+                                 ? order::kUnknownTicket : 0;
+    order::resolved_versioned = atomic_pending_ && atomic_pending_->live && atomic_pending_->ranges;
+    // MKOPT3 item 4: a range lifetime has no remote proof (its group goes to the owner wave).
+    order::resolved_undecided = order::resolved_versioned;
+    order::resolved_horizon = UINT64_MAX;
+#endif
     if (!atomic_pending_ || !atomic_pending_->live)
         return AtomicResolved{atomic_live_value(physical_value), false, true};
     if (__builtin_expect(atomic_pending_->ranges != 0, false))
@@ -1415,6 +2119,18 @@ AtomicResolved atomic_resolve_internal(uint64_t hash, Slice key, uint64_t snapsh
             owner.group_aborted->load(std::memory_order_acquire))
             return;
         uint64_t epoch = atomic_epoch(owner);
+#if TOMO_STRICT_BUILD
+        // MKOPT3 item 4 (raw tickets, before the repair below). An undecided version (including a
+        // cancelled one not yet flagged aborted) can still be decided at a ticket above the cut;
+        // a decided one above the cut becomes visible once M covers it: the smallest such ticket
+        // is the key's horizon. Aborted versions (above) stay invisible, decided tickets are final.
+#ifndef TOMO_MKOPT3_NC_REMOTE_UNDECIDED
+        if (!epoch) order::resolved_undecided = true;
+#endif
+#ifndef TOMO_MKOPT3_NC_NO_HORIZON
+        if (epoch > snapshot && epoch < order::resolved_horizon) order::resolved_horizon = epoch;
+#endif
+#endif
         // Applied BEFORE the visibility tests below: a snapshot excluding a connection's
         // earlier record must exclude its later one too, which is what lifting the epoch
         // does. Epoch 0 is an own still-private candidate -- it carries no ticket, so it
@@ -1467,6 +2183,27 @@ AtomicResolved atomic_resolve_internal(uint64_t hash, Slice key, uint64_t snapsh
         }
     };
     // Phase 3: reconstruct each installed candidate from its successor or the physical slot.
+#if TOMO_STRICT_BUILD
+    // MKOPT3 item 1: only this key's occurrences, from its index chain, in list order (the same
+    // filters as the walk below: full hash, membership word, exact key).
+    if (const AtomicKeyIndex* index = atomic_index_ready()) {
+        for (const AtomicIndexNode* node = index->chain(hash); node; node = node->next) {
+            AtomicEntry* entry = node->entry;
+            const uint32_t i = node->index;
+#ifndef TOMO_MKOPT3_NC_INDEX_ANY_KEY
+            if (node->hash != hash || !(entry->membership & bit) ||
+                !atomic_entry_key(*entry, i).key_eq(key))
+                continue;
+#endif
+            if (!matched)
+                base = entry->parked()[i];
+            else
+                consider(*previous, entry->parked()[i], false);
+            previous = entry;
+            matched = true;
+        }
+    } else
+#endif
     for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
         if (!(entry->membership & bit)) continue;
         for (uint32_t i = 0; i < entry->count; i++) {
@@ -1481,6 +2218,9 @@ AtomicResolved atomic_resolve_internal(uint64_t hash, Slice key, uint64_t snapsh
         }
     }
     if (!matched) return AtomicResolved{atomic_live_value(physical_value), false, true};
+#if TOMO_STRICT_BUILD
+    order::resolved_versioned = true;  // MKOPT: this key's visible state depends on M
+#endif
     consider(*previous, physical_value, true);
     KvObj* value = winner_set ? winner : base;
     const bool from_physical = winner_set && winner_physical;
@@ -1543,18 +2283,30 @@ AtomicResolved atomic_resolve_internal(uint64_t hash, Slice key, uint64_t snapsh
             }
         }
     }
+#if TOMO_STRICT_BUILD
+    // Commit tickets are unique and monotone; the base image has none. An own
+    // still-private candidate has no stable identity.
+    order::resolved_ticket = !winner_set ? 0 : winner_private ? order::kUnknownTicket : winner_epoch;
+#endif
     return AtomicResolved{atomic_live_value(value), true, from_physical};
 }
 
 KvObj* atomic_live_value(KvObj* value) const {
     if (!value) return nullptr;
     const int64_t deadline = value->expire_at_ms();
+#if TOMO_STRICT_BUILD
+    if (deadline >= 0 && deadline < cached_now_ms_)
+        const_cast<FlatStore*>(this)->strict_expired(cached_now_ms_);
+#endif
     if (deadline >= 0 && deadline < cached_now_ms_) return nullptr;  // live at now == at
     return value;
 }
 
 template <typename Fn>
 void atomic_for_each_unique_key(Fn&& fn) {
+#if TOMO_STRICT_BUILD
+    atomic_unique_occurrences([](uint64_t) { return true; }, fn);
+#else
     if (!atomic_pending_) return;
     for (AtomicEntry* entry = atomic_pending_->head; entry; entry = entry->next) {
         for (uint32_t i = 0; i < entry->count; i++) {
@@ -1574,6 +2326,7 @@ void atomic_for_each_unique_key(Fn&& fn) {
             if (!later) fn(hash, key);
         }
     }
+#endif
 }
 
 // Owner-side armed exchange for install/collapse. Requires capacity for a new key and the
@@ -1663,6 +2416,9 @@ KvObj* atomic_exchange_physical_read_local(uint64_t hash, Slice key, KvObj* repl
 // Missing deletes return null; absent insertion capacity aborts. Armed calls delegate to
 // release slot publication and the topology bracket; logical epoch publication is separate.
 KvObj* atomic_exchange_physical(uint64_t hash, Slice key, KvObj* replacement) {
+#if TOMO_STRICT_BUILD
+    StrictMemberMark strict_mark(*this, hash);
+#endif
     if (__builtin_expect(read_local_enabled_, false))
         return atomic_exchange_physical_read_local(hash, key, replacement);
     uint32_t insertion_slot = 0;
@@ -1803,6 +2559,9 @@ void read_local_cache_trim_on_pressure() { read_local_cache_release_all(); }
 // reclaim callback needs, not the accounting footprint (see retire_obj_read_local).
 void retire_detached_obj_read_local(KvObj* object) {
     if (!object) return;
+    // Detachment bypasses ordinary slot retirement. Drop the view before
+    // queueing its source, even when a future prepare path did not run H2.
+    hash_view_on_retire(object);
     read_local_store_state_required().retire_sink.retire(
         this, object, kvobj_capacity(object), &FlatStore::read_local_reclaim_atomic_object);
 }
@@ -1913,6 +2672,106 @@ __attribute__((noinline)) bool atomic_collapse_preserves_tickets(
     return true;
 }
 
+#if TOMO_STRICT_BUILD
+// ---- MKOPT3: collapse's key questions from the index chains (index valid, no range linked) ----
+// atomic_collapse_impl marks its prefix (range_padding bit 1, owner-local, cleared on every exit;
+// bit 0 is the cancellation census). Same-key nodes of a chain are in list order, so a key's
+// prefix occurrences precede its suffix occurrences.
+static constexpr uint16_t kCollapsePrefixMark = 2;
+// atomic_collapse_preserves_tickets: false iff some suffix record holds an occurrence of a prefix
+// record's key with a decided ticket below that prefix record's decided ticket (the list version
+// refuses exactly then: its max/min pass is a shortcut and, with no range, an overlap is a shared
+// key).
+__attribute__((noinline)) bool atomic_collapse_preserves_tickets_indexed(
+    const AtomicKeyIndex& index, const AtomicEntry* boundary) const {
+    if (!boundary) return true;
+    auto decided = [](const AtomicEntry& entry) {
+        return entry.group_epoch && entry.group_aborted &&
+                       entry.group_aborted->load(std::memory_order_acquire)
+                   ? uint64_t{0}
+                   : atomic_epoch(entry);
+    };
+    for (const AtomicEntry* entry = atomic_pending_->head; entry != boundary; entry = entry->next) {
+        const uint64_t epoch = decided(*entry);
+        if (!epoch) continue;  // no decided ticket can be below zero
+        for (uint32_t i = 0; i < entry->count; ++i) {
+            const uint64_t hash = atomic_entry_hash(*entry, i);
+            // STRICT10EFF item 4: the prefix key is read only for a suffix node of the same full
+            // hash (its record's key object is otherwise never dereferenced): same answer, and the
+            // common case (no other occurrence of the key) touches no key bytes.
+            Slice key;
+            bool have_key = false;
+            for (const AtomicIndexNode* node = index.chain(hash); node; node = node->next) {
+                if (node->hash != hash) continue;
+                const AtomicEntry& later = *node->entry;
+                if (later.range_padding & kCollapsePrefixMark) continue;
+                if (!have_key) {
+                    key = atomic_entry_key(*entry, i);
+                    have_key = true;
+                }
+                if (!atomic_entry_key(later, node->index).key_eq(key)) continue;
+                const uint64_t ticket = decided(later);
+                if (ticket && ticket < epoch) return false;
+            }
+        }
+    }
+    return true;
+}
+// Phase 2's pairwise proof: is there a prefix pair (earlier before later, different records)
+// sharing a key whose tickets invert, or an aborted prefix record? Anything before `later` in
+// the list is in the prefix, and a later record's own first node ends its key's earlier nodes.
+__attribute__((noinline)) bool atomic_collapse_direct_indexed(const AtomicKeyIndex& index,
+                                                              const AtomicEntry* boundary) const {
+    for (const AtomicEntry* later = atomic_pending_->head; later != boundary; later = later->next) {
+        if (later->group_epoch && later->group_aborted &&
+            later->group_aborted->load(std::memory_order_acquire))
+            return false;
+        const uint64_t later_epoch = atomic_epoch(*later);
+        for (uint32_t j = 0; j < later->count; ++j) {
+            const uint64_t hash = atomic_entry_hash(*later, j);
+            Slice key;  // STRICT10EFF item 4: read only for a node of the same full hash
+            bool have_key = false;
+            for (const AtomicIndexNode* node = index.chain(hash); node; node = node->next) {
+                if (node->hash != hash) continue;
+                const AtomicEntry* earlier = node->entry;
+                if (!have_key) {
+                    key = atomic_entry_key(*later, j);
+                    have_key = true;
+                }
+                if (!atomic_entry_key(*earlier, node->index).key_eq(key)) continue;
+                if (earlier == later) break;  // every same-key node after this one is later
+                if (atomic_epoch(*earlier) > later_epoch) return false;
+            }
+        }
+    }
+    return true;
+}
+// The first suffix occurrence of a key (the list scan from first_unselected), or nullptr.
+AtomicEntry* atomic_index_suffix_first(const AtomicKeyIndex& index, uint64_t hash, Slice key,
+                                       uint32_t& at) const {
+    for (const AtomicIndexNode* node = index.chain(hash); node; node = node->next) {
+        AtomicEntry* entry = node->entry;
+        if (node->hash != hash || (entry->range_padding & kCollapsePrefixMark) ||
+            !atomic_entry_key(*entry, node->index).key_eq(key))
+            continue;
+        at = node->index;
+        return entry;
+    }
+    return nullptr;
+}
+struct AtomicCollapsePrefixMarks {
+    AtomicPendingState* pending;
+    AtomicEntry* end;
+    bool armed;
+    // After a successful collapse the head is `end`: nothing is left to clear.
+    ~AtomicCollapsePrefixMarks() {
+        if (!armed) return;
+        for (AtomicEntry* entry = pending->head; entry != end; entry = entry->next)
+            entry->range_padding = static_cast<uint16_t>(entry->range_padding & ~kCollapsePrefixMark);
+    }
+};
+#endif
+
 // Owner cleanup (or post-join shutdown) of a reclaimable prefix. Live cleanup samples cutoff
 // with atomic_snapshot() before floor with atomic_read_floor(); the floor protects registered
 // scatter/transaction snapshots only, not unregistered plain reads. Snapshot capture blocks
@@ -1949,7 +2808,20 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
         first_unselected = entry->next;
     }
     if (!occurrences) return false;
+#if TOMO_STRICT_BUILD
+    // MKOPT3: with a valid index and no range linked, the per-key questions below read the key
+    // chains instead of walking the list; the prefix is marked for them (cleared on every exit).
+    const AtomicKeyIndex* index = atomic_pending_->ranges ? nullptr : atomic_index_ready();
+    AtomicCollapsePrefixMarks prefix_marks{atomic_pending_, first_unselected, index != nullptr};
+    if (index)
+        for (AtomicEntry* entry = atomic_pending_->head; entry != first_unselected; entry = entry->next)
+            entry->range_padding = static_cast<uint16_t>(entry->range_padding | kCollapsePrefixMark);
+    if (!(index ? atomic_collapse_preserves_tickets_indexed(*index, first_unselected)
+                : atomic_collapse_preserves_tickets(first_unselected)))
+        return false;
+#else
     if (!atomic_collapse_preserves_tickets(first_unselected)) return false;
+#endif
 
     // Phase 2: prove whether the prefix can be freed without selecting per-key winners.
     // Only an actual key overlap whose commit tickets invert needs argmax collapse. Masks reject
@@ -1970,6 +2842,10 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
     }
     // Install order and ticket order are normally the same. Only an inversion needs the
     // pairwise membership/exact-key proof that the inverted entries do not overlap.
+#if TOMO_STRICT_BUILD
+    if (!direct && index) direct = atomic_collapse_direct_indexed(*index, first_unselected);
+    else
+#endif
     if (!direct) {
         direct = true;
         for (AtomicEntry* later = atomic_pending_->head; later != first_unselected && direct;
@@ -2014,6 +2890,9 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
                     entry->parked()[i] = nullptr;
                 }
             }
+#if TOMO_STRICT_BUILD
+            atomic_index_unlink(*entry);  // MKOPT3 item 1: grouped hashes, as below
+#endif
             // Grouped hashes live in ScatterState; close before its last owner pin can drop.
             read_local_pending_unpublish(*entry);
             if (entry->group_refs && (!entry->owner_refs || --*entry->owner_refs == 0))
@@ -2085,6 +2964,11 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
                     AtomicEntry* boundary = nullptr;
                     uint32_t boundary_index = 0;
                     const uint64_t bit = atomic_membership_bit(hash);
+#if TOMO_STRICT_BUILD
+                    // MKOPT3: the key's first suffix occurrence from its chain (prefix marked).
+                    if (index) boundary = atomic_index_suffix_first(*index, hash, key, boundary_index);
+                    else
+#endif
                     for (AtomicEntry* scan = first_unselected; scan && !boundary;
                          scan = scan->next) {
                         if (!(scan->membership & bit)) continue;
@@ -2130,6 +3014,9 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
                 entry->parked()[i] = nullptr;
                 promoted++;
             }
+#if TOMO_STRICT_BUILD
+            atomic_index_unlink(*entry);  // MKOPT3 item 1: grouped hashes, as below
+#endif
             // Grouped hashes live in ScatterState; close before its last owner pin can drop.
             read_local_pending_unpublish(*entry);
             if (entry->group_refs && (!entry->owner_refs || --*entry->owner_refs == 0))
@@ -2233,6 +3120,11 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
     uint32_t restore = 0;
     for (AtomicCollapseKey& key : atomic_collapse_keys_) {
         const uint64_t bit = atomic_membership_bit(key.hash);
+#if TOMO_STRICT_BUILD
+        // MKOPT3: the key's first suffix occurrence from its chain (prefix marked).
+        if (index) key.boundary = atomic_index_suffix_first(*index, key.hash, key.key, key.boundary_index);
+        else
+#endif
         for (AtomicEntry* scan = first_unselected; scan && !key.boundary; scan = scan->next) {
             if (!(scan->membership & bit)) continue;
             for (uint32_t i = 0; i < scan->count; i++) {
@@ -2309,6 +3201,9 @@ __attribute__((always_inline)) bool atomic_collapse_impl(uint64_t floor, uint64_
     uint32_t freed_entries = 0;
     while (entry != first_unselected) {
         AtomicEntry* next = entry->next;
+#if TOMO_STRICT_BUILD
+        atomic_index_unlink(*entry);  // MKOPT3 item 1: grouped hashes, as below
+#endif
         // Grouped hashes live in ScatterState; close before its last owner pin can drop.
         read_local_pending_unpublish(*entry);
         if (entry->group_refs && (!entry->owner_refs || --*entry->owner_refs == 0))

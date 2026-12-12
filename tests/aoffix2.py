@@ -138,6 +138,8 @@ class Server:
             elif ARGS.mode == '2s' and '--place' not in extra:
                 argv += ['--ratio', ARGS.ratio]
         argv += list(extra)
+        from splitroute import route
+        argv = route(argv)
 
         def limits():
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

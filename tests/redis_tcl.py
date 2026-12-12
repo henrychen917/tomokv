@@ -394,6 +394,8 @@ def main():
     p.add_argument('--probe-tests', type=Path,
                    help='diagnostic named assertions, three fresh attempts each; never retries a verdict')
     args=p.parse_args();args.output=args.output.resolve();args.binary=args.binary.resolve();args.output.mkdir(parents=True,exist_ok=True)
+    from splitroute import route
+    args.binary = Path(route([str(args.binary), '--thread-mode', args.mode])[0]).resolve()
     tree=args.output/'checkout';prepare(args.redis_root,tree,controller_port=args.controller_port)
     files=sorted([*args.redis_root.glob('tests/unit/**/*.tcl'),*args.redis_root.glob('tests/integration/**/*.tcl')])
     inventory={str(f.relative_to(args.redis_root/'tests')).removesuffix('.tcl'):sha(f) for f in files}
@@ -401,7 +403,7 @@ def main():
     if args.only_files: units=args.only_files.split(',')
     if args.manifest:
         manifest=load_manifest(args.manifest, args.redis_root, inventory); units=list(manifest['files'])
-    report=dict(mode=args.mode,binary_sha256=sha(args.binary),redis_version=(args.redis_root/'src/version.h').read_text(),
+    report=dict(mode=args.mode,binary=str(args.binary),binary_sha256=sha(args.binary),redis_version=(args.redis_root/'src/version.h').read_text(),
                 inventory=inventory,rows=[])
     if args.probe_tests:
         if args.manifest or args.resume or args.only_files:

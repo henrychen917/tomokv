@@ -316,6 +316,13 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
     };
     if (wounded()) return ScatterTaskResult::Complete;
     const auto prepared = txn_group_read_prepare(state, shard, op);
+#if TOMO_STRICT_BUILD
+    auto& collect = state.strict_script_reads[shard.id()];
+    if ((attempt.arrived[shard.id()] & 2u) && !collect.expiry_hold) {
+        shard.store().strict_expiry_pin();
+        collect.expiry_hold = true;
+    }
+#endif
     if (wounded() || prepared == TxnGroupRead::Done) return ScatterTaskResult::Complete;
     if (prepared == TxnGroupRead::Wait) {
         auto& noted = attempt.arrived[shard.id()];
@@ -330,7 +337,28 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
         return ScatterTaskResult::Defer;
     }
     auto& group = *group_for(state, shard.id());
+#if TOMO_STRICT_BUILD
+    if (!collect.collected) {
+        collect.collected = true;
+        if (state.strict_script_ready.fetch_add(1, std::memory_order_acq_rel) + 1 == attempt.participants) {
+            const auto instant = strict_claim_instant(*state.server, [&] {
+                auto now = order::read_wall_ms();
+                for (uint32_t sid = 0; sid < state.server->nshards(); ++sid)
+                    if (group_for(state, sid))
+                        now = std::max(now, state.server->shard(sid).store().strict_expired_through());
+                return now;
+            });
+            state.strict_script_claim_cut = instant.first;
+            state.strict_script_claim_now = instant.second;
+            state.strict_script_cut_ready.store(true, std::memory_order_release);
+        }
+    }
+    if (!state.strict_script_cut_ready.load(std::memory_order_acquire)) return ScatterTaskResult::Defer;
+    PinnedNowMs strict_time(shard, state.strict_script_claim_now);
+    shard.store().atomic_set_read_context(state.strict_script_claim_cut, state.origin_conn_id);
+#else
     shard.store().atomic_set_read_context(UINT64_MAX, state.origin_conn_id);
+#endif
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < group.count; ++i) {
         const uint32_t pos = state.key_order[group.begin + i];
@@ -366,7 +394,12 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
                                  Op& op, WorkError error) {
     auto& state = *task.scatter;
     if (state.script_ticket_live || state.script_certifier || state.script_pins_live ||
-        state.script_slot_live || state.snapshot_registered)
+        state.script_slot_live ||
+#if TOMO_STRICT_BUILD
+        (state.snapshot_registered && state.script_claim_first))
+#else
+        state.snapshot_registered)
+#endif
         std::abort();
     if (error != WorkError::None) {
         script_cancel(state);
@@ -378,11 +411,27 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
         if (state.group_attempt()->phase.load(std::memory_order_acquire) != TxnPhase::Executing)
             std::abort();
         // H3: no bracket spans placement, Lua, APPLY, or an owner-queue wait.
+#if TOMO_STRICT_BUILD
+        order::assert_gate(op, order::kThreads, "script final draw");
+        // strict13aof: the GCMT's commit-order slot before the script's ticket is published.
+        if (state.aof_group) {
+            AofOwnerContext aof_context{self.id(), &ring, &self.sig()};
+            (void)aof_prepare_commit(server.aof(), state.aof_group, aof_context);
+        }
+#endif
         const uint64_t ticket = server.atomic_commit_reserve();
         uint64_t zero = 0;
         const bool won =
             state.epoch.compare_exchange_strong(zero, ticket, std::memory_order_acq_rel);
+#if TOMO_STRICT_BUILD
+        // Escalated read-only waves use the decision ticket to release their
+        // claims. They publish no write, so rule R must not hold their reply
+        // behind an unrelated gap in M.
+        if (state.script_has_writes) op.ord_record_x(ticket);
+        server.atomic_commit_publish(ticket);
+#else
         server.atomic_commit_publish();
+#endif
         if (!won) std::abort();  // executing kind-2 scripts are immune
         aof_commit_scatter_group(state, self, ring, ticket);
         server.note_script_activation();
@@ -390,6 +439,12 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
         server.note_script_escalated_commit();
         if (server.blocking_waiters()) blocking_atomic_published(server, self, ring, state);
     }
+#if TOMO_STRICT_BUILD
+    // RO fallback keeps its immutable GC floor until every owner image has
+    // been consumed; the finite claimed cut may otherwise lose predecessors
+    // if M advances while another participant has yet to collect.
+    script_snapshot_done(server, state);
+#endif
     return ScatterFinish::Final;
 }
 
@@ -476,8 +531,20 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     // Ordinary prepare's read-cut computation is unchanged (as for TO-B groups): an escalated
     // attempt reads at UINT64_MAX under its claims, so it releases that temporary cut before
     // dispatch and never holds one (C8).
-    if (next->snapshot_registered) pool.unregister_snapshot(server, next, self.id());
-    next->snapshot = UINT64_MAX;
+#if TOMO_STRICT_BUILD
+    if (previous.script_claim_first) {
+#endif
+        if (next->snapshot_registered) pool.unregister_snapshot(server, next, self.id());
+        next->snapshot = UINT64_MAX;
+#if TOMO_STRICT_BUILD
+    } else if (!next->snapshot_registered) {
+        // prepare normally registered the script cut. Fail closed if a future
+        // route changes that precondition; no owner task is visible yet.
+        xshard_abandon_unpublished(next, pool, self.id());
+        again();
+        return;
+    }
+#endif
     uint32_t needed[kMaxThreads] = {};
     for (uint32_t i = 0; i < next->nsub; ++i)
         ++needed[server.worker_of_shard(next->groups[i].shard)];
@@ -543,7 +610,26 @@ void script_window_forget(Server& server, uint32_t io, Client& client) {
 void script_window_resume(Server& server, ScatterArenaPool& pool, uint32_t io, Client& client) {
     auto& lane = server.multi_retry_lane(io);
     script_window_refresh(server, io);
-    if (!server.atomic_can_admit(io)) {
+    // STRICT7STARVE (lean engine) and BUGS9 (default and switch-off strict engines), INT10A (one rule
+    // for every engine): a full window (no snapshot barrier) holds back only a frame that would need
+    // a credit it cannot get. A frame of a connection with no admitted group takes the bounded
+    // waiver (Server::atomic_admit_over, while the overshoot bound has room), and in the strict
+    // engines a frame parked by its own connection's order takes no credit by being re-parsed (its
+    // dispatch checks admission again). Waiting here for a free credit let either wait for seconds
+    // while other connections' fresh frames took every freed credit. (Lean engine: a frame of a
+    // connection at its group bound, strict_lean_group_cap, is re-parsed here and refused at
+    // dispatch until one of its own groups retires: measured, holding it here without the re-parse
+    // cost 40% of the throughput at c16d32k32x11, docs/mkopt/starve.)
+    if (!server.atomic_can_admit(io) &&
+#if !(TOMO_STRICT_BUILD && defined(TOMO_STRICT7STARVE_NC_UNFAIR))
+        !(server.atomic_window_full_only() &&
+          (
+#if TOMO_STRICT_BUILD
+              client.strict_order_parked() ||
+#endif
+              (!client.has_atomic_group_io() && server.atomic_over_room()))) &&
+#endif
+        true) {
         // Only another thread's credit retirement (or barrier clear) can admit this frame.
         // This IO's park publishes itself as a credit waiter (Server::atomic_credit_wait_arm).
         server.thread(io).atomic_admission_state().credit_wait = true;
@@ -570,6 +656,19 @@ void script_window_resume(Server& server, ScatterArenaPool& pool, uint32_t io, C
         // existing retry rule; a new read joins the FIFO when prepare sees it.
         if (head && head != &client && window.members.contains(&client)) return;
     }
+#if TOMO_STRICT_BUILD
+    // STRICT4FIX: a frame parked by its own connection's order (the key-scoped hold or a strict
+    // reader's older-op precondition) takes no cut by being re-parsed; if its dispatch needs one,
+    // it joins the cut FIFO there, in arrival order. Gating its re-parse on free cut room let the
+    // connections visited earlier in this IO's fixed active order take every slot freed since
+    // the previous pass, so a connection late in that order could wait without bound.
+    if (client.strict_order_parked()) {
+        if (strict_order_still_held(client)) return;  // its keyed reader has not retired
+        client.set_strict_order_parked(false);
+        client.set_atomic_backpressure(false);
+        return;
+    }
+#endif
     if (pool.can_register_snapshot()) client.set_atomic_backpressure(false);
 }
 }  // namespace tomo

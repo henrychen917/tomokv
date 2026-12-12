@@ -185,9 +185,14 @@ def enclosing(tokens, stop):
         updated = set()
         for stack, head in states:
             if token.kind != 'literal' and token.text == '{':
-                updated.add((stack + (opening(head),), ()))
+                # A braced value inside an initializer expression does not end
+                # the enclosing constructor declaration (e.g. size_(uint64_t{1} << n)).
+                expression = head.count('(') > head.count(')') or head.count('[') > head.count(']')
+                frame = ('', 'initializer', head) if expression else (*opening(head), None)
+                updated.add((stack + (frame,), ()))
             elif token.kind != 'literal' and token.text == '}':
-                updated.add((stack[:-1], ()))
+                restore = stack[-1][2] + ('{}',) if stack and stack[-1][1] == 'initializer' else ()
+                updated.add((stack[:-1], restore))
             elif token.kind != 'literal' and token.text == ';':
                 updated.add((stack, ()))
             else:
@@ -195,9 +200,9 @@ def enclosing(tokens, stop):
         states = updated
     functions = set()
     for stack, _ in states:
-        if not any(kind == 'function' for _, kind in stack):
+        if not any(kind == 'function' for _, kind, _ in stack):
             raise ValueError('assertion is not inside a recognized function')
-        functions.add('::'.join(name for name, _ in stack if name))
+        functions.add('::'.join(name for name, _, _ in stack if name))
     if len(functions) != 1:
         raise ValueError('assertion has ambiguous conditional function scopes')
     return functions.pop()

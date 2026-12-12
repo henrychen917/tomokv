@@ -7,6 +7,9 @@
 
 #include <cstdio>
 #include <cstring>
+// One executable: there is no strict executable and no re-exec. --strict-order 1 selects the
+// strict engine linked into this image after configuration parsing (src/core/strict_boot.cc);
+// the banner below is printed once, the same in both engines (INFO tomokv_engine names strict).
 
 #if TOMO_SINGLE_DATABASE
 extern "C" int __real_main(int argc, char** argv);
@@ -17,7 +20,13 @@ int __wrap_main(int argc, char** argv) {
     // directive. Do not interpret option values or a config file's contents.
     const bool version =
         argc > 1 && (!std::strcmp(argv[1], "--version") || !std::strcmp(argv[1], "-v"));
+    // Printed before the configuration is parsed, so it cannot name the engine; every
+    // later line comes from the selected engine. Comment lines here keep this file's line
+    // numbers, and with them the default object's debug line table, unchanged from the
+    // two-executable build.
+    //
     std::printf("TomoKV %s (Redis %s compatible)\n", tomo::kTomoVersion, tomo::kRedisCompatVersion);
+    //
     if (version) return 0;
     return __real_main(argc, argv);
 }

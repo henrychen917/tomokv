@@ -75,6 +75,50 @@ struct AtomicEntry {
 // cache geometry.
 static_assert(sizeof(AtomicEntry) == 144);
 
+#if TOMO_STRICT_BUILD
+// MKOPT3 item 1: the owner-local index of the pending list's keyed occurrences (FlatStore's
+// atomic_index_* members; one per store, pointer in census word 0). One node per linked
+// occurrence (record, index), chained per hash bucket in link order. Collapse removes a prefix of
+// the list, so a key's occurrences leave its chain oldest first; growth re-chains every bucket in
+// order, so the nodes of one hash keep their relative (list) order. Lookups filter a chain by the
+// full hash, the record's membership word and the exact key: they visit exactly the occurrences
+// the list walk visits, in the same order. A failed node allocation makes the index invalid
+// (every reader walks the list, as before) until the list is empty again. FLUSH range records
+// carry no keys and are never indexed (while one is linked the resolver takes the range path).
+struct AtomicIndexNode {
+    AtomicIndexNode* next = nullptr;
+    AtomicEntry* entry = nullptr;
+    uint64_t hash = 0;
+    uint32_t index = 0;
+};
+struct AtomicKeyIndex {
+    struct Bucket {
+        AtomicIndexNode* head = nullptr;
+        AtomicIndexNode* tail = nullptr;
+    };
+    struct Slab {
+        static constexpr uint32_t kNodes = 63;
+        Slab* next = nullptr;
+        AtomicIndexNode nodes[kNodes];
+    };
+    static constexpr uint32_t kInitialBits = 6;
+    static constexpr uint32_t kMaxBits = 24;
+    Bucket* buckets = nullptr;
+    uint32_t bits = 0;        // log2(bucket count); 0 while no bucket array exists
+    bool valid = true;        // false: a node allocation failed; lookups walk until the list empties
+    bool test_bypass = false; // fixture images only (atomic_index_test_bypass)
+    uint64_t nodes = 0;       // linked occurrences
+    AtomicIndexNode* free = nullptr;
+    Slab* slabs = nullptr;
+    uint64_t lookups = 0;     // diagnostics (owner-local)
+    uint64_t visited = 0;
+    uint32_t bucket_of(uint64_t hash) const {
+        return static_cast<uint32_t>((hash * 0x9e3779b97f4a7c15ULL) >> (64 - bits));
+    }
+    const AtomicIndexNode* chain(uint64_t hash) const { return buckets[bucket_of(hash)].head; }
+};
+#endif
+
 // Owner-local protection installed while a cross-owner script is staged.  It deliberately lives
 // beside the cold MVCC list rather than in KvObj. Script PIN and unit-intent paths allocate it
 // lazily; trailing key bytes do not borrow the IO request buffer. The shard owner maintains refs

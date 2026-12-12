@@ -768,6 +768,19 @@ void multidb_select(Server* server, Client* client, Op& op) {
 
 uint64_t /* TOMO_TOOL_BIND multidb_size */ multidb_size(Shard& shard, uint8_t physical,
                                                         uint64_t cut) {
+#if TOMO_STRICT_BUILD
+    // STRICT11INFO: the walk's count is the database's physical key count on this owner
+    // (owner_database_keys), minus each record-named key's physical object, plus its visible
+    // version (atomic_census_records), with no table walk. O(records) instead of O(keys); a linked
+    // FLUSH range record keeps the walk.
+    {
+        uint64_t dropped = 0, kept = 0;
+        if (shard.store().atomic_census_records(
+                cut, [&](KvObj* object) { dropped += object->key_namespace() == physical; },
+                [&](KvObj* object) { kept += object->key_namespace() == physical; }))
+            return shard.store().owner_database_keys(physical) - dropped + kept;
+    }
+#endif
     uint64_t size = 0;
     // Counts are physical: neither DBSIZE nor INFO may reap elapsed records.
     // This owner-local walk also counts each slot exactly once during rehash.

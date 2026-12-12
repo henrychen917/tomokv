@@ -716,7 +716,12 @@ void cmd_memory(Shard& shard, Op& op) {
         // Resident, not readable: redis reads USAGE straight out of the dictionary with no expire
         // check, so a key that is past its deadline but not yet reaped still reports the bytes it
         // is still holding. Every other introspection form (OBJECT, TYPE, TTL) hides it.
-        KvObj* object = shard.store().find_resident(op.hash, op.arg(2));
+        // STRICTFIX8: a key named by an MVCC record reports the version its read context resolves,
+        // not the table slot (FlatStore::atomic_resident_visible).
+        KvObj* object =
+            __builtin_expect(shard.store().atomic_has_records(), false)
+                ? shard.store().atomic_resident_visible(op.hash, op.arg(2))
+                : shard.store().find_resident(op.hash, op.arg(2));
         if (!object) {
             reply_null(op.sink(), op.resp3());
             return;

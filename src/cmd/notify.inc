@@ -1156,7 +1156,7 @@ void notify_retire_batch_entry(IoLoop& loop, NotifyBatch* batch, uint64_t writer
         if (__builtin_expect(loop.srv_->climon_armed() & Server::kClimonTracking, 0)) {
             std::vector<std::string> changed;
             for (const NotifyRecordImpl& record : records) {
-                if (!(record.routes & NOTIFY_TRACKING)) continue;
+                if (!(record.routes & NOTIFY_TRACKING) || (record.routes & NOTIFY_TRACKING_SENT)) continue;
                 // A key MISS is not a value change; everything else that reaches a notification
                 // fire point mutated or removed the key.
                 if (record.event == NotifyEventId::Keymiss) continue;

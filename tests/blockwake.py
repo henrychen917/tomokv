@@ -60,6 +60,8 @@ class Boot:
                     '--dynamic-hz', 'no', '--key-lb', '0', '--client-lb', '0']
             if a.mode == '2s':
                 argv += ['--ratio', a.ratio, '--flip-auto', '0']
+            if a.strict_order:  # INT10A: the strict engine (lean on in an integrated image)
+                argv += ['--strict-order', '1']
         argv += list(extra)
         self.argv = argv
         (self.directory / 'argv.json').write_text(json.dumps(argv) + '\n')
@@ -79,6 +81,8 @@ class Boot:
                     if server.get(field) != value:
                         raise AssertionError(f'INFO server {field}={server.get(field)!r}, '
                                              f'wanted {value!r}')
+                if self.a.strict_order and server.get('strict_order') != '1':
+                    raise AssertionError('--strict-order 1: INFO reports no strict engine')
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -167,30 +171,43 @@ def mset8_frame(keys, depth):
 
 
 def hog(port, key, depth, stop, report, mset8_keys=None):
+    """One hog process. mset8_keys: one MSET8 keyset (one connection), or a list of keysets (one
+    connection each, driven in lock step: INT10A, so a strict-engine leg can hold enough groups
+    without one process per connection); None: pipelined INCR on key."""
     try:
-        conn = Conn('127.0.0.1', port, timeout=30)
-        if mset8_keys is not None:
-            frame = mset8_frame(mset8_keys, depth)
-            expect = depth  # MSET replies +OK per command
+        if mset8_keys is not None and mset8_keys and isinstance(mset8_keys[0], (list, tuple)):
+            keysets = list(mset8_keys)
         else:
-            frame = encode('INCR', key) * depth
-            expect = depth
+            keysets = [mset8_keys]
+        conns = [Conn('127.0.0.1', port, timeout=30) for _ in keysets]
+        frames = []
+        for keyset in keysets:
+            if keyset is not None:
+                frames.append(mset8_frame(keyset, depth))
+            else:
+                frames.append(encode('INCR', key) * depth)
+        expect = depth  # INCR and MSET reply once per command
         sent = done = 0
-        conn.raw(frame)
+        for conn, frame in zip(conns, frames):
+            conn.raw(frame)
         sent += depth
         while not stop.is_set():
-            conn.raw(frame)
+            for conn, frame in zip(conns, frames):
+                conn.raw(frame)
             sent += depth
-            for _ in range(depth):
-                reply = conn.read()
-                if mset8_keys is None and not isinstance(reply, int):
-                    raise AssertionError(f'INCR {key} returned {reply!r}')
+            for conn, keyset in zip(conns, keysets):
+                for _ in range(depth):
+                    reply = conn.read()
+                    if keyset is None and not isinstance(reply, int):
+                        raise AssertionError(f'INCR {key} returned {reply!r}')
             done += depth
         for _ in range(sent - done):
-            conn.read()
+            for conn in conns:
+                conn.read()
             done += 1
-        conn.close()
-        report.send(dict(key=key, ops=done, expect=expect))
+        for conn in conns:
+            conn.close()
+        report.send(dict(key=key, ops=done * len(conns), expect=expect))
     except BaseException as error:
         report.send(dict(key=key, error=repr(error)))
     finally:
@@ -540,7 +557,8 @@ def case_strand(a):
 
 def case_f8(a):
     reasons, rounds = [], []
-    with Boot(a, f'f8-{a.mode}-{a.engine}', extra=['--atomic', '1']) as boot:
+    with Boot(a, f'f8-{a.mode}-{a.engine}{"-strict" if a.strict_order else ""}',
+              extra=['--atomic', '1']) as boot:
         admin = boot.admin
         topo = topology(admin)
         io_threads = sorted(t for t, role in topo.roles.items()
@@ -577,10 +595,19 @@ def case_f8(a):
                 if sid not in shards:
                     shards.add(sid); ks.append(name)
             hog_sets.append((f'hog{g}', ks))
-        hogs = Hogs(a.port, [], depth=32, mset8=hog_sets)
+        if a.hog_conns > 1:  # INT10A: hog_conns connections (one keyset each) per hog process
+            hog_sets = [(f'hogs{i}', [ks for _, ks in hog_sets[i:i + a.hog_conns]])
+                        for i in range(0, len(hog_sets), a.hog_conns)]
+        hogs = Hogs(a.port, [], depth=a.hog_depth, mset8=hog_sets)
         try:
             time.sleep(0.3)
+            witness_fields = ('atomic_window_over', 'strict_lean_window_over')
+            # INFO server (strict counters) and stats (atomic_window_over): never INFO all under load
+            witness_info = lambda: {**info(admin, 'server'), **info(admin, 'stats')}
+            witness0 = {k: v for k, v in witness_info().items() if k in witness_fields}
             before = stat(admin, 'atomic_window_stalls')
+            starved = None
+            t_rounds = time.monotonic()
             for r in range(a.rounds):
                 admin.must('DEL', src, dst)
                 probe.send('BLMOVE', src, dst, 'LEFT', 'RIGHT', '0')
@@ -592,26 +619,61 @@ def case_f8(a):
                 t0 = time.monotonic()
                 feeder.must('LPUSH', src, f'e{r}')
                 probe.sock.settimeout(2)
-                reply = probe.read()
+                try:
+                    reply = probe.read()
+                except (TimeoutError, socket.timeout):
+                    # INT10A: a resume never admitted within 2 s is a starved round, recorded as
+                    # such (the late reply is read after the hogs stop); no later round can run.
+                    starved = dict(round=r, waited_ms=round((time.monotonic() - t0) * 1000, 1), t0=t0)
+                    reasons.append(f'round {r}: BLMOVE not woken within 2000 ms (starved)')
+                    break
                 dt_ms = (time.monotonic() - t0) * 1000
                 rounds.append(dict(round=r, ms=round(dt_ms, 2), reply=repr(reply)))
                 if reply != b'e' + str(r).encode() and reply != f'e{r}'.encode():
                     reasons.append(f'round {r}: BLMOVE returned {reply!r}')
                 if dt_ms >= a.max_ms:
                     reasons.append(f'round {r}: BLMOVE wake {dt_ms:.1f} ms >= {a.max_ms} ms')
+            rounds_s = time.monotonic() - t_rounds
             after = stat(admin, 'atomic_window_stalls')
             stalls = after - before
             if stalls <= 0:
                 reasons.append('vacuous: atomic_window_stalls did not grow (window never refused)')
+            # INT10A witnesses (reported): waiver admissions above the limit (all engines; images
+            # with bugs9) and the lean strict engine's own waiver count.
+            witness1 = {k: v for k, v in witness_info().items() if k in witness_fields}
+            witness = {k: int(witness1[k]) - int(witness0.get(k, 0)) for k in witness1}
         finally:
             hog_rows = hogs.finish()
+            if starved is not None:  # INT10A: does the starved move complete once the hogs stop?
+                try:  # raw recv: a buffered reader is unusable after its timeout
+                    probe.sock.settimeout(10)
+                    late = probe.sock.recv(65536)
+                    starved.update(late_reply=repr(late),
+                                   late_ms=round((time.monotonic() - starved['t0']) * 1000, 1))
+                except Exception as error:  # reported only
+                    starved.update(late_reply=f'none: {error!r}')
+                starved.pop('t0', None)
+                print(json.dumps(dict(starved=starved)), flush=True)
             probe.close(); feeder.close()
+        hog_ops = sum(row.get('ops', 0) for row in hog_rows)
+        wake = sorted(r['ms'] for r in rounds)
+        wake_summary = dict(median_ms=wake[len(wake) // 2] if wake else None,
+                            ge_5ms=sum(x >= 5 for x in wake), ge_10ms=sum(x >= 10 for x in wake))
+        hog_errors = [row for row in hog_rows if 'error' in row]
+        if hog_errors:
+            reasons.append(f'hog errors: {hog_errors[:3]}')
         slow = sorted(rounds, key=lambda r: -r['ms'])[:8]
-        print(json.dumps(dict(stalls=after - before, max_ms=max(r['ms'] for r in rounds),
-                              ge_max=sum(r['ms'] >= a.max_ms for r in rounds), slow=slow)), flush=True)
+        print(json.dumps(dict(stalls=after - before, max_ms=max((r['ms'] for r in rounds), default=None),
+                              ge_max=sum(r['ms'] >= a.max_ms for r in rounds), slow=slow,
+                              witness=witness, rounds_s=round(rounds_s, 2), hog_mset8=hog_ops,
+                              wake=wake_summary, hog_connections=sum(len(ks) if ks and isinstance(ks[0], list) else 1
+                                                                   for _, ks in hog_sets))),
+              flush=True)
     if not boot.clean_exit():
         reasons.append(f'server exit {boot.exit}')
-    return dict(case='f8', rounds=rounds, window_stalls=after - before,
+    return dict(case='f8', rounds=rounds, window_stalls=after - before, witness=witness, starved=starved,
+                rounds_s=round(rounds_s, 2), hog_mset8=hog_ops, wake=wake_summary,
+                ge_max=sum(r['ms'] >= a.max_ms for r in rounds),
                 max_ms=max(r['ms'] for r in rounds) if rounds else None, reasons=reasons)
 
 
@@ -697,6 +759,13 @@ def main():
                    help='strand: fresh-key attempts allowed beyond --repeats for unopened windows')
     p.add_argument('--rounds', type=int, default=120, help='f8 BLMOVE wake rounds')
     p.add_argument('--hogs', type=int, default=4, help='f8 MSET8 hogs per non-probe IO thread')
+    p.add_argument('--hog-conns', type=int, default=1,
+                   help='f8: hog connections per hog process (INT10A strict leg: the lean engine admits '
+                        'at most two groups per connection, so saturating its window takes more connections)')
+    p.add_argument('--hog-depth', type=int, default=32,
+                   help='f8: MSET8 frames per hog pipeline batch (two batches in flight per connection)')
+    p.add_argument('--strict-order', type=int, choices=(0, 1), default=0,
+                   help='boot the strict engine (--strict-order 1; lean in an integrated image)')
     p.add_argument('--max-ms', type=float, default=20.0, help='f8/f7 wake-latency bound')
     p.add_argument('--apply-defer', type=int, default=0, help='f7: sweep SCRIPT-APPLY-DEFER 0..N-1 ms')
     p.add_argument('--output', type=Path, required=True)
@@ -708,11 +777,12 @@ def main():
         result = CASES[a.case](a)
     except BaseException:
         result = dict(case=a.case, reasons=['error: ' + traceback.format_exc()])
-    result.update(mode=a.mode, engine=a.engine, binary=str(a.binary),
+    result.update(mode=a.mode, engine=a.engine, strict_order=a.strict_order, binary=str(a.binary),
                   passed=not result['reasons'])
-    (a.output / f'{a.case}-{a.mode}-{a.engine}.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(json.dumps(dict(case=a.case, mode=a.mode, engine=a.engine, passed=result['passed'],
-                          reasons=result['reasons'])), flush=True)
+    suffix = '-strict' if a.strict_order else ''
+    (a.output / f'{a.case}-{a.mode}-{a.engine}{suffix}.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps(dict(case=a.case, mode=a.mode, engine=a.engine, strict_order=a.strict_order,
+                          passed=result['passed'], reasons=result['reasons'])), flush=True)
     return 0 if result['passed'] else 1
 
 

@@ -66,6 +66,10 @@ static_assert(static_cast<unsigned>(Kind::Flush) == static_cast<unsigned>(Kind::
 
 // Place: an escalated attempt's first wave (AT4.12 TO-B placement, then the read at UINT64_MAX).
 enum class ScriptPhase : uint8_t { None, Pin, Read, Run, Validate, Apply, Unpin, Place };
+#if TOMO_STRICT_BUILD
+void strict_collect_enter(order::ReadCollect&, Shard&, uint64_t, int64_t, bool);
+bool strict_collect_validate(order::ReadCollect&, Shard&, Server&, uint64_t);
+#endif
 
 enum class BitOperation : uint8_t { And, Or, Xor, Not };
 enum class ZAggregate : uint8_t { Sum, Min, Max };
@@ -644,8 +648,42 @@ struct TxnGroupAttempt {
     uint32_t script_notify_mask = 0;
     uint64_t script_lookup_hits = 0, script_lookup_misses = 0;
     Task script_front_task{};
+    // BUGS15: a FLUSH group's count of the admission barrier (Server::census_barrier_raise), held
+    // from its first refused arrival/placement until it completes (flush_complete) or its state is
+    // destroyed; a retry's new attempt takes it over (txn_group_redispatch). Cold sidecar only.
+    std::atomic<bool> flush_barrier{false};
 };
 
+#if TOMO_STRICT_BUILD
+// MKOPT lean optimistic strict reader (MGET, EXISTS, TOUCH): one scatter round whose fragments
+// record each key's change mark, then a coordinator check (strict_lean_round2). Written by the IO
+// before publication and by the coordinating owner between waves; every wave's tasks are posted
+// after those writes, and the fragments' acq_rel decrements of `pending` order all of a wave
+// before its coordinator. Never written concurrently.
+struct StrictLeanState {
+    order::LeanKey* keys = nullptr;      // arena, key_count
+    order::LeanGroup* groups = nullptr;  // arena, group_cap
+    Client* client = nullptr;            // the public Op, for retries and the claim fallback
+    uint64_t op = 0;
+    MultiRetryNode node;                 // claim-fallback hand-off to the owning IO
+    uint32_t map_epoch = 0;              // the database map the keys were routed with
+    uint8_t attempt = 0;                 // optimistic attempts started
+    uint8_t wave = 0;                    // 0: gather wave, 1: owner validation wave
+    std::atomic<bool> failed{false};     // an owner validation fragment failed
+    // STRICT14 LEANWIN: the reader's admission-only slot in its IO's window. window_slot: a slot is
+    // held (written by the IO before the first wave is published, and by the IO alone afterwards,
+    // only while no fragment of the reader runs); window_index: its place in the IO's
+    // ScatterArenaPool::lean_slots_ (IO-private); window_done: an owner accepted the reader (the
+    // IO frees the slot at its next refresh_snapshot_floor, as it frees a completed cut).
+    bool window_slot = false;
+    uint32_t window_index = UINT32_MAX;
+    std::atomic<bool> window_done{false};
+#if defined(TOMO_STRICT14_NC_R2IO_EARLY)
+    // Negative-control image only: 3 = the early check is queued, 1 = it accepted, 2 = it failed.
+    uint8_t nc_early = 0;
+#endif
+};
+#endif
 struct ScatterState : SnapshotCut {
     ~ScatterState() { notify_discard_batch(notify.exchange(nullptr)); }
     alignas(64) std::atomic<uint32_t> pending{0};
@@ -761,6 +799,13 @@ struct ScatterState : SnapshotCut {
     uint64_t pop_count = 1;
     uint64_t xread_count = 0;
     uint64_t script_cut = UINT64_MAX;
+#if TOMO_STRICT_BUILD
+    std::unique_ptr<order::ReadCollect[]> strict_script_reads;
+    std::atomic<uint32_t> strict_script_ready{0};
+    std::atomic<bool> strict_script_cut_ready{false};
+    uint64_t strict_script_claim_cut = 0;
+    int64_t strict_script_claim_now = 0;
+#endif
     uint64_t script_ticket = 0;
     // IO-prepared advisory identity survives owner execution and escalation to retirement.
     uint64_t script_hint_identity = 0;
@@ -830,6 +875,17 @@ struct ScatterState : SnapshotCut {
     // scatter neither initializes nor tests this padding.
     static constexpr uint32_t kGroupAttemptRef = uint32_t{1} << 31;
     TxnGroupAttempt* group_attempt_storage;
+#if TOMO_STRICT_BUILD
+    // MKOPT: a lean strict reader's state, carved after the ordinary arena arrays (null for every
+    // other scatter). It occupies 8 of the 16 hole bytes before the decision line: no member
+    // moves and sizeof(ScatterState) stays 1024.
+    StrictLeanState* strict_lean = nullptr;
+#endif
+#if TOMO_STRICT_BUILD
+    // BUGS15: a standalone strict RANDOMKEY's one-owner probe attempt (xshard_prepare sets it from
+    // order::strict_random_probe_shard). One of the remaining hole bytes: no member moves.
+    bool strict_random_probe = false;
+#endif
     TxnGroupAttempt* group_attempt() const {
         return (watch_refs.load(std::memory_order_relaxed) & kGroupAttemptRef)
                    ? group_attempt_storage
@@ -1819,7 +1875,82 @@ uint32_t xshard_weave_keys_impl(const Task& task, const Op& op, int32_t shard,
     return n;
 }
 
+#if TOMO_STRICT_BUILD
+void xshard_weave_warm(const Task* batch, uint32_t n, uint32_t self_id, const Server& server) {
+    // Stage 0 selects the plain MGET/MSET fragments this owner runs (the weave's own filter, and
+    // before any metadata read: no tagged MULTI carrier, no blocking payload) and warms their Op
+    // and state header lines; every later stage reads only what an earlier stage warmed and
+    // warms the next level for every selected fragment before any of it is read.
+    constexpr uint32_t kMax = 32;
+    const ScatterState* states[kMax];
+    const Op* ops[kMax];
+    int32_t shards[kMax];
+    const ShardGroup* groups[kMax];
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n && m < kMax; ++i) {
+        const Task& task = batch[i];
+        if (!task.client || task.op_id == UINT64_MAX || !task.scatter || multi_task_tagged(task) ||
+            task.shard < 0 || static_cast<uint32_t>(task.shard) >= server.nshards() ||
+            server.worker_of_shard(task.shard) != self_id)
+            continue;
+        const Op& op = task.client->rob().at(task.op_id);
+        __builtin_prefetch(&op, 0, 3);
+        __builtin_prefetch(&task.scatter->kind, 0, 3);
+        __builtin_prefetch(&task.scatter->shard_groups, 0, 3);
+        __builtin_prefetch(&task.scatter->keys, 0, 3);
+        states[m] = task.scatter;
+        ops[m] = &op;
+        shards[m] = task.shard;
+        ++m;
+    }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < m; ++i) {  // stage 1: the shard -> group index
+        const ScatterState& state = *states[i];
+        if (ops[i]->has_blocking_state() || (state.kind != Kind::Mget && state.kind != Kind::Mset) ||
+            state.multi_child)
+            continue;
+        if (state.shard_groups) {
+            if (static_cast<uint32_t>(shards[i]) >= state.shard_slots) continue;
+            __builtin_prefetch(&state.shard_groups[shards[i]], 0, 3);
+        }
+        __builtin_prefetch(ops[i]->arg_slots(), 0, 3);
+        states[k] = states[i]; ops[k] = ops[i]; shards[k] = shards[i]; ++k;
+    }
+    m = k;
+    for (uint32_t i = 0; i < m; ++i) {  // stage 2: the group
+        const ShardGroup* group = group_for(const_cast<ScatterState&>(*states[i]), shards[i]);
+        groups[i] = group;
+        if (group) __builtin_prefetch(group, 0, 3);
+    }
+    for (uint32_t i = 0; i < m; ++i)  // stage 3: the group's key order
+        if (groups[i]) __builtin_prefetch(&states[i]->key_order[groups[i]->begin], 0, 3);
+    for (uint32_t i = 0; i < m; ++i) {  // stage 4: key refs
+        if (!groups[i]) continue;
+        const ScatterState& state = *states[i];
+        for (uint32_t j = 0; j < groups[i]->count && j < 4; ++j)
+            __builtin_prefetch(&state.keys[state.key_order[groups[i]->begin + j]], 0, 3);
+    }
+    for (uint32_t i = 0; i < m; ++i) {  // stage 5: each key's argument slot, table slot and side words
+        if (!groups[i]) continue;
+        const ScatterState& state = *states[i];
+        const FlatStore& store = server.shard(shards[i]).store();
+        for (uint32_t j = 0; j < groups[i]->count && j < 4; ++j) {
+            const KeyRef& key = state.keys[state.key_order[groups[i]->begin + j]];
+            __builtin_prefetch(ops[i]->arg_slot(key.arg), 0, 3);
+            store.prefetch(key.hash);
+            store.strict_prefetch_side(key.hash);
+        }
+    }
+}
+#endif
+
 ScatterArenaPool::~ScatterArenaPool() {
+#if TOMO_STRICT_BUILD
+    // POOL20: a pool destroyed while it still holds a floor leaves its IO's list; the slot keeps
+    // the lower value until that IO's next publication (conservative: cleanup waits, nothing is
+    // freed early). Every ordinary path drains its cuts first and is no longer linked here.
+    if (floor_linked_) floor_unlink();
+#endif
     reap_deferred(UINT32_MAX);
     while (count_) {
         void* memory = cached_[0];
@@ -1912,6 +2043,61 @@ namespace {
 }
 }  // namespace
 
+#if TOMO_STRICT_BUILD
+// STRICT7STARVE (prototype A): the atomic window never refuses an atomic group of a connection
+// that holds no admitted group; such a group takes one credit above the full window.
+//
+// Why. Prototype A lets a connection keep up to depth/2 atomic MSETs in flight (its lean MGETs no
+// longer serialize the pipeline), and the write gate runs a connection's MSETs one at a time, so
+// every MSET waiting at the gate holds a window credit. At 256 connections x depth 32, 1:1, that is
+// up to 4,096 groups against a 1,024-credit window: the window stays full (docs/mkopt/starve:
+// 365,407 refusals in one 15 s c8d32k8x11 run of the unfixed image; zero in the switch-off strict
+// and default builds). Admission to a full window is unordered, and a refused frame is re-tried
+// only in its IO's visit of active connections, after that pass's receive completions have
+// parsed the fresh frames of every connection that is still flowing; those frames take each
+// credit the previous pass's retirements freed. A refused connection (empty ROB, its whole
+// pipeline unparsed) therefore waited until a credit happened to survive a pass: 0.5-4.5 s in the
+// diagnostic dumps, p99.9 2.2-3.5 s on MGET and MSET, client timeouts.
+// The waiver bounds every such wait by the connection's own groups: a refused frame waits only
+// while its connection has an admitted group in flight, and each of those completes and retires
+// without a credit and without the refused frame (which is unconsumed, so nothing younger exists);
+// after the last retires, the frame's next visit admits it. The window then holds at most one
+// group per connection above its limit (INT10A: and at most the limit in total, bugs9's bound),
+// and the snapshot barrier still refuses everyone. Admission is scheduling: the contract
+// (STRICTORDER3 + AMEND) does not depend on it.
+// The demand bound (kLeanGroupsPerConnection, strict_reads.h): with two groups per connection the
+// window saturates only beyond 512 connections, and no connection queues more than one group at
+// the gate. Measured at c16d32k32x11 (docs/mkopt/starve): the waiver alone left every connection
+// active with gate queues up to 16 deep, 3x the deferred-head polls (344-399M per run vs 136M)
+// and 15% less throughput than the waiver with this bound.
+inline bool strict_lean_group_cap(const Client* client) {
+#ifdef TOMO_STRICT7STARVE_NC_UNFAIR
+    (void)client;
+    return false;  // negative-control: the unfixed admission (no per-connection bound)
+#else
+    return client && client->atomic_groups_io() >= order::kLeanGroupsPerConnection;
+#endif
+}
+#endif
+// BUGS9: the waiver above for the default (and switch-off strict) engine (Server::
+// atomic_admit_over): a group of a connection that holds no admitted group is admitted above a
+// window that refuses only because it is full; the overshoot is bounded by the limit. A resumed
+// blocking move has no origin client; its IO names the connection in waiver_client.
+// INT10A: one mechanism for every engine. The lean engine had its own copy (strict_lean_admit_over
+// over an unbounded AtomicAdmissionCredits::admit_over), applied only where an origin client was
+// passed (scatter groups, scripts, EXEC): its resumed blocking moves and its FLUSH had no waiver,
+// the shape that starved a resumed BLMOVE behind MSET hogs (blockwake f8). Every engine now takes
+// this one function on every admission path bugs9 covers (scatter groups and scripts, resumed
+// blocking moves, FLUSH; EXEC and script_window_resume test the same predicate and bound), with
+// bugs9's overshoot bound; the lean engine's telemetry (LeanWindowOver) and its negative-control
+// (TOMO_STRICT7STARVE_NC_UNFAIR) live in Server::atomic_admit_over.
+inline bool atomic_window_waiver(Server& server, uint32_t owner_io, const Client* client,
+                                 uint64_t& admission_token, bool force) {
+    if (!client) client = server.thread(owner_io).atomic_admission_state().waiver_client;
+    return client && !client->has_atomic_group_io() &&
+           server.atomic_admit_over(owner_io, admission_token, force);
+}
+
 template <bool ScriptOnly>
 [[gnu::always_inline]] inline ScatterPrepare xshard_prepare_body(
     Server& server, Op& op, ScatterArenaPool& pool, uint32_t owner_io, uint64_t origin_conn_id,
@@ -1935,7 +2121,7 @@ template <bool ScriptOnly>
                                                  : Kind::AllShards;
         if (kind == Kind::AllShards && xshard_flush_command(op))
             return xshard_prepare_flush(server, op, pool, owner_io, origin_conn_id, dispatch,
-                                        force_atomic);
+                                        force_atomic, origin_client);
     } else if (!(op.spec->flags & CmdFlags::MultiShard) || !classify(op, kind))
         return ScatterPrepare::NotScatter;
 
@@ -2260,6 +2446,11 @@ template <bool ScriptOnly>
         // as absent -- which is what the differ caught, on whichever boot placed the weight keys
         // off the source's shard.
         const bool sort_deref_group = kind == Kind::Sort && sort_options.deref;
+#if TOMO_STRICT_BUILD
+        // MKOPT: a lean strict reader keeps its scatter state even on one shard (one group, one
+        // owner step, no round 2): its hold, attempt count and fallback live there.
+        if (order::strict_lean_request) same_owner = false;
+#endif
         if (same_owner && !force_atomic && !sort_deref_group && !foreign_external &&
             kind != Kind::Pfcount && kind != Kind::Pfmerge && !op.cmd_name().eq_icase("move") &&
             (!(op.spec->flags & CmdFlags::Blocking) || xread_local) &&
@@ -2353,11 +2544,44 @@ template <bool ScriptOnly>
         if (op.cmd_name().eq_icase("evalsha")) hint_identity ^= 1;
 #endif
     const bool claim_first = claim_first_enabled &&
+#if TOMO_STRICT_BUILD
+        true; // R5: a writing script never leaves a certification bracket open across waves.
+#else
         !script_readonly_hint(server, owner_io, hint_identity);
-    const bool needs_snapshot = !claim_first && (kind == Kind::Script || sort_deref_snapshot ||
+#endif
+#if TOMO_STRICT_BUILD
+    // MKOPT item 3: an optimistic lean attempt reads each key at its owner's current M and copies
+    // every value at collect time, so it holds no per-IO cut slot (only the claim fallback does).
+    const bool strict_lean = order::strict_lean_request &&
+        (kind == Kind::Mget || kind == Kind::Exists || kind == Kind::Touch) && !force_atomic;
+#endif
+    const bool needs_snapshot = !claim_first &&
+#if TOMO_STRICT_BUILD
+                                !strict_lean &&
+#endif
+                                (kind == Kind::Script || sort_deref_snapshot ||
+#if TOMO_STRICT_BUILD
+                                kind == Kind::Pfcount || kind == Kind::RandomKey ||
+#endif
                                 (!force_atomic && (tracking || read_fanout) &&
                                  (key_count || kind == Kind::Keys || kind == Kind::DbsizeExact) &&
                                  !(atomic_write && kind == Kind::Mset) && !latest_msetnx));
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: a lean reader takes an admission-only slot exactly where the default
+    // engine's reader of the same frame registers its cut: needs_snapshot above without the lean
+    // exclusion (for MGET/EXISTS/TOUCH: no claim-first, no force, tracking or a fan-out, keys).
+    // WIN19: only a reader with at least order::kLeanWindowMinKeys keys; a narrower one bypasses
+    // the window (no slot, no window test, no cut FIFO) as before strict14, and its claim
+    // fallback, holding no slot to inherit, passes the window test (multi_dispatch_attempt).
+    const bool lean_window = strict_lean && !claim_first && !force_atomic &&
+                             (tracking || read_fanout) &&
+#if defined(TOMO_STRICT14_NC_LEANWIN_NO_BYPASS)
+                             // Negative-control image only: every lean reader takes a slot.
+                             key_count != 0;
+#else
+                             key_count >= order::kLeanWindowMinKeys;
+#endif
+#endif
     // AT4.12 §3.2: a cross-shard script never refuses. It waits for one of four optimistic slots
     // on its IO (per-IO FIFO, frame left unconsumed) instead of the old BUSY, and jumps over the
     // general 8-cut window (its own slots bound it). The slot is counted in txn_group_prepare,
@@ -2374,23 +2598,62 @@ template <bool ScriptOnly>
         if (routes != route_stack) delete[] routes;
         return ScatterPrepare::Backpressure;
     }
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: the same window, the same test and the same FIFO as the branch above
+    // (can_register_snapshot counts this IO's cuts AND its lean slots; a refused frame joins the
+    // per-IO cut FIFO and is admitted oldest first, cut_window_admits). No cut is registered.
+    else if (lean_window &&
+             (server.multi_retry_lane(owner_io).cut_waiting ||
+              ((atomic_mode & ~Server::kAtomicEnabledBit) && !pool.can_register_snapshot())) &&
+             !cut_window_admits(server, pool, owner_io, origin_client, op)) {
+        if (routes != route_stack) delete[] routes;
+        return ScatterPrepare::Backpressure;
+    }
+#endif
     if (claim_first && origin_client->rob().in_flight() != 0) {
         if (routes != route_stack) delete[] routes;
         return ScatterPrepare::Backpressure;
     }
     bool admitted = false;
     uint64_t admission_generation = 0;
+#if TOMO_STRICT_BUILD
+    // STRICT7STARVE: at most kLeanGroupsPerConnection admitted groups per connection; the frame
+    // waits unconsumed until one of its connection's groups retires (script_window_resume).
+    if (atomic_group && !force_atomic && strict_lean_group_cap(origin_client)) {
+        if (routes != route_stack) delete[] routes;
+        return ScatterPrepare::Backpressure;
+    }
+#endif
     if (atomic_group && !force_atomic) {
         if (!server.atomic_try_admit(owner_io, admission_generation,
-                                     kind == Kind::Script || script_guard)) {
+                                     kind == Kind::Script || script_guard)
+            && !atomic_window_waiver(server, owner_io, origin_client, admission_generation,
+                                     kind == Kind::Script || script_guard)
+        ) {
             if (routes != route_stack) delete[] routes;
             return ScatterPrepare::Backpressure;
         }
         admitted = true;
     }
+#if TOMO_STRICT_BUILD
+    const size_t ordinary_bytes =
+        arena_layout_bytes(kind, key_count, group_cap, server.nshards(), atomic_write, atomic_apply,
+                           server.nthreads(), sort_options.deref);
+    size_t bytes = ordinary_bytes;
+    if (strict_lean && bytes != std::numeric_limits<size_t>::max()) {
+        // MKOPT: the lean state and its per-key and per-group observations follow every
+        // ordinary array (carved in this order below, after init_arena_arrays).
+        carve_size<StrictLeanState>(bytes, 1);
+        carve_size<order::LeanKey>(bytes, key_count);
+        carve_size<order::LeanGroup>(bytes, group_cap);
+        // MKOPT3: the direct shard -> dense group map (group_for in O(1); atomic groups have it).
+        carve_size<uint16_t>(bytes, server.nshards());
+    }
+#else
     const size_t bytes =
         arena_layout_bytes(kind, key_count, group_cap, server.nshards(), atomic_write, atomic_apply,
                            server.nthreads(), sort_options.deref);
+#endif
     if (bytes == std::numeric_limits<size_t>::max() || bytes > UINT32_MAX) {
         if (admitted) server.atomic_retire_group(owner_io, admission_generation);
         if (routes != route_stack) delete[] routes;
@@ -2506,6 +2769,25 @@ template <bool ScriptOnly>
         state->set_count = zset_count;
     }
     init_arena_arrays(*state);
+#if TOMO_STRICT_BUILD
+    if (strict_lean) {
+        char* base = reinterpret_cast<char*>(state);
+        size_t off = ordinary_bytes;
+        auto* lean = new (carve_at<StrictLeanState>(base, off, 1)) StrictLeanState;
+        lean->keys = carve_at<order::LeanKey>(base, off, key_count);
+        lean->groups = carve_at<order::LeanGroup>(base, off, group_cap);
+        for (uint32_t i = 0; i < key_count; i++) new (&lean->keys[i]) order::LeanKey;
+        for (uint32_t i = 0; i < group_cap; i++) new (&lean->groups[i]) order::LeanGroup;
+        // MKOPT3: filled by build_initial_groups (it fills shard_groups whenever it exists).
+        state->shard_slots = server.nshards();
+        state->shard_groups = carve_at<uint16_t>(base, off, state->shard_slots);
+        if (state->shard_groups) std::fill_n(state->shard_groups, state->shard_slots, UINT16_MAX);
+        // The parse pass stamped the keys' namespaces with this map: a database boundary cannot
+        // publish a new one before this IO acknowledges the pass's tail.
+        lean->map_epoch = DatabaseMap::Read(server.databases()).epoch();
+        state->strict_lean = lean;
+    }
+#endif
     for (uint32_t i = 0; i < key_count; i++)
         state->keys[i] = KeyRef{routes[i].hash, routes[i].arg, routes[i].shard};
     if (routes != route_stack) delete[] routes;
@@ -2534,6 +2816,15 @@ template <bool ScriptOnly>
         xshard_abandon_unpublished(state, pool, owner_io);
         return ScatterPrepare::Error;
     }
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: where the cut would be registered, the lean reader takes its admission-only
+    // slot (no snapshot, no floor). Every exit that destroys the state returns it (xshard_destroy).
+    if (lean_window && !pool.lean_slot_take(state)) {
+        set_oom(op);
+        xshard_abandon_unpublished(state, pool, owner_io);
+        return ScatterPrepare::Error;
+    }
+#endif
 
     if (prepared_kind == Kind::AllShards || prepared_kind == Kind::DebugReload ||
         prepared_kind == Kind::DebugLoadAof || prepared_kind == Kind::DebugBorrowCount ||
@@ -2542,6 +2833,15 @@ template <bool ScriptOnly>
         prepared_kind == Kind::Swapdb) {
         if (prepared_kind == Kind::RandomKey && !force_atomic)
             randomkey_begin(*state, op);
+#if TOMO_STRICT_BUILD
+        else if (prepared_kind == Kind::RandomKey && order::strict_random_probe_shard >= 0 &&
+                 static_cast<uint32_t>(order::strict_random_probe_shard) < server.nshards()) {
+            // BUGS15: a standalone strict RANDOMKEY's optimistic attempt probes one owner.
+            state->nsub = 1;
+            state->groups[0].shard = order::strict_random_probe_shard;
+            state->strict_random_probe = true;
+        }
+#endif
         else {
             state->nsub = server.nshards();
             for (uint32_t sid = 0; sid < state->nsub; sid++) {
@@ -2581,6 +2881,16 @@ template <bool ScriptOnly>
         if (__builtin_expect(stage_defer != 0, false)) state->debug_script_defer_us = stage_defer;
     }
     state->pending.store(initialize_owner_completion(*state), std::memory_order_relaxed);
+#if TOMO_STRICT_BUILD
+    if (prepared_kind == Kind::Script) {
+        state->strict_script_reads.reset(new (std::nothrow) order::ReadCollect[server.nshards()]);
+        if (!state->strict_script_reads) {
+            xshard_abandon_unpublished(state, pool, owner_io);
+            set_oom(op);
+            return ScatterPrepare::Error;
+        }
+    }
+#endif
     // Keep the existing group-only arm off ordinary preparation's fallthrough.
     // The attempt and AOF setup share this predicate; ordinary scatters never
     // inspect the attempt's ownership bit or pointer here.
@@ -2672,6 +2982,11 @@ void xshard_destroy(ScatterState* state, ScatterArenaPool& pool, uint32_t owner_
     if (state->owner_io != owner_io) std::abort();
     if (state->snapshot_registered && state->server)
         pool.unregister_snapshot(*state->server, state, state->owner_io);
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: a lean reader still holding its slot (abandoned before publication, a
+    // closing connection, shutdown, or retired before the IO's refresh saw window_done) returns it.
+    if (state->strict_lean) pool.lean_slot_release(state);
+#endif
     // Ordinary completions closed this on the owner that installed the last record; this arm is the
     // one that matters for a group torn down BEFORE dispatch (no owner ever sees it).
     if (state->server) state->server->atomic_apply_close(owner_io, state->apply_open);
@@ -2684,6 +2999,12 @@ void xshard_destroy(ScatterState* state, ScatterArenaPool& pool, uint32_t owner_
         state->server->script_finish_certification();
         state->script_certifier = false;
     }
+    // BUGS15: a FLUSH destroyed while it still holds its admission-barrier count drops it here
+    // (this IO's own thread rings the IOs parked behind the barrier).
+    if (TxnGroupAttempt* attempt = state->group_attempt(); __builtin_expect(
+            attempt && attempt->flush_barrier.load(std::memory_order_relaxed), false) &&
+        state->server && attempt->flush_barrier.exchange(false, std::memory_order_acq_rel))
+        state->server->census_barrier_lower(owner_io, true);
     if (state->runtime_loading && state->server) {
         state->server->loading_end();
         state->runtime_loading = false;
@@ -2744,12 +3065,19 @@ void xshard_aof_emit(const Task& task, Shard& shard, Op& op, AofOwnerContext& co
         return;
     ShardGroup* group = group_for(state, shard.id());
     if (!group) return;
+#if TOMO_STRICT_BUILD
+    const bool unit = group->count > 1;  // strict13aof: this shard's records replay whole
+    if (unit) shard.store().aof().begin_unit();
+#endif
     for (uint32_t i = 0; i < group->count; i++) {
         const uint32_t pos = state.key_order[group->begin + i];
         const KeyRef& key = state.keys[pos];
         (void)shard.store().aof().record_post_image(shard.store(), key.hash, op.arg(key.arg),
                                                     context);
     }
+#if TOMO_STRICT_BUILD
+    if (unit) (void)shard.store().aof().end_unit(&context);
+#endif
 }
 
 void xshard_aof_emit_local(Shard& shard, Op& op, AofOwnerContext& context) {
@@ -2790,6 +3118,10 @@ void xshard_aof_emit_local(Shard& shard, Op& op, AofOwnerContext& context) {
             aof_abort_group(group);
             return;
         }
+#if TOMO_STRICT_BUILD
+        order::ExecutionScope aof_identity_scope(order::current_owner, nullptr);
+        (void)aof_prepare_commit(server->aof(), group, context);
+#endif
         const uint64_t ticket = server->atomic_commit();
         (void)aof_commit_group(server->aof(), group, ticket, context);
         return;
@@ -2803,6 +3135,34 @@ void xshard_aof_emit_local(Shard& shard, Op& op, AofOwnerContext& context) {
         (void)shard.store().aof().record_post_image(shard.store(), FlatStore::hash_key(key), key,
                                                     context);
     };
+#if TOMO_STRICT_BUILD
+    // strict13aof: a local multi-key command's records replay whole or not at all (one unit).
+    bool unit = false;
+    switch (kind) {
+        case Kind::Mset:
+        case Kind::Msetnx: unit = op.argc() > 3; break;
+        case Kind::Del:
+        case Kind::Unlink: unit = op.argc() > 2; break;
+        case Kind::Rename:
+        case Kind::Renamenx:
+        case Kind::Copy:
+        case Kind::Smove:
+        case Kind::Lmove:
+        case Kind::Rpoplpush:
+        case Kind::Lmpop:
+        case Kind::Zmpop: unit = true; break;
+        default: break;
+    }
+    if (unit) shard.store().aof().begin_unit();
+    struct UnitEnd {
+        bool open;
+        Shard& shard;
+        AofOwnerContext& context;
+        ~UnitEnd() {
+            if (open) (void)shard.store().aof().end_unit(&context);
+        }
+    } unit_end{unit, shard, context};
+#endif
     switch (kind) {
         case Kind::Mset:
         case Kind::Msetnx:
@@ -2880,6 +3240,11 @@ bool script_group_error(const ScatterState& state, WorkError& error) {
 }
 
 void script_clear_attempt(ScatterState& state, Op& op) {
+#if TOMO_STRICT_BUILD
+    if (state.strict_script_reads)
+        for (uint32_t sid = 0; sid < state.server->nshards(); ++sid)
+            state.strict_script_reads[sid] = order::ReadCollect{};
+#endif
     op.clear_reply();
     if (state.status) std::memset(state.status, 0, state.key_count);
     for (uint32_t i = 0; i < state.key_count; i++) {
@@ -2904,7 +3269,11 @@ uint32_t script_select_positions(ScatterState& state, ScriptPhase phase) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < state.key_count; i++) {
         bool selected = phase == ScriptPhase::Read || phase == ScriptPhase::Unpin;
-        if (phase == ScriptPhase::Validate) selected = (state.status[i] & 1u) != 0;
+        if (phase == ScriptPhase::Validate) selected =
+#if TOMO_STRICT_BUILD
+            !state.script_has_writes ||
+#endif
+            (state.status[i] & 1u) != 0;
         if (phase == ScriptPhase::Apply) selected = (state.status[i] & 2u) != 0;
         if (selected) state.hop2[count++] = i;
     }
@@ -3102,6 +3471,11 @@ void (*script_front_test_run)() = nullptr;
     if (owner) state.server->note_script_run();
     Shard* work = script_workbench(*state.server, state.script_coordinator_shard,
                                    limits, stream_limits);
+#if TOMO_STRICT_BUILD
+    // This is a private copy of the accepted owner images. Its nested Redis
+    // calls must still carry a finite read context (including _RO activations).
+    work->store().atomic_set_read_context(state.server->atomic_snapshot(), state.origin_conn_id);
+#endif
     work->store().clear();
     // The private shard is outside owner config publication. Refresh its
     // observers for every attempt, including escalated and same-owner
@@ -3109,7 +3483,19 @@ void (*script_front_test_run)() = nullptr;
     work->set_notify_mask(notify_mask);
     // The workbench is a shard object of its own, so xshard_execute's cut does not reach
     // it; give it the same instant explicitly.
-    work->pin_now_ms(state.now_cut_ms);
+#if TOMO_STRICT_BUILD
+    int64_t read_now = state.group_attempt() ? state.strict_script_claim_now : state.now_cut_ms;
+    if (!state.group_attempt())
+        for (uint32_t sid = 0; sid < state.server->nshards(); ++sid)
+            if (state.strict_script_reads[sid].started)
+                read_now = std::max(read_now, state.strict_script_reads[sid].now);
+#endif
+    work->pin_now_ms(
+#if TOMO_STRICT_BUILD
+        read_now);
+#else
+        state.now_cut_ms);
+#endif
     for (uint32_t pos = 0; pos < state.key_count; pos++) {
         const KeyRef& key = state.keys[pos];
         const WorkError loaded =
@@ -3192,6 +3578,17 @@ template <bool Drain = false>
 
 ScatterTaskResult execute_script_phase(const Task& task, Shard& shard, Op& op) {
     ScatterState& state = *task.scatter;
+#if TOMO_STRICT_BUILD
+    struct StrictScriptContext {
+        FlatStore& store;
+        uint64_t cut, origin;
+        StrictScriptContext(FlatStore& s, ScatterState& state)
+            : store(s), cut(s.atomic_read_epoch()), origin(s.atomic_read_origin_conn_id()) {
+            s.atomic_set_read_context(state.server->atomic_snapshot(), state.origin_conn_id);
+        }
+        ~StrictScriptContext() { store.atomic_set_read_context(cut, origin); }
+    } strict_context(shard.store(), state);
+#endif
     ShardGroup* group = group_for(state, shard.id());
     if (state.script_resume_post) return ScatterTaskResult::Complete;
     if (!group && state.script_phase != ScriptPhase::Run) std::abort();
@@ -3223,7 +3620,15 @@ ScatterTaskResult execute_script_phase(const Task& task, Shard& shard, Op& op) {
             // The owner's expiry cut is already state.now_cut_ms: xshard_execute installed it
             // before dispatching this phase, and it is the same instant every other owner of this
             // script is reading against.
+#if TOMO_STRICT_BUILD
+            auto& collect = state.strict_script_reads[shard.id()];
+            strict_collect_enter(collect, shard, state.server->atomic_snapshot(), state.now_cut_ms, false);
+            PinnedNowMs strict_time(shard, collect.now);
+            order::ReadCollectScope scope(&collect);
+            shard.store().atomic_set_read_context(collect.cut, state.origin_conn_id);
+#else
             shard.store().atomic_set_read_context(state.script_cut, state.origin_conn_id);
+#endif
             uint64_t local_bytes = 0;
             for (uint32_t i = 0; i < group->count; i++) {
                 const uint32_t pos = state.key_order[group->begin + i];
@@ -3250,10 +3655,25 @@ ScatterTaskResult execute_script_phase(const Task& task, Shard& shard, Op& op) {
             return ScatterTaskResult::Complete;
         }
         case ScriptPhase::Run: {
+#if TOMO_STRICT_BUILD
+            if (state.strict_script_reads && !state.group_attempt()) {
+                auto& collect = state.strict_script_reads[shard.id()];
+                strict_collect_enter(collect, shard, state.server->atomic_snapshot(), state.now_cut_ms, false);
+            }
+#endif
             return script_run_body(state, op, shard.type_limits(), shard.stream_limits(),
                                    shard.notify_mask(), &shard);
         }
         case ScriptPhase::Validate:
+#if TOMO_STRICT_BUILD
+            if (!state.script_has_writes) {
+                auto& collect = state.strict_script_reads[shard.id()];
+                strict_collect_enter(collect, shard, state.server->atomic_snapshot(), state.now_cut_ms, false);
+                if (!strict_collect_validate(collect, shard, *state.server, state.origin_conn_id))
+                    state.script_conflict.store(true, std::memory_order_release);
+                return ScatterTaskResult::Complete;
+            }
+#endif
             state.server->note_script_validate_owner();
             for (uint32_t i = 0; i < group->count; i++) {
                 const uint32_t pos = state.key_order[group->begin + i];
@@ -3329,6 +3749,435 @@ void xshard_visit_task_hashes(const Task& task, void* context, void (*visit)(voi
         visit(context, state.keys[state.key_order[group->begin + i]].hash);
 }
 
+#if TOMO_STRICT_BUILD
+// ---- MKOPT: the lean optimistic strict reader (prototype A; MGET, EXISTS, TOUCH) ----
+//
+// Round 1 is one ordinary scatter wave (strict_lean_gather): each owner fragment reads its keys
+// at its own current M in one owner step, copies every value into the arena (no borrow), and
+// records per key the bucket change mark (after the lookup and any reap), whether a version
+// record covered the key, the visible version's ticket and object, and the key's deadline.
+// Round 2 runs on the thread that completes the last fragment (strict_lean_round2):
+//   * one shard group: no check (one owner step at one cut is one instant);
+//   * otherwise every group whose keys were all in place (no version record, no field TTL)
+//     is checked remotely (strict_lean_remote_check: acquire loads of the bucket marks and the
+//     shard epoch, no owner task); groups with a versioned key get an owner validation wave
+//     (strict_lean_validate: the strict4mk certificate check on the owner);
+//   * a failed check retries the whole wave once; a second failure hands the frame to its IO,
+//     which runs today's claim fallback (synthetic read-only EXEC under read claims).
+// No MultiExecState, participant ring or join polling exists on the optimistic path, no per-IO
+// cut slot is held (values are copies taken inside the owner step that read them, so no MVCC
+// cleanup can free anything this reader still references), and no wblat slow scope is taken
+// (MGET/EXISTS/TOUCH are not Heavy rows).
+enum class StrictLeanStep : uint8_t { Accept, Waiting };
+
+void strict_lean_reset_values(ScatterState& state) {
+    for (uint32_t i = 0; state.values && i < state.key_count; ++i) {
+        ValueSlot& slot = state.values[i];
+        if (slot.kind == ValueKind::Owned) delete[] slot.ptr;
+        slot.ptr = nullptr;
+        slot.len = 0;
+        slot.kind = ValueKind::Nil;
+    }
+    if (state.status) std::memset(state.status, 0, state.key_count);
+}
+
+[[gnu::noinline]] ScatterTaskResult strict_lean_gather(ScatterState& state, ShardGroup& group,
+                                                       Shard& shard, Op& op, bool notify) {
+    FlatStore& store = shard.store();
+    order::LeanGroup& lean = state.strict_lean->groups[&group - state.groups];
+    // One expiry instant per fragment: the group's cut, never below an expiry another read
+    // already reported on this shard (the sticky watermark).
+    lean.now = std::max<int64_t>(state.now_cut_ms, store.strict_expired_through());
+    // The marks exist before the first sample (a store that cannot allocate them is validated
+    // on its owner, where the certificate fails shut).
+    const order::KeyMarks* marks = store.strict_marks_ensure();
+    lean.marks = marks;
+    lean.epoch = store.strict_epoch();
+    // Field deadlines are not per-key observable (a read-side field reap is a declared read).
+    lean.owner_check = marks == nullptr || store.field_expire_count() != 0;
+    lean.versioned = 0;
+    PinnedNowMs time(shard, lean.now);
+    order::LookupReadScope reads;  // declared reads: a lookup bumps no mark
+    const bool pending_reads = store.atomic_has_records();
+    LookupNoTouch no_touch(store, state.kind == Kind::Exists);
+    for (uint32_t i = 0; i < group.count; i++) {
+        const uint32_t pos = state.key_order[group.begin + i];
+        const KeyRef& key = state.keys[pos];
+        const Slice name = op.arg(key.arg);
+        order::resolved_versioned = false;
+        order::resolved_ticket = 0;
+        order::resolved_undecided = false;
+        order::resolved_horizon = UINT64_MAX;
+        KvObj* object = pending_reads ? store.atomic_find_tracked(key.hash, name)
+                        : notify      ? shard.store_find<true>(key.hash, name)
+                                      : store.find(key.hash, name);
+        shard.note_keyspace_read(object);
+        order::LeanKey& seen = state.strict_lean->keys[pos];
+        seen.mark = store.strict_key_mark(key.hash);  // after the lookup, including a reap
+        seen.versioned = pending_reads && order::resolved_versioned;
+        seen.ticket = order::resolved_ticket;
+        seen.value = reinterpret_cast<uintptr_t>(object);
+        seen.deadline = object ? store.deadline(key.hash, object) : -1;
+        // MKOPT3 item 4: a versioned key is checked remotely when every version of it was decided
+        // at the sample (its horizon bounds the decided versions above the cut); an undecided
+        // version, a FLUSH range or an unstable identity (own private candidate) keeps the owner
+        // validation wave.
+        seen.horizon = seen.versioned ? order::resolved_horizon : UINT64_MAX;
+#ifndef TOMO_MKOPT_NC_VERSIONED_REMOTE
+        if ((seen.versioned && order::resolved_undecided) || seen.ticket == order::kUnknownTicket)
+            lean.owner_check = 1;
+#endif
+        lean.versioned |= seen.versioned;
+        if (state.kind != Kind::Mget) {
+            state.status[pos] = object != nullptr;
+            continue;
+        }
+        if (!object || static_cast<Type>(object->type) != Type::String) continue;
+        ValueSlot& slot = state.values[pos];
+        if (object->is_int()) {
+            slot.len = i64_to_dec(slot.small, object->int_value());
+            slot.kind = ValueKind::Inline;
+            continue;
+        }
+        // Item 3: always a private copy, taken inside this owner step.
+        KvObjRawReadBuffer raw;
+        const Slice value = kvobj_string_value(object, raw);
+        char* buffer = slot.copy_buffer(value.n);
+        if (value.n) std::memcpy(buffer, value.p, value.n);
+    }
+    return ScatterTaskResult::Complete;
+}
+
+// The owner validation wave: strict_collect_validate's per-key certificate on the group's owner.
+[[gnu::noinline]] ScatterTaskResult strict_lean_validate(ScatterState& state, ShardGroup& group,
+                                                         Shard& shard, Op& op) {
+    FlatStore& store = shard.store();
+    const order::LeanGroup& lean = state.strict_lean->groups[&group - state.groups];
+    bool equal = lean.marks != nullptr && store.strict_marks() == lean.marks &&
+                 store.strict_epoch() == lean.epoch;
+    const uint64_t cut = state.server->atomic_snapshot();
+    // The common instant chosen by the coordinator, raised to this shard's watermark and clock.
+    const int64_t now = std::max({state.now_cut_ms, order::read_wall_ms(),
+                                  store.strict_expired_through()});
+    if (now < lean.now) equal = false;
+    if (equal && now != lean.now && store.field_expire_count() != 0) equal = false;
+    for (uint32_t i = 0; equal && i < group.count; i++) {
+        const KeyRef& key = state.keys[state.key_order[group.begin + i]];
+        if (store.strict_key_mark(key.hash) != state.strict_lean->keys[state.key_order[group.begin + i]].mark)
+            equal = false;
+    }
+    if (equal) {
+        const auto saved_cut = store.atomic_read_epoch();
+        const auto saved_origin = store.atomic_read_origin_conn_id();
+        PinnedNowMs time(shard, now);
+        order::ReadCollectScope no_collection(nullptr);
+        order::LookupReadScope validation_reads;
+        store.atomic_set_read_context(cut, state.origin_conn_id);
+        for (uint32_t i = 0; equal && i < group.count; i++) {
+            const uint32_t pos = state.key_order[group.begin + i];
+            const KeyRef& key = state.keys[pos];
+            const order::LeanKey& seen = state.strict_lean->keys[pos];
+            // Observational: atomic_resolve never reaps.
+            const KvObj* value = store.atomic_resolve(key.hash, op.arg(key.arg), cut);
+            const bool same_version =
+                seen.ticket != order::kUnknownTicket && order::resolved_ticket == seen.ticket;
+            if (!same_version || reinterpret_cast<uintptr_t>(value) != seen.value) {
+                equal = false;
+                break;
+            }
+            if (value && now != lean.now) {
+                const int64_t deadline = store.deadline(key.hash, value);
+                if (deadline >= 0 && deadline >= lean.now && deadline < now) equal = false;
+            }
+        }
+        store.atomic_set_read_context(saved_cut, saved_origin);
+    }
+    if (!equal) state.strict_lean->failed.store(true, std::memory_order_relaxed);
+    return ScatterTaskResult::Complete;
+}
+
+// The remote check of every in-place group (MKOPT item 2). Runs after the caller acquired every
+// round-1 fragment completion (pending's acq_rel decrements) and before any reply exists.
+//
+// Proof. Let key k be sampled at s_k by its owner O_k (one owner step: lookup, then the relaxed
+// load of its bucket mark m_k), and let v_k be this thread's acquire load of the same mark.
+// (1) s_j happens-before v_k for every j, k: s_j is sequenced before fragment j's release
+//     decrement of pending, which this thread acquired before the fence below.
+// (2) Every change that can alter k's visible state while k holds no version record is a
+//     physical change on O_k (insert, overwrite, in-place edit, erase incl. lazy/active expiry
+//     reaps and eviction, TTL change, version install or collapse); each bumps k's bucket with a
+//     release store sequenced BEFORE the change, and no other thread can observe the change
+//     except through an operation sequenced after that store on O_k. A shard-wide change
+//     (FLUSH, SWAPDB, DEBUG RELOAD, undeclared keys) bumps the epoch the same way. A pure time
+//     change (deadline crossing) is checked from the deadline recorded at s_k, which cannot
+//     change without a bump. A key with a version record (or a FLUSH range, or field TTLs on
+//     its shard) can change visibility without a bump (M advancing): its group never takes
+//     this check and is validated on its owner instead.
+// (3) Suppose v_k reads m_k although a bump b of k's bucket followed s_k in O_k's program
+//     order, and the returned set is inconsistent. Inconsistency requires a sampled value of
+//     some key j that is ordered after the change b marks: some s_j observes (directly, or
+//     through a write ordered after b by connection program order and the write gate, by a
+//     reply wait, by coherence on a key, or by an M publication) an effect sequenced after b.
+//     Each of those orders is a release/acquire chain, so b happens-before s_j, and by (1)
+//     b happens-before v_k; write-read coherence then forbids v_k from reading m_k. So with
+//     every mark and epoch unchanged, each key k was constant over [s_k, v_k], and by (1) every
+//     interval contains the instant at which the last sample completed: one instant.
+// (4) Two remote checks (or a remote check and an owner check) cannot see two independent
+//     writes in opposite orders (IRIW): the seq_cst fence below precedes every mark load, and by
+//     [atomics.order] p4.4 (C++20) two such fences F1, F2 whose threads each read one mark old
+//     after the other mark's newer value was observed (hb-before the fence) would need both
+//     F1 <S F2 and F2 <S F1. An owner validation runs on the owner itself, in its program order.
+// The deadline check uses one instant W (the latest clock and watermark seen here), and W is
+// passed to the owner validators, so both kinds of group agree on the expiry instant.
+//
+// MKOPT3 item 4: versioned keys whose versions were all decided at the sample (P1-V). Let k be
+// sampled at s_k under the cut c_k = M (loaded with seq_cst before the resolve's acquire loads of
+// the decision words), every version record of k on O_k at s_k aborted or decided (raw ticket
+// nonzero, not the cancel sentinel), and H_k the smallest decided ticket above c_k (UINT64_MAX if
+// none), recorded by the owner in round 1 (LeanKey::horizon).
+// (5) A decided ticket never changes and a decided record is never aborted (cancellation is a CAS
+//     from zero; every abort path precedes the decision); an aborted record never becomes visible.
+//     So for every cut c with c_k <= c < H_k, the resolver over the same physical state and record
+//     set returns the same version (its cut test excludes exactly the records above c_k at both
+//     cuts, and the same-connection repair depends only on tickets and list order).
+// (6) Every change of k's physical state or record set is a physical change on O_k that bumps k's
+//     bucket before it becomes visible (installs and collapse exchanges go through
+//     atomic_exchange_physical's StrictMemberMark; a direct collapse frees only records at or
+//     below its cutoff without an exchange, and since every record of k is at or below c_k <= M,
+//     the resolver's answer at every cut >= c_k is unchanged). So while the mark is unchanged, k's
+//     visible state at the current M is constant as long as M < H_k.
+// (7) Below, M is loaded (seq_cst) after the fence, i.e. after every s_j happened-before it, so
+//     by read-read coherence every cut any sample used is <= M_v, and if some sample observed an
+//     effect ordered after a publication P of M >= H_k (P hb s_j hb this load), write-read
+//     coherence gives M_v >= H_k. Hence M_v < H_k proves that no sample observed H_k's version
+//     becoming visible, and with (5) and (6) k was constant over [s_k, v_k]; (3) and (4) then
+//     apply unchanged (the M load is part of the same fenced sequence). An undecided version has
+//     no ticket to compare (it may be decided at any ticket above c_k): its group keeps the owner
+//     validation wave, as does a FLUSH range, a field TTL, or an unstable identity.
+bool strict_lean_remote_check(ScatterState& state, int64_t& instant) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    Server& server = *state.server;
+    int64_t now = order::read_wall_ms();
+    for (uint32_t g = 0; g < state.nsub; ++g)
+        now = std::max(now, server.shard(state.groups[g].shard).store().strict_expired_through());
+    instant = now;
+    const uint64_t m = server.atomic_snapshot();  // MKOPT3 (7): after the fence
+    for (uint32_t g = 0; g < state.nsub; ++g) {
+        const ShardGroup& group = state.groups[g];
+        const order::LeanGroup& lean = state.strict_lean->groups[g];
+        // A clock step backwards cannot show that no deadline was crossed.
+        if (lean.now > now) return false;
+        if (lean.owner_check) continue;
+#if defined(TOMO_STRICT14_NC_R2IO_EARLY)
+        if (!lean.marks) continue;  // negative-control: a group not sampled yet is not checked
+#endif
+        if (FlatStore::strict_remote_epoch(*lean.marks) != lean.epoch) return false;
+        for (uint32_t i = 0; i < group.count; i++) {
+            const uint32_t pos = state.key_order[group.begin + i];
+            const order::LeanKey& seen = state.strict_lean->keys[pos];
+            if (FlatStore::strict_remote_mark(*lean.marks, state.keys[pos].hash) != seen.mark)
+                return false;
+            if (seen.deadline >= 0 && seen.deadline >= lean.now && seen.deadline < now)
+                return false;
+            if (seen.horizon <= m) return false;  // MKOPT3 (7): a decided version may be visible
+        }
+    }
+    return true;
+}
+
+// Posts the groups selected by `owner_check_only` (or all groups) as one wave. false: no room.
+template <bool IofusedPrivateQueue>
+bool strict_lean_post(Server& server, ThreadCtx& self, Ring& ring, ScatterState& state,
+                      bool owner_check_only) {
+    uint32_t needed[kMaxThreads] = {};
+    uint32_t participants[kMaxThreads];
+    uint32_t nparticipants = 0, count = 0;
+    for (uint32_t g = 0; g < state.nsub; g++) {
+        if (owner_check_only && !state.strict_lean->groups[g].owner_check) continue;
+        const uint32_t tid = server.worker_of_shard(state.groups[g].shard);
+        if (needed[tid]++ == 0) participants[nparticipants++] = tid;
+        ++count;
+    }
+    for (uint32_t p = 0; p < nparticipants; p++)
+        if (scatter_task_free_slots<IofusedPrivateQueue>(server.thread(participants[p]), self.id()) <
+            needed[participants[p]])
+            return false;
+    // Policy-2 per-fragment completion flags restart with the wave (atomic: the IO may read them).
+    for (uint32_t g = 0; g < state.nsub; g++)
+        if (!owner_check_only || state.strict_lean->groups[g].owner_check)
+            std::atomic_ref<uint8_t>(state.groups[g].wb_done).store(0, std::memory_order_relaxed);
+    state.pending.store(count, std::memory_order_release);
+    for (uint32_t p = 0; p < nparticipants; p++) {
+        const uint32_t tid = participants[p];
+        Task posts[256];
+        uint32_t n = 0;
+        for (uint32_t g = 0; g < state.nsub; g++) {
+            if (owner_check_only && !state.strict_lean->groups[g].owner_check) continue;
+            if (server.worker_of_shard(state.groups[g].shard) != tid) continue;
+            posts[n++] = Task{state.strict_lean->client, state.strict_lean->op, state.groups[g].shard,
+                              &state};
+        }
+        ThreadCtx& owner = server.thread(tid);
+        if (!scatter_post_tasks_quiet<IofusedPrivateQueue>(owner, self.id(), posts, n, self.sig()))
+            std::abort();
+        owner.flush_task_notify(self.id(), ring, self.sig());
+    }
+    return true;
+}
+
+// Second failed attempt, a database map change, or no task room: today's claim fallback,
+// dispatched by the owning IO (strict_lean_fallback in multi.inc). The Op stays unfinished,
+// so the connection's hold on its keys continues.
+StrictLeanStep strict_lean_handoff(Server& server, ThreadCtx& self, Ring& ring, ScatterState& state) {
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+    order::test_strict_lean_fallbacks.fetch_add(1, std::memory_order_relaxed);
+#endif
+    strict_lean_reset_values(state);
+    state.strict_lean->node.next = nullptr;
+    state.strict_lean->node.unit = &state;
+    state.strict_lean->node.kind = MultiRetryNode::Kind::StrictLean;
+    state.strict_lean->node.owner_io = state.owner_io;
+    // The retry consumer may destroy the state as soon as it is published.
+    const uint32_t owner_io = state.owner_io;
+    multi_enqueue_node(server, owner_io, state.strict_lean->node);
+    server.thread(owner_io).wake_if_parked(ring, self.sig());  // a parked IO polls no lane
+    return StrictLeanStep::Waiting;
+}
+
+template <bool IofusedPrivateQueue>
+StrictLeanStep strict_lean_retry(Server& server, ThreadCtx& self, Ring& ring, ScatterState& state) {
+    strict_order_note(server, self.id(), StrictOrderEvent::MkreadRetries);
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+    order::test_strict_lean_retries.fetch_add(1, std::memory_order_relaxed);
+#endif
+#ifndef TOMO_STRICT3_READ_NO_FALLBACK
+    // MKOPT3 item 2: two more optimistic attempts than prototype A before the claim fallback.
+    if (state.strict_lean->attempt >= order::kLeanAttempts)
+        return strict_lean_handoff(server, self, ring, state);
+#endif
+    strict_lean_reset_values(state);
+    state.strict_lean->wave = 0;
+    ++state.strict_lean->attempt;
+    state.now_cut_ms = now_realtime_ms();  // the new attempt's expiry cut
+    strict_order_note(server, self.id(), StrictOrderEvent::MkreadAttempts);
+    if (!strict_lean_post<IofusedPrivateQueue>(server, self, ring, state, false))
+        return strict_lean_handoff(server, self, ring, state);
+    return StrictLeanStep::Waiting;
+}
+
+// Runs on the thread that completed the wave's last fragment.
+template <bool IofusedPrivateQueue>
+StrictLeanStep strict_lean_round2(Server& server, ThreadCtx& self, Ring& ring,
+                                  ScatterState& state) {
+    if (state.strict_lean->wave) {
+        state.strict_lean->wave = 0;
+        if (!state.strict_lean->failed.load(std::memory_order_relaxed)) return StrictLeanStep::Accept;
+        return strict_lean_retry<IofusedPrivateQueue>(server, self, ring, state);
+    }
+#ifdef TOMO_MKOPT_NC_SKIP_ROUND2
+    return StrictLeanStep::Accept;  // negative-control: round 2 skipped
+#endif
+    // A database map published after routing makes the routed namespaces stale: re-route.
+    if (DatabaseMap::Read(server.databases()).epoch() != state.strict_lean->map_epoch)
+        return strict_lean_handoff(server, self, ring, state);
+#ifndef TOMO_MKOPT_NC_ALWAYS_CHECK
+    if (state.nsub == 1) {  // one owner step at one cut: one instant
+        strict_order_note(server, self.id(), StrictOrderEvent::MkreadLeanSingle);
+        return StrictLeanStep::Accept;
+    }
+#endif
+    int64_t instant = 0;
+    if (!strict_lean_remote_check(state, instant))
+        return strict_lean_retry<IofusedPrivateQueue>(server, self, ring, state);
+    bool owner = false, versioned = false;
+    for (uint32_t g = 0; g < state.nsub; ++g) {
+        owner |= state.strict_lean->groups[g].owner_check != 0;
+        versioned |= state.strict_lean->groups[g].versioned != 0;
+    }
+    if (!owner) {
+        strict_order_note(server, self.id(), StrictOrderEvent::MkreadLeanRemote);
+        if (versioned) strict_order_note(server, self.id(), StrictOrderEvent::MkreadLeanVremote);
+        return StrictLeanStep::Accept;
+    }
+    strict_order_note(server, self.id(), StrictOrderEvent::MkreadLeanOwner);
+    // The owner validators use the same instant (raised to their own clock and watermark).
+    state.now_cut_ms = instant;
+    state.strict_lean->failed.store(false, std::memory_order_relaxed);
+    state.strict_lean->wave = 1;
+    if (!strict_lean_post<IofusedPrivateQueue>(server, self, ring, state, true)) {
+        state.strict_lean->wave = 0;
+        return strict_lean_handoff(server, self, ring, state);
+    }
+    return StrictLeanStep::Waiting;
+}
+
+// STRICT14 LEANWIN: an owner accepted the reader (round 2 inline on an owner). Its slot is freed by
+// the IO, like a completed cut: window_done (release) before the IO's completion counter (release,
+// Server::note_atomic_snapshot_complete); the IO's refresh_snapshot_floor acquires the counter and
+// then window_done. A reader holding no slot signals nothing. If the IO retires the reader first,
+// xshard_destroy frees the slot (both run on the IO; the state lives until that destroy).
+inline void strict14_window_done(Server& server, ScatterState& state) {
+    if (!state.strict_lean->window_slot) return;
+    state.strict_lean->window_done.store(true, std::memory_order_release);
+    server.note_atomic_snapshot_complete(state.owner_io);
+}
+
+// ---- STRICT14 R2IO: the lean reader's round 2 on its coordinator IO ----
+//
+// The owner that completes a wave's last fragment (pending reached 0 through its acq_rel
+// decrement) no longer runs round 2: it hands the state to the reader's coordinator IO (the
+// connection's own thread, which receives the completion notice anyway) through the IO's retry
+// lane (node kind StrictLeanRound2: one seq_cst CAS, and a wake only if the IO is parked), and the
+// IO runs strict_lean_round2 unchanged in its retry-lane pass (strict14_round2_io, multi.inc):
+// the remote check, the retries, the owner validation waves and the claim fallback hand-off, all
+// BEFORE Done; on Accept the IO itself stores Done (release) and serves the reply. The slowest
+// owner (the thread with the most connections, which completed most last fragments) thereby stops
+// paying for every coordinator's check, and its long passes no longer gate the other owners.
+//
+// Proof obligation (extends P1 (1) of strict_lean_remote_check and docs/mkopt/README.txt): the
+// check still runs after every fragment completion of the wave has been acquired.
+//   (a) Fragment j's owner samples s_j, records its LeanKey/LeanGroup entries and values, then
+//       decrements pending (release). Every decrement is an RMW, so each release heads a release
+//       sequence containing every later decrement; the last decrementer L reads 1 with acq_rel and
+//       therefore synchronizes with every fragment's decrement: s_j hb L for every j.
+//   (b) L then publishes the node with a seq_cst (release) CAS on the IO's lane head. The IO takes
+//       the lane with an acq_rel exchange. Every write of the head is an RMW (producers' CASes, the
+//       IO's exchanges), so the value the exchange reads is L's CAS or a later RMW in its release
+//       sequence: L's CAS synchronizes with the IO's exchange.
+//   (c) The IO's round 2 (the seq_cst fence, M, the mark loads v_k) is sequenced after that
+//       exchange. Hence s_j hb L hb v_k for every j, k: (1) holds on the IO exactly as it held on
+//       L, and (2)-(7) are unchanged (they never depended on which thread loads the marks; P2's
+//       fence is the IO's own seq_cst fence). The owner validation waves and retries are posted by
+//       the IO after writing the wave fields (release: pending store, the inbox push), and their
+//       completions return through (a)-(c) again. The reply is assembled from the values only
+//       after the IO's Accept and its Done (release), so no reply exists before the check.
+//   Nothing else references the state between L's CAS and the IO's pass: no fragment is in
+//   flight, the Op is not Done (it cannot retire, the connection cannot be freed), and L reads no
+//   field after the CAS (it may already be retired by then).
+// Inline cases (today's path): L is the coordinator thread itself (fused: the same thread; no
+// notice is needed), or the reader is an armed notification row (NotifySelected: its finish hooks
+// need the completing owner's shard).
+// SLOWLOG: the last owner of the FIRST gather wave records the reader at the hand-off (a no-op
+// outside an exact-timing scope); today the last owner of the FINAL wave records it. One entry at
+// most either way; a retried reader's entry now times its first wave's last fragment.
+template <bool IofusedPrivateQueue>
+StrictLeanStep strict14_lean_complete(Server& server, ThreadCtx& self, Ring& ring,
+                                      ScatterState& state, Op& op) {
+    if (self.id() == state.owner_io || (op.spec->flags & CmdFlags::NotifySelected))
+        return strict_lean_round2<IofusedPrivateQueue>(server, self, ring, state);
+    if (state.strict_lean->attempt == 1 && !state.strict_lean->wave) slowlog_complete(op);
+    state.strict_lean->node.next = nullptr;
+    state.strict_lean->node.unit = &state;
+    state.strict_lean->node.kind = MultiRetryNode::Kind::StrictLeanRound2;
+    state.strict_lean->node.owner_io = state.owner_io;
+    // The IO may run round 2, publish Done and retire the state as soon as the node is visible.
+    const uint32_t owner_io = state.owner_io;
+    multi_enqueue_node(server, owner_io, state.strict_lean->node);
+    server.thread(owner_io).wake_if_parked(ring, self.sig());  // a parked IO polls no lane
+    return StrictLeanStep::Waiting;
+}
+#endif
+
 // EXEC helpers share this translation unit. Keep the normal-namespace MSET
 // fall-through free of extra executed alignment NOPs when those helpers move.
 // This changes jump padding only; the complete command scopes cover both DB
@@ -3353,7 +4202,18 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
     // owner and elapsed on another -- a keyspace that existed at no instant. Cheap enough to be
     // unconditional on the cross-shard path: two stores in, two out, and single-shard commands
     // never reach this function at all.
-    PinnedNowMs now_cut(shard, state.now_cut_ms);
+    PinnedNowMs now_cut(shard,
+#if TOMO_STRICT_BUILD
+        order::read_collect && order::read_collect->store == &shard.store()
+            ? order::read_collect->now :
+#endif
+        state.now_cut_ms);
+#if TOMO_STRICT_BUILD
+    // MKOPT: the owner validation wave runs before the read preamble (a collapse there would
+    // bump the marks it validates).
+    if (__builtin_expect(state.strict_lean != nullptr, false) && state.strict_lean->wave)
+        return strict_lean_validate(state, *group_for(state, shard.id()), shard, op);
+#endif
     // Reuse the existing script escape for the appended cold kind. Ordinary
     // kinds still execute one discriminator before their original owner path.
     if (__builtin_expect(state.kind >= Kind::Script, false) &&
@@ -3373,7 +4233,15 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
     // ordinary gather serializes the same storage accesses. Atomic writes prepare capacity first
     // below because that preparation may change table geometry.
     if (!state.atomic_write) prefetch_owner_group(shard.store(), state, group);
+#if TOMO_STRICT_BUILD
+    // MKOPT3 (item 5): a lean read group carries no membership mask, so its promotion can collapse
+    // nothing (atomic_promote_keys returns false for an empty mask, with or without the index):
+    // skip the cutoff load and the floor's scan of every thread's cut slots.
+    if (!state.atomic_write && !(state.strict_lean != nullptr && !group.membership) &&
+        shard.store().atomic_has_records()) {
+#else
     if (!state.atomic_write && shard.store().atomic_has_records()) {
+#endif
         const uint64_t cleanup_cutoff = state.server->atomic_snapshot();
         const uint64_t floor = state.server->atomic_read_floor();
         if (sort_deref_gathering(state)) {
@@ -3409,6 +4277,16 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
         }
     };
     const uint64_t read_snapshot =
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_READ_PUBLICATION_CUT)
+        order::read_collect ? order::read_collect->cut :
+        // A STORE/RMW's input wave belongs to its existing atomic write
+        // protocol. Sampling M independently on those owners would tear its
+        // inputs (for example SINTERSTORE racing SMOVE). Standalone readers
+        // use current M; certified read children use their collected view.
+        !(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
+                !xshard_owner_mutation_phase(state, op)
+            ? state.server->atomic_snapshot() :
+#endif
         state.atomic_pop && state.phase == 1 && state.pop_retry_snapshot != UINT64_MAX
             ? state.pop_retry_snapshot
             : state.snapshot;
@@ -3591,6 +4469,10 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
         }
 
         const bool pending_reads = shard.store().atomic_has_records();
+#if TOMO_STRICT_BUILD
+        if (__builtin_expect(state.strict_lean != nullptr, false))
+            return strict_lean_gather(state, group, shard, op, notify);
+#endif
         if (__builtin_expect(atomic_tripwire_enabled(), false))
             xshard_tripwire_fragment_execute(task, shard, op, !pending_reads,
                                              read_latest ? UINT64_MAX : read_snapshot);
@@ -3855,6 +4737,11 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
 
         switch (state.kind) {
             case Kind::AllShards: {
+#if TOMO_STRICT_BUILD
+                // FLUSHDB/FLUSHALL and other all-shard writes: shard epoch.
+                if (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))
+                    shard.store().strict_mark_epoch();
+#endif
                 auto foreign_read_scope = shard.store().foreign_read_poison_guard(
                     (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) != 0);
                 // FLUSH remains outside the atomic command set. On a recorded shard, install one
@@ -3867,6 +4754,9 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                 return ScatterTaskResult::Complete;
             }
             case Kind::DebugReload: {
+#if TOMO_STRICT_BUILD
+                shard.store().strict_mark_epoch();
+#endif
                 if (!shard.watch_all_write_ready(state.multi_parent)) {
                     if (!state.multi_child) shard.note_txn_boundary(Shard::TxnBlindNote);
                     return ScatterTaskResult::Defer;
@@ -3886,6 +4776,9 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                 return ScatterTaskResult::Complete;
             }
             case Kind::DebugLoadAof: {
+#if TOMO_STRICT_BUILD
+                shard.store().strict_mark_epoch();
+#endif
                 if (!shard.watch_all_write_ready(state.multi_parent)) {
                     if (!state.multi_child) shard.note_txn_boundary(Shard::TxnBlindNote);
                     return ScatterTaskResult::Defer;
@@ -3923,6 +4816,10 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                                           std::memory_order_relaxed);
                 return ScatterTaskResult::Complete;
             case Kind::Swapdb: {
+#if TOMO_STRICT_BUILD
+                // Every invocation, including the deferred ones around the map publication.
+                shard.store().strict_mark_epoch();
+#endif
                 if (!group.swap_ready) {
                     group.swap_ready = true;
                     state.swap_ready_count.fetch_add(1, std::memory_order_acq_rel);
@@ -3954,7 +4851,12 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
                 multidb_stats(shard, *group.aux->database_stats);
                 return ScatterTaskResult::Complete;
             case Kind::DbsizeExact:
-                state.exact_sum.fetch_add(multidb_size(shard, op.physical_db, state.snapshot),
+                state.exact_sum.fetch_add(multidb_size(shard, op.physical_db,
+#if TOMO_STRICT_BUILD
+                                                     read_snapshot),
+#else
+                                                     state.snapshot),
+#endif
                                           std::memory_order_relaxed);
                 return ScatterTaskResult::Complete;
             case Kind::Mget:
@@ -4043,6 +4945,20 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
             }
             case Kind::RandomKey:
                 if (!group.aux) group.aux = new GroupAux;
+#if TOMO_STRICT_BUILD
+                if (state.strict_random_probe) {
+                    // BUGS15: one owner invocation at the read cut. A miss fails this optimistic
+                    // attempt (its single participant then fails validation): never a nil reply.
+                    if (!shard.store().random_probe(group.aux->randomkey, op.physical_db,
+                                                    order::kStrictRandomProbes)) {
+                        // Probe mode is requested only for the strict single-reply reader, whose
+                        // participant always collects (multi_execute.inc): a miss must fail it.
+                        if (!order::read_collect) std::abort();
+                        order::read_collect->failed = true;
+                    }
+                    return ScatterTaskResult::Complete;
+                }
+#endif
                 // EXEC already owns an all-shard transaction image; retain its
                 // fixed participant mask and reservoir counts, one key per shard.
                 return shard.store().random_live(group.aux->randomkey, op.physical_db,
@@ -4052,16 +4968,35 @@ xshard_execute(const Task& task, Shard& shard, Op& op, uint32_t owner_thread_id)
             case Kind::Keys: {
                 if (!group.aux) group.aux = new GroupAux;
                 const Slice pattern = op.arg(1);
-                group.scan_cursor = shard.store().scan(group.scan_cursor, 256, [&](KvObj* object) {
+#if TOMO_STRICT_BUILD
+                // STRICT11INFO: a strict KEYS walks under whole-shard read claims under write load
+                // (every writer of the shard waits): 4096 home slots per owner step, not 256, so the
+                // walk takes 16x fewer owner passes (470 ms -> see docs/strict/info11 at 4 M keys).
+                constexpr uint32_t kKeysStep = 4096;
+#else
+                constexpr uint32_t kKeysStep = 256;
+#endif
+                group.scan_cursor = shard.store().scan(group.scan_cursor, kKeysStep, [&](KvObj* object) {
                     const Slice key = object->key();
                     const uint64_t hash = FlatStore::hash_key(key);
                     if (key.ns == op.physical_db &&
-                        shard.store().atomic_physical_key_visible(hash, key, state.snapshot) &&
+                        shard.store().atomic_physical_key_visible(hash, key,
+#if TOMO_STRICT_BUILD
+                                                                 read_snapshot) &&
+#else
+                                                                 state.snapshot) &&
+#endif
                         command_glob_match(pattern, key))
                         group.aux->keys_result.emplace_back(key.p, key.n);
                 });
                 if (group.scan_cursor) return ScatterTaskResult::Retry;
-                shard.store().atomic_for_each_side_key(state.snapshot, [&](Slice key) {
+                shard.store().atomic_for_each_side_key(
+#if TOMO_STRICT_BUILD
+                    read_snapshot,
+#else
+                    state.snapshot,
+#endif
+                    [&](Slice key) {
                     if (key.ns == op.physical_db && command_glob_match(pattern, key))
                         group.aux->keys_result.emplace_back(key.p, key.n);
                 });
@@ -4394,10 +5329,15 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                 // forced every later writer to preserve the predecessor read by STAGE. It therefore
                 // needs neither an OCC validation wave nor a commit ticket.
                 if (!state.script_has_writes) {
+#if TOMO_STRICT_BUILD
+                    state.script_conflict.store(false, std::memory_order_relaxed);
+                    if (!launch(ScriptPhase::Validate)) return outcome;
+#else
                     server.note_script_activation();
                     state.script_apply_after_unpin = false;
                     state.script_commit_after_unpin = false;
                     if (!launch(ScriptPhase::Unpin)) return outcome;
+#endif
                     driving = true;
                     continue;
                 }
@@ -4431,7 +5371,13 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                     continue;
                 }
                 state.script_certifier = true;
+#if TOMO_STRICT_BUILD
+                order::assert_gate(op, order::kThreads, "script certification draw");
+#endif
                 state.script_ticket = server.atomic_commit_reserve();
+#if TOMO_STRICT_BUILD
+                op.ord_record_x(state.script_ticket);
+#endif
                 state.script_ticket_live = true;
                 state.script_conflict.store(false, std::memory_order_relaxed);
                 if (!launch(ScriptPhase::Validate)) return outcome;
@@ -4439,9 +5385,43 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                 continue;
 
             case ScriptPhase::Validate:
+#if TOMO_STRICT_BUILD
+                if (!state.script_has_writes) {
+                    if (state.script_conflict.load(std::memory_order_acquire)) {
+#ifdef TOMO_STRICT3_READ_NO_FALLBACK
+                        const bool retry = true;
+#else
+                        const bool retry = ++state.script_retries < order::kReadCollectAttempts;
+#endif
+                        if (retry) {
+                            server.note_script_retry();
+                            script_clear_attempt(state, op);
+                            state.now_cut_ms = now_realtime_ms();
+                            if (!launch(ScriptPhase::Read)) return outcome;
+                        } else {
+                            state.script_escalate_after_unpin = true;
+                            state.script_apply_after_unpin = false;
+                            state.script_commit_after_unpin = false;
+                            if (!launch(ScriptPhase::Unpin)) return outcome;
+                        }
+                    } else {
+                        server.note_script_activation();
+                        state.script_apply_after_unpin = false;
+                        state.script_commit_after_unpin = false;
+                        if (!launch(ScriptPhase::Unpin)) return outcome;
+                    }
+                    driving = true;
+                    continue;
+                }
+#endif
                 if (state.script_conflict.load(std::memory_order_acquire)) {
                     if (!state.script_ticket_live) std::abort();
-                    server.atomic_commit_publish();  // publish the unused reservation
+
+#if TOMO_STRICT_BUILD
+                    server.atomic_commit_publish(state.script_ticket);
+#else
+                    server.atomic_commit_publish();
+#endif  // publish the unused reservation
                     state.script_ticket_live = false;
                     if (!state.script_certifier) std::abort();
                     server.script_finish_certification();
@@ -4490,7 +5470,12 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                 if (state.script_commit_after_unpin) {
                     state.script_commit_after_unpin = false;
                     if (!state.script_ticket_live) std::abort();
+
+#if TOMO_STRICT_BUILD
+                    server.atomic_commit_publish(state.script_ticket);
+#else
                     server.atomic_commit_publish();
+#endif
                     state.script_ticket_live = false;
                     server.note_script_activation();
                 }
@@ -4509,6 +5494,13 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                         failed && error == WorkError::None ? WorkError::Oom : error);
                 }
                 if (!failed) {
+#if TOMO_STRICT_BUILD
+                    // strict13aof: the GCMT's slot before the script's ticket is published.
+                    if (state.aof_group) {
+                        AofOwnerContext aof_context{self.id(), &ring, &self.sig()};
+                        (void)aof_prepare_commit(server.aof(), state.aof_group, aof_context);
+                    }
+#endif
                     uint64_t undecided = 0;
                     if (!state.epoch.compare_exchange_strong(undecided, state.script_ticket,
                                                              std::memory_order_acq_rel)) {
@@ -4522,10 +5514,19 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                     const bool conflict = state.script_conflict.load(std::memory_order_acquire);
                     if (!conflict) server.note_script_abort_oom();
                     state.aborted.store(true, std::memory_order_release);
+#if TOMO_STRICT_BUILD
+                    aof_abort_prepared(server.aof(), state.aof_group, ring);
+#else
                     aof_abort_scatter_group(state);
+#endif
                     notify_discard_speculative(state.notify);
                     if (state.script_ticket_live) {
-                        server.atomic_commit_publish();
+
+#if TOMO_STRICT_BUILD
+                    server.atomic_commit_publish(state.script_ticket);
+#else
+                    server.atomic_commit_publish();
+#endif
                         state.script_ticket_live = false;
                     }
                     if (state.script_certifier) {
@@ -4538,7 +5539,12 @@ ScatterFinish xshard_complete_script(Server& server, ThreadCtx& self, Ring& ring
                     return ScatterFinish::Final;
                 }
                 if (!state.script_ticket_live) std::abort();
-                server.atomic_commit_publish();
+
+#if TOMO_STRICT_BUILD
+                    server.atomic_commit_publish(state.script_ticket);
+#else
+                    server.atomic_commit_publish();
+#endif
                 state.script_ticket_live = false;
                 if (!state.script_certifier) std::abort();
                 server.script_finish_certification();
@@ -4582,7 +5588,7 @@ ScatterFinish xshard_complete_impl(Server& server, ThreadCtx& self, Ring& ring, 
     // Normal multi-key commands have one owner wave per attempt. Publish each
     // fragment before the next slow-command start can expose this owner as busy.
     // Retries get fresh groups and re-arm their IO-owned route masks before post.
-    if (op.spec->wb_class != wblat::Heavy && server.wb_group_thread(self.id()))
+    if (op.spec->wb_class() != wblat::Heavy && server.wb_group_thread(self.id()))
         std::atomic_ref<uint8_t>(group_for(state, task.shard)->wb_done).store(1, std::memory_order_release);
     if (state.kind == Kind::Script) {
         if (state.script_phase == ScriptPhase::Apply && !state.script_resume_post &&
@@ -4608,7 +5614,45 @@ ScatterFinish xshard_complete_impl(Server& server, ThreadCtx& self, Ring& ring, 
             !complete_owner_record_wave(state, self.id()))
             return ScatterFinish::Waiting;
     }
+#if TOMO_STRICT_BUILD && defined(TOMO_STRICT14_NC_R2IO_EARLY)
+    // NEGATIVE-CONTROL (never a product build): the coordinator's check is requested at the
+    // SECOND-TO-LAST completion of a first gather wave, i.e. before the last completion is
+    // acquired (the IO checks the groups sampled so far, strict14_round2_io); if it accepted, the
+    // last completer releases the reply with no check. tests/strict14_checks.inc must fail.
+    bool strict14_nc_accepted = false;
+    {
+        const uint32_t before = state.pending.fetch_sub(1, std::memory_order_acq_rel);
+        if (state.strict_lean && before == 2 && state.nsub > 1 && !state.strict_lean->wave &&
+            state.strict_lean->attempt == 1 && !state.strict_lean->nc_early &&
+            self.id() != state.owner_io) {
+            state.strict_lean->nc_early = 3;
+            state.strict_lean->node.next = nullptr;
+            state.strict_lean->node.unit = &state;
+            state.strict_lean->node.kind = MultiRetryNode::Kind::StrictLeanRound2;
+            state.strict_lean->node.owner_io = state.owner_io;
+            multi_enqueue_node(server, state.owner_io, state.strict_lean->node);
+            server.thread(state.owner_io).wake_if_parked(ring, self.sig());
+            return ScatterFinish::Waiting;
+        }
+        if (before != 1) return ScatterFinish::Waiting;
+        if (state.strict_lean && state.strict_lean->nc_early == 1) strict14_nc_accepted = true;
+    }
+#else
     if (state.pending.fetch_sub(1, std::memory_order_acq_rel) != 1) return ScatterFinish::Waiting;
+#endif
+#if TOMO_STRICT_BUILD
+    // STRICT14 R2IO: round 2 on the coordinator IO (strict14_lean_complete); inline only when this
+    // owner is the coordinator or the row is an armed notification row.
+    if (__builtin_expect(state.strict_lean != nullptr, false) &&
+#if defined(TOMO_STRICT14_NC_R2IO_EARLY)
+        !strict14_nc_accepted &&
+#endif
+        strict14_lean_complete<IofusedPrivateQueue>(server, self, ring, state, op) ==
+            StrictLeanStep::Waiting)
+        return ScatterFinish::Waiting;
+    // STRICT14 LEANWIN: accepted on this owner: the IO frees the reader's slot (strict14_window_done).
+    if (__builtin_expect(state.strict_lean != nullptr, false)) strict14_window_done(server, state);
+#endif
     if (state.pop_missed && state.phase == 2) {
         aof_abort_scatter_group(state);
         state.aof_group.reset();
@@ -4794,12 +5838,38 @@ __attribute__((always_inline)) inline void xshard_flush_commits_impl(Server& ser
             pending.owner != self.id())
             std::abort();
 
+#if TOMO_STRICT_BUILD && defined(TOMO_STRICT3_GATE_AT_DECISION)
+        // Negative-control: candidates/claims were installed before this gate.
+        // A held commit keeps its real batch and claims, creating the NC7 cycle.
+        for (auto* state=pending.head; state; state=state->commit_next) {
+            auto& rob=state->commit_client->rob();
+            const auto prev=rob.at(state->commit_op_id).ord_prev;
+            if(prev==order::none || rob.flush_id()>prev) continue;
+            const auto status=rob.at(prev).state.load(order::sc);
+            if((status!=OpState::Done && status!=OpState::AofWait) ||
+               server.atomic_snapshot()<rob.at(prev).ord_x.load(order::sc)) return;
+        }
+#endif
         // Detach before any AOF or completion callback can re-enter the fused executor. A nested
         // completion starts a fresh list, which the outer loop drains under a separate bracket.
         ScatterState* head = pending.head;
         const uint64_t count = pending.count;
         pending = XshardCommitBatch{};
 
+#if TOMO_STRICT_BUILD
+        for (auto* state = head; state; state = state->commit_next)
+            order::assert_gate(state->commit_client->rob().at(state->commit_op_id), self.id(),
+                               "group commit draw");
+        // strict13aof: reserve each group's GCMT (its commit-order slot) before the batch's
+        // tickets can become visible; an abort below turns it into an abort record.
+        bool aof_prepared_abort = false;
+        if (server.aof().recording()) {
+            AofOwnerContext aof_context{self.id(), &ring, &self.sig()};
+            for (auto* state = head; state; state = state->commit_next)
+                if (state->aof_group && !state->aborted.load(std::memory_order_acquire))
+                    (void)aof_prepare_commit(server.aof(), state->aof_group, aof_context);
+        }
+#endif
         const uint64_t first = server.atomic_commit_batch(count, [&](uint64_t ticket) {
             uint64_t stored = 0;
             for (ScatterState* state = head; state; state = state->commit_next) {
@@ -4821,10 +5891,18 @@ __attribute__((always_inline)) inline void xshard_flush_commits_impl(Server& ser
             Client* client = state->commit_client;
             Op& op = client->rob().at(state->commit_op_id);
             const uint64_t ticket = first + completed++;
+#if TOMO_STRICT_BUILD
+            op.ord_record_x(ticket);
+#endif
 
             if (!state->aborted.load(std::memory_order_acquire))
                 aof_commit_scatter_group(*state, self, ring, ticket);
             else {
+#if TOMO_STRICT_BUILD
+                if (state->aof_group &&
+                    state->aof_group->commit_enqueued.load(std::memory_order_acquire))
+                    aof_prepared_abort = true;
+#endif
                 if (state->group_attempt() &&
                     state->epoch.load(std::memory_order_acquire) == kAtomicCancelledEpoch &&
                     state->kind != Kind::Flush) {
@@ -4860,14 +5938,27 @@ __attribute__((always_inline)) inline void xshard_flush_commits_impl(Server& ser
             // Capture `next` above: a fused self-notification may immediately retire the Op and
             // destroy this arena state. The release store remains the one reply-visibility edge.
             if constexpr (Timed) slowlog_complete(op);
+#if TOMO_STRICT_BUILD
+            const auto completed_id = state->commit_op_id;
+            const bool nb_completion = op.ord_flags & order::NB;
+            const bool aof_wait = server.aof().configured() &&
+                server.aof().defer_completion(self.id(), op, client);
+            if (!aof_wait) op.state.store(OpState::Done, std::memory_order_release);
+            if (nb_completion) order::wake_successor(server.strict_iop(), *client, completed_id, self.id());
+            if (!aof_wait) notify(notify_context, client);
+#else
             if (!server.aof().configured() ||
                 !server.aof().defer_completion(self.id(), op, client)) {
                 op.state.store(OpState::Done, std::memory_order_release);
                 notify(notify_context, client);
             }
+#endif
             state = next;
         }
         if (completed != count) std::abort();
+#if TOMO_STRICT_BUILD
+        if (aof_prepared_abort) server.aof().nudge_writer(ring);
+#endif
     }
 }
 

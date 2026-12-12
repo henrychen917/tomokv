@@ -693,6 +693,7 @@ void IoLoop::fliplisten_quiesce() {
     }
 }
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_quiet (tomokv-split)
 bool IoLoop::fliplisten_quiet() const {
     if (epoll_) return true;
     if (accept_armed_ || tls_accept_armed_ || unix_accept_armed_) return false;
@@ -703,6 +704,7 @@ bool IoLoop::fliplisten_quiet() const {
             return false;
     return true;
 }
+#endif
 
 // A borrowed listener still belongs to this issuer after a completed FLIP. These
 // wrappers admit transport events only; cancellation and every control edge remain
@@ -772,6 +774,7 @@ uint32_t IoLoop::fliplisten_epoll(uint64_t tag) {
     }
 }
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_plan (tomokv-split)
 // Contract: The FLIP coordinator calls after old IOs acknowledge listener cancellation/drain.
 // Create missing destination TCP/TLS listeners and reserve a rollback kernel reference before
 // listen; choose targets without yet changing existing owners. Socket/registration failure
@@ -840,7 +843,9 @@ bool IoLoop::fliplisten_plan() {
     }
     return true;
 }
+#endif
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_prepare (tomokv-split)
 bool IoLoop::fliplisten_prepare() {
     if (!srv_->flip_listeners_) return true;  // serverless role models
     auto& state = *srv_->flip_listeners_;
@@ -851,7 +856,9 @@ bool IoLoop::fliplisten_prepare() {
     }
     return true;
 }
+#endif
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_prepare_activation (tomokv-split)
 bool IoLoop::fliplisten_prepare_activation() {
     if (srv_->aof().configured() && !aof_bound_) {
         std::string error;
@@ -862,11 +869,15 @@ bool IoLoop::fliplisten_prepare_activation() {
     prepared_role_ = true;
     return true;
 }
+#endif
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_cancel_activation (tomokv-split)
 void IoLoop::fliplisten_cancel_activation() {
     if (srv_->flip_listeners_) srv_->flip_listeners_->unregister_epoll(*this);
 }
+#endif
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_commit (tomokv-split)
 void IoLoop::fliplisten_commit() {
     if (!srv_->flip_listeners_) return;  // no listeners in serverless role models
     auto& state = *srv_->flip_listeners_;
@@ -895,6 +906,7 @@ void IoLoop::fliplisten_commit() {
         source.head = source.tail = -1;
     }
 }
+#endif
 
 void IoLoop::fliplisten_install() {
     if (!srv_->flip_listeners_) return;  // no listeners in serverless role models
@@ -907,6 +919,7 @@ void IoLoop::fliplisten_install() {
     }
 }
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_finish (tomokv-split)
 bool IoLoop::fliplisten_finish(bool rollback) {
     if (!srv_->flip_listeners_) {
         if (!rollback) srv_->flip_validate_active();
@@ -925,7 +938,9 @@ bool IoLoop::fliplisten_finish(bool rollback) {
             return false;
     return true;
 }
+#endif
 
+#if TOMO_SPLIT_BUILD  // FLIP-stage listener hand-off: fliplisten_resume (tomokv-split)
 void IoLoop::fliplisten_resume() {
     if (!srv_->flip_listeners_) return;  // no listeners in serverless role models
     auto& state = *srv_->flip_listeners_;
@@ -960,6 +975,7 @@ void IoLoop::fliplisten_resume() {
     if (!pending_handoffs_.empty() || !self_->client_transfers_quiesced()) return;
     own.resumed.store(epoch, std::memory_order_release);
 }
+#endif
 
 void IoLoop::fliplisten_retry_accept(UrKind kind) {
     // The per-pass accept_pending_ branch calls this retry helper. Keep the listener scan

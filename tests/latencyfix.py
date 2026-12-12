@@ -327,7 +327,7 @@ def execution_paths(run, mode, label, extra):
 
 
 @contextlib.contextmanager
-def allocations(run, label):
+def allocations(run, label, binary):
     if run.oracle:
         yield None
         return
@@ -338,7 +338,7 @@ def allocations(run, label):
                     str(root / 'tests/serverfix_alloc.cc'), '-o', str(shim), '-ldl'], check=True)
     path = run.path / (label + '-allocations.log')
     updates = dict(LD_PRELOAD=str(shim), TOMO_ALLOC_TRACE=str(path),
-                   TOMO_ALLOC_BINARY=str(run.binary))
+                   TOMO_ALLOC_BINARY=str(binary))
     old = {key: os.environ.get(key) for key in updates}
     os.environ.update(updates)
     try:
@@ -352,7 +352,9 @@ def allocations(run, label):
 
 
 def off_allocations(run, mode, label, extra):
-    with allocations(run, label) as path, Server(
+    from splitroute import route
+    binary = route([str(run.binary), '--thread-mode', mode])[0]
+    with allocations(run, label, binary) as path, Server(
             run, label, mode, extra=extra + ['--slowlog-log-slower-than', '-1']) as server:
         with server.client() as c:
             if run.oracle:
@@ -380,7 +382,7 @@ def off_allocations(run, mode, label, extra):
         return
     lines = path.read_text().splitlines()
     addresses = sorted({a for line in lines if line.startswith('N ') for a in line.split()[3:]})
-    decoded = subprocess.check_output(['addr2line', '-a', '-f', '-C', '-i', '-e', str(run.binary)],
+    decoded = subprocess.check_output(['addr2line', '-a', '-f', '-C', '-i', '-e', str(binary)],
                                      input='\n'.join('0x' + a for a in addresses), text=True)
     symbols, address = {}, None
     for line in decoded.splitlines():

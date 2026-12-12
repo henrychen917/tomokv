@@ -1,18 +1,6 @@
 // Real session preparation, owner fragments, retirement and FLIP control paths.
 // No sockets or DEBUG hook: S2 is the actual state before dispatch publication.
-static void flipfix6_owner_drain(Fixture<false>& f) {
-    for (unsigned pass = 0; pass < 1000; ++pass) {
-        bool pending = false;
-        for (auto tid : f.server.placement().ex_threads()) {
-            f.loops[tid].service_multi_retries();
-            f.loops[tid].atomic_cleanup_cycle(256);
-            pending |= !f.loops[tid].multi_retries_.empty();
-        }
-        multi_owner_reap_entry(f.io);
-        if (!pending && f.io.multi_deferred_.empty()) return;
-    }
-    require(false, "flipfix6 owner work did not drain");
-}
+// flipfix6_owner_drain lives in core_concurrency_unit.cc: block11 checks use it in every build.
 
 static std::string flipfix6_command(Fixture<false>& f, Client& client,
                                     std::initializer_list<Slice> args) {

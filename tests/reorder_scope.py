@@ -162,7 +162,7 @@ inline std::string metadata(const Config& cfg, const Op* op, const char* path,
         cfg.thread_mode == ThreadMode::Fused ? "1s" : "2s", cfg.read_local,
         cfg.atomic, cfg.key_lb, cfg.client_lb, cfg.reorder, 0u, path,
         op && op->spec ? op->spec->name : "<internal>",
-        op && op->spec ? static_cast<int>(op->spec->length_class) : -1,
+        op && op->spec ? static_cast<int>(op->spec->length_class()) : -1,
         effective, rank, position, batch, later,
         log_bin(op ? op->argc() : 0), log_bin(bytes));
     if (n < 0 || static_cast<size_t>(n) >= sizeof(row)) std::abort();

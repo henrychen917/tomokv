@@ -467,22 +467,88 @@ struct SnapshotFloor {
     uint32_t refs = 0;
 };
 
-SnapshotFloor active_snapshot_floor(const std::vector<SnapshotCut*>& unresolved_snapshots) {
-    SnapshotFloor result;
-    for (SnapshotCut* active : unresolved_snapshots) {
-        const uint64_t cut = snapshot_exclusive_floor(active->snapshot);
-        if (cut < result.floor) {
-            result.floor = cut;
-            result.refs = 1;
-        } else if (cut == result.floor) {
-            result.refs++;
-        }
-    }
-    return result;
-}
-
 }  // namespace
 
+// LAT16: the floor a registered cut was counted under. Its snapshot can have moved up since
+// (xshard.h, RegisteredCut), so recomputing the floor from it misses the cached minimum's
+// refcount and pins this IO's published floor.
+uint64_t ScatterArenaPool::counted_cut(size_t slot) const {
+#ifdef TOMO_LAT16_NC_RECOMPUTE
+    // Negative-control only (forced rows lat16-floor-*): the pre-lat16 recomputation.
+    return snapshot_exclusive_floor(unresolved_snapshots_[slot].state->snapshot);
+#else
+    return unresolved_snapshots_[slot].cut;
+#endif
+}
+
+void ScatterArenaPool::recount_snapshot_floor() {
+    SnapshotFloor exact;
+    for (size_t i = 0; i < unresolved_snapshots_.size(); i++) {
+        const uint64_t cut = counted_cut(i);
+        if (cut < exact.floor) {
+            exact.floor = cut;
+            exact.refs = 1;
+        } else if (cut == exact.floor) {
+            exact.refs++;
+        }
+    }
+    unresolved_snapshot_floor_ = exact.floor;
+    unresolved_floor_refs_ = exact.refs;
+}
+
+#if TOMO_STRICT_BUILD && !defined(TOMO_POOL20_NC_LAST_WRITER)
+// POOL20 (xshard.h, ONE PUBLISHED READ CUT): the strict engine's slot is the minimum over every
+// pool of the IO thread that holds a finite floor -- its own pool and the private pools of the EXEC
+// states it dispatched -- so no pool's publication can lift it over a cut another pool still
+// holds. Each pool keeps its exact local minimum (published_snapshot_floor_); a pool joins its IO's
+// list when that minimum becomes finite and leaves it at UINT64_MAX. The list is short (the IO pool
+// and the EXEC states with a registered RANDOMKEY/PFCOUNT child), IO-thread only, and walked only
+// when a member's minimum changes. The store is still seq_cst, and still precedes the
+// registration's confirmation load (register_snapshot); a registration that leaves the slot
+// unchanged is already covered by a lower floor in the slot.
+void ScatterArenaPool::floor_unlink() {
+    ScatterArenaPool*& head = floor_server_->strict_floor_pools(floor_io_);
+    if (floor_prev_)
+        floor_prev_->floor_next_ = floor_next_;
+    else
+        head = floor_next_;
+    if (floor_next_) floor_next_->floor_prev_ = floor_prev_;
+    floor_next_ = floor_prev_ = nullptr;
+    floor_linked_ = false;
+}
+
+void ScatterArenaPool::publish_snapshot_floor(Server& server, uint32_t owner_io) {
+    const uint64_t floor = std::min(unresolved_snapshot_floor_, holds_.floor());
+    if (floor == published_snapshot_floor_) return;
+    published_snapshot_floor_ = floor;
+    // A pool serves one IO while it holds a floor (a recycled EXEC state's pool may move between
+    // IOs only after its last cut is gone, when it is no longer linked).
+    if (floor_linked_ && (floor_server_ != &server || floor_io_ != owner_io)) std::abort();
+    ScatterArenaPool*& head = server.strict_floor_pools(owner_io);
+    if (floor != UINT64_MAX && !floor_linked_) {
+        floor_server_ = &server;
+        floor_io_ = owner_io;
+        floor_prev_ = nullptr;
+        floor_next_ = head;
+        if (head) head->floor_prev_ = this;
+        head = this;
+        floor_linked_ = true;
+    } else if (floor == UINT64_MAX && floor_linked_) {
+        floor_unlink();
+    }
+    uint64_t slot = UINT64_MAX;
+    for (const ScatterArenaPool* pool = head; pool; pool = pool->floor_next_)
+        slot = std::min(slot, pool->published_snapshot_floor_);
+    uint64_t& stored = server.strict_floor_slot(owner_io);
+    if (slot != stored) {
+        stored = slot;
+        server.publish_atomic_read_floor(owner_io, slot);
+    }
+}
+#else
+#if TOMO_STRICT_BUILD
+void ScatterArenaPool::floor_unlink() {}  // negative-control image: no list (last writer wins)
+#endif
 void ScatterArenaPool::publish_snapshot_floor(Server& server, uint32_t owner_io) {
     const uint64_t floor = std::min(unresolved_snapshot_floor_, holds_.floor());
     if (floor != published_snapshot_floor_) {
@@ -490,6 +556,7 @@ void ScatterArenaPool::publish_snapshot_floor(Server& server, uint32_t owner_io)
         server.publish_atomic_read_floor(owner_io, floor);
     }
 }
+#endif
 
 uint64_t ScatterArenaPool::plain_hold_begin(Server& server, PlainReadHold& hold, uint64_t cut,
                                            uint16_t next_id, uint8_t& bucket, uint32_t owner_io) {
@@ -582,14 +649,14 @@ void ScatterArenaPool::plain_hold_discard(Server& server, PlainReadHold& hold, u
 }
 
 bool ScatterArenaPool::register_snapshot(Server& server, SnapshotCut* state, uint32_t owner_io) {
+    uint64_t cut = snapshot_exclusive_floor(state->snapshot);
     try {
-        unresolved_snapshots_.push_back(state);
+        unresolved_snapshots_.push_back({state, cut});  // LAT16: the floor it is counted under
     } catch (const std::bad_alloc&) {
         return false;
     }
     state->snapshot_slot = static_cast<uint32_t>(unresolved_snapshots_.size() - 1);
     state->snapshot_registered = true;
-    uint64_t cut = snapshot_exclusive_floor(state->snapshot);
     if (cut < unresolved_snapshot_floor_) {
         unresolved_snapshot_floor_ = cut;
         unresolved_floor_refs_ = 1;
@@ -611,6 +678,7 @@ bool ScatterArenaPool::register_snapshot(Server& server, SnapshotCut* state, uin
         const uint64_t old_cut = cut;
         state->snapshot = confirmed;
         cut = snapshot_exclusive_floor(confirmed);
+        unresolved_snapshots_[state->snapshot_slot].cut = cut;
         if (old_cut == unresolved_snapshot_floor_) {
             if (!unresolved_floor_refs_) std::abort();
             unresolved_floor_refs_--;
@@ -621,11 +689,7 @@ bool ScatterArenaPool::register_snapshot(Server& server, SnapshotCut* state, uin
         } else if (cut == unresolved_snapshot_floor_) {
             unresolved_floor_refs_++;
         }
-        if (!unresolved_floor_refs_) {
-            const SnapshotFloor exact = active_snapshot_floor(unresolved_snapshots_);
-            unresolved_snapshot_floor_ = exact.floor;
-            unresolved_floor_refs_ = exact.refs;
-        }
+        if (!unresolved_floor_refs_) recount_snapshot_floor();
         publish_snapshot_floor(server, owner_io);
     }
     return true;
@@ -635,25 +699,21 @@ void ScatterArenaPool::unregister_snapshot(Server& server, SnapshotCut* state, u
     if (!state->snapshot_registered) return;
     const uint32_t slot = state->snapshot_slot;
     if (slot != UINT32_MAX) {
-        if (slot >= unresolved_snapshots_.size() || unresolved_snapshots_[slot] != state)
+        if (slot >= unresolved_snapshots_.size() || unresolved_snapshots_[slot].state != state)
             std::abort();
-        const uint64_t cut = snapshot_exclusive_floor(state->snapshot);
+        const uint64_t cut = counted_cut(slot);  // LAT16: the floor it was counted under
         if (cut == unresolved_snapshot_floor_) {
             if (!unresolved_floor_refs_) std::abort();
             unresolved_floor_refs_--;
         }
-        SnapshotCut* moved = unresolved_snapshots_.back();
+        const RegisteredCut moved = unresolved_snapshots_.back();
         unresolved_snapshots_[slot] = moved;
-        moved->snapshot_slot = slot;
+        moved.state->snapshot_slot = slot;
         unresolved_snapshots_.pop_back();
         state->snapshot_slot = UINT32_MAX;
     }
     state->snapshot_registered = false;
-    if (!unresolved_floor_refs_) {
-        const SnapshotFloor exact = active_snapshot_floor(unresolved_snapshots_);
-        unresolved_snapshot_floor_ = exact.floor;
-        unresolved_floor_refs_ = exact.refs;
-    }
+    if (!unresolved_floor_refs_) recount_snapshot_floor();
     publish_snapshot_floor(server, owner_io);
 }
 
@@ -661,35 +721,74 @@ uint32_t ScatterArenaPool::refresh_snapshot_floor(Server& server, uint32_t owner
     const uint64_t completed = server.atomic_snapshot_completions(owner_io);
     if (completed == observed_snapshot_completions_) return 0;
     observed_snapshot_completions_ = completed;
+#if TOMO_STRICT_BUILD
+    // STRICT14 LEANWIN: lean readers an owner accepted (strict14_window_done) free their slots here,
+    // in the same pass as the completed cuts below.
+    for (size_t i = 0; i < lean_slots_.size();) {
+        ScatterState* reader = lean_slots_[i];
+        if (reader->strict_lean->window_done.load(std::memory_order_acquire))
+            lean_slot_release(reader);  // moves the last slot into i
+        else
+            ++i;
+    }
+#endif
     for (size_t i = 0; i < unresolved_snapshots_.size();) {
-        SnapshotCut* state = unresolved_snapshots_[i];
+        SnapshotCut* state = unresolved_snapshots_[i].state;
         if (!state->snapshot_complete.load(std::memory_order_acquire)) {
             i++;
             continue;
         }
-        const uint64_t cut = snapshot_exclusive_floor(state->snapshot);
+        const uint64_t cut = counted_cut(i);  // LAT16: the floor it was counted under
         if (cut == unresolved_snapshot_floor_) {
             if (!unresolved_floor_refs_) std::abort();
             unresolved_floor_refs_--;
         }
-        SnapshotCut* moved = unresolved_snapshots_.back();
+        const RegisteredCut moved = unresolved_snapshots_.back();
         unresolved_snapshots_[i] = moved;
-        moved->snapshot_slot = static_cast<uint32_t>(i);
+        moved.state->snapshot_slot = static_cast<uint32_t>(i);
         unresolved_snapshots_.pop_back();
         state->snapshot_slot = UINT32_MAX;
     }
-    if (!unresolved_floor_refs_) {
-        const SnapshotFloor exact = active_snapshot_floor(unresolved_snapshots_);
-        unresolved_snapshot_floor_ = exact.floor;
-        unresolved_floor_refs_ = exact.refs;
-    }
+    if (!unresolved_floor_refs_) recount_snapshot_floor();
     publish_snapshot_floor(server, owner_io);
     return 1;
 }
 
+#if TOMO_STRICT_BUILD
+// STRICT14 LEANWIN: one window for the cuts and the lean readers' admission-only slots.
+bool ScatterArenaPool::can_register_snapshot(uint32_t limit) const {
+    return limit != 0 && unresolved_snapshots_.size() + lean_slots_.size() < limit;
+}
+
+bool ScatterArenaPool::lean_slot_take(ScatterState* reader) {
+    if (!reader->strict_lean || reader->strict_lean->window_slot) std::abort();
+    try {
+        lean_slots_.push_back(reader);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    reader->strict_lean->window_index = static_cast<uint32_t>(lean_slots_.size() - 1);
+    reader->strict_lean->window_slot = true;
+    return true;
+}
+
+void ScatterArenaPool::lean_slot_release(ScatterState* reader) {
+    StrictLeanState& lean = *reader->strict_lean;
+    if (!lean.window_slot) return;
+    const uint32_t index = lean.window_index;
+    if (index >= lean_slots_.size() || lean_slots_[index] != reader) std::abort();
+    ScatterState* moved = lean_slots_.back();
+    lean_slots_[index] = moved;
+    moved->strict_lean->window_index = index;
+    lean_slots_.pop_back();
+    lean.window_index = UINT32_MAX;
+    lean.window_slot = false;
+}
+#else
 bool ScatterArenaPool::can_register_snapshot(uint32_t limit) const {
     return limit != 0 && unresolved_snapshots_.size() < limit;
 }
+#endif
 
 void ScatterArenaPool::defer_destroy(ScatterState* state) {
     try {
@@ -1061,10 +1160,16 @@ bool xshard_tasks_share_key(const Task& older, Op& older_op, const Task& younger
 // unstamped op -- a write, or any op parsed while the engine had no atomic tracking at all -- keeps
 // the newest world, exactly as before.
 uint64_t plain_read_cut(Server& server, const Op& op, uint64_t now) {
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_READ_PUBLICATION_CUT)
+    (void)server;
+    (void)op;
+    return now;
+#else
     if (!op.has_read_cut()) return now;
     const uint64_t cut = op.read_cut(now);
     if (cut != now) server.note_atomic_read_cut_held();
     return cut;
+#endif
 }
 
 bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_conn_id,
@@ -1158,7 +1263,11 @@ bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_
         }
         if (recorded.empty()) return true;
 
-        if (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) {
+        if (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))
+#if TOMO_STRICT_BUILD
+            || !std::strcmp(op.spec->name, "PFCOUNT")
+#endif
+        ) {
             store.atomic_set_read_context(plain_read_cut(server, op, cleanup_cutoff),
                                           origin_conn_id);
             return true;
@@ -1285,7 +1394,11 @@ bool xshard_plain_prepare(Server& server, Shard& shard, Op& op, uint64_t origin_
     if (!store.atomic_needs_version(op.hash, routed)) {
         return true;
     }
-    if (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))) {
+    if (!(op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite))
+#if TOMO_STRICT_BUILD
+            || !std::strcmp(op.spec->name, "PFCOUNT")
+#endif
+        ) {
         store.atomic_set_read_context(plain_read_cut(server, op, cleanup_cutoff), origin_conn_id);
         return true;
     }

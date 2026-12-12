@@ -497,6 +497,19 @@ enum class NetIoEngine : uint8_t { Uring = 0, Epoll = 1 };
 // Boot-latched loop architecture: 2s uses dedicated IO and executor threads; 1s gives
 // every selected physical thread both loop objects. split/fused are accepted aliases.
 enum class ThreadMode : uint8_t { Split = 0, Fused = 1 };
+// Split mode (2s) and the FLIP role controller exist only in the tomokv-split TEST build
+// (TOMO_SPLIT_BUILD=1: `make tomokv-split`, build/split/tomokv-split, never installed).
+// The default build compiles both out: it is fused (1s) only, refuses --thread-mode 2s and
+// --flip-auto 1 at boot naming tomokv-split, and accepts --thread-mode 1s and --flip-auto 0
+// as no-ops. kSplitBuild is a compile-time constant, so split-only branches fold away.
+#ifndef TOMO_SPLIT_BUILD
+#define TOMO_SPLIT_BUILD 0
+#endif
+inline constexpr bool kSplitBuild = TOMO_SPLIT_BUILD != 0;
+// A split-mode boot of the split build. Always false (a constant) in the default build.
+inline constexpr bool thread_mode_split(ThreadMode mode) {
+    return kSplitBuild && mode == ThreadMode::Split;
+}
 enum class TlsAuthClients : uint8_t { Yes = 0, No = 1, Optional = 2 };
 
 // Owned scalar encoding settings with static name/alias metadata. Boot or the serialized
@@ -735,8 +748,8 @@ struct Config {
     bool appendonly = false;
     // AOF sync-policy enum; default everysec; accepts always, everysec or no.
     AppendFsyncPolicy appendfsync = AppendFsyncPolicy::Everysec;
-    // Boot mode enum; default 2s/split; also accepts 1s/fused.
-    ThreadMode thread_mode = ThreadMode::Split;
+    // Boot mode enum; default 2s/split in tomokv-split, 1s/fused (the only mode) in tomokv.
+    ThreadMode thread_mode = kSplitBuild ? ThreadMode::Split : ThreadMode::Fused;
     // Boot GET/MGET local-read switch; default 0/off, 1 enables in 1s or shard-less 2s IO,
     // -1 invalid. Armed writes use immutable replacement and QSBR; local replies copy.
     uint32_t read_local = 0;
@@ -746,6 +759,9 @@ struct Config {
     const char* appenddirname = "appendonlydir";
     // Live growth percentage; default 100, 0 disables automatic rewriting, -1 invalid.
     uint32_t auto_aof_rewrite_percentage = 100;
+    // Boot session program order; 0 preserves relaxed ordering, 1 serializes effects.
+    // Uses the four-byte alignment hole before auto_aof_rewrite_min_size.
+    uint32_t strict_order = 0;
     // Live rewrite minimum in bytes; default 64 MiB, 0 removes this size floor, -1 invalid.
     uint64_t auto_aof_rewrite_min_size = 64ull * 1024 * 1024;
     // Live AOF timestamp yes/no switch; default no; numeric 0/-1 invalid.
@@ -938,7 +954,7 @@ bool reorder_available();
 // Capability query for INFO and serverless fixtures. Boot validation refuses
 // split priority requests before the offline twin can disable scheduling.
 inline int32_t reorder_for_mode(int32_t requested, ThreadMode mode) {
-    return mode == ThreadMode::Fused ? requested : 0;
+    return thread_mode_split(mode) ? 0 : requested;
 }
 
 inline constexpr uint32_t cfg_default_shards(uint32_t executors) {
@@ -1486,9 +1502,18 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
             }
         } else if (!std::strcmp(a, "--thread-mode")) {
             const char* value = next(nullptr);
-            if (value && (!std::strcmp(value, "2s") || !std::strcmp(value, "split")))
+            if (value && (!std::strcmp(value, "2s") || !std::strcmp(value, "split"))) {
+#if TOMO_SPLIT_BUILD
                 cfg.thread_mode = ThreadMode::Split;
-            else if (value && (!std::strcmp(value, "1s") || !std::strcmp(value, "fused")))
+#else
+                std::fprintf(diagnostics,
+                             "--thread-mode %s is unavailable: tomokv is fused (1s) only; split "
+                             "mode (2s) and FLIP live in the tomokv-split test build "
+                             "(make tomokv-split)\n",
+                             value);
+                return kConfigError;
+#endif
+            } else if (value && (!std::strcmp(value, "1s") || !std::strcmp(value, "fused")))
                 cfg.thread_mode = ThreadMode::Fused;
             else {
                 std::fprintf(diagnostics,
@@ -1531,6 +1556,11 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 cfg.shards = Config::kShardsAuto;
             else if (!cfg_parse_u32(value, cfg.shards) || cfg.shards == 0 || cfg.shards > 256) {
                 std::fprintf(diagnostics, "--shards wants -1 (auto) or 1..256\n");
+                return kConfigError;
+            }
+        } else if (!std::strcmp(a, "--strict-order")) {
+            if (!cfg_parse_u32(next(nullptr), cfg.strict_order) || cfg.strict_order > 1) {
+                std::fprintf(diagnostics, "--strict-order wants 0 or 1\n");
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--reorder")) {
@@ -1597,6 +1627,15 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--flip-auto wants 0 or 1\n");
                 return kConfigError;
             }
+#if !TOMO_SPLIT_BUILD
+            if (cfg.flip_auto) {
+                std::fprintf(diagnostics,
+                             "--flip-auto 1 is unavailable: tomokv is fused (1s) only; FLIP and "
+                             "split mode (2s) live in the tomokv-split test build "
+                             "(make tomokv-split)\n");
+                return kConfigError;
+            }
+#endif
         } else if (!std::strcmp(a, "--maxmemory")) {
             if (!cfg_parse_memory(next(nullptr), cfg.maxmemory)) {
                 std::fprintf(diagnostics, "--maxmemory wants a Redis memory value (0 disables)\n");
@@ -1870,8 +1909,14 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  conf file: `name value` per line, # comments; same names as the flags\n"
                 "  without the leading --; `pin no` spells --no-pin. CLI flags override the\n"
                 "  file. See tomokv.conf in the repo root for the annotated full set.\n"
+#if TOMO_SPLIT_BUILD
                 "  threading: --thread-mode 2s|1s --read-local 0|1 (defaults 2s, 0)\n"
                 "             (split/fused are mode aliases)\n"
+#else
+                "  threading: --thread-mode 1s --read-local 0|1 (defaults 1s, 0)\n"
+                "             (fused alias; split mode 2s and FLIP: tomokv-split test build)\n"
+#endif
+                "    --strict-order 0|1 (default 0) per-connection program order in every mode\n"
                 "    --reorder 0|1 (default 0) fused off/on shadow priority; 1 requires --thread-mode 1s\n"
                 "    --wb-policy 0|1|2 (default 2) flush-all|composite half|IF/ID groups\n"
                 "    --wb-small-pipe 0..64 (default 64; 0 = half rule)\n"
@@ -1885,7 +1930,11 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  load balancing: --key-lb 0|1 --client-lb 0|1 (defaults 1 and 0)\n"
                 "  accept placement: --accept-balance 0..255 (boot-only, default 1, 0 = kernel spread)\n"
                 "  key planner: --key-lb-damping -1|0|N (default -1, 0 = PRE policy)\n"
+#if TOMO_SPLIT_BUILD
                 "  flip controller: --flip-auto 0|1\n"
+#else
+                "  flip controller: --flip-auto 0 (accepted no-op; FLIP: tomokv-split)\n"
+#endif
                 "    --zc-min N                  owner GET borrows at >= N bytes (0=off; local reads copy)\n"
                 "    --embed-budget PERCENT      embedding allocation overhead (0..100; default 25)\n"
                 "  cache: --maxmemory BYTES --maxmemory-policy POLICY\n"
@@ -1988,25 +2037,29 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
         std::fprintf(stderr, "--shard-home must contain shard:thread pairs\n");
         return kConfigError;
     }
-    if (cfg.thread_mode == ThreadMode::Split && cfg.read_local) {
+    if (thread_mode_split(cfg.thread_mode) && cfg.read_local) {
         std::fprintf(stderr, "--read-local 1 requires --thread-mode 1s\n");
         return kConfigError;
     }
-    if (cfg.thread_mode == ThreadMode::Split && cfg.reorder == 1) {
+    if (thread_mode_split(cfg.thread_mode) && cfg.reorder == 1) {
         std::fprintf(stderr, "--reorder 1 requires --thread-mode 1s\n");
+        return kConfigError;
+    }
+    if (cfg.strict_order > 1) {
+        std::fprintf(stderr, "--strict-order wants 0 or 1\n");
         return kConfigError;
     }
     if (cfg.reorder > 1) {
         std::fprintf(stderr, "--reorder wants 0 or 1\n");
         return kConfigError;
     }
-    if (cfg.thread_mode == ThreadMode::Fused && (cfg.even_ifid || cfg.even_ex)) {
+    if (!thread_mode_split(cfg.thread_mode) && (cfg.even_ifid || cfg.even_ex)) {
         std::fprintf(
             stderr,
             "--ratio is unavailable with --thread-mode 1s: every thread handles networking and execution\n");
         return kConfigError;
     }
-    if (cfg.thread_mode == ThreadMode::Fused && cfg.flip_auto) {
+    if (!thread_mode_split(cfg.thread_mode) && cfg.flip_auto) {
         std::fprintf(stderr, "--flip-auto is unavailable with --thread-mode 1s\n");
         return kConfigError;
     }

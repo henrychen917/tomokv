@@ -196,7 +196,7 @@ void suite(Server& server) {
     }
     for (uint32_t i = 0; i < command_registry_size(); ++i) {
         const auto* spec = command_registry_at(i);
-        if (spec->script_extended) require(covered.contains(spec->name), spec->name);
+        if (spec->script_extended()) require(covered.contains(spec->name), spec->name);
     }
     // Safe exclusions, declaration checks, read-only enforcement and no-key forms.
     Request no_keys({"EVAL", "return redis.call('PING')", "0"});

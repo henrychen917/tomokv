@@ -592,10 +592,20 @@ bool ExLoopT<Fused>::execute_resumed_latency(const Task& task) {
     flush_xshard_commits_timed();
     return result;
 }
+// splitout residue: the split executor (ExLoopT<false>) instance stays in the default objects
+// (and strict-configured unit fixtures) because unit programs use ExLoop as their harness; no
+// tomokv path reaches it. The strict engine linked into tomokv carries none of it.
+#if TOMO_SPLIT_BUILD || !TOMO_STRICT_BUILD || defined(TOMO_MDBQSBR_TEST)
 template void ExLoopT<false>::exec_batch_latency<false>(ExLoopT*, const Task*, uint32_t);
+#endif
 template void ExLoopT<true>::exec_batch_latency<false>(ExLoopT*, const Task*, uint32_t);
 template void ExLoopT<true>::exec_batch_latency<true>(ExLoopT*, const Task*, uint32_t);
+// splitout residue: the split executor (ExLoopT<false>) instance stays in the default objects
+// (and strict-configured unit fixtures) because unit programs use ExLoop as their harness; no
+// tomokv path reaches it. The strict engine linked into tomokv carries none of it.
+#if TOMO_SPLIT_BUILD || !TOMO_STRICT_BUILD || defined(TOMO_MDBQSBR_TEST)
 template bool ExLoopT<false>::execute_resumed_latency<false>(const Task&);
+#endif
 template bool ExLoopT<true>::execute_resumed_latency<false>(const Task&);
 template bool ExLoopT<true>::execute_resumed_latency<true>(const Task&);
 }  // namespace tomo

@@ -37,6 +37,14 @@ def emit(root, output):
     code[0] = code[0].replace('= 32;', '= ' + quantum[1] + ';')
     for filename, prefix in [('src/core/io_loop.h', ''), ('src/core/reorder.cc', 'r7_')]:
         source = cpp.read(root / filename)
+        # Strict/default selection now lives in parse_entry. Prove that both
+        # branches forward the exact template arguments before recording its
+        # call sites through the same parser policy below.
+        entry = cpp.function(cpp.Source(cpp.read(root / 'src/core/io_loop.h')), prefix + 'parse_entry')
+        forwarded = cpp.findall(r'return\s+(\w+)<([^>]+)>\(c\);', entry)
+        assert [(name, re.sub(r'\s+', '', args)) for name, args in forwarded] == [
+            (prefix + 'strict_dispatch', 'NoBorrow,BatchOps'),
+            (prefix + 'parse_and_dispatch', 'NoBorrow,BatchOps')], 'parse entry forwards both policies'
         parser = method(source, prefix + 'parse_and_dispatch')
         defaults = parser[:parser.index('DispatchResult')].strip()
         formula = cpp.search(r'static constexpr bool Fused = ([\s\S]*?);', parser)
@@ -49,8 +57,11 @@ def emit(root, output):
                     guards[0] + ', ' + guards[1] + '};\n}')
         for name in ('flush_ready',):
             body = method(source, prefix + name)
-            calls = cpp.findall(r'\b' + prefix + r'parse_and_dispatch<[^>]+>\(c\)', body)
+            calls = cpp.findall(r'\b' + prefix + r'parse_entry<[^>]+>\(c\)', body)
             assert len(calls) == 6, (name, 'six TLS/plain/pause parse sites')
+            calls = [call.replace(prefix + 'parse_entry<', prefix + 'parse_and_dispatch<', 1)
+                     .replace('>(c)', ', false>(c)', 1)
+                     for call in calls]
             code.append('template<bool Fused> consteval bool ' + name + '() {\n'
                         'void* c = nullptr;\nconstexpr bool no_borrow[] = {true,false,false,true,false,false};\n'
                         'const Policy sites[] = {' + ',\n'.join(calls) + '};\n'

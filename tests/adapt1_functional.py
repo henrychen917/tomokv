@@ -29,6 +29,7 @@ ARMS = {'default': [], 'off': ['--uring-recv-ring', '0', '--pass-requests', '0']
 class Server:
     def __init__(self, args, mode, arm, pressure=False):
         self.port = args.port
+        self.client_cores = getattr(args, 'client_cores', None) or '64-111'  # memtier CPUs (recvstall)
         label = mode + '-' + arm + ('-pressure' if pressure else '')
         self.out = args.output / label
         self.out.mkdir(parents=True, exist_ok=False)
@@ -36,7 +37,9 @@ class Server:
         data = data_root / label if data_root else self.out / 'data'
         data.mkdir(parents=True, exist_ok=False)
         free_port(self.port)
-        cores = ('0-1' if mode == '1s' else '0-3') if pressure else '0-7'
+        # --cores / --pressure-cores (recvstall): default to the original fixed CPUs.
+        cores = ((getattr(args, 'pressure_cores', None) or ('0-1' if mode == '1s' else '0-3')) if pressure
+                 else (getattr(args, 'cores', None) or '0-7'))
         argv = ['taskset', '-c', cores, str(args.binary), '--bind', '127.0.0.1',
                 '--port', str(self.port), '--save', '', '--appendonly', 'no',
                 '--protected-mode', 'no', '--dir', str(data), '--thread-mode', mode,
@@ -108,7 +111,7 @@ def smoke(server):
     for pipeline in (1, 32):
         for ratio in ('0:1', '1:0'):
             label = 'p%d-%s' % (pipeline, 'get' if ratio == '0:1' else 'set')
-            argv = ['taskset', '-c', '64-111', MEMTIER, '--server', '127.0.0.1', '--port', str(server.port),
+            argv = ['taskset', '-c', server.client_cores, MEMTIER, '--server', '127.0.0.1', '--port', str(server.port),
                     '--threads', '4', '--clients', '32', '--distinct-client-seed', '--test-time', '10',
                     '--pipeline', str(pipeline), '--ratio', ratio, '--data-size', '256',
                     '--key-prefix', 'adapt1:', '--key-minimum', '1', '--key-maximum', '10000', '--hide-histogram']
@@ -182,15 +185,32 @@ def integrity(server):
             c=Conn(server.port,30); cid=c.call('CLIENT','ID'); started=threading.Event(); failed=[]
             c.sock.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,4096)
             c.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+            # bugs9: the kill must land while this pipeline is still being sent. The old check
+            # slept 20 ms and required the 8 MiB writer to still be blocked; under concurrent
+            # load the sleep overran while the server drained the whole flood, a timing flake on
+            # every image. Now the flood (64 KiB ECHO frames, up to 64 MiB) runs until the kill,
+            # the kill waits for >= 4 frames to have left the client, and the writer must still
+            # be mid-pipeline when the kill is sent and must end by the kill, never by finishing.
+            chunk=frame('ECHO',b'k'*65536); sent=[0]; finished=[False]
             def flood():
                 started.set()
-                try: c.sock.sendall(frame('ECHO',b'k'*65536)*128)
+                try:
+                    for _ in range(1024):
+                        c.sock.sendall(chunk); sent[0]+=1
+                    finished[0]=True
                 except OSError as e: failed.append(str(e))
-            t=threading.Thread(target=flood); t.start(); started.wait(); time.sleep(.02)
-            require(t.is_alive(), 'kill window never opened')
+            t=threading.Thread(target=flood); t.start(); started.wait()
+            deadline=time.monotonic()+10
+            while sent[0]<4 and t.is_alive() and time.monotonic()<deadline: time.sleep(.001)
+            require(t.is_alive() and not finished[0] and not failed and sent[0]>=4,
+                    ('kill window never opened', sent[0], finished[0], failed))
             require(admin.call('CLIENT','KILL','ID',cid)==1, 'kill selected client')
-            c.sock.shutdown(socket.SHUT_RDWR); t.join(5); c.close()
+            # The writer is mid-send, so the kill's reset can disconnect the socket first (ENOTCONN).
+            try: c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            t.join(5); c.close()
             require(not t.is_alive(), 'killed writer survived')
+            require(not finished[0], ('flood completed before the kill', sent[0]))
     return dict(status='PASS', exact_pairs=pairs, resets=16, killed_pipelines=4,
                 multi_exec=True, blocking=True, pubsub=True, scripts=True, boot_only_config=True)
 
@@ -296,6 +316,8 @@ def main():
     p.add_argument('--data-dir',type=Path,help='optional server data directory inside this worktree')
     p.add_argument('--port',type=int,default=24101); p.add_argument('--arms',nargs='+',choices=ARMS,default=list(ARMS))
     p.add_argument('--modes',nargs='+',choices=['1s','2s'],default=['1s','2s'])
+    p.add_argument('--cores',default='0-7'); p.add_argument('--pressure-cores',default=None)
+    p.add_argument('--client-cores',default='64-111')
     p.add_argument('--extra', nargs=argparse.REMAINDER, default=[])
     p.add_argument('--phase',choices=['all','smoke','integrity','pressure','migration'],default='all'); args=p.parse_args()
     args.binary=args.binary.resolve(); args.output=args.output.resolve()

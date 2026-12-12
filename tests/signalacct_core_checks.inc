@@ -4,6 +4,7 @@ struct SignalClock {
     static uint64_t now() { return time++; }
 };
 
+#if TOMO_SPLIT_BUILD  // the FLIP physical picker and controller model (split build)
 static uint32_t signalacct_physical(bool legacy, bool pinned) {
     Fixture f;
     if (pinned) {
@@ -102,6 +103,8 @@ static void signalacct() {
             "corrected signal changes physical victim from 1 to 2");
     signalacct_physical(false, false);
 }
+
+#endif
 
 template <bool Fused>
 static void signalacct_report() {

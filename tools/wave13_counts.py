@@ -21,11 +21,14 @@ def symbols(binary):
         if len(f)==4 and f[2] in ('t','T','w','W'): rows.append([int(f[0],16),int(f[0],16)+int(f[1],16),f[3]])
     names=subprocess.check_output(['c++filt'],input='\n'.join(r[2] for r in rows),text=True).splitlines()
     return [r+[name] for r,name in zip(rows,names)]
-def build(label,source,objects,namespace,fixture):
+def build(label,source,objects,namespace,fixture,*,split=False):
     dest=BUILD/'scopes'/(label+'-'+namespace);dest.mkdir(parents=True,exist_ok=True)
-    recipe=subprocess.check_output(['make','-C',str(source),'BUILD_ROOT='+str(objects),'-n','-W',str(objects/'src/main.o'),'all'],text=True)
-    link=shlex.split(next(l for l in recipe.splitlines() if ' -o '+str(objects/'tomokv')+' ' in l))
+    image=objects/('tomokv-split' if split else 'tomokv')
+    recipe=subprocess.check_output(['make','-C',str(source),'BUILD_ROOT='+str(objects),
+        *(['TOMO_SPLIT_BUILD=1'] if split else []),'-n','-W',str(objects/'src/main.o'),'all'],text=True)
+    link=shlex.split(next(l for l in recipe.splitlines() if ' -o '+str(image)+' ' in l))
     flags=['g++','-std=c++20','-O2','-g','-march=native','-pthread','-DTOMO_JEMALLOC','-I'+str(source)]
+    if split:flags+=['-DTOMO_SPLIT_BUILD=1']
     if namespace=='db0':flags+=['-DTOMO_SINGLE_DATABASE=1','-Dtomo=tomo_db0']
     compile=flags+['-c',str(ROOT/fixture),'-o',str(dest/'probe.o')]
     rename=['objcopy','--redefine-sym','main=scriptfix3_original_main',str(objects/'db0/src/main.o'),str(dest/'original-main.o')]
@@ -33,7 +36,7 @@ def build(label,source,objects,namespace,fixture):
     link+=[str(dest/'probe.o')];link[link.index('-o')+1]=str(dest/'probe')
     with (dest/'build.log').open('w') as log:
         for cmd in (compile,rename,link):subprocess.run(cmd,cwd=source,stdout=log,stderr=subprocess.STDOUT,check=True)
-    save(DOC/label/(namespace+'-build.json'),dict(compile=compile,rename=rename,link=link,probe_sha256=sha(dest/'probe'),server_sha256=sha(objects/'tomokv'),fixture_sha256=sha(ROOT/fixture)))
+    save(DOC/label/(namespace+'-build.json'),dict(compile=compile,rename=rename,link=link,probe_sha256=sha(dest/'probe'),server_image=str(image),server_sha256=sha(image),fixture_sha256=sha(ROOT/fixture)))
     return dest/'probe'
 def prepare(binary,objects,namespace,domain):
     syms=symbols(binary);prefix='tomo::' if namespace=='normal' else 'tomo_db0::'

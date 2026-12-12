@@ -251,6 +251,10 @@ static void writeback_time_grammar() {
     for (const char* value : {"-1", "3", "02", "+2", ""}) (void)rejection_text({"--wb-policy", value});
     if (Config{}.wb_small_pipe != 64 || Config{}.wb_complete_wait_us != -1 || sizeof(Config) != 624)
         fail("writeback defaults/layout");
+    for (const char* retired : {"--read-local-order", "--read-local-hash"})
+        for (const char* value : {"-1", "0", "1", "2", "256"})
+            for (bool file : {false, true})
+                (void)rejection_text({retired, value}, false, file);
     for (const char* value : {"-1", "0", "1", "200", "2147483647"}) {
         Config cfg; ConfigParseState state;
         std::vector<std::string> storage = {"--wb-complete-wait-us", value};
@@ -648,6 +652,45 @@ int main(int argc, char** argv) {
                 if (!parses_read_local_cell(mode, lane, reorder, "epoll"))
                     fail("epoll read-local/reorder validation differs");
             }
+
+    static_assert(sizeof(tomo::Config) == 624);
+    static_assert(offsetof(tomo::Config, strict_order) == 292);
+    static_assert(offsetof(tomo::Config, auto_aof_rewrite_min_size) == 296);
+    if (tomo::Config{}.strict_order != 0) fail("strict-order default differs");
+    for (const char* bad : {"-1", "2", "yes", "1x", ""})
+        if (!rejects({"--strict-order", bad})) fail("invalid strict-order accepted");
+    if (!rejects({"--strict-order"})) fail("missing strict-order accepted");
+    for (const char* strict : {"0", "1"})
+        for (const char* mode : {"1s", "2s"})
+            for (const char* lane : {"0", "1"})
+                for (const char* ro : {"0", "1"})
+                    for (const char* atomic : {"0", "1"})
+                        for (const char* engine : {"uring", "epoll"}) {
+                            if (*mode == '2' && (*lane == '1' || *ro == '1')) continue;
+                            tomo::Config cfg;
+                            tomo::ConfigParseState state;
+                            const std::vector<const char*> args = {
+                                "--strict-order", strict, "--thread-mode", mode,
+                                "--read-local", lane, "--reorder", ro,
+                                "--atomic", atomic, "--net-io", engine};
+                            StderrSilencer quiet;
+                            if (tomo::parse_config_args(args, cfg, state, 2, "strict") != tomo::kConfigParsed ||
+                                tomo::validate_config(cfg) != tomo::kConfigParsed ||
+                                cfg.strict_order != static_cast<unsigned>(*strict - '0'))
+                                fail("strict-order supported configuration rejected");
+                        }
+    {
+        tomo::Config cfg;
+        tomo::ConfigParseState state;
+        std::vector<std::string> args{"--strict-order", "1"};
+        std::vector<size_t> ends{2};
+        if (tomo::parse_config_file(args, ends, cfg, state, "test") != tomo::kConfigParsed ||
+            cfg.strict_order != 1) fail("strict-order config-file key rejected");
+        cfg.strict_order = 2;
+        StderrSilencer quiet;
+        if (tomo::validate_config(cfg) != tomo::kConfigError)
+            fail("programmatic strict-order 2 accepted");
+    }
 
     tomo::Config reorder;
     tomo::ConfigParseState reorder_state;

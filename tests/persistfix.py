@@ -259,6 +259,8 @@ class Run:
                 '--auto-aof-rewrite-percentage', '0', '--enable-debug-command', 'yes',
                 '--dir', str(self.root.resolve()), '--net-io', self.args.net_io]
         if self.args.mode == '2s': argv += ['--ratio', self.args.ratio]
+        from splitroute import route
+        argv = route(argv)
         self.process = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.identity.update(pid=self.process.pid, argv=argv)
         self.save_identity()

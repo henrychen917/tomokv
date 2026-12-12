@@ -62,6 +62,13 @@ enum class AofRecordKind : uint8_t {
     GroupDatabaseMap = 9,
     GroupFlush = 10,
     FunctionRestore = 11,
+    // strict13aof: control records of the strict engine's commit-order log. GroupAbort fills the
+    // order slot of a group whose GCMT was reserved before its decision and that then aborted
+    // (group field: its ticket, 0 when none was drawn; expire field: the slot). OrderOrigin opens
+    // an order domain: every later slot of this writer session is >= its group field. Readers
+    // before 1.2 refuse both (control records other than FunctionRestore/GroupCommit).
+    GroupAbort = 12,
+    OrderOrigin = 13,
 };
 
 enum class AofRewriteDebugStage : uint8_t {
@@ -101,6 +108,27 @@ struct AofChunk {
     std::vector<uint64_t> receipt_clients;  // last frame of each connection's record
     bool group_fragment_last = false;
     bool group_commit = false;
+#if TOMO_STRICT_BUILD
+    // strict13aof: the commit-order slots this chunk completes (a plain record's slot sits in the
+    // chunk holding its last byte; a GCMT/abort or FUNCTION chunk holds its one slot; a group
+    // fragment holds none: its GCMT's slot covers it). They replace post_sequence as the writer's
+    // written/submitted/durable frontier keys, so the reply gate's contiguous frontier is the
+    // reader's order frontier.
+    std::vector<uint64_t> slots;
+#endif
+};
+
+// strict13aof: one writer session of the strict engine inside an increment file, opened by an
+// OrderOrigin record. Its records carry commit-order slots; replay keeps exactly the slots of the
+// contiguous run [origin, frontier] (and any slot below origin), so the restored data is a prefix
+// of the session's commit order. Records before the first OrderOrigin (files of the default
+// engine and of 1.1.7) and unslotted records keep the previous replay rules.
+struct AofOrderDomain {
+    uint64_t origin = 0;
+    uint64_t frontier = 0;
+    size_t control_start = 0;
+    std::vector<size_t> section_start;
+    std::vector<uint64_t> slots;  // reader scratch, released once the frontier is known
 };
 
 class AofReplayPlan {
@@ -119,6 +147,9 @@ public:
     std::vector<uint8_t> control_section;
     std::vector<std::string> function_journal;
     std::unordered_set<uint64_t> committed_groups;
+    std::vector<AofOrderDomain> order_domains;  // empty for files without an OrderOrigin
+    uint64_t order_cut_records = 0;             // slotted records beyond their domain frontier
+    std::vector<size_t> order_torn_start;  // per section: start of a unit without its end marker
 };
 
 struct AofOwnerContext {
@@ -150,6 +181,15 @@ public:
     bool finish_group();
     bool flush(AofOwnerContext& context);
     bool has_pending() const { return build_ || !ready_.empty() || !staged_.empty(); }
+#if TOMO_STRICT_BUILD
+    // strict13aof: the plain records one command writes on this producer between begin_unit and
+    // end_unit form one commit-order unit: they share one slot, all but the end are marked joined
+    // (kAofUnitJoined in the group field), and an end marker (a Timestamp-kind record of type
+    // kAofUnitEndType naming the slot) completes it. Replay applies a unit whole or not at all.
+    // Single-record commands need no unit: their one record carries its own slot.
+    void begin_unit();
+    bool end_unit(AofOwnerContext* context);
+#endif
 
 private:
     struct PendingGroup {
@@ -194,7 +234,14 @@ private:
     std::vector<std::unique_ptr<AofChunk>> ready_;
     std::deque<StagedItem> staged_;
     PendingGroup* active_group_ = nullptr;
+    // strict13aof: the open unit's state is owner-thread-local (aof.cc): FlatStore, which holds
+    // this producer, keeps its pinned size.
 };
+
+#if TOMO_STRICT_BUILD
+inline constexpr uint64_t kAofUnitJoined = uint64_t{1} << 63;
+#endif
+inline constexpr uint8_t kAofUnitEndType = 0x55;  // a Timestamp-kind record that ends a unit
 
 class AofManager {
 public:
@@ -329,6 +376,14 @@ public:
     void debug_ack_window(uint32_t producer, Ring& ring);
     void debug_arm_ack_window(uint32_t producer, Slice key);
     void note_buffered(int32_t sid);
+#if TOMO_STRICT_BUILD
+    // strict13aof: one commit-order slot from the post-sequence space (the reply gate's space).
+    uint64_t reserve_order_slot() {
+        return posted_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    // Wake the writer for a reserved GCMT whose group aborted: no fragment post follows it.
+    void nudge_writer(Ring& producer_ring);
+#endif
 
 private:
     friend struct PersistFixTest;
@@ -387,6 +442,12 @@ private:
     bool mark_post_written(uint64_t sequence);
     bool mark_post_submitted(uint64_t sequence);
     bool mark_post_durable(uint64_t sequence);
+#if TOMO_STRICT_BUILD
+    bool mark_slots_written(const AofChunk& chunk);
+    bool mark_slots_submitted(const AofChunk& chunk);
+    bool write_order_origin(ThreadCtx& writer, Ring& ring, int fd, uint64_t origin,
+                            uint64_t& offset);
+#endif
     uint32_t maybe_sync(ThreadCtx& writer, Ring& ring, io_uring_sqe* last_write);
     void wake_gate_waiters(ThreadCtx& writer, Ring& ring);
     bool group_dependencies_ready(const AofGroupDecision& group) const;
@@ -522,5 +583,15 @@ std::shared_ptr<AofGroupDecision> aof_create_group(AofManager& manager,
 void aof_abort_group(const std::shared_ptr<AofGroupDecision>& group);
 bool aof_commit_group(AofManager& manager, const std::shared_ptr<AofGroupDecision>& group,
                       uint64_t ticket, AofOwnerContext& context);
+#if TOMO_STRICT_BUILD
+// strict13aof: reserve the group's GCMT (its commit-order slot) before its decision can become
+// visible. The writer then writes the GCMT once the ticket and every fragment are written, or a
+// GroupAbort record as soon as the group aborts. aof_commit_group later only stores the ticket.
+bool aof_prepare_commit(AofManager& manager, const std::shared_ptr<AofGroupDecision>& group,
+                        AofOwnerContext& context);
+// Abort after aof_prepare_commit: the abort record needs a writer pass that no fragment will cause.
+void aof_abort_prepared(AofManager& manager, const std::shared_ptr<AofGroupDecision>& group,
+                        Ring& ring);
+#endif
 
 }  // namespace tomo

@@ -10,6 +10,9 @@ struct DeferBlockingPublication {
 // fragment with no client raises no notifications, so it takes the pointer form.
 Op* carrier =
     task.client && task.op_id != UINT64_MAX ? &task.client->rob().at(task.op_id) : nullptr;
+#if TOMO_STRICT_BUILD
+order::ExecutionScope ord_multi_scope(owner_thread_id, carrier);
+#endif
 MultiLatencyPart<Tracked> latency_parent(owner_thread_id, carrier);
 const bool notify = carrier && (carrier->spec->flags & CmdFlags::NotifySelected);
 NotifyExecutionScope notify_scope(shard, carrier, notify);
@@ -26,7 +29,12 @@ if (!Arrival && state.kind == MultiStateKind::Execute && !state.read_only && sta
 // ONE EXPIRY CUT FOR THE WHOLE TRANSACTION, on every owner and for every fragment including the
 // WATCH phase below -- redis validates watches inside EXEC's own call, under EXEC's snapshot.
 // Without this, two identical reads in one EXEC could disagree about the same key.
+#if TOMO_STRICT_BUILD
+// The fallback's time cut is published by the last placer below.
+PinnedNowMs now_cut(shard, strict_read_fallback(state) ? 0 : state.now_cut_ms);
+#else
 PinnedNowMs now_cut(shard, state.now_cut_ms);
+#endif
 uint8_t& noted = state.execution_noted[state.slot(static_cast<uint32_t>(shard.id()))];
 if (!(noted & 1u)) {
     shard.note_execution(owner_domain);
@@ -35,6 +43,9 @@ if (!(noted & 1u)) {
 if (state.kind == MultiStateKind::Execute && state.read_only && state.shards.size() == 1 &&
     !state.read_cut_sampled) {
     // A single-shard unit samples on its owner, before its first read.
+#if TOMO_STRICT_BUILD
+    if (!state.snapshot_registered)
+#endif
     state.snapshot = server.atomic_snapshot();
     state.read_cut_sampled = true;
     for (const auto& command : state.commands)
@@ -50,7 +61,7 @@ const auto retry = [&](ExecPollWait wait = ExecPollWait::Dependency) {
     const auto sid = static_cast<uint32_t>(shard.id());
     bool arriving = false;
     if constexpr (Arrival)
-        arriving = state.kind == MultiStateKind::Execute && !state.read_only &&
+        arriving = state.kind == MultiStateKind::Execute && (!state.read_only TOMO_STRICT_LEAN_ARRIVING(state)) &&
             state.shards.size() != 1 &&
             state.watch_arrived.load(std::memory_order_acquire) != state.shards.size();
     return state.watch_shard_done[state.slot(sid)] || arriving ||
@@ -85,6 +96,19 @@ if (state.kind == MultiStateKind::Execute &&
 if (__builtin_expect(state.debug_fanout_deadline != 0, false) &&
     shard.id() != state.debug_fanout_lead && now_ns() < state.debug_fanout_deadline)
     return retry(ExecPollWait::Delay);
+
+#if TOMO_STRICT_BUILD
+order::ReadCollect* strict_read = state.strict_reads ?
+    &state.strict_reads[state.slot(shard.id())] : nullptr;
+if (strict_read) {
+    if (!strict_read->started) strict_read->broad = state.strict_broad;
+    strict_collect_enter(*strict_read, shard,
+        strict_read_fallback(state) ? state.strict_claim_cut : server.atomic_snapshot(),
+        state.now_cut_ms, strict_read_fallback(state));
+}
+PinnedNowMs strict_time(shard, strict_read ? strict_read->now : 0);
+order::ReadCollectScope strict_collect_scope(strict_read);
+#endif
 
 const uint32_t shard_id = static_cast<uint32_t>(shard.id());
 std::vector<uint32_t>& command_list = state.shard_commands[state.slot(shard_id)];
@@ -123,7 +147,11 @@ while (cursor < command_list.size()) {
         if (!state.decision.aborted.load(std::memory_order_acquire)) {
             ShardGroup& group = *group_for(*command.scatter, shard.id());
             const bool writes =
+#if TOMO_STRICT_BUILD
+                strict_command_writes(command);
+#else
                 command.queued.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite);
+#endif
             if (group.count == 0 || command.scatter->kind == Kind::DatabaseInfo) {
                 if (!multi_touch_key(state, shard, 0, {}, false, true)) return retry();
             } else if (!sort_deref_gathering(*command.scatter)) {
@@ -258,6 +286,9 @@ while (cursor < command_list.size()) {
                             MultiWaveBell::General, &command.participants);
 }
 
+#if TOMO_STRICT_BUILD
+if (strict_read && !strict_multi_read_join(state, shard)) return retry(ExecPollWait::Stage);
+#endif
 uint8_t& joined = state.execution_joined[state.slot(shard_id)];
 if (!joined) {
     joined = 1;
@@ -273,8 +304,14 @@ if (!joined) {
             // A read-only unit has no validation claim. All fragment reads
             // happen-before this last join; catch a write after placement
             // before discarding WATCH entries or publishing a non-null reply.
-            if (state.read_only && !state.watched.empty() && state.client->watch_dirty())
+            if (state.read_only && !state.watched.empty() && state.client->watch_dirty()) {
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_WATCH_NO_X)
+                // Close/RESET also release WATCH through this join, with no
+                // reply carrier. Rule W applies only to an actual EXEC reply.
+                if (carrier) carrier->ord_record_x(server.atomic_commit_drawn());
+#endif
                 state.watch_failed.store(true, std::memory_order_release);
+            }
             if (state.watch_failed.load(std::memory_order_acquire))
                 state.decision.aborted.store(true, std::memory_order_release);
             if (!state.decision.aborted.load(std::memory_order_acquire) &&
@@ -286,7 +323,37 @@ if (!joined) {
                 // Sealing only at IO retirement would give the older self-write
                 // a newer stamp than that expiry, suppressing it under NOLOOP.
                 if (notify) notify_tracking_commit(*carrier);
+#if TOMO_STRICT_BUILD
+                // strict13aof: the GCMT's commit-order slot before the decision can be visible.
+                if (aof_context && state.aof_group)
+                    (void)aof_prepare_commit(server.aof(), state.aof_group, *aof_context);
+                const uint64_t ticket = [&]() -> uint64_t {
+                    // STRICT4MK item 2: a strict read-only unit (optimistic or
+                    // claimed) installs no version, publishes nothing and has no
+                    // WATCH or AOF group: it decides at the current prefix, an
+                    // already published ticket, instead of reserving a new one.
+                    // The CAS still arbitrates against a wound; claims die when
+                    // the decision word is non-zero, exactly as with a ticket.
+                    if (strict_read_decides_without_ticket(state)) {
+                        if (const uint64_t m = server.atomic_snapshot()) {
+                            uint64_t undecided = 0;
+                            if (!state.decision.epoch.compare_exchange_strong(
+                                    undecided, m, std::memory_order_acq_rel))
+                                return 0;
+                            publish_multi_child_epochs(state, m);
+                            return m;
+                        }
+                    }
+                    // A read-only unit still uses the existing decision/lifetime
+                    // protocol. Its bookkeeping ticket is not a performed write
+                    // and must not make its reply wait behind an unrelated M gap.
+                    // A dirty WATCH's explicit X, recorded above, is retained.
+                    order::ExecutionScope completion_scope(owner_thread_id,
+                        state.strict_reads && !state.has_publication ? nullptr : carrier);
+                    return
+#else
                 const uint64_t ticket =
+#endif
                     server.atomic_commit_group_cas(state.decision.epoch, [&](uint64_t shared) {
                         // Install a queued pause before publishing the read/GC
                         // watermark. Otherwise a committed TTL can be reaped
@@ -306,10 +373,20 @@ if (!joined) {
                         if (state.database_publish)
                             server.databases().publish_prepared(std::move(state.database_publish));
                     });
+#if TOMO_STRICT_BUILD
+                }();
+#endif
                 if (!ticket) {
                     state.decision.aborted.store(true, std::memory_order_release);
                     abort_multi_children(state);
+#if TOMO_STRICT_BUILD
+                    if (aof_context && aof_context->ring)
+                        aof_abort_prepared(server.aof(), state.aof_group, *aof_context->ring);
+                    else
+                        aof_abort_group(state.aof_group);
+#else
                     aof_abort_group(state.aof_group);
+#endif
                 } else {
                     if (aof_context)
                         (void)aof_commit_group(server.aof(), state.aof_group, ticket, *aof_context);
@@ -340,6 +417,16 @@ if (!joined) {
             }
             state.doomed =
                 state.decision.epoch.load(std::memory_order_acquire) == kAtomicCancelledEpoch;
+#if TOMO_STRICT_BUILD
+            if (state.strict_reads && state.kind == MultiStateKind::Execute) {
+                // Item 7: one count per event, once per attempt (finalizer).
+                strict_order_note(server, owner_thread_id, StrictOrderEvent::MkreadAttempts);
+                if (strict_read_fallback(state))
+                    strict_order_note(server, owner_thread_id, StrictOrderEvent::MkreadFallbacks);
+                else if (state.strict_collect_failed.load(std::memory_order_acquire))
+                    strict_order_note(server, owner_thread_id, StrictOrderEvent::MkreadRetries);
+            }
+#endif
             state.finalized.store(true, std::memory_order_release);
             multi_local_runnable(state, shard.id(), promoter);
             multi_ring_participants(state, owner_thread_id);
@@ -362,6 +449,22 @@ if (task.op_id == UINT64_MAX) {
     destroy_multi_state(&state);
     return MultiTaskResult::Complete;
 }
+#if TOMO_STRICT_BUILD
+if (state.strict_blocking_origin && !state.doomed && state.commands.size() == 1) {
+    const auto& reply = state.commands.front()->op->reply;
+    const std::string_view bytes(reply.data(), reply.size());
+    if (bytes == "*-1\r\n" || bytes == "_\r\n") {
+        // A concurrent delete can remove every ready stream before the new
+        // instant. Resume waiting with the original deadline and cursors.
+        state.strict_blocking_repark = true;
+        state.exec_op_id = task.op_id;
+        multi_enqueue_retry(state);
+        if (Ring* ring = server.thread(owner_thread_id).ring())
+            server.thread(state.owner_io).wake_if_parked(*ring, server.thread(owner_thread_id).sig());
+        return MultiTaskResult::Complete;
+    }
+}
+#endif
 if (state.doomed ||
     (state.has_publication && !state.decision.aborted.load(std::memory_order_acquire) &&
      state.final_reply == MultiFinalReply::Exec)) {

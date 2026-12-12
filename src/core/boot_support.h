@@ -25,7 +25,7 @@ template <typename ServerState>
 [[gnu::cold, gnu::noinline]]
 void print_boot_presentation(ServerState& srv, std::FILE* out = stdout) {
     const Config& cfg = srv.cfg();
-    const bool fused = cfg.thread_mode == ThreadMode::Fused;
+    const bool fused = !thread_mode_split(cfg.thread_mode);  // constant in the default build
     const bool read_local = srv.read_local_enabled();
     const char* network = cfg.net_io == NetIoEngine::Epoll ? "epoll" : "io_uring";
     if (fused) {

@@ -104,6 +104,13 @@ void IoLoop::tracking_finish_multi(Client& client, MultiExecState& state, Notify
         bool committed;
     };
     const auto view = multi_tracking_view(state);
+    if (view.ordered_io && view.committed) {
+        // Strict publication already replayed child reads and writes in order.
+        // Replaying here would emit duplicate local BCAST invalidations after
+        // a younger PUBLISH (and could re-enroll an earlier child read).
+        if (auto* tracking = climon_conn_find(client.id())) tracking->caching_armed = false;
+        return;
+    }
     Context context{this, &client, batch, view.committed};
     multi_tracking_children(
         state, &context,

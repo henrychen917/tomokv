@@ -26,7 +26,9 @@
 #include "shard.h"
 #include "signal.h"
 #include "../net/rob.h"  // ReadLocalArmStats: the armed lane's cold arm-on-demand counters
+#if TOMO_SPLIT_BUILD
 #include "flipctl.h"
+#endif
 #include "pubsub_event.h"
 #include "../base/topology.h"
 
@@ -74,6 +76,14 @@ struct alignas(64) AtomicAdmissionState {
     uint64_t deferred_examined = 0;
     uint64_t deferred_examined_max = 0;
     uint64_t deferred_waiting_hwm = 0;
+    // BUGS9 (tail padding of this line; size unchanged). Owner-written relaxed counters, read by
+    // INFO: connections that joined this IO's capacity FIFO (IoLoop::capacity_wait_join) and
+    // groups the full-window waiver admitted above the limit (Server::atomic_admit_over).
+    std::atomic<uint64_t> capacity_waits{0};
+    std::atomic<uint64_t> window_over{0};
+    // IO-private: the connection whose resumed blocking move is being prepared (blocking.inc sets
+    // it around that xshard_prepare call, which has no origin client), so the waiver can test it.
+    Client* waiver_client = nullptr;
 };
 static_assert(sizeof(AtomicAdmissionState) == 64);
 
@@ -141,7 +151,8 @@ enum class ReadLocalFallbackReason : uint8_t {
     Expired,
     SeqChurn,  // topology demotion to owners, never a local retry
     Generation,
-    OrderFence,  // program order: an older read of the connection is (or goes) owner-side
+    OrderFence,  // retired reason; retain numeric value and zero INFO counters for compatibility
+    HashView,  // tagged peek succeeded, but the captured hash no longer has a matching view
 };
 
 // Read-local telemetry belongs to one physical worker in either mode. That worker alone
@@ -267,6 +278,7 @@ struct ReadLocalStats {
             case ReadLocalFallbackReason::AtomicPending:
                 fallback_atomic_pending++;
                 break;
+            case ReadLocalFallbackReason::HashView:  // absent view, distinct in the hash subset
             case ReadLocalFallbackReason::Missing:
                 fallback_missing++;
                 break;
@@ -337,6 +349,7 @@ struct ReadLocalStats {
                 break;  // counted in the aggregate only
             // A local MGET miss is an invariant success. Keep a hard edge here so a future caller
             // cannot silently turn it into a reasoned MGET fallback counter.
+            case ReadLocalFallbackReason::HashView:
             case ReadLocalFallbackReason::Missing:
             case ReadLocalFallbackReason::None:
                 std::abort();
@@ -350,6 +363,29 @@ static_assert(offsetof(ReadLocalStats, order_fence_opens) == 288);
 static_assert(offsetof(ReadLocalStats, arm) == 296);
 static_assert(sizeof(ReadLocalStats) == 320);
 
+// Hash counters are in the optional tail only. INFO loads atomically; existing
+// ReadLocalStats fields/offsets and the string counter updates remain unchanged.
+struct ReadLocalHashStats {
+    std::atomic<uint64_t> hits{0};
+    enum Reason : uint8_t { View, Typed, Expired, AtomicPending, SeqChurn, OrderFence,
+                            InflightWrite, Other, Count };
+    std::atomic<uint64_t> fallback[Count]{};
+    void note_fallback(ReadLocalFallbackReason reason) {
+        Reason target = Other;
+        switch (reason) {
+            case ReadLocalFallbackReason::HashView: target = View; break;
+            case ReadLocalFallbackReason::Typed: target = Typed; break;
+            case ReadLocalFallbackReason::Expired: target = Expired; break;
+            case ReadLocalFallbackReason::AtomicPending: target = AtomicPending; break;
+            case ReadLocalFallbackReason::SeqChurn: target = SeqChurn; break;
+            case ReadLocalFallbackReason::OrderFence: target = OrderFence; break;
+            case ReadLocalFallbackReason::InflightWrite: target = InflightWrite; break;
+            default: break;
+        }
+        fallback[target].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
 // Optional state owned by ThreadCtx, allocated only with read-local enabled. The worker
 // owns its stats and borrowed retire-sink callbacks; peers acquire lane_active and
 // read the seq_cst tick used by QSBR. Binding precedes use; publication does not
@@ -361,10 +397,11 @@ struct ReadLocalThreadState {
     // Published only on actual reader-loop entry/exit, in fused mode. INFO must distinguish
     // an enabled boot knob from a live parser/executor lane. No per-operation publication.
     std::atomic<bool> lane_active{false};
+    ReadLocalHashStats hash_stats{};
 };
 static_assert(offsetof(ReadLocalThreadState, lane_active) == 368,
               "resize retirement adds two cold sink hooks to the optional sidecar");
-static_assert(sizeof(ReadLocalThreadState) == 376,
+static_assert(sizeof(ReadLocalThreadState) == 376 + sizeof(ReadLocalHashStats),
               "dead retry counter removed only from the armed sidecar, never ThreadCtx");
 
 // Owns one physical worker's inbox allocations, notification masks and private vectors;
@@ -398,8 +435,12 @@ public:
     // through a role change. The task slot allocation is deferred until this physical thread has
     // pinned itself; init_task_inbox_local() reserves demand-zero slots. First producer writes
     // place payload pages; boot constructs only the queue metadata.
+#if TOMO_SPLIT_BUILD
     void init(uint32_t id, Role r, uint32_t nthreads, uint32_t age_sample_rate,
               uint32_t flip_work_window) {
+#else
+    void init(uint32_t id, Role r, uint32_t nthreads, uint32_t age_sample_rate) {
+#endif
         id_ = id;
         exec1s_counters[id_] = {};
         role_.store(r, std::memory_order_relaxed);
@@ -408,7 +449,9 @@ public:
         release_in_ = make_lazy_array<ReleaseChan>(nthreads);
         transfer_in_ = make_lazy_array<TransferChan>(nthreads);
         sig_.configure_age_sampling(age_sample_rate);
+#if TOMO_SPLIT_BUILD
         flip_fingerprint_.configure(flip_work_window);
+#endif
     }
 
     size_t mesh_reserved_bytes() const {
@@ -565,12 +608,22 @@ public:
     uint64_t /* TOMO_TOOL_BIND total_commands */ total_commands() const {
         return total_commands_.load(std::memory_order_relaxed);
     }
+#if TOMO_SPLIT_BUILD
     FlipFingerprintWriter& flip_fingerprint() { return flip_fingerprint_; }
     const FlipFingerprintWriter& flip_fingerprint() const { return flip_fingerprint_; }
+#endif
     void note_atomic_group() { atomic_groups_++; }
     uint64_t atomic_groups() const { return atomic_groups_; }
     void note_atomic_localfast() { atomic_localfast_++; }
     uint64_t atomic_localfast() const { return atomic_localfast_; }
+    ReadLocalHashStats& read_local_hash_stats() {
+        if (!read_local_state_) std::abort();
+        return read_local_state_->hash_stats;
+    }
+    const ReadLocalHashStats& read_local_hash_stats() const {
+        if (!read_local_state_) std::abort();
+        return read_local_state_->hash_stats;
+    }
     ReadLocalStats& read_local_stats() {
         if (!read_local_state_) std::abort();
         return read_local_state_->stats;
@@ -1403,7 +1456,14 @@ private:
     // holds the exceptional scan-hold counter, so ordinary command accounting does
     // not write the line those producers need. Keep this cache-line separation.
     uint64_t atomic_scan_holds_ = 0;
+#if TOMO_SPLIT_BUILD
     FlipFingerprintWriter flip_fingerprint_;
+#else
+    // The FLIP fingerprint writer is compiled out (tomokv-split only). Its 264 bytes stay as inert
+    // padding: they keep the transport pointers above and the owner-written accounting below on
+    // their own cache lines, so every ThreadCtx member keeps its offset (layout 1408).
+    alignas(8) unsigned char flip_fingerprint_storage_[264];
+#endif
     uint64_t atomic_groups_ = 0;
     uint64_t atomic_localfast_ = 0;
     // total_commands_ shares owner-written accounting/fingerprint storage, separate
@@ -1475,5 +1535,9 @@ static_assert(ThreadCtxLayoutLock::slot_words_offset / 64 !=
               ThreadCtxLayoutLock::release_pending_offset / 64);
 static_assert(sizeof(ThreadCtx) == 1408,
               "read-local state must stay out of the baseline ThreadCtx allocation");
+#if TOMO_SPLIT_BUILD
+static_assert(sizeof(FlipFingerprintWriter) == 264 && alignof(FlipFingerprintWriter) == 8,
+              "the default build pads ThreadCtx with exactly the compiled-out fingerprint writer");
+#endif
 
 }  // namespace tomo

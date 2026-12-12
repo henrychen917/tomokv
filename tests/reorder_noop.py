@@ -143,6 +143,9 @@ def require_policies(names):
                                r'(?:true|false), (?:true|false), (?:true|false), (?:true|false)>', n)
                       for n in names)
         methods = set(POLICIES)
+        if not any(ns + '::Server::flip_begin(' in n or
+                   ns + '::ExLoopT<false>::drain_tasks<' in n for n in names):
+            methods.discard('run')  # splitout: fused images have no split executor loop
         if current:
             # The ordinary baseline sweep is now inlined into this owner turn.
             methods.remove('fused_baseline_sweep')
@@ -338,7 +341,9 @@ class Binary:
             for m in REFERENCE.finditer(line):
                 names.add(m[2].split('+0x')[0])
         names=sorted(names)
-        decoded=[cpp.canonical_symbol(n) for n in run('c++filt',*names).splitlines()]
+        # Batched: one executable holding both engines exceeds the kernel's argument limit.
+        decoded=[cpp.canonical_symbol(n) for i in range(0,len(names),4096)
+                 for n in run('c++filt',*names[i:i+4096]).splitlines()]
         # Validate defined symbols, not external references printed by objdump.
         defined = set(e[2] for e in entries)
         require_policies(name for symbol, name in zip(names, decoded) if symbol in defined)
@@ -366,7 +371,9 @@ class Binary:
             for index,at in enumerate(body):
                 raw,asm=self.instructions[at]
                 encodings.append(normalized_encoding(raw,asm,at,addr,size))
-                literal_name=(literals.label(asm) or literals.jump_label(index,body,self.instructions,addr,size)) if literals else None
+                # A relative switch slot can coincidentally spell a short ASCII
+                # string. Prove the bounded table before trying a text literal.
+                literal_name=(literals.jump_label(index,body,self.instructions,addr,size) or literals.label(asm)) if literals else None
                 asm=normalize_asm(asm,addr,size,self.demangle,self.address_name,
                                   literal_name)
                 # No source-line, register, member offset, immediate, branch condition,

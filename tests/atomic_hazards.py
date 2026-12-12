@@ -131,6 +131,25 @@ def mset_args(keys, value):
 
 ADMIN = Resp()
 note("enable atomic lane", ADMIN.cmd("CONFIG", "SET", "atomic", "1") == b"OK")
+# The pin must use owner scatter: a clean local MGET never enters the debug
+# fanout-delay hook. WATCH supplies the ordinary owner-routing context on fused
+# read-local boots without changing the pin's values or relaxing its witnesses.
+PIN_REQUIRES_OWNER = b"read_local:1\r\n" in ADMIN.cmd("INFO", "server")
+STRICT_CURRENT_READS = b"strict_order:1\r\n" in ADMIN.cmd("INFO", "server")
+
+
+def valid_pinned_image(values, keys):
+    # A strict MGET retries its entire visible collection after FLUSH changes
+    # an owner. Its retained GC floor does not select the returned version.
+    # Both complete instants are legal; a mixture remains forbidden.
+    return values == [b"pin"] * len(keys) or (
+        STRICT_CURRENT_READS and values == [None] * len(keys))
+
+
+def owner_pin(pinner, pin_keys):
+    if PIN_REQUIRES_OWNER and pinner.cmd("WATCH", pin_keys[0]) != b"OK":
+        raise AssertionError("could not route the pinned MGET through its owner")
+
 
 
 def info_field(field):
@@ -201,6 +220,7 @@ def flush_leak_round(round_id, keys, dest, pin_keys):
     pinner = writer = None
     try:
         pinner, writer = Resp(), Resp()
+        owner_pin(pinner, pin_keys)
         pinner.send(frame("MGET", *pin_keys))
         started = time.monotonic()
         time.sleep(0.05)                 # lead fragment answered; the rest are parked with the cut
@@ -270,6 +290,7 @@ def flush_range_round(round_id, keys, dest, pin_keys):
     pinner = writer = flusher = None
     try:
         pinner, writer, flusher = Resp(), Resp(), Resp()
+        owner_pin(pinner, pin_keys)
         started = time.monotonic()
         deadline = started + HOLD_US / 1e6
         pinner.send(frame("MGET", *pin_keys))
@@ -288,7 +309,7 @@ def flush_range_round(round_id, keys, dest, pin_keys):
             # Without the decision edge, racing MSET/RENAME against FLUSH
             # would permit FLUSH between them and test an invalid expectation.
             pinned, r_flush = pinner.read(), flusher.read()
-            if r_mset1 != b'OK' or r_flush != b'OK' or pinned != [b'pin'] * len(pin_keys):
+            if r_mset1 != b'OK' or r_flush != b'OK' or not valid_pinned_image(pinned, pin_keys):
                 return 'FAIL', 'unarmed setup/pin=%r/%r/%r' % (r_mset1, r_flush, pinned)
             return 'MISS', 'FLUSH decision was not acknowledged before the pin deadline'
         live = info_field('atomic_pending_entries')
@@ -315,8 +336,8 @@ def flush_range_round(round_id, keys, dest, pin_keys):
         problems.append('RENAME/GET=%r/%r' % (r_rename, r_get))
     if decided and absent is not None:
         problems.append('committed range GET=%r' % absent)
-    if pinned != [b'pin'] * len(pin_keys):
-        problems.append('old pinned MGET=%r' % pinned)
+    if not valid_pinned_image(pinned, pin_keys):
+        problems.append('pinned MGET has no valid instant=%r' % pinned)
     if not disarmed:
         problems.append('disarm refused')
     if problems:
@@ -326,6 +347,11 @@ def flush_range_round(round_id, keys, dest, pin_keys):
              writes_done < HOLD_US / 1e6 and live is not None and
              live >= len(_lib.topology(ADMIN).shard_owner) + len(keys) and
              all(v > 0 for v in delta.values()))
+    if STRICT_CURRENT_READS:
+        # Strict FLUSH replies once decided and never uses default range retention.
+        # Keep the pin, deadline, and every semantic check above unchanged.
+        armed = (decided and delta['atomic_flush_units'] > 0 and pin_parked and
+                 writes_done < HOLD_US / 1e6)
     detail = 'decided=%s pin_parked=%s flush_parked=%s writes=%.3fs live=%r counters=%r' % (
         decided, pin_parked, flush_parked, writes_done, live, delta)
     if armed:

@@ -41,6 +41,8 @@ SERVE_GUARD = '''
     } else {
         aof_gate_target_ = 0;
     }
+    if (__builtin_expect(strict_order_, false))
+        return work + strict_serve<HasTls, kEp, Fused>();
     return work + ''' + SERVE + ';'
 BACKSTOP = 'if (backstop_pass_ && !c->serve_pending()) enqueue_serve(c);'
 IDLE = '''const bool done = c->rob().quiesced() && !more_input && !stuck &&
@@ -249,7 +251,8 @@ def source():
     r7shadow_sync.ROOT = ROOT
     armed_phase = cpp.function(r7shadow_sync.envelopes()[0], 'serve')
     envelope(R7, (ARMED_SERVE,), (*R7_PLUMBING, ('', armed_phase, 1)),
-             (('r7_flush_ready', SERVE_GUARD.replace(SERVE, ARMED_SERVE)),))
+             (('r7_flush_ready', SERVE_GUARD.replace(SERVE, ARMED_SERVE).replace(
+                 'strict_serve<HasTls, kEp, Fused>()', 'strict_serve<HasTls, kEp, Fused, true>()')),))
     envelope(FLIP, (), FLIP_PLUMBING, ())
     subprocess.run([sys.executable, '-B', 'tests/r7shadow_sync.py'], cwd=ROOT, check=True)
     print('PASS wbland source: anchored calls/guards, no stray policy references or detector, R7 parity')
@@ -259,6 +262,11 @@ def source():
 # A positive unrelated edit must still run R7 parity. No source tree under test
 # (in particular --root pointing at another lane) is modified.
 SOURCE_CONTROLS = {
+    'io-strict-guard': (IO, 'return work + strict_serve<HasTls, kEp, Fused>();',
+                        'return work;', f'{IO}: flush_ready anchored writeback site'),
+    'r7-strict-shape': (R7, 'strict_serve<HasTls, kEp, Fused, true>()',
+                        'strict_serve<HasTls, kEp, Fused, false>()',
+                        f'{R7}: r7_flush_ready anchored writeback site'),
     'io-deadline-park': (IO, 'now_us - wb_clock_.now_us);', '0);',
                          f'{IO}: idle_timeout_ms anchored writeback site'),
     'r7-deadline-park': (R7, 'const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);', 'const unsigned wait_ms = 50;',
@@ -335,6 +343,7 @@ def source_controls(work):
     # ex_long_yield.inc: the generator reads it since the armed service took the early kernel
     # entry from the ordinary long-command service (the overlay must hold every generator input)
     inputs = (POLICY, WB, IO, R7, FLIP, 'src/core/server.h', 'src/core/ex_loop.h', 'src/core/ex_long_yield.inc',
+              'src/core/script_busy.inc', 'src/core/strict_order_r7.inc',
               'src/core/genthread.cc', 'tests/r7shadow_sync.py', 'tools/reorder_sync.py', 'tools/source_tokens.py', 'tests/source_tokens.py', 'tools/source_anchors.json')
     with tempfile.TemporaryDirectory(prefix='wbland-source-', dir=work) as temporary:
         overlay = Path(temporary)

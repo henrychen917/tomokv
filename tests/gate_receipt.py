@@ -1137,7 +1137,12 @@ def self_test():
             # those same markers and invokes no receipt stages even when its counters are green.
             gate = (ROOT / "tests/gate.sh").read_text()
             start_block = gate[gate.index("RECEIPT_REQUIRED=0;"):gate.index('ROW_PLAN="$RUN_DIR/row-timeouts.json"')]
-            release = gate[gate.index("job_release(){"):gate.index("\njob_asan(){")]
+            release = gate[gate.index("candidate_identity_snapshot(){"):gate.index("\njob_asan(){")]
+            # The fake source build still supplies every input the real capture
+            # helper requires; receipt binding must run after that capture succeeds.
+            for name in ("strict_engine.ld", "tomokv.default-layout", "tomokv.default-got.ld",
+                         "tomokv.layout.json"):
+                (self.root / "build" / name).write_bytes(b"synthetic link artifact, never linked\n")
             final = gate[gate.index("GATE_CLEANUP_RC=$ABBA_CLEANUP_RC\n"): ]
             for tier, built, expected in (("push", 1, 1), ("iteration", 1, 0),
                                            ("push", 0, 1), ("iteration", 0, 0)):

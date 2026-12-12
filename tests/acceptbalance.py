@@ -184,6 +184,8 @@ def server(a, label, knob, extra=(), controllers=None, binary=None):
         count = len(cpus(a.cores))
         command += ['--ratio', f'{count * 3 // 4}:{count - count * 3 // 4}']
     command += list(extra)
+    from splitroute import route
+    command = route(command)
     (directory / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
     control = None
     with (directory / 'server.log').open('w') as log:

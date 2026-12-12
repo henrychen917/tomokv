@@ -27,10 +27,12 @@ bool IoLoop::receive_eof_pending(const Client* client) const {
 // later pass), and a pinned close keeps its approved refusal. Unconsumed input, or work
 // which may need the paused admission, cannot drain behind this FLIP: refuse before commit.
 // Cold: only FLIP's precommit check calls it; keep it out of this unit's inline budget.
+#if TOMO_SPLIT_BUILD
 [[gnu::cold]] bool IoLoop::receive_eof_blocks_flip(const Client* client) const {
     return receive_eof_pending(client) &&
            (client->rpos() < client->rlen() || !client->flip_drain_idle());
 }
+#endif
 
 // Cold close guard shared by transport failures and the EOF timer. This state belongs
 // exclusively to the connection IO owner; it changes no shard or published object.
@@ -94,7 +96,9 @@ void IoLoop::receive_fin(Client* client, bool input_ended) {
     // complete buffered input waits for admission, while a planned client with pending EOF is
     // not transferable. Refuse before the five-second deadline so rollback can resume draining.
     // After commit, flip_session_close_held records no refusal and the timer resumes at Idle.
+#if TOMO_SPLIT_BUILD
     if (flip_close_pin_) (void)flip_session_close_held();
+#endif
     for (auto& timer : deferred_timers_) {
         if (timer.client != client || (timer.kind != DeferredTimerKind::ReceiveFin &&
                                        timer.kind != DeferredTimerKind::ReceiveEof))

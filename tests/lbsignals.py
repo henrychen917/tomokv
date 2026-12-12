@@ -100,7 +100,8 @@ ds1 = {r["tid"]: r["depth_samples"] for r in t1}
 # Iterations advance on their own (timers tick the loop); poll for it rather than sleeping a
 # fixed 0.4 s and hoping.
 t2 = _lib.wait_until(
-    lambda: (lambda rows: rows if all(r["iterations"] > it1.get(r["tid"], 0) for r in rows)
+    lambda: (lambda rows: rows if all(r["iterations"] > it1.get(r["tid"], 0) and
+                 (r["role"] != "ex" or r["depth_samples"] > ds1.get(r["tid"], 0)) for r in rows)
              else None)(capture(s)[0]), 3.0, interval=0.1)
 ok("iterations advance while idle", t2 is not None)
 if FUSED:

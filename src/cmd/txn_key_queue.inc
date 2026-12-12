@@ -117,6 +117,9 @@ void /* TOMO_TOOL_BIND txn_link_waiter */ txn_link_waiter(TxnKeyQueue& q, TxnWai
 
 bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation unit,
                              const MultiRetryPromoter* promoter) {
+#if TOMO_STRICT_BUILD
+    order::assert_install("claim install");
+#endif
     auto& cached =
         unit.unit_kind == 1
             ? static_cast<MultiExecState*>(const_cast<void*>(unit.token))

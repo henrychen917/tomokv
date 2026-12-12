@@ -18,4 +18,4 @@ The suspected cause is a per-pass pause-state snapshot combined with epoll's
 late-in-pass socket receive: input arriving after another IO thread sets the
 pause can be parsed using an earlier snapshot. This diagnosis has not been
 proven by a targeted test. No fix or stronger pause guarantee is included in
-1.1.6.
+1.1.6. Since 1.2, split mode exists only in the `tomokv-split` test executable.

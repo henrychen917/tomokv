@@ -49,6 +49,9 @@ inline constexpr uint32_t NOTIFY_ALL = 0x000027fcu;
 // only job is to let CLIENT TRACKING arm the same executor-side key observer without adding a
 // second armed load to notify_record.
 inline constexpr uint32_t NOTIFY_TRACKING = 1u << 20;
+// IO-owned receipt: strict EXEC already broadcast this child's invalidations.
+// Retain TRACKING itself for retirement's local read-enrollment replay.
+inline constexpr uint32_t NOTIFY_TRACKING_SENT = 1u << 22;
 // Periodic SAVE reuses the exact successful-mutation fire points of the armed handlers. It never
 // becomes a pub/sub route and never allocates a NotifyBatch; it only increments the owner-local
 // shard counter before the ordinary route gate below.
@@ -353,6 +356,8 @@ void notify_tracking_commit(Op& op);
 NotifyBatch* notify_take_batch(Op& op);
 void notify_tracking_multi_writes(IoLoop& loop, NotifyBatch* batch, uint64_t writer,
                                   uint32_t order);
+std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_chain(
+    NotifyBatch* batch, uint64_t writer, uint32_t order);
 uint64_t notify_tracking_read_stamp(NotifyBatch* batch, Slice key, uint32_t order);
 std::shared_ptr<PubSubNotificationChain> notify_multi_before(Server& server, NotifyBatch* batch,
                                                              uint32_t order);

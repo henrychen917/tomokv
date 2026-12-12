@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """SV4.8 PFSELFTEST, including an oracle-backed broken-estimator control."""
+import os
+from pathlib import Path
 from _serverfix import main, Server
 from _serverfix_mutant import zero_hll_count
 
@@ -15,7 +17,7 @@ def probe(run, mode, label, extra):
             run.check(label + ' no extra keys', c.cmd('DBSIZE'), 1)
     original = run.binary
     mutant = run.path / ('count-zero-' + label)
-    run.rows[label + '-fault-control'] = zero_hll_count(original, mutant, run.oracle)
+    run.rows[label + '-fault-control'] = zero_hll_count(Path(os.environ.get('GATE_SPLIT_BINARY', original)) if mode == '2s' and not run.oracle else original, mutant, run.oracle)
     run.binary = mutant
     try:
         with Server(run, label + '-fault', mode, extra=extra) as server, server.client() as c:

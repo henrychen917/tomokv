@@ -39,8 +39,9 @@ def source_proof():
     def pre(path):
         return subprocess.check_output(['git', 'show', BASE + ':' + path], cwd=ROOT, text=True)
     old_server, old_io = pre('src/core/server.h'), pre('src/core/io_loop.h')
-    server = cpp.read(ROOT / 'src/core/server.h')
-    planner = cpp.read(ROOT / 'src/core/lbplanner.cc')
+    # splitout: the proofs compare the tomokv-split view (tomokv folds the split branches away).
+    server = cpp.split_build_view(cpp.read(ROOT / 'src/core/server.h'))
+    planner = cpp.split_build_view(cpp.read(ROOT / 'src/core/lbplanner.cc'))
     proofs = []
     for name, old, new, old_name in [
         ('lb_controller_tick_pad', old_server, planner, 'lb_controller_tick'),

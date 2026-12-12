@@ -1,4 +1,4 @@
-// Process boot, split worker lifetimes, signal publication and final shutdown.
+// Process boot, split worker lifetimes (tomokv-split only), signal publication and final shutdown.
 // Main owns configuration storage, Server, listeners and guards through worker
 // join. Recovery restores hash material before routing; listeners accept only
 // after their owners load. Guards disarm signals before Server destruction.
@@ -45,6 +45,7 @@
 #include "persist/aof.h"
 
 using namespace tomo;
+
 
 // Explicitly instantiate reply_int<Op::Sink> in main.o for both database runtimes:
 // WAIT no longer pulls it in. The linker keeps one weak definition for every caller
@@ -160,6 +161,7 @@ private:
     }
 };
 
+#if TOMO_SPLIT_BUILD
 // Worker entry pins to a CPU from Topology's intersection with sched_getaffinity.
 // A negative CPU leaves affinity unchanged. The setter's error is ignored, so
 // callers must supply an allowed CPU; failure leaves the thread unpinned.
@@ -170,6 +172,7 @@ static void pin_to(int cpu) {
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
+#endif
 
 // Entry contract for both compiled database variants below: run on the main
 // thread before workers exist; own configuration backing storage, Server and
@@ -238,6 +241,20 @@ int main(int argc, char** argv) {
         if (rc != kConfigParsed) return rc == kConfigHelp ? 0 : 1;
     }
     if (validate_config(cfg) != kConfigParsed) return 1;
+#if TOMO_STRICT_BUILD
+    if (!cfg.strict_order) {
+        std::fprintf(stderr, "tomokv-strict always uses strict order; use tomokv for --strict-order 0\n");
+        return 1;
+    }
+    if (!cfg.atomic) {
+        std::fprintf(stderr, "tomokv-strict requires --atomic 1\n");
+        return 1;
+    }
+    if (cfg.thread_mode != ThreadMode::Fused) {
+        std::fprintf(stderr, "tomokv-strict requires --thread-mode 1s; --thread-mode 2s is unsupported\n");
+        return 1;
+    }
+#endif
 #if TOMO_SINGLE_DATABASE
     if (tomokv_multidb_boot(cfg.databases)) return tomokv_multidb_main(argc, argv);
 #endif
@@ -264,7 +281,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!command_registry_init(cfg.tls_port != 0, cfg.thread_mode == ThreadMode::Fused,
+    if (!command_registry_init(cfg.tls_port != 0, !thread_mode_split(cfg.thread_mode),
                                Server::read_local_enabled(cfg))) {
         std::fprintf(stderr, "command registry init failed\n");
         return 1;
@@ -285,7 +302,7 @@ int main(int argc, char** argv) {
         unsigned failed_worker = 0;
         const char* failed_role = nullptr;
         if (!ring_reserve_boot(srv.placement().total_threads(),
-                               cfg.thread_mode == ThreadMode::Fused,
+                               !thread_mode_split(cfg.thread_mode),
                                failed_worker, failed_role,
                                cfg.pin_threads ? ring_cpus.data() : nullptr)) {
             cfg_process_sidecar(cfg).configured_uring_fallback = true;
@@ -407,11 +424,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (cfg.thread_mode == ThreadMode::Fused) {
+    // Fused (1s) is the only runtime of the default build; split (2s) is tomokv-split's.
+    if (!thread_mode_split(cfg.thread_mode)) {
         srv.topo().dump(stdout);
         return run_fused_server_selected(srv, aof_base_plan.get(), aof_plans, load_plan.get(),
                                          tls_context.get(), unix_listener, final_shutdown_line);
     }
+#if TOMO_SPLIT_BUILD
 
     srv.topo().dump(stdout);
     print_boot_presentation(srv);
@@ -721,4 +740,19 @@ int main(int argc, char** argv) {
     srv.databases().join_workers(srv, pool);
     report_graceful_shutdown();
     return io_boot_failed.load(std::memory_order_relaxed) ? 1 : 0;
+#else
+    __builtin_unreachable();
+#endif
 }
+
+// The default entry's validation relocation is wrapped by strict_boot_link.py.
+// Export the resolved-field offsets and parser status constants without pulling
+// Config (and its inline global initializers) into the cold helper. This leaves
+// the original default translation unit's code and inline budget unchanged.
+#if TOMO_SINGLE_DATABASE && !TOMO_STRICT_BUILD
+extern "C" {
+// Keep the boot descriptor out of the existing anonymous constant pool.
+extern const uint32_t tomokv_strict_boot_fields[] [[gnu::section(".strictboot")]] = {
+    offsetof(Config, strict_order), offsetof(Config, atomic), kConfigParsed, kConfigError};
+}
+#endif

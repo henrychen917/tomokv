@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
@@ -20,8 +21,46 @@
 
 #include "src/core/io_loop.h"
 #include "src/core/shutdown_report.h"
+#include "src/cmd/latency_tracking.h"
+
+#if TOMO_STRICT_BUILD
+// strict4gate: counts heap allocations made inside the owner's park/release bookkeeping
+// (order::test_strict_alloc_scope); every other allocation passes straight to malloc.
+// Every unaligned form is replaced as one family (malloc/free), so sanitizers never see a
+// runtime operator new paired with this free; over-aligned forms stay the runtime's pair.
+static std::atomic<uint64_t> g_strict4gate_scoped_allocs{0};
+static void* strict4gate_allocate(std::size_t size) noexcept {
+    if (tomo::order::test_strict_alloc_scope) g_strict4gate_scoped_allocs.fetch_add(1, std::memory_order_relaxed);
+    return std::malloc(size ? size : 1);
+}
+void* operator new(std::size_t size) {
+    if (void* p = strict4gate_allocate(size)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    if (void* p = strict4gate_allocate(size)) return p;
+    throw std::bad_alloc();
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return strict4gate_allocate(size); }
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return strict4gate_allocate(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+#endif
 
 namespace tomo {
+#if TOMO_STRICT_BUILD
+extern std::atomic<uint32_t> debug_xread_hold, debug_xread_stage;
+#endif
+#ifdef TOMO_RLRELAX_TEST
+// The release object set only emits fused traversal (split callers normally
+// live in main.o). This fixture's broad/publication schedules also call split
+// traversal. Emit it with this fixture's exact negative-control definitions.
+template uint32_t IoLoop::visit_active_rotating<false, false, false>();
+#endif
 struct CoreConcurrencyTest {
     static void require(bool ok, const char* message) {
         if (!ok) {
@@ -45,7 +84,7 @@ struct CoreConcurrencyTest {
         uint32_t io_id = Fused ? 7 : 0;
         Fixture(bool load_balance = true, uint32_t thread_count = 8, uint32_t shard_count = 16,
                 uint32_t databases = 1, uint32_t split_io = 6, bool read_local = false,
-                int32_t key_damping = -1, unsigned atomic = 1)
+                int32_t key_damping = -1, unsigned atomic = 1, bool strict_order = false)
             : loops(std::make_unique<ExLoopT<Fused>[]>(thread_count)) {
             cpu_set_t cpus;
             CPU_ZERO(&cpus);
@@ -83,6 +122,7 @@ struct CoreConcurrencyTest {
             Config config;
             config.wb_policy = 1;  // State-only fixture: no kernel ring for policy-2 wakes.
             config.atomic = atomic;
+            config.strict_order = strict_order;
             config.shards = shard_count;
             config.databases = databases;
             config.read_local = read_local;
@@ -107,7 +147,12 @@ struct CoreConcurrencyTest {
                 loop.lb_controller_armed_ = true;
                 server.bind_owner_notify_pending(tid, &loop.notify_keyless_pending_);
                 loop.refresh_live_config();
+#if TOMO_STRICT_BUILD
+                server.strict_iop().bind(tid, &loop.strict_wake_);
+                loop.strict_bind_sleeper();  // as ExLoopT::init: the pre-sleep hook of Iop::prepare_park
+#endif
             }
+            io.strict_order_ = strict_order;
             io.srv_ = &server;
             io.self_ = &server.thread(io_id);
             io.lb_controller_armed_ = true;
@@ -1061,8 +1106,10 @@ struct CoreConcurrencyTest {
         f.server.lb_client_weight_spread_current_.store(19 * 1024);
         f.server.lb_client_weight_spread_before_.store(23 * 1024);
         f.server.lb_client_weight_spread_after_.store(29 * 1024);
+#if TOMO_SPLIT_BUILD
         f.server.flipctl_.rate_surge_triggers_ = 31;
         f.server.flipctl_.rate_collapse_triggers_ = 37;
+#endif
         for (uint32_t tid = 0; tid < 8; ++tid) {
             auto& sig = f.server.thread(tid).sig();
             sig.ops = tid < 6 ? 4 : 5;
@@ -1149,9 +1196,28 @@ struct CoreConcurrencyTest {
     }
 
 #include "signalacct_core_checks.inc"
+// Drains owner session work through the real executors; flipfix6 and the block11 checks use it.
+static void flipfix6_owner_drain(Fixture<false>& f) {
+    for (unsigned pass = 0; pass < 1000; ++pass) {
+        bool pending = false;
+        for (auto tid : f.server.placement().ex_threads()) {
+            f.loops[tid].service_multi_retries();
+            f.loops[tid].atomic_cleanup_cycle(256);
+            pending |= !f.loops[tid].multi_retries_.empty();
+        }
+        multi_owner_reap_entry(f.io);
+        if (!pending && f.io.multi_deferred_.empty()) return;
+    }
+    require(false, "flipfix6 owner work did not drain");
+}
+// splitout: FLIP's checks (controller, maneuver, close pin, report) need the split build
+// (TOMO_SPLIT_BUILD=1); the default and strict configurations compile FLIP out.
+#if TOMO_SPLIT_BUILD
 #include "flip_close_checks.inc"
 #include "flipsettle_checks.inc"
+#endif
 #include "lanefull_checks.inc"
+#if TOMO_SPLIT_BUILD
 #include "flipreport_checks.inc"
 #include "flipfix_checks.inc"
 #include "flipfix5_checks.inc"
@@ -1159,6 +1225,7 @@ struct CoreConcurrencyTest {
 #include "flipfix7_checks.inc"
 #include "wave13_checks.inc"
 #include "wave14_checks.inc"
+#endif
 #include "stallfix_checks.inc"
 #include "closefence_checks.inc"
 #include "block11_checks.inc"
@@ -1169,7 +1236,24 @@ struct CoreConcurrencyTest {
 #include "hot8hang11_checks.inc"
 #include "hang12_checks.inc"
 #include "rlorder_checks.inc"
+#include "strict_order_checks.inc"
+#include "strictplumb_checks.inc"
+#include "strict3gate_checks.inc"
+#include "strict3fix_core_checks.inc"
+#include "strict4gate_checks.inc"
+#include "strict3mget_core_checks.inc"
+#include "strict4fix_checks.inc"
+#include "lat16_checks.inc"
+#include "pool20_checks.inc"
+#include "strict5poll_checks.inc"
+#include "strict14_r2io_helper.inc"
+#include "mkoptfix_checks.inc"
+#include "mkoptfix2_checks.inc"
+#include "strict7starve_checks.inc"
+#include "strict14_checks.inc"
+#include "rl12_broad_checks.inc"
 #include "rlxshard_checks.inc"
+#include "rlhash_core_checks.inc"
 
     static void snapshot_forward() {
         Fixture f;
@@ -1304,11 +1388,14 @@ struct CoreConcurrencyTest {
 }  // namespace tomo
 
 #ifndef TOMO_CORE_CONCURRENCY_EMBED
+template tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<true, 0>(tomo::Client*);
+
 int main(int argc, char** argv) {
     using T = tomo::CoreConcurrencyTest;
     T::require(argc == 2, "select one regression row");
-    T::require(tomo::command_registry_init(false), "command registry initialization");
     const std::string row = argv[1];
+    const bool rlkey = row == "rlrelax" || row.starts_with("rlrelax-") || row.starts_with("strictorder") || row.starts_with("rl12");
+    T::require(tomo::command_registry_init(false, rlkey, rlkey), "command registry initialization");
 #ifdef TOMO_LANEFULL_ONLY
     if (row == "lanefull")
         T::lanefull_all();
@@ -1328,7 +1415,9 @@ int main(int argc, char** argv) {
     else if (row == "lifetime") {
         T::lifetime();
         T::close_cycles();
+#if TOMO_SPLIT_BUILD
         T::flip_close();
+#endif
         T::slowlog_completion<false>();
         T::slowlog_completion<true>();
         T::wave5_dispatch_defer<false>();
@@ -1341,6 +1430,7 @@ int main(int argc, char** argv) {
         T::slowlog_completion<true>();
     } else if (row == "slowlog-completion-negative")
         T::slowlog_completion<false>(true);
+#if TOMO_SPLIT_BUILD
     else if (row == "flip-close")
         T::flip_close();
     else if (row == "flipfix-plan") {
@@ -1392,6 +1482,7 @@ int main(int argc, char** argv) {
         T::flipfix5_io(true);
     else if (row == "flipfix5-planted-late-token")
         T::flipfix5_ex(tomo::FlipStage::ExInstall, false, false, true, true);
+#endif
     else if (row == "close-cycle")
         T::close_cycles();
     else if (row == "stallfix") {
@@ -1507,8 +1598,69 @@ int main(int argc, char** argv) {
         T::require(ran, "select hang12, hang12-<frame|lane>-<plain|r7> or "
                         "hang12-head-<room|gate>-<plain|r7>");
     }
+    else if (row == "strict3gate" || row.starts_with("strict3gate-")) {
+        T::strict3gate_all(row);
+    }
+    // FIN18: the read-cut floor bookkeeping rows run in both engines' fixtures (lat16_checks.inc).
+    else if (row == "lat16-floor" || row.starts_with("lat16-floor-")) { T::lat16_floor_all(row); }
+    // POOL20: one IO, several pools, one floor slot (pool20_checks.inc; strict fixtures only).
+    else if (row == "pool20-floor" || row.starts_with("pool20-floor-")) { T::pool20_floor_all(row); }
+#if TOMO_STRICT_BUILD
+    else if (row == "strict3fix") { T::strict3fix_core(); }
+    else if (row.starts_with("strict3fix-nc-")) { T::strict3fix_nc(row); }
+    else if (row == "strict4gate") { T::strict4gate_core(); }
+    else if (row.starts_with("strict4gate-nc-")) { T::strict4gate_nc(row); }
+    else if (row == "strict4fix" || row.starts_with("strict4fix-")) { T::strict4fix_core(row); }
+    else if (row == "strict5poll" || row.starts_with("strict5poll-")) { T::strict5poll_all(row); }
+    else if (row == "mkoptfix" || row.starts_with("mkoptfix-")) { T::mkoptfix_all(row); }
+    else if (row == "mkoptfix2" || row.starts_with("mkoptfix2-")) { T::mkoptfix2_all(row); }
+    else if (row == "strict7starve" || row.starts_with("strict7starve-")) { T::strict7starve_all(row); }
+    else if (row.starts_with("strict14-")) { T::strict14_all(row); }
+    else if (row == "strict3mget" || row.starts_with("strict3mget-")) {
+        T::strict3mget_core(row);
+    }
+    else if (row == "strictplumb") {
+        T::strictplumb_all();
+    }
+#endif
+    else if (row == "rl12strictfix" || row.starts_with("rl12strictfix-")) {
+        T::rl12strictfix_all(row);
+    }
+    else if (row == "rl12partial") {
+        for (const char* name : {"suffix", "refusal", "tombstones", "compact"})
+            for (const char* arm : {"plain", "r7"})
+                for (uint32_t size : {100u, 4096u})
+                    T::rlorder_cycle(std::string("partial-") + name, arm, size);
+    }
+    else if (row == "rl12pub" || row.starts_with("rl12pub-")) {
+        T::rl12pub_all(row);
+    }
+    else if (row == "rl12broad2" || row.starts_with("rl12broad2-")) {
+        T::rl12_broad2_all(row);
+    }
+    else if (row == "rl12broad" || row.starts_with("rl12broad-")) {
+        T::rl12_broad_all(row);
+    }
+    else if (row == "rlrelax" || row.starts_with("rlrelax-")) {
+        bool ran = false;
+        for (const char* klass : {"owner-read", "owner-read-mget", "own-write", "exec-demote",
+                                  "exec-demote-rev", "owner-read-second", "write-demotes-read",
+                                  "control-other-key", "owner-read-same", "owner-read-second-same",
+                                  "exec-demote-same", "write-then-read", "mget-same", "hash-same"})
+            for (const char* arm : {"plain", "r7"})
+                for (uint32_t size : {100u, 4096u}) {
+                    const std::string name = "rlrelax-" + std::string(klass) + "-" + arm + "-" + std::to_string(size);
+                    if (row != "rlrelax" && row != name) continue;
+                    ran = true;
+                    T::rlorder_cycle(klass, arm, size);
+                }
+        T::require(ran, "select rlrelax or an exact rlrelax variant");
+    }
+    else if (row == "strictorder" || row.starts_with("strictorder-")) {
+        T::strict_order_all(row);
+    }
     else if (row == "rlorder" || row.starts_with("rlorder-")) {
-        // rlorder: one connection's reads take effect in program order with local reads on.
+        // rlorder: same-key order is required; disjoint reads can execute out of order.
         // rlorder-<class>-<plain|r7|rl0>-<value bytes> selects one variant (see rlorder_checks.inc).
         bool ran = false;
         for (const char* klass : {"owner-read", "owner-read-mget", "own-write", "exec-demote",
@@ -1564,10 +1716,14 @@ int main(int argc, char** argv) {
         T::route_order();
         T::lb_stalls();
         T::lb_signals();
+#if TOMO_SPLIT_BUILD
         T::signalacct();
         T::flipsettle_all();
+#endif
         T::lanefull_all();
+#if TOMO_SPLIT_BUILD
         T::flipreport_all();
+#endif
     } else if (row == "deadfused-notify" || row == "deadfused-notify-control") {
         const bool broken = row == "deadfused-notify-control";
         T::deadfused_notify<false>(broken);
@@ -1584,6 +1740,7 @@ int main(int argc, char** argv) {
         T::lanefull_info_all();
     else if (row == "lanefull-info-pre")
         T::lanefull_info_all(true);
+#if TOMO_SPLIT_BUILD
     else if (row == "flipreport")
         T::flipreport_all();
     else if (row == "flipreport-wire")
@@ -1592,16 +1749,20 @@ int main(int argc, char** argv) {
         T::flipsettle_all();
     else if (row.starts_with("flipsettle-"))
         T::flipsettle(row.c_str() + 11);
+#endif
     else if (row == "signalacct-report-2s") {
         T::signalacct_report<false>();
         return 0;
     } else if (row == "signalacct-report-1s") {
         T::signalacct_report<true>();
         return 0;
-    } else if (row == "signalacct-post")
+    }
+#if TOMO_SPLIT_BUILD
+    else if (row == "signalacct-post")
         T::signalacct_physical(false, true);
     else if (row == "signalacct")
         T::signalacct();
+#endif
     else if (row == "lbfix")
         T::lb_signals();
     else if (row == "lbfix-floor")

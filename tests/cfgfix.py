@@ -172,7 +172,8 @@ def process_trial(a, mode, engine, oracle):
             time.sleep(.01)
         assert pidfile.exists(), 'daemon never published its pid'
         assert int(pidfile.read_text()) == pid
-        expected = Path(a.oracle if oracle else a.binary).resolve()
+        from splitroute import route
+        expected = Path(route([str(a.binary), '--thread-mode', mode])[0] if not oracle else a.oracle).resolve()
         assert Path(f'/proc/{pid}/exe').resolve() == expected
         while True:
             try:

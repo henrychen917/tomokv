@@ -107,6 +107,15 @@ void tracking_observe_read(Shard& shard, Op& op) {
         // A pinned snapshot can precede execution. Certify only a world its cut includes.
         stamp = op.read_cut(epoch) >= read.dispatch_epoch ? read.dispatch_stamp : 0;
     }
+    // STRICTFIX8 3(b): a unit seals its write certificate before its ticket draw (EXEC:
+    // notify_tracking_commit precedes atomic_commit_group_cas) and M covers that ticket later, so
+    // a read on a shard holding version records can resolve below a sealed write: its clock sample
+    // would be newer than that write's certificate and suppress the write's invalidation (a stale
+    // client cache). Such a read certifies no world (the conservative 0 above): every later
+    // invalidation of its keys is delivered; a spurious one is allowed, a missed one is not.
+    // strict13aof item 2: the default engine has the same window (the seal precedes the decision
+    // CAS and the safe-watermark publication), so it applies the same rule.
+    if (shard.store().atomic_has_records()) stamp = 0;
     uint64_t& observed = read.observed[shard.id()];
     observed = std::min(observed, stamp);  // each shard slot has exactly one writer
 }
@@ -705,6 +714,12 @@ void IoLoop::tracking_handle_event(PubSubEvent& event) {
                     Slice(item.value.data(), static_cast<uint32_t>(item.value.size())),
                     event.caller_id, item.count);
             /* TOMO_TOOL_BIND tracking_forward_stale */ tracking_forward_stale(event);
+            if (event.notification) {
+                // BCAST and redirected frames must enter their destination
+                // queues before this strict stage acknowledges delivery.
+                tracking_bcast_flush();
+                strict_tracking_done(event);
+            }
             break;
         case PubSubEventKind::TrackingFlush: {
             for (auto& entry : climon_conn_) {
@@ -808,6 +823,9 @@ void IoLoop::tracking_forward_stale(const PubSubEvent& event) {
         forward->caller_id = event.caller_id;
         forward->route_mask = posted;
         forward->items = event.items;
+        forward->notification = event.notification;
+        if (forward->notification)
+            forward->notification->tracking_pending.fetch_add(1, std::memory_order_relaxed);
         pubsub_post(live_io, forward);
         srv_->tracking_forwarded_stale_added(
             event.kind == PubSubEventKind::TrackingFlush ? 1 : event.items.size());

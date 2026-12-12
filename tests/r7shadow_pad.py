@@ -19,9 +19,9 @@ def twin(source, output, scope='shadow'):
     suffix = '17reorder_availableEv' if scope == 'fifo' else '2r716shadow_availableEv'
     patched = bytearray(elf.data)
     patches = []
-    # The boot-selected DB-0 and multidb runtimes each own their capability.
+    # Both engines' boot-selected DB-0 and multidb runtimes own their capability.
     # Patch every linked variant, including single-variant serverless fixtures.
-    for prefix in ('_ZN4tomo', '_ZN8tomo_db0'):
+    for prefix in ('_ZN4tomo', '_ZN8tomo_db0', '_ZN11tomo_strict', '_ZN15tomo_strict_db0'):
         if not any(name.startswith(prefix) for name in functions):
             continue
         symbol = functions[prefix + suffix]

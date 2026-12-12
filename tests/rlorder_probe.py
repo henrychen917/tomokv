@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""rlorder probe: one connection's reads must take effect in program order (read-local lane).
+"""rlorder probe: same-key order, RYOW, atomic MGET and relaxed cross-key witnesses.
 
-Contract (tests/tornread.py ORACLE): one connection's commands take effect in program order and each
-write command is atomic. Witness: every group's keys share ONE shard (DEBUG SHARDS proves it), so one
+Contract: reads are monotonic per key; one MGET cannot tear. With --allow-cross-key,
+separate reads of different keys may execute out of order. Witness: every group's keys share ONE shard (DEBUG SHARDS proves it), so one
 owner queue orders the writes. Each group has exactly one writer connection; it writes values stamped
 (writer, unit) with unit strictly increasing per group, either as one MSET of all keys (wmode mset) or
 as SET first; SET last (wmode setpair, program order on one connection, one owner queue). A reader that
-reads the LAST-written key x and then the FIRST-written key y must find unit(y) >= unit(x); for MSET
-writers the forward order (first, then last) is a witness too (unit(last) >= unit(first)).
+reads the LAST-written key x and then the FIRST-written key y reports unit(y) < unit(x)
+as cross-key skew; --require-cross-key makes that a positive relaxation witness.
 
 Reader modes (one pipeline of --pipeline picks):
   mget            MGET of the whole group: every element carries one stamp (F1: a half-applied MSET)
@@ -31,6 +31,12 @@ CELLS = {
     "mset-pairrev-4k":   ["--mode", "getpair-rev", "--wmode", "mset", "--value-size", "4096"],
     "mset-pair-100b":    ["--mode", "getpair", "--wmode", "mset", "--value-size", "100"],
     "mset-pairrev-100b": ["--mode", "getpair-rev", "--wmode", "mset", "--value-size", "100"],
+    "same-owner-read":   ["--mode", "same-owner-read", "--wmode", "setpair", "--value-size", "100"],
+    "same-owner-second": ["--mode", "same-owner-second", "--wmode", "setpair", "--value-size", "100"],
+    "same-mget":         ["--mode", "same-mget", "--wmode", "setpair", "--value-size", "100"],
+    "same-hash":         ["--mode", "same-hash", "--wmode", "hashpair", "--value-size", "100"],
+    "mgetpair-100b":     ["--mode", "mgetpair-rev", "--wmode", "mset", "--value-size", "100"],
+    "mgetpair-4k":       ["--mode", "mgetpair-rev", "--wmode", "mset", "--value-size", "4096"],
     "owner-read":        ["--mode", "fenced-rev", "--wmode", "setpair", "--value-size", "100"],
     "owner-read-value":  ["--mode", "orfirst-rev", "--wmode", "setpair", "--value-size", "100"],
     "owner-read-second": ["--mode", "orsecond-rev", "--wmode", "setpair", "--value-size", "100"],
@@ -142,6 +148,11 @@ def decode(v):
 # order, r2 the second. x is the key the writer writes LAST, y the one it writes FIRST (forward
 # getpair swaps them).
 READ_MODES = {
+    # The trailing disjoint read proves lane engagement while the pair proves same-key order.
+    "same-owner-read": lambda x, y, c: [(("GETRANGE", x, "0", "-1"), "r1"), (("GET", x), "r2"), (("GET", y), None)],
+    "same-owner-second": lambda x, y, c: [(("GET", x), "r1"), (("GETRANGE", x, "0", "-1"), "r2"), (("GET", y), None)],
+    "same-mget": lambda x, y, c: [(("GETRANGE", x, "0", "-1"), "r1"), (("MGET", x, y), "m2"), (("GET", y), None)],
+    "same-hash": lambda x, y, c: [(("HRANDFIELD", x, "1", "WITHVALUES"), "h1"), (("HGETALL", x), "h2"), (("HGETALL", y), None)],
     "getpair":      lambda x, y, c: [(("GET", x), "r1"), (("GET", y), "r2")],
     "getpair-rev":  lambda x, y, c: [(("GET", x), "r1"), (("GET", y), "r2")],
     # owner-routed read on x, then GET x (follows it to the owner by key overlap), then GET y
@@ -174,6 +185,11 @@ def writer(idx, port, groups_of, groups, size, pipeline, stop, q, wmode="mset"):
                 for k in groups[g]:
                     args += [k, make_value(idx, units[g], size)]
                 out.append(enc(*args))
+            elif wmode == "hashpair":
+                v = make_value(idx, units[g], size)
+                args = [item for fi in range(10) for item in ("f%d" % fi, v)]
+                out.append(enc("HSET", groups[g][0], *args))
+                out.append(enc("HSET", groups[g][-1], *args))
             else:  # setpair: SET first ; SET last (same connection, program order)
                 v = make_value(idx, units[g], size)
                 out.append(enc("SET", groups[g][0], v)); out.append(enc("SET", groups[g][-1], v))
@@ -232,7 +248,12 @@ def reader(idx, port, groups, spares, mode, pipeline, stop, progress, q, seed):
                 got = {}
                 for role in roles:
                     r = c.reply()
-                    if role and role[0] == "m":
+                    if isinstance(r, Exception):
+                        q.put(("err", str(r))); return
+                    if role and role[0] == "h":
+                        d = [decode(v) for v in r[1::2]] if isinstance(r, list) else []
+                        got["r" + role[1]] = d[0] if d and all(x and x[2] and x[:2] == d[0][:2] for x in d) else ("ERR", str(r), False)
+                    elif role and role[0] == "m":
                         got["r" + role[1]] = decode(r[0]) if isinstance(r, list) else ("ERR", str(r), False)
                     elif role:
                         got[role] = decode(r)
@@ -272,7 +293,7 @@ def main():
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--mode", default="mget", choices=["mget"] + sorted(READ_MODES))
     p.add_argument("--keys", type=int, default=8)
-    p.add_argument("--wmode", default="mset", choices=["mset", "setpair"])
+    p.add_argument("--wmode", default="mset", choices=["mset", "setpair", "hashpair"])
     p.add_argument("--groups", type=int, default=32)
     p.add_argument("--geometry", default="inside", choices=["inside", "cross"])
     p.add_argument("--value-size", type=int, default=16384)
@@ -292,12 +313,18 @@ def main():
     p.add_argument("--json", default="")
     p.add_argument("--require-read-local", type=int, choices=[0, 1], default=None)
     p.add_argument("--min-checked", type=int, default=10000)
+    p.add_argument("--allow-cross-key", action="store_true",
+                   help="report permitted cross-key regressions; same-key and per-command tears still fail")
+    p.add_argument("--require-cross-key", type=int, default=0,
+                   help="fail as vacuous unless at least N cross-key regressions occurred")
     argv = sys.argv[1:]
     if "--cell" in argv:
         i = argv.index("--cell")
         if i + 1 < len(argv) and argv[i + 1] in CELLS:
             argv = CELLS[argv[i + 1]] + argv  # explicit flags that follow override the cell's
     a = p.parse_args(argv)
+    if a.require_cross_key < 0 or (a.require_cross_key and not a.allow_cross_key):
+        p.error("--require-cross-key needs --allow-cross-key and a nonnegative count")
     a.seconds = max(a.seconds, a.min_seconds)
     adm = Conn(a.port)
     # geometry
@@ -349,12 +376,21 @@ def main():
         nshard_per_group.append(len({rr[pos + j][0] for j in range(len(g))})); pos += len(g)
     if a.geometry == "inside":
         assert all(n == 1 for n in nshard_per_group), nshard_per_group
+    # Fresh state between cells, including switching string and hash data on the same names.
+    for i in range(0, len(allk), 256):
+        adm.call("DEL", *allk[i:i + 256])
     # seed
     for g in groups:
         args = ["MSET"]
         for k in g:
             args += [k, make_value(99999, 0, a.value_size)]
-        assert adm.call(*args) == b"OK"
+        if a.wmode == "hashpair":
+            for k in g:
+                fields = [item for fi in range(10) for item in ("f%d" % fi, make_value(99999, 0, a.value_size))]
+                assert adm.call("HSET", k, *fields) == b"10"
+                for _ in range(3): adm.call("HGETALL", k)
+        else:
+            assert adm.call(*args) == b"OK"
     # assign groups to writers: each group exactly one writer
     nw = min(a.wconns, len(groups))
     assign = [[] for _ in range(nw)]
@@ -410,17 +446,22 @@ def main():
     for pr in procs:
         pr.join()
     after = info(adm)
-    for k in ("read_local_hits", "read_local_mget_local_hits", "read_local_mget_fallbacks", "read_local_fallbacks",
+    for k in ("read_local_hits", "read_local_hash_hits", "read_local_mget_local_hits", "read_local_mget_fallbacks", "read_local_fallbacks",
               "read_local_mget_fallback_seq_churn", "read_local_mget_fallback_generation",
               "read_local_fallback_order_fence", "read_local_order_fence_opens"):
         try:
             res[k] = int(after.get(k, 0)) - int(before.get(k, 0))
         except ValueError:
             res[k] = after.get(k)
+    res["same_key"] = a.mode.startswith("same-")
+    res["cross_key_regressions"] = res["mixed"] if a.mode != "mget" and not res["same_key"] else 0
+    res["cross_key_rate"] = res["cross_key_regressions"] / max(1, res["checked"])
     res["cfg"] = {k: getattr(a, k) for k in ("mode", "wmode", "keys", "groups", "geometry", "value_size", "wconns", "rconns", "pipeline", "seconds", "max_seconds", "tag")}
     res["cfg"]["cell"] = a.cell
     res["version"] = after.get("tomokv_version", after.get("redis_version"))
     res["read_local"] = after.get("read_local", "")
+    res["strict_owner_mget"] = (after.get("strict_order") == "1" and
+                                 a.mode in ("mget", "mgetpair-rev"))
     line = json.dumps(res)
     print(line)
     if a.json:
@@ -429,10 +470,18 @@ def main():
     if res["errors"]:
         print("rlorder probe: client errors: %s" % res["errors"][:2], file=sys.stderr)
         sys.exit(2)
-    if res["mixed"] or res["torn_value"]:
+    if res["torn_value"] or (res["mixed"] and
+            (not a.allow_cross_key or a.mode == "mget" or res["same_key"])):
         print("rlorder probe %s: VIOLATION %d order regressions, %d torn values in %d checked; samples %s"
               % (a.cell or a.mode, res["mixed"], res["torn_value"], res["checked"], res["samples"][:2]),
               file=sys.stderr)
+        sys.exit(1)
+    if res["cross_key_regressions"] < a.require_cross_key:
+        print("rlorder probe: VACUOUS: cross-key regressions %d < %d" %
+              (res["cross_key_regressions"], a.require_cross_key), file=sys.stderr)
+        sys.exit(2)
+    if res["read_local_fallback_order_fence"]:
+        print("rlorder probe: read-local opened a retired connection-wide order fence", file=sys.stderr)
         sys.exit(1)
     if res["checked"] < a.min_checked:
         print("rlorder probe: VACUOUS: %d checked < %d in a %.1f s window (ended by %s)"
@@ -442,12 +491,16 @@ def main():
         print("rlorder probe: server reports read_local=%r, required %d"
               % (res.get("read_local"), a.require_read_local), file=sys.stderr)
         sys.exit(2)
-    # With read-local 1 the lane must have acted: reads served locally, or (after the order fix)
-    # reads the order fence sent to the owner. A run where neither happened tested nothing.
-    if a.require_read_local == 1 and not res.get("read_local_hits") and \
-            not res.get("read_local_fallback_order_fence"):
-        print("rlorder probe: VACUOUS: no read was served locally or held back by the order fence",
-              file=sys.stderr)
+    # A relaxed cross-key witness must actually use the local lane.
+    if res["strict_owner_mget"]:
+        # Strict one-instant MGET uses owner certification, including these
+        # same-owner controls. The checked-value floor above is still required;
+        # accidentally entering the old local MGET lane is now a failure.
+        if res.get("read_local_hits") or res.get("read_local_mget_local_hits"):
+            print("rlorder probe: strict MGET bypassed owner certification", file=sys.stderr)
+            sys.exit(1)
+    elif a.require_read_local == 1 and not res.get("read_local_hits"):
+        print("rlorder probe: VACUOUS: no read was served locally", file=sys.stderr)
         sys.exit(2)
     if a.require_read_local == 0 and res.get("read_local_hits"):
         print("rlorder probe: read-local 0 served %s local reads" % res["read_local_hits"], file=sys.stderr)
@@ -456,5 +509,9 @@ def main():
           % (a.cell or a.mode, res["checked"], res["mset"], res.get("read_local_hits")), file=sys.stderr)
 
 
+# Hash shapes share the standalone paper oracle; the existing string modes are unchanged.
 if __name__ == "__main__":
+    if "--hash" in sys.argv:
+        from hash_order import main as hash_main
+        raise SystemExit(hash_main([a for a in sys.argv[1:] if a != "--hash"]))
     main()

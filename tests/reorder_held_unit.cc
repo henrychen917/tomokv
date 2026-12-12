@@ -142,7 +142,7 @@ struct CoreConcurrencyTest {
     static uint64_t clock() { return clock_ns; }
     static void record(Shard&, Op& op) {
         seen.push_back(op.hash);
-        clock_ns += op.spec->length_class == 2 ? 100 : 1;
+        clock_ns += op.spec->length_class() == 2 ? 100 : 1;
         reply_ok(op.sink());
     }
     using F = Fixture<false, true>;
@@ -171,7 +171,7 @@ struct CoreConcurrencyTest {
     static void record19(Shard& shard, Op& op) {
         const auto before = clock_ns;
         record(shard, op);
-        clock_ns = before + (op.spec->length_class == 2 ? 10000 : 1000);
+        clock_ns = before + (op.spec->length_class() == 2 ? 10000 : 1000);
     }
     static void revision19() {
         F f(ThreadMode::Fused, 1); init(f);

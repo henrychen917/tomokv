@@ -29,7 +29,7 @@ struct LearnDescriptor {
     bool holdable = false, ordinary = false;
 };
 inline LearnDescriptor learn_descriptor(const CommandSpec& spec) {
-    LearnDescriptor d{spec.name, LearnShape::Point, spec.length_class};
+    LearnDescriptor d{spec.name, LearnShape::Point, spec.length_class()};
     d.holdable = (spec.flags & CmdFlags::Readonly) &&
         !(spec.flags & (CmdFlags::Write | CmdFlags::SnapshotWrite));
     constexpr uint32_t special = CmdFlags::Admin | CmdFlags::ConnLocal | CmdFlags::AllShards |
@@ -218,9 +218,9 @@ public:
         return word & kLearnValid ? word & 3 : fallback;
     }
     uint8_t parser_rank(const Op& op) const {
-        if (op.spec->id >= kLearnCommands) return op.spec->length_class;
+        if (op.spec->id >= kLearnCommands) return op.spec->length_class();
         const auto byte = rank_by_command[op.spec->id].load(std::memory_order_relaxed);
-        return byte == 0 ? op.spec->length_class : byte == 1 ? 0 : byte == 2 ? 2 : rank(cell(op), op.spec->length_class);
+        return byte == 0 ? op.spec->length_class() : byte == 1 ? 0 : byte == 2 ? 2 : rank(cell(op), op.spec->length_class());
     }
     static uint64_t total(const LearnAccum& a) {
         uint64_t n = 0; for (auto v : a.bins) n += v; return n;

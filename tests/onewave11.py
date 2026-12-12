@@ -32,6 +32,7 @@ import sys
 import time
 
 import _lib
+import exec_dispatch
 from _lib import Conn, encode
 
 HANG_S = 10.0
@@ -213,14 +214,21 @@ def park_schedule(g, rep, variant, perm):
             if k:
                 g.ctl.must('SET', k, '0')
         return {'ga': ga, 'gb': gb, 'ex': ex, 'eb': eb, 'busy_key': busy_key,
-                'busy': g.conn_on(busy_io), 'c1': g.conn_on(w1), 'c2': g.conn_on(w2)}
+                'busy': g.conn_on(busy_io), 'c1': g.conn_on(w1), 'c2': g.conn_on(w2),
+                'observer': g.conn_on(w2)}
+
+    held_witness = False
 
     def send(ctx):
+        nonlocal held_witness
+        before_exec = exec_dispatch.calls(ctx['observer'].cmd)
         first = (encode('SET', ctx['ga'], 'g') if variant == 'set' else
                  encode('MSET', ctx['ga'], 'g', ctx['gb'], 'g'))
         ctx['c1'].raw(first + encode('MULTI') + encode('SET', ctx['ex'], 'e') +
                       encode('SET', ctx['eb'], 'e') + encode('EXEC'))
         time.sleep(0.02)
+        if variant == 'mset':
+            held_witness = exec_dispatch.held(ctx['observer'].cmd, ctx['c1'].sock, before_exec)
         ctx['c2'].send('EVAL', TWO_KEY, 2, ctx['ga'], ctx['ex'], 'u')
         return [('c1', ctx['c1'], 5), ('c2', ctx['c2'], 1)]
 
@@ -236,12 +244,14 @@ def park_schedule(g, rep, variant, perm):
         return None
 
     def witness(d):
-        if variant == 'mset' and d.get('atomic_exec_order_holds', 0) <= 0:
-            return 'the EXEC fragment never parked behind its own blind MSET'
+        if variant == 'mset' and not held_witness:
+            return 'EXEC dispatched or replied while its blind MSET predecessor was held'
         if variant == 'set' and d.get('atomic_txn_writer_waits', 0) <= 0:
             return "C1's SET was never refused by the script's claim"
         return None
 
+    if variant == 'mset':
+        exec_dispatch.control(g.host, g.port)
     return run_schedule(g, rep, label, setup, send, expect, witness)
 
 

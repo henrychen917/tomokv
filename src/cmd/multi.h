@@ -33,6 +33,9 @@ inline constexpr bool kExecFusedOnewave = true;
 class Client;
 class IoLoop;
 class Op;
+#if TOMO_STRICT_BUILD
+bool strict_read_dispatch_entry(IoLoop&, Client&, Op&, uint32_t);
+#endif
 class Server;
 class Shard;
 class ScatterArenaPool;
@@ -44,6 +47,7 @@ struct MultiTrackingView {
     uint64_t snapshot;
     bool execute;
     bool committed;
+    bool ordered_io;
 };
 MultiTrackingView multi_tracking_view(const MultiExecState&);
 void multi_tracking_children(MultiExecState&, void*,
@@ -180,7 +184,13 @@ struct alignas(64) TxnOwnerCounters {
     std::atomic<uint64_t> values[static_cast<unsigned>(TxnCounter::Count)]{};
 };
 struct MultiRetryNode {
+#if TOMO_STRICT_BUILD
+    // MKOPT: StrictLean hands a lean strict reader's frame to its IO for the claim fallback.
+    // STRICT14 R2IO: StrictLeanRound2 hands a completed wave to its coordinator IO for round 2.
+    enum class Kind : uint8_t { Execute, Group, StrictLean, StrictLeanRound2 };
+#else
     enum class Kind : uint8_t { Execute, Group };
+#endif
     MultiRetryNode* next = nullptr;
     void* unit = nullptr;
     Kind kind = Kind::Execute;
@@ -306,10 +316,12 @@ MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shar
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
                                    const MultiRetryPromoter* promoter = nullptr);
+#if TOMO_SPLIT_BUILD  // split executors (tomokv-split)
 MultiTaskResult multi_execute_task_split(Server& server, const Task& task, Shard& shard,
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
                                    const MultiRetryPromoter* promoter = nullptr);
+#endif
 MultiTaskResult multi_execute_task_fused(Server& server, const Task& task, Shard& shard,
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
@@ -324,6 +336,9 @@ uint32_t multi_reap_deferred(std::vector<MultiExecState*>& deferred);
 // entry; the returned state is dispatched exactly like an internal MULTI task (op_id == UINT64_MAX).
 MultiExecState* multi_prepare_close(Server& server, Client& client, uint32_t owner_io);
 void multi_session_destroy(MultiSession* session);
+#if TOMO_STRICT_BUILD
+bool multi_session_writes(const Client& client);
+#endif
 bool multi_session_active(const Client& client);
 uint32_t multi_session_queue_size(const Client& client);
 uint32_t multi_session_watch_size(const Client& client);
@@ -350,5 +365,52 @@ bool multi_shutdown_retirable(Server& server, WbEngine& wb, Client& client, Op& 
 void multi_shutdown_discard(Server& server, WbEngine& wb, Client& client, Op& op,
                             ScatterArenaPool& pool, uint32_t owner_io,
                             std::vector<MultiExecState*>& deferred);
+
+// MKOPTFIX: is this tagged fragment part of a lean strict reader's claim fallback (the synthetic
+// read-only EXEC that strict_lean_fallback dispatches from the IO retry lane)? ExLoop::execute()
+// asks it on the one line of its dispatch-time own-undecided park (TOMO_STRICT_LEAN_OWN_PARK), so
+// no line of ex_execute.inc moves and the macro is empty in the default engine.
+//
+// That park assumes every undecided unit of the fragment's connection on the shard is OLDER than
+// the fragment (a transaction is dispatched in its connection's program order) and therefore never
+// waits for it. The claim fallback breaks the assumption: it carries its reader's old op id but is
+// dispatched after younger frames of the connection (frames on other keys pass a lean reader). A
+// younger atomic MSET can then have an undecided record on the shard while one of its own
+// fragments waits on the same owner behind the fallback's parked fragment (an older same-connection
+// task in atomic_deferred_; the deferred poll serves one oldest op per connection): the fallback
+// waits for the MSET's decision, the MSET for the fallback (docs/mkopt/fix). The park is not needed
+// for the fallback: it is read-only (it can clone no withdrawable candidate into an acknowledged
+// write), and no undecided unit of its connection can touch its keys -- every older op on them was
+// Done before the reader dispatched (the precondition) and every younger frame on them is held
+// unparsed until the reader is Done (the key-overlap hold) -- so the connection's own-version
+// overlay shows it no undecided value. Its fragments still wait for older parked tasks of their
+// connection (has_parked_predecessor) and for claims, as every EXEC fragment does.
+#if TOMO_STRICT_BUILD
+bool multi_task_strict_lean_fallback(const Task& task);
+#define TOMO_STRICT_LEAN_OWN_PARK(task) !multi_task_strict_lean_fallback(task) &&
+#else
+#define TOMO_STRICT_LEAN_OWN_PARK(task)
+#endif
+
+// MKOPTFIX2: a claim fallback fragment that waits before placing its claims (its arrival scan, or
+// the other participants' arrival) is re-polled every owner pass (RetrySoon, the fast lane) like a
+// mutating EXEC's, not once per rotation of the slow lane. The fallback places read claims that
+// every atomic MSET writing one of its keys waits for (watch_group_write_ready, all units); a
+// participant left in the slow lane (one rotation entry per pass, behind every other parked
+// transaction fragment of the owner) kept its siblings' claims placed for 0.5-2 s per fallback at
+// the 32-key pipelined cells (docs/mkopt/fix2: timing of arrival -> placement), the MSETs behind
+// them held their undecided records and their connections' later writes, and new fallbacks waited
+// for those records in their arrival scans: a convoy that collapsed throughput to ~1k/s. Placed,
+// joined and deciding participants already use the fast lane. On multi_execute.inc's own line
+// (empty in the default engine), so no line of that shared body moves.
+#if TOMO_STRICT_BUILD
+#ifndef TOMO_MKOPTFIX2_NC_SLOW_ARRIVAL
+#define TOMO_STRICT_LEAN_ARRIVING(state) || (state).strict_lean_fallback
+#else
+#define TOMO_STRICT_LEAN_ARRIVING(state)  // negative-control: the slow lane, as before
+#endif
+#else
+#define TOMO_STRICT_LEAN_ARRIVING(state)
+#endif
 
 }  // namespace tomo

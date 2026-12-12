@@ -525,6 +525,10 @@ void pubsub_handle_delivery_batch(PubSubEvent& event) {
 }
 
 void pubsub_notification_send(const std::shared_ptr<PubSubNotificationChain>& chain) {
+    if (chain && !chain->tracking_keys.empty()) {
+        strict_tracking_send(chain);
+        return;
+    }
     if (!chain || chain->index >= chain->items.size()) std::abort();
     PubSubNotificationItem& item = chain->items[chain->index];
     PubSubEvent* request = pubsub_new_event(PubSubEventKind::NotificationRequest);
@@ -537,7 +541,7 @@ void pubsub_notification_send(const std::shared_ptr<PubSubNotificationChain>& ch
 }
 
 void pubsub_notification_enqueue(std::shared_ptr<PubSubNotificationChain> chain) {
-    if (!chain || chain->items.empty()) return;
+    if (!chain || (chain->items.empty() && chain->tracking_keys.empty())) return;
     chain->coordinator_io = self_->id();
     const bool start = pubsub_notification_chains_.empty();
     pubsub_notification_chains_.push_back(std::move(chain));
@@ -549,10 +553,12 @@ void pubsub_notification_continue(PubSubEvent& event) {
     if (!chain || pubsub_notification_chains_.empty() ||
         pubsub_notification_chains_.front() != chain)
         std::abort();
-    if (Op* reply = chain->items[chain->index].reply) reply_int(reply->sink(), event.count);
-    if (++chain->index < chain->items.size()) {
-        pubsub_notification_send(chain);
-        return;
+    if (chain->tracking_keys.empty()) {
+        if (Op* reply = chain->items[chain->index].reply) reply_int(reply->sink(), event.count);
+        if (++chain->index < chain->items.size()) {
+            pubsub_notification_send(chain);
+            return;
+        }
     }
     pubsub_notification_chains_.pop_front();
     if (!pubsub_notification_chains_.empty())
@@ -854,6 +860,9 @@ void pubsub_finish_publish(const PubSubResult& result) {
     enqueue_serve(client);
     mark_active(client);
     local.pending--;
+    // Completion, not retirement, ends the relaxed publish suffix wait. This
+    // callback already queues/activates the client for buffered input in this pass.
+    if (!local.pending) client->barrier_release(BarrierOwner::Publish);
     srv_->pubsub_pending_finished();
     if (!client->closing() && !local.pending && local.channels.empty() && local.patterns.empty() &&
         local.shard_channels.empty() && !local.cleanup_started)
@@ -1237,9 +1246,12 @@ PubSubStartResult pubsub_start_publish(Client* client, Op& op, bool shard = fals
     PubSubLocalConn& local = pubsub_track(client);
     local.pending++;
     srv_->pubsub_pending_started();
-    // Publish requests from one producer enter each channel home's FIFO in parse order. They
-    // therefore need no per-connection scatter barrier: results can complete arbitrary ROB
-    // slots while the channel home remains the sole delivery-order authority.
+    // One producer enters each channel home's FIFO in parse order. Relaxed
+    // admission has joined older non-publishes; consecutive publishes may now
+    // coalesce across homes. The conditional owner holds younger non-publishes
+    // until the last home result, independently of ROB reply retirement.
+    if ((!strict_order_ || kStrictBuild) && !client->barrier_held_by(BarrierOwner::Publish))
+        barrier_arm(client, BarrierOwner::Publish);
     client->rob().publish();
     // The ROB window bounds this connection's in-flight publishes, and subscriber output
     // limits bound buffered deliveries. Defer draining to the pass boundary so a pipeline
@@ -1468,7 +1480,9 @@ bool pubsub_disconnect_ready(Client* client) {
     // FLIP pin: both teardown paths pass this gate before the connection leaves
     // ThreadCtx::clients and before cleanup reads Placement. While a FLIP holds this IO's
     // connection set, the close waits here (still owned, counted and allocated).
+#if TOMO_SPLIT_BUILD
     if (__builtin_expect(flip_close_pin_, false) && flip_close_held()) return false;
+#endif
     auto it = pubsub_local_.find(client->id());
     if (it == pubsub_local_.end()) return true;
     PubSubLocalConn& local = it->second;
@@ -1489,7 +1503,9 @@ bool pubsub_disconnect_ready(Client* client) {
         pubsub_drain_events();
         return false;
     }
-    if (!local.cleanup_done) return false;
+    // A strict notification chain may not have reached its home before cleanup.
+    // The pending publisher still owns a ROB slot and pins the client.
+    if (!local.cleanup_done || local.pending) return false;
     pubsub_local_.erase(it);
     return true;
 }

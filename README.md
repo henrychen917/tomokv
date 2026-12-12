@@ -8,10 +8,13 @@ local reads and runtime rebalancing.
 
 ## Status
 
-**v1.1.7 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.2 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.2 release notes](docs/RELEASE-1.2.md) cover the single fused executable,
+strict session order, correctness and durability fixes, measurements and
+limitations; the
 [1.1.7 release notes](docs/RELEASE-1.1.7.md) cover fair service under the
 io_uring request cap, the 2 KiB GET borrow default, measurements and known
 limitations; the [1.1.6 release notes](docs/RELEASE-1.1.6.md) cover group reply batching,
@@ -36,8 +39,11 @@ changes, upgrade steps, fixed defects, and known limitations.
 - Transactions with `MULTI`/`EXEC` and `WATCH`, Lua scripting and functions.
 - Pub/sub, keyspace notifications, client tracking, ACLs, and TLS.
 - Logical databases, native snapshots, and append-only persistence.
-- Split (`2s`) and fused (`1s`) thread modes, io_uring or epoll networking,
-  optional fused-mode local reads, and key/client load balancing.
+- Fused threads that serve connections and own shards, io_uring or epoll
+  networking, optional local reads (GET/MGET and small hashes), key/client
+  load balancing, and an optional strict session order (`--strict-order 1`).
+  The split thread mode and automatic ratio control are no longer in
+  `tomokv`; they remain in the test executable `tomokv-split`.
 
 The scope is single node. Cluster management, replication, Sentinel, modules,
 and cross-server migration are absent. Some related command names return a
@@ -66,10 +72,10 @@ with `JE=0`. Use `make clean` before changing compiler or allocator flags.
 
 ## Run
 
-Start a four-thread split server with the supplied configuration file:
+Start a server with the supplied configuration file:
 
 ```sh
-./build/tomokv tomokv.conf --ratio 2:2 --shards 16 --atomic 1
+./build/tomokv tomokv.conf --shards 16 --atomic 1
 redis-cli PING
 ```
 
@@ -79,11 +85,10 @@ separate arguments, such as `--port 7000`.
 
 | Option | Purpose |
 | --- | --- |
-| `--thread-mode 2s` / `1s` | Separate IO/executor roles (default) or fused threads; automatic ratio control is off by default |
-| `--ratio 2:2` | Initial IO/executor thread counts in split mode |
 | `--shards 16` | Shard count; `-1` derives it from executor count |
 | `--atomic 0` | Leave ordinary multi-shard commands ungrouped (default `1` since 1.1.2: grouped MVCC) |
-| `--read-local 1` | Enable eligible local GET/MGET execution in fused mode |
+| `--read-local 1` | Enable local GET/MGET and eight small-hash reads |
+| `--strict-order 1` | Strict session order (boot-only; needs `/proc` and `--atomic 1`); default `0` |
 | `--net-io uring` / `epoll` | Network backend |
 | `--zc-min 2048` | Default owner GET borrow threshold in bytes; `0` disables, TLS and read-local replies copy |
 | `--wb-policy 2` | Default group reply batching; `0` flushes ready replies, `1` uses the composite completion/half-prefix rule |
@@ -101,8 +106,8 @@ separate arguments, such as `--port 7000`.
 
 The process affinity mask must contain enough CPUs for the requested placement.
 Fused mode uses all allowed CPUs unless `--place` selects a subset; at most 128
-threads are supported. Split mode requires both IO and executor roles and
-refuses `read-local 1` and `reorder 1`. With no explicit `--net-io`, an
+threads are supported. `--thread-mode 2s` and `--flip-auto 1` are refused with
+a message in 1.2. With no explicit `--net-io`, an
 unavailable io_uring backend falls back to epoll with a warning. Use
 `--net-incoming-cpu 0` when disabling worker pinning with `--no-pin`.
 Snapshots are scheduled by default; `--save ""` disables the periodic schedule.
@@ -110,6 +115,55 @@ TomoKV snapshots and AOF files are not interchangeable with Redis persistence
 files. See [tomokv.conf](tomokv.conf) and the
 [configuration reference](docs/configuration.md) for defaults, placement,
 authentication, TLS, persistence, and runtime mutability.
+
+## Differences from Redis
+
+TomoKV follows Redis 7.4 command semantics within its supported surface. These
+are the intended differences in behavior:
+
+- **Order of a connection's commands.** By default, commands on the same key
+  keep their order, a connection reads its own writes, and replies keep request
+  order, but pipelined commands on different keys can take effect out of order,
+  as in Dragonfly; Redis executes a connection's commands in order.
+  `--strict-order 1` makes a connection's writes take effect for every client in
+  the order sent, makes multi-key reads observe one instant, and replies to a
+  write only when every client can see it. Even then, pipelined reads of
+  different keys are not ordered among themselves or against the connection's
+  writes to other keys.
+- **Acknowledged before visible.** In default mode a write can be acknowledged
+  while other clients' snapshot reads cannot see it yet, for as long as another
+  atomic commit is in flight.
+- **Key counts.** In default mode, plain DBSIZE and INFO keyspace counts are
+  published per batch, so pipelined `SET newkey; DBSIZE` can return the old
+  count, and with `atomic 1` a count can briefly include keys of a multi-key
+  write still in flight or of an MSETNX about to be refused. `DBSIZE NOW` (a
+  TomoKV extension) is exact. In strict mode DBSIZE and INFO keyspace count at
+  one instant.
+- **Push messages.** RESP3 tracking invalidations, keyspace events and pub/sub
+  messages are delivered when the receiving connection's thread drains its
+  inbox, so a reply reflecting a later write can arrive before an earlier
+  write's push; Redis appends pushes synchronously. Tracking can send an extra
+  invalidation during a multi-key write; it never misses one.
+- **Keyspace notifications.** A command batch publishes at most 1,024 keyspace
+  events; the rest are dropped and counted in INFO `notify_events_dropped`, for
+  example for a DEL or MSET of more keys. Redis publishes every event.
+  Client-tracking invalidations are never dropped.
+- **Persistence.** Snapshot and AOF files use TomoKV's own formats, not Redis RDB
+  or AOF; `DUMP`/`RESTORE` use the Redis RDB value encoding for supported
+  encodings. In default mode with `appendfsync everysec` or `no`, a write can be
+  acknowledged before its AOF record is written, so a process crash can lose
+  acknowledged writes; Redis, and TomoKV in strict mode, write the record before
+  replying. After a crash, a default-mode AOF can also restore a connection's
+  later write without an earlier one. A strict-mode AOF restores a prefix of the
+  commit order and can lose slightly more of the newest unacknowledged writes.
+- **Scope.** Single node only: no cluster, replication, Sentinel or modules.
+- **INFO.** TomoKV reports its own fields beside the Redis ones; see
+  [INFO fields](docs/info.md).
+- **Strict mode** needs `/proc`, requires `--atomic 1` and is chosen at startup.
+
+The [1.2 known limitations](docs/RELEASE-1.2.md#known-limitations) list the
+remaining defects and costs, including the inherited epoll and CLIENT PAUSE
+limitations.
 
 ## Test
 
@@ -132,7 +186,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.1.7 release notes](docs/RELEASE-1.1.7.md), [1.1.6 release notes](docs/RELEASE-1.1.6.md),
+- [1.2 release notes](docs/RELEASE-1.2.md), [1.1.7 release notes](docs/RELEASE-1.1.7.md),
+  [1.1.6 release notes](docs/RELEASE-1.1.6.md),
   [1.1.5 release notes](docs/RELEASE-1.1.5.md),
   [1.1.4 release notes](docs/RELEASE-1.1.4.md),
   [1.1.3 release notes](docs/RELEASE-1.1.3.md),

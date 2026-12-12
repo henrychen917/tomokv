@@ -23,7 +23,10 @@ SRC      := src/main.cc src/net/tls.cc src/cmd/commands.cc src/cmd/glob.cc src/c
 SRC      += src/cmd/climon.cc src/cmd/tracking.cc src/cmd/clientcompat.cc
 SRC      += src/cmd/server_tail.cc src/cmd/slowlog.cc src/cmd/lcs.cc src/cmd/info_stats.cc
 SRC      += src/cmd/lbsignals.cc
+# splitout: the FLIP controller is a split-build (tomokv-split) source.
+ifeq ($(TOMO_SPLIT_BUILD),1)
 SRC      += src/core/flipctl.cc
+endif
 SRC      += src/core/genthread.cc
 SRC      += src/core/lbstall.cc
 SRC      += src/core/lbplanner.cc
@@ -45,6 +48,8 @@ SRC      += src/cmd/aclkeys.cc
 SRC      += src/cmd/blocking_debug.cc
 SRC      += src/cmd/objectpread.cc src/cmd/hexpread.cc
 SRC      += src/cmd/autharity.cc
+# fliplisten.cc stays in every build: CONFIG SET port/bind/appendonly rebinds use its listener
+# state in both modes; its FLIP-stage hooks are split-build only (#if TOMO_SPLIT_BUILD inside).
 SRC      += src/core/fliplisten.cc
 SRC      += src/core/shutdown.cc
 SRC      += src/cmd/latency_tracking.cc
@@ -54,8 +59,15 @@ SRC      += src/core/cfgfix.cc
 SRC      += src/core/eof.cc
 SRC      += src/net/uring_boot.cc
 SRC      += src/net/napi.cc
+# Boot-selected hash read views link after existing command objects.
+SRC      += src/cmd/t_hash_readlocal.cc
+# Strict-only mechanisms, kept outside existing translation-unit inline budgets.
+SRC      += src/core/strict_order.cc
 # The entry wrapper belongs only to server links using --wrap=main.
-SERVER_ONLY_SRC := src/core/version.cc
+SERVER_ONLY_SRC := src/core/version.cc src/core/strict_boot.cc
+ifeq ($(TOMO_STRICT_BUILD),1)
+SRC += src/core/order_watermark.cc
+endif
 LDLIBS   += -lssl -lcrypto
 # Test-only per-read image. Keep optimization flags and per-file budgets unchanged.
 ifeq ($(TORNREG_PER_READ),1)
@@ -75,8 +87,66 @@ endif
 ifeq ($(RECV_TEST_SINGLE_SHOT),1)
   JEFLAGS += -DTOMO_RECV_FORCE_SINGLE_SHOT
 endif
+# splitout: split mode (2s) and the FLIP controller live only in the tomokv-split TEST
+# executable: TOMO_SPLIT_BUILD=1, its own build root (build/split), default engine only (the
+# strict engine is fused-only), never installed. `make tomokv-split` builds it. The default
+# build (TOMO_SPLIT_BUILD unset or 0) compiles split mode and FLIP out (src/core/config.h).
+TOMO_SPLIT_BUILD ?= 0
+ifeq ($(TOMO_SPLIT_BUILD),1)
+  ifeq ($(TOMO_STRICT_BUILD),1)
+    $(error tomokv-split has no strict engine: strict order is fused-only)
+  endif
+  BUILD_ROOT ?= build/split
+  # A split-configured copy of the tree (tools/split_units.sh) owns its own build/ directory.
+  ifneq ($(TOMO_SPLIT_TREE),1)
+  ifeq ($(abspath $(BUILD_ROOT)),$(CURDIR)/build)
+    $(error TOMO_SPLIT_BUILD=1 needs its own build root (default build/split), not build)
+  endif
+  endif
+  override CXXFLAGS += -DTOMO_SPLIT_BUILD=1
+  override TOMO_STRICT_ENGINE_LINK := 0
+endif
 BUILD_ROOT ?= build
+ifeq ($(TOMO_SPLIT_BUILD),1)
+BIN      := $(BUILD_ROOT)/tomokv-split
+else
 BIN      := $(BUILD_ROOT)/tomokv
+endif
+# strict6single: one executable. The strict engine is the same sources compiled with
+# TOMO_STRICT_BUILD=1 and compiler-default inline budgets (both database images) in their own
+# namespaces, tomo_strict and tomo_strict_db0, linked into $(BIN) after every default object and
+# selected at boot by --strict-order 1 (src/core/strict_boot.cc). Default objects compile exactly
+# as before: their recipes expand to the same commands. ENGINE_NAMESPACE and DB0_NAMESPACE are
+# set only by the strict-engine recursion below.
+ifeq ($(TOMO_STRICT_BUILD),1)
+  override CXXFLAGS += -DTOMO_STRICT_BUILD=1
+endif
+# The strict engine's MGET/EXISTS/TOUCH are always the lean optimistic reader (mkopt prototype A,
+# src/cmd/scatter_engine.inc MKOPT; lean15 removed the TOMO_STRICT_MGET_LEAN switch). Its round 2
+# runs on the reader's coordinator IO (STRICT14 R2IO), and a reader of at least
+# order::kLeanWindowMinKeys = 16 keys is admitted through the per-IO window with an admission-only
+# slot (STRICT14 LEANWIN, threshold from win19): rel21 removed the TOMO_STRICT14_R2IO,
+# TOMO_STRICT14_LEANWIN and TOMO_STRICT14_LEANWIN_MINKEYS switches (strict objects only; the default
+# engine never saw them).
+ifeq ($(TOMO_STRICT_ENGINE),1)
+  ifneq ($(TOMO_STRICT_BUILD),1)
+    $(error the strict engine requires TOMO_STRICT_BUILD=1)
+  endif
+  override CXXFLAGS += -DTOMO_STRICT_ENGINE=1 -Dtomokv_multidb_main=tomokv_strict_multidb_main \
+                       -Dtomokv_multidb_boot=tomokv_strict_multidb_boot
+  ENGINE_NAMESPACE := -Dtomo=tomo_strict
+  DB0_NAMESPACE := tomo_strict_db0
+else
+  ENGINE_NAMESPACE :=
+  DB0_NAMESPACE := tomo_db0
+endif
+# The primary build root links the strict engine; so do the asan/tsan targets (explicit 1).
+# Other roots (copied-tree fixtures, test images) link only the default engine unless asked:
+# there --strict-order 1 is refused at boot, as the missing tomokv-strict sibling was before.
+ifeq ($(abspath $(BUILD_ROOT)),$(CURDIR)/build)
+  TOMO_STRICT_ENGINE_LINK ?= 1
+endif
+TOMO_STRICT_ENGINE_LINK ?= 0
 OBJ      := $(SRC:%.cc=$(BUILD_ROOT)/%.o)
 # Redis 7.4's permissively licensed helpers share the existing Lua VM between
 # the two database variants. Compile as C, including the caller's sanitizer flags.
@@ -86,8 +156,11 @@ DB0_OBJ  := $(SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
 SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/%.o)
 DB0_SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
 # Split capped traversal calls parsers emitted by main.cc, excluded from unit links.
+# splitout: split-build (tomokv-split) objects only; the default main emits no split parser.
+ifeq ($(TOMO_SPLIT_BUILD),1)
 SERVER_ONLY_OBJ += $(BUILD_ROOT)/src/core/pass_requests_split.o
 DB0_SERVER_ONLY_OBJ += $(BUILD_ROOT)/db0/src/core/pass_requests_split.o
+endif
 
 
 ASSERT_MAP := $(BUILD_ROOT)/tomokv.asserts.tsv
@@ -95,16 +168,93 @@ ASSERT_SOURCES := $(shell find src third_party/lua/helpers -type f \( -name '*.h
 
 ASSERT_DIRS := $(shell find src third_party/lua/helpers -type d)
 
+ifeq ($(TOMO_STRICT_RECURSION),1)
+  ifneq ($(TOMO_STRICT_BUILD),1)
+    $(error recursive strict build lost TOMO_STRICT_BUILD=1)
+  endif
+  ifneq ($(TOMO_STRICT_ENGINE),1)
+    $(error recursive strict build lost TOMO_STRICT_ENGINE=1)
+  endif
+endif
+ifeq ($(TOMO_STRICT_ENGINE),1)
+# Inside the strict-engine recursion: objects only; there is no strict executable to link.
+all: strict-engine-objects
+else
 all: $(BIN) $(ASSERT_MAP)
+endif
+.PHONY: tomokv install
+# Explicit single-image target for sanitizer/fixture roots.
+tomokv: $(BIN)
+PREFIX ?= /usr/local
+# Installs tomokv only: tomokv-split is a test executable and is never installed.
+install: all
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m755 $(BIN) $(DESTDIR)$(PREFIX)/bin/
+
+# splitout: the split-mode/FLIP TEST executable, build/split/tomokv-split (release flags, default
+# engine only, its own objects compiled with TOMO_SPLIT_BUILD=1). Not part of `all`; not installed.
+# asan-split / tsan-split are its sanitizer images for the tests that need them.
+.PHONY: tomokv-split asan-split tsan-split
+ifneq ($(TOMO_SPLIT_BUILD),1)
+tomokv-split:
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split) TOMO_SPLIT_BUILD=1 tomokv
+asan-split:
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split-asan) TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS='$(CXXFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -O1' tomokv
+	ln -sfn split-asan/tomokv-split build/tomokv-split-asan
+tsan-split:
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split-tsan) TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS='-std=c++20 -O1 -g -Wall -Wextra -pthread -fsanitize=thread' tomokv
+	ln -sfn split-tsan/tomokv-split build/tomokv-split-tsan
+build/split/tomokv-split: tomokv-split
+build/tomokv-split-asan: asan-split
+build/tomokv-split-tsan: tsan-split
+endif
+
+# The strict engine's objects: compiled by a recursion of this Makefile with TOMO_STRICT_BUILD=1,
+# so every object gets exactly the strict build's flags (compiler-default inline budgets, both
+# database images), plus TOMO_STRICT_ENGINE=1 for the namespaces. The Lua VM, its helpers, the
+# entry wrapper and the boot selector are not compiled for it: the default objects own them.
+# Link order: every default object first (first-wins COMDAT selection keeps every default copy),
+# then the strict objects in the order the former strict executable linked them.
+STRICT_ENGINE_ROOT := $(BUILD_ROOT)/strict-engine
+STRICT_ENGINE_SRC := $(SRC) $(if $(filter src/core/order_watermark.cc,$(SRC)),,src/core/order_watermark.cc)
+# splitout: the strict engine is fused-only and compiles split mode and FLIP out like the
+# default engine (no split traversal objects).
+STRICT_ENGINE_OBJ := $(STRICT_ENGINE_SRC:%.cc=$(STRICT_ENGINE_ROOT)/db0/%.o) \
+                     $(STRICT_ENGINE_SRC:%.cc=$(STRICT_ENGINE_ROOT)/%.o)
+ifeq ($(TOMO_STRICT_ENGINE),1)
+.PHONY: strict-engine-objects
+strict-engine-objects: $(filter-out $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o),$(OBJ)) $(DB0_OBJ)
+endif
+ifeq ($(TOMO_STRICT_ENGINE_LINK)/$(TOMO_STRICT_ENGINE),1/)
+LINK_STRICT_ENGINE_OBJ := $(STRICT_ENGINE_OBJ)
+.PHONY: strict-engine
+strict-engine:
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath $(STRICT_ENGINE_ROOT)) TOMO_STRICT_BUILD=1 TOMO_STRICT_ENGINE=1 TOMO_STRICT_RECURSION=1 strict-engine-objects
+# make re-reads each object's time after this empty recipe: $(BIN) relinks only on a change.
+$(STRICT_ENGINE_OBJ): strict-engine ;
+else
+LINK_STRICT_ENGINE_OBJ :=
+endif
+
+$(BUILD_ROOT)/strict-plumbing-bench: tools/strict_plumbing_bench.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< -o $@ -pthread
+.PHONY: strict-plumbing-bench
+strict-plumbing-bench: $(BUILD_ROOT)/strict-plumbing-bench
+
+# Standalone STRICTORDER2 instruments; no server objects or server link flags.
+include tools/strictorder_tools.mk
 
 $(BUILD_ROOT)/src/core/pass_requests.o $(BUILD_ROOT)/db0/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
 
+ifeq ($(TOMO_SPLIT_BUILD),1)
 $(BUILD_ROOT)/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -I. -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT $(ENGINE_NAMESPACE) -I. -c $< -o $@
 $(BUILD_ROOT)/db0/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -DTOMO_SINGLE_DATABASE=1 -Dtomo=$(DB0_NAMESPACE) -I. -c $< -o $@
+endif
 
 $(BUILD_ROOT)/perpass-unit: tests/perpass_unit.cc $(wildcard src/*/*.h) Makefile
 	@mkdir -p $(dir $@)
@@ -184,7 +334,7 @@ build/respresume-unit: tests/respresume_unit.cc $(wildcard src/*/*.h) $(wildcard
 
 # AOF ordering schedule control: production contains no fragment-parking hook.
 build/aoforder-scheduled: tools/aoforder_schedule.py $(BIN) tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	python3 tools/aoforder_schedule.py --objects build --output build/aoforder/scheduled
+	TOMO_BIN_NAME=$(notdir $(BIN)) python3 tools/aoforder_schedule.py --objects build --output build/aoforder/scheduled
 	cp build/aoforder/scheduled/tomokv $@
 
 # SV4.10: the DEBUG parser and pre-store hook exist only in this copied test
@@ -192,7 +342,7 @@ build/aoforder-scheduled: tools/aoforder_schedule.py $(BIN) tools/source_tokens.
 build/racefix-climon: tools/racefix_build.py tools/assert_map.py tests/racefix_hook.h $(SRC) $(SERVER_ONLY_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
 	python3 tools/racefix_build.py build/racefix-climon-source
 	$(MAKE) -C build/racefix-climon-source BUILD_ROOT=$(abspath build/racefix-climon-objects) all
-	cp build/racefix-climon-objects/tomokv $@
+	cp build/racefix-climon-objects/$(notdir $(BIN)) $@
 
 # Optional teardown-only diagnostics; no code or storage in normal binaries.
 .PHONY: connreset-trace
@@ -237,10 +387,37 @@ build/persistfix-controls/%/tomokv: build/persistfix-controls/%/aof.o build/pers
 .PHONY: persistfix-live-controls
 persistfix-live-controls: build/persistfix-controls/old-ack/tomokv build/persistfix-controls/old-close/tomokv
 
-$(BIN): $(OBJ) $(SERVER_ONLY_OBJ) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ)
+# The link script is the toolchain's own default script, patched by tools/strict_engine_ldscript.py
+# to place the boot selector (db0 strict_boot.o) and every strict-engine section after the
+# corresponding default output sections, each strict block a whole number of pages: every default
+# function and data object keeps its page offset, and the strict thread-locals form a page-sized
+# prefix of the TLS block, so every default %fs offset is unchanged.
+# With the engine, the link runs twice: first without the strict objects (debug info stripped,
+# $@.default-layout, the default image's layout) to measure the .got size the default engine
+# alone needs, so the strict RELRO block can absorb the GOT slots only the strict engine adds;
+# then the executable. tools/strict_engine_layout.py check compares the two (release builds).
+ifneq ($(TOMO_STRICT_BUILD),1)
+STRICT_ENGINE_LDSCRIPT := $(BUILD_ROOT)/strict_engine.ld
+STRICT_ENGINE_LAYOUT := -Wl,-T,$(STRICT_ENGINE_LDSCRIPT)
+$(STRICT_ENGINE_LDSCRIPT): tools/strict_engine_ldscript.py Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(OBJ) $(SERVER_ONLY_OBJ) -o $@ -Wl,--wrap=main $(JELIBS) $(LDLIBS) -lm
+	echo 'int main() { return 0; }' | $(CXX) -x c++ - $(CXXFLAGS) -Wl,--verbose -o $@.probe > $@.verbose
+	rm -f $@.probe
+	python3 tools/strict_engine_ldscript.py $@.verbose $@
+$(BIN): $(STRICT_ENGINE_LDSCRIPT) tools/strict_engine_layout.py
+endif
+$(BIN): $(OBJ) $(SERVER_ONLY_OBJ) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(LINK_STRICT_ENGINE_OBJ)
+	@mkdir -p $(dir $@)
+ifneq ($(LINK_STRICT_ENGINE_OBJ),)
+	$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(OBJ) $(SERVER_ONLY_OBJ) -o $@.default-layout -Wl,--wrap=main $(STRICT_ENGINE_LAYOUT) -Wl,--strip-debug $(JELIBS) $(LDLIBS) -lm
+	python3 tools/strict_engine_layout.py got-size $@.default-layout --script $@.default-got.ld
+	$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(OBJ) $(SERVER_ONLY_OBJ) $(LINK_STRICT_ENGINE_OBJ) $@.default-got.ld -o $@ -Wl,--wrap=main $(STRICT_ENGINE_LAYOUT) $(JELIBS) $(LDLIBS) -lm
+	$(if $(findstring -fsanitize,$(CXXFLAGS)),,python3 tools/strict_engine_layout.py check $@.default-layout $@ --json $@.layout.json || { rm -f $@; exit 1; })
+else
+	$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(OBJ) $(SERVER_ONLY_OBJ) -o $@ -Wl,--wrap=main $(STRICT_ENGINE_LAYOUT) $(JELIBS) $(LDLIBS) -lm
+endif
 
+ifneq ($(TOMO_STRICT_BUILD),1)
 $(BUILD_ROOT)/src/cmd/climon.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=28900
 $(BUILD_ROOT)/db0/src/cmd/climon.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=29459
 
@@ -254,8 +431,8 @@ $(BUILD_ROOT)/src/cmd/t_string_notify.o $(BUILD_ROOT)/db0/src/cmd/t_string_notif
 $(BUILD_ROOT)/src/cmd/t_list.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=25633
 $(BUILD_ROOT)/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34338
 $(BUILD_ROOT)/db0/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34607 --param max-inline-insns-auto=16
-$(BUILD_ROOT)/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=38714
-$(BUILD_ROOT)/db0/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=40650
+$(BUILD_ROOT)/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=38716
+$(BUILD_ROOT)/db0/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=40652
 $(BUILD_ROOT)/src/snapshot/snapshot.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16899
 $(BUILD_ROOT)/db0/src/snapshot/snapshot.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16339
 $(BUILD_ROOT)/src/cmd/t_set.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=26445
@@ -274,17 +451,22 @@ $(BUILD_ROOT)/db0/src/cmd/acl.o: override CXXFLAGS += --param inline-unit-growth
 # The isolated prebuild TU reuses the string parser text without emitting its public handlers.
 $(BUILD_ROOT)/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
-$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE --param inline-unit-growth=0 --param large-unit-insns=153038
-$(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=157888
+$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE --param inline-unit-growth=0 --param large-unit-insns=153277
+$(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=158294
 # Protofix late-listener bounds, subject to wave9 compile-only re-derivation.
 $(BUILD_ROOT)/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=49063
 $(BUILD_ROOT)/db0/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=48797
-$(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153221
-$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=150938 --param max-inline-insns-auto=18
-$(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=169485 -Wa,--defsym,tomo_rlfence_text_pad=16
+$(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153669
+$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=151152 --param max-inline-insns-auto=18
+$(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=169891 -Wa,--defsym,tomo_rlfence_text_pad=16
 # Keep PRE's first (rather than second) tombstone-compaction call inlined in the
 # R7 fused sweep; the cold miss body otherwise changes GCC's tied call ordering.
-$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=154639 --param max-inline-insns-auto=14
+$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=155087 --param max-inline-insns-auto=14
+else
+$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE
+$(BUILD_ROOT)/src/cmd/t_string_notify.o $(BUILD_ROOT)/db0/src/cmd/t_string_notify.o: src/cmd/t_string.cc
+$(BUILD_ROOT)/src/cmd/l4prebuild.o: src/cmd/t_string.cc
+endif # default inline budgets
 $(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
 # Separate C++ namespaces prevent accidental cross-variant inline/COMDAT binding.
@@ -295,19 +477,43 @@ $(BUILD_ROOT)/third_party/lua/helpers/%.o: third_party/lua/helpers/%.c $(wildcar
 
 $(BUILD_ROOT)/db0/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) $(wildcard third_party/lua/*) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=$(DB0_NAMESPACE) -I. -c $< -o $@
+
+# A C++ branch here changes GCC's unrelated inline decisions in this very large
+# unit. Preserve its original compilation, then wrap only main's existing
+# validation CALL relocation. The checked adapter fails closed on shape changes.
+# Keep the raw object for the PRE-behaviour / POST-layout PAD control.
+ifneq ($(TOMO_STRICT_BUILD),1)
+$(BUILD_ROOT)/db0/src/main.o: src/main.cc tools/strict_boot_link.py tools/lbstall_artifacts.py $(wildcard src/*/*.h) $(wildcard src/*/*.inc) $(wildcard third_party/lua/*) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. -c $< -o $@.unwrapped
+	python3 tools/strict_boot_link.py $@.unwrapped $@
+endif
+# The strict engine's entry is the former strict executable's main, compiled unchanged (GCC
+# treats a function named main specially) and renamed in the object to tomokv_strict_main.
+ifeq ($(TOMO_STRICT_ENGINE),1)
+$(BUILD_ROOT)/db0/src/main.o: src/main.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) $(wildcard third_party/lua/*) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=$(DB0_NAMESPACE) -I. -c $< -o $@.entry
+	objcopy --redefine-sym main=tomokv_strict_main $@.entry $@
+endif
 
 $(BUILD_ROOT)/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) $(wildcard third_party/lua/*) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(ENGINE_NAMESPACE) -I. -c $< -o $@
 
+# Sanitizer images: one executable with both engines, like the release build.
 asan:
-	$(MAKE) BUILD_ROOT=build/asan JE=0 CXXFLAGS='$(CXXFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -O1' all
-	cp build/asan/tomokv build/tomokv-asan
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=build/asan JE=0 TOMO_STRICT_ENGINE_LINK=1 CXXFLAGS='$(CXXFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -O1' tomokv
+	ln -sfn asan/tomokv build/tomokv-asan
 
 tsan:
-	$(MAKE) BUILD_ROOT=build/tsan JE=0 CXXFLAGS='-std=c++20 -O1 -g -Wall -Wextra -pthread -fsanitize=thread' all
-	cp build/tsan/tomokv build/tomokv-tsan
+	$(MAKE) -C $(CURDIR) BUILD_ROOT=build/tsan JE=0 TOMO_STRICT_ENGINE_LINK=1 CXXFLAGS='-std=c++20 -O1 -g -Wall -Wextra -pthread -fsanitize=thread' tomokv
+	ln -sfn tsan/tomokv build/tomokv-tsan
+
+.PHONY: asan tsan
+build/tomokv-asan: asan
+build/tomokv-tsan: tsan
 
 # The armed-write block cache's ownership laws as assertions: the cache and the QSBR retire ring
 # are owner-private (one thread, no lock), each cached block is resident exactly once, each class
@@ -373,7 +579,7 @@ build/read-local-write-ring-unit: tests/read_local_write_ring_unit.cc $(wildcard
 build/rlfence-unit: tests/rlfence_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -I. tests/rlfence_unit.cc -o $@
-STORE_REGRESSION_SRC := tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_ttl.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc
+STORE_REGRESSION_SRC := tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_readlocal.cc src/cmd/t_hash_ttl.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc
 build/wave15-idle-unit build/wave15-idle-db0-unit: tests/wave15_idle_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. \
@@ -566,6 +772,10 @@ MDBQSBR_ASAN_OBJ += $(LUA_HELPER_SRC:%.c=build/mdbqsbr-asan/%.o)
 MDBQSBR_TSAN_OBJ += $(LUA_HELPER_SRC:%.c=build/mdbqsbr-tsan/%.o)
 MDBQSBR_FLAGS := -std=c++20 -O1 -g -Wall -Wextra -march=native -pthread \
   -fno-omit-frame-pointer -no-pie -DTOMO_MDBQSBR_TEST -DTOMO_CORE_CONCURRENCY_TEST -I.
+ifeq ($(TOMO_SPLIT_BUILD),1)
+# splitout: these unit objects bypass CXXFLAGS; in the split tree they are split objects too.
+MDBQSBR_FLAGS += -DTOMO_SPLIT_BUILD=1
+endif
 MDBQSBR_WRAP := -Wl,--wrap=_ZN4tomo11AofProducer19record_database_mapEPKhm
 build/mdbqsbr-asan/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
@@ -931,9 +1141,9 @@ build/r7shadow-unit-asan: tests/r7shadow_unit.cc $(wildcard src/*/*.h) $(wildcar
 	$(CXX) $(CXXFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -I. $< -o $@
 
 # Existing route row owns IO accounting/model/physical-placement proofs.
-build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc
 # Fast serverless lane entry; the gate uses its existing fully instrumented route row.
-build/signalacct-core-unit: tests/core_concurrency_unit.cc tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/flipfix5_checks.inc tests/flipfix6_checks.inc tests/flipfix7_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc $(CORE_TEST_OBJ)
+build/signalacct-core-unit: tests/core_concurrency_unit.cc tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/flipfix5_checks.inc tests/flipfix6_checks.inc tests/flipfix7_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
@@ -1035,6 +1245,34 @@ build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_c
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/hang12_checks.inc
 # rlorder: one connection's read order with local reads on; the row is included by the core fixture.
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/rlorder_checks.inc
+# rlrelax: production parser/planner/drain witnesses and isolated negative controls.
+build/rl12-route-unit: tests/rl12_route_unit.cc $(CORE_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/rlrelax-unit: tests/core_concurrency_unit.cc tests/rlorder_checks.inc $(wildcard tests/rl12*_checks.inc) $(CORE_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_RLRELAX_TEST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/rlrelax-nc-parse: private RLKEY_NC = -DTOMO_RLKEY_NC_PARSE
+build/rlrelax-nc-plan: private RLKEY_NC = -DTOMO_RLKEY_NC_PLAN
+build/rlrelax-nc-drain: private RLKEY_NC = -DTOMO_RLKEY_NC_DRAIN
+build/rlrelax-nc-%: tests/core_concurrency_unit.cc tests/rlorder_checks.inc $(wildcard tests/rl12*_checks.inc) build/rlrelax-nc-%-reorder.o $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ))
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLKEY_NC) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_RLRELAX_TEST -I. $< build/rlrelax-nc-$*-reorder.o $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/rlrelax-nc-%-reorder.o: src/core/reorder.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_RLKEY_NC_$(shell echo $* | tr a-z A-Z) --param inline-unit-growth=0 --param large-unit-insns=153669 -I. -c $< -o $@
+
+# Strict schedules instrument every production copy consistently, including R7
+# and the out-of-line local reader. Release uses the same fixture without sanitizers.
+STRICTORDER_RELEASE_OBJ := $(MDBQSBR_SRC:%.cc=build/strictorder-release/%.o)
+STRICTORDER_RELEASE_OBJ += $(LUA_HELPER_SRC:%.c=build/strictorder-release/%.o)
+build/strictorder-release/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(MDBQSBR_FLAGS) -O2 -c $< -o $@
+build/strictorder-release/third_party/lua/helpers/%.o: third_party/lua/helpers/%.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -std=c++20,$(MDBQSBR_FLAGS)) -std=c11 -O2 -DENABLE_CJSON_GLOBAL -Ithird_party/lua -c $< -o $@
+build/strictorder-release/src/cmd/l4prebuild.o: src/cmd/t_string.cc
+build/strictorder-release/tests/core_concurrency_unit.o build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/strict_order_checks.inc tests/strict3gate_checks.inc tests/rlorder_checks.inc $(wildcard tests/rl12*_checks.inc)
+build/strictorder-unit: build/strictorder-release/tests/core_concurrency_unit.o $(STRICTORDER_RELEASE_OBJ)
+	$(CXX) $(MDBQSBR_FLAGS) -O2 $^ -o $@ $(LDLIBS) -lm
+
 # rlxshard: the forced cross-shard read-local schedule; the row is included by the core fixture.
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit build/lanefull-db0-unit: tests/rlxshard_checks.inc
 # Fast direct-call db0 variant; both database implementations retain their existing object flags.
@@ -1138,6 +1376,7 @@ build/gaterows5-units: $(GATEROWS_SCAN_UNITS) build/reorderscan-paths build/reor
 	@touch $@
 unit: $(GATEROWS_SCAN_UNITS) build/rlfence-portable-unit
 
+ifneq ($(TOMO_STRICT_BUILD),1)
 $(BUILD_ROOT)/db0/src/cmd/hexpread.o: override CXXFLAGS += --param large-unit-insns=10040
 
 $(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: override CXXFLAGS += --param large-unit-insns=10030
@@ -1193,6 +1432,7 @@ $(BUILD_ROOT)/src/cmd/t_stream.o: override CXXFLAGS += --param large-unit-insns=
 $(BUILD_ROOT)/src/cmd/t_stream_groups.o: override CXXFLAGS += --param large-unit-insns=10012
 
 $(BUILD_ROOT)/src/cmd/t_string_notify.o: override CXXFLAGS += --param large-unit-insns=10025
+endif # additional default inline budgets
 
 # Script fixed-cost semantics: production registry plus the production source cache.
 SCRIPTCOST_LIB_OBJ = $(filter-out build/src/main.o build/src/cmd/commands.o,$(OBJ))
@@ -1960,3 +2200,20 @@ $(BUILD_ROOT)/acceptbalance-stress: tests/acceptbalance_stress.cc tests/acceptba
 # Opt-in adaptive receive/pass checks; no automatic gate rows.
 $(BUILD_ROOT)/adapt1-unit: tests/adapt1_unit.cc tests/busyrecv_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events -Wl,--wrap=io_uring_register_buf_ring -Wl,--wrap=io_uring_unregister_buf_ring
+
+# rlhash test objects keep every inline publisher/test seam consistent across TUs.
+ifneq ($(RLHASH_FAULT),)
+  JEFLAGS += -D$(RLHASH_FAULT)
+endif
+RLHASH_UNIT_OBJ := $(patsubst %.cc,$(BUILD_ROOT)/rlhash-unit-objects/%.o,$(filter-out src/main.cc,$(SRC)))
+RLHASH_UNIT_OBJ += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
+RLHASH_TEST_FLAGS := -DTOMO_RLHASH_TEST -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_STORE_REGRESSION_TEST
+$(BUILD_ROOT)/rlhash-unit-objects/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
+$(BUILD_ROOT)/rlhash-unit-objects/src/cmd/l4prebuild.o: src/cmd/t_string.cc
+$(BUILD_ROOT)/rlhash-unit-objects/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLHASH_TEST_FLAGS) -I. -c $< -o $@
+$(BUILD_ROOT)/rlhash-view-unit: tests/rlhash_view_unit.cc $(RLHASH_UNIT_OBJ) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLHASH_TEST_FLAGS) -I. $< $(RLHASH_UNIT_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+$(BUILD_ROOT)/rlhash-core-unit: tests/rlhash_core_unit.cc tests/core_concurrency_unit.cc tests/rlhash_core_checks.inc $(RLHASH_UNIT_OBJ) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLHASH_TEST_FLAGS) -I. $< $(RLHASH_UNIT_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm

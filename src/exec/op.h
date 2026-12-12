@@ -16,6 +16,9 @@
 #include <string_view>
 #include "../base/slice.h"
 #include "../cmd/txnorder_debug.h"
+#if TOMO_STRICT_BUILD
+#include "../core/order_watermark.h"
+#endif
 
 namespace tomo {
 
@@ -92,6 +95,14 @@ public:
     // directly and are never acquired, keep the unconditional clear.
     template <bool Codes = true>
     void reset(uint8_t route_flags = 0) {
+#if TOMO_STRICT_BUILD
+        ord_prev = UINT64_MAX;
+        ord_x.store(0, std::memory_order_relaxed);
+        ord_dispatch_us = 0;
+        ord_flags = 0;
+        ord_gate_owners[0].store(0, std::memory_order_relaxed);
+        ord_gate_owners[1].store(0, std::memory_order_relaxed);
+#endif
         argc_ = 0;
         spec = nullptr;
         shard = -1;
@@ -149,6 +160,14 @@ public:
         __builtin_prefetch(&argv_inline_[1], 0, 3);
     }
     Slice arg(uint32_t i) const { return argv_heap_ ? argv_heap_[i] : argv_inline_[i]; }
+#if TOMO_STRICT_BUILD
+    // STRICT10EFF item 1 (strict weave warm): where argument slot i lives (a prefetch target only).
+    const void* arg_slot(uint32_t i) const {
+        return argv_heap_ ? static_cast<const void*>(argv_heap_ + i)
+                          : static_cast<const void*>(argv_inline_ + i);
+    }
+    const void* arg_slots() const { return arg_slot(0); }
+#endif
     __attribute__((always_inline)) Slice cmd_name() const { return argc_ ? arg(0) : Slice{}; }
     Slice key() const {
         return argc_ > 1 ? arg(1) : Slice{};
@@ -240,9 +259,15 @@ public:
     // because commit sequences only move forward and the stamp happened on this connection's IO
     // thread before dispatch.
     uint64_t read_cut(uint64_t now) const {
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_READ_PUBLICATION_CUT)
+        // MODEL-1: the stamp retains history; it is not the strict read view.
+        // Same-key owner FIFO supplies coherence, including after a bundle retry.
+        return now;
+#else
         uint64_t cut = (now & ~uint64_t{0xFFFFFFFF}) | read_cut_lo;
         if (cut > now) cut -= uint64_t{1} << 32;
         return cut;
+#endif
     }
     // Fused read-local bookkeeping uses bit 6, cleared by reset_read_local() above.
     void mark_read_local() { route_flags_ |= kReadLocal; }
@@ -550,12 +575,33 @@ public:
         WbGroup wb_group;
     };
     uint64_t wb_owners_hi = 0;
+#if TOMO_STRICT_BUILD
+    // UINT64_MAX is none: ROB ids start at zero and slots wrap independently.
+    alignas(64) uint64_t ord_prev = UINT64_MAX;
+    std::atomic<uint64_t> ord_x{0}; // fragments can draw concurrently on different owners
+    uint32_t ord_dispatch_us = 0;
+    uint8_t ord_flags = 0;
+    // IO initializes; owners record their own gate passage atomically. In
+    // particular ord_prev and ord_flags remain immutable after publication.
+    std::atomic<uint64_t> ord_gate_owners[2]{};
+    void ord_record_x(uint64_t ticket) {
+        uint64_t old = ord_x.load(std::memory_order_relaxed);
+        while (old < ticket && !ord_x.compare_exchange_weak(
+            old, ticket, std::memory_order_relaxed)) {}
+    }
+#endif
 
 };
 
 // Layout contract: the ROB uses a 64-aligned, 384-byte Op stride. New fields must fit that budget.
 // Historical footprint evidence is archived in docs/decisions/readability-a6.md.
 static_assert(alignof(Op) == 64, "Op must keep neighbouring ROB slots on separate cache lines");
+#if TOMO_STRICT_BUILD
+static_assert(sizeof(Op) == 448, "strict Op is exactly seven cache lines");
+static_assert(offsetof(Op, ord_prev) == 384 && offsetof(Op, ord_x) == 392);
+static_assert(offsetof(Op, ord_dispatch_us) == 400 && offsetof(Op, ord_flags) == 404);
+#else
 static_assert(sizeof(Op) == 384, "Op grew: pay for it inside the struct or re-run the 64c A/B");
+#endif
 
 }  // namespace tomo

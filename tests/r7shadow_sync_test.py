@@ -12,6 +12,21 @@ def main():
     rendered = sync.base.rename('void f() { // f()\n const char* s = "f()"; }', {'f': 'r7_f'})
     assert '// r7_f()' in rendered, 'generated function reference lost its shadow name'
     assert '"f()"' in rendered, 'renaming a comment must not edit a literal'
+    busy = sync.strict_busy_envelope()
+    loop = busy.index('for (unsigned frames')
+    # Decode only the audited cross-client escape forms before S/W admission;
+    # all other busy commands retain both fences before their handler.
+    escape = busy.index('const bool busy_escape = command_is_busy_escape(*op);', loop)
+    assert loop < busy.index('rob.acquire<false>', loop) < escape
+    assert escape < busy.index('if (!busy_escape)', escape) < busy.index('broad_all_finished(rob)', loop)
+    assert busy.index('broad_all_finished(rob)', loop) < busy.index('strict_commits_visible()', loop) < busy.index('spec->handler', loop)
+    assert 'strict_all_finished()' not in busy
+    assert busy.count('strict_commits_visible()') == 1
+    assert 'barrier_arm(c, BarrierOwner::BusyEscape)' in busy
+    assert busy.index('older.spec->flags & CmdFlags::ScriptRoute') < loop
+    assert 'remote_busy_wait && !busy_escape' in busy
+    emitted = (sync.ROOT / 'src/core/strict_order_r7.inc').read_text()
+    assert busy in emitted, 'strict busy parser copy must regenerate with its source'
     bodies, _ = sync.envelopes()
     boot = str(cpp.function(bodies, 'run_fused_server_reordered'))
     # stall11 (AUD-D D-S1-1): the armed progress hook holds AND services held reads.
