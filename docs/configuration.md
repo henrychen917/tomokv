@@ -66,12 +66,12 @@ or `flip-auto 1` describe it.
 | `no-pin` | T | Valueless CLI switch | Absent: pinning on | Boot | `pin_threads` | Disable worker CPU pinning; requires `net-incoming-cpu 0`. Source: `src/core/config.h:1788`. |
 | `read-local` | T | u32, 0 or 1 | `0` | Boot/GET | `read_local` | Eligible GET/MGET and eight hash reads on the parsing thread (up to 128 fields, 4 KiB image; 256 cache slots per shard), `1s` only: with `2s` the server refuses to boot (`--read-local 1 requires --thread-mode 1s`) Source: `src/core/config.h:1475`. |
 | `strict-order` | T | u32, 0 or 1 | `0` | Boot/GET | `strict_order` (only at 1); `tomokv_engine` and `strict_*` from the strict engine | `1` selects the strict engine linked into `tomokv` (in-process, at boot) and requires `atomic 1`, `thread-mode 1s` and a mounted `/proc`: each connection's writes take effect for every client in the order sent, a write reply means the write is visible to every client, pipelined reads of different keys stay unordered, and multi-key reads observe one instant. `0` orders key conflicts; acknowledged writes can remain invisible to snapshot readers while another atomic commit is in flight. Boot-only, not runtime mutable. See [session ordering](#session-ordering) and [strict order](ARCHITECTURE.md#strict-order). In both modes RESP3 pushes arrive when the observer drains its inbox: a later-write reply may precede an earlier-write push (Redis appends pushes synchronously). Source: `src/core/config.h:1539`. |
-| `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | 1s scheduler for long reads (held admission; see [Long commands](ARCHITECTURE.md#long-commands)); `reorder 1` with 2s is refused at boot Source: `src/core/config.h:1513`. |
+| `reorder` | T | u32, 0 or 1 | `0` | Boot/GET | `reorder`, `reorder_retired` | Fused workers can hold [long reads](ARCHITECTURE.md#long-commands) to serve short commands. Idle io_uring workers can use spare time for held work. Split mode refuses `reorder 1` at boot. See `src/core/config.h:1573`. |
 | `wb-policy` | T | Literal `0`, `1` or `2` | `2` | Boot/GET | `wb_policy` (Writeback) | 0 flushes all; 1 retains the composite rule; 2 batches replies by the requests parsed together on each connection, with slow-command, busy-owner and byte escapes; see [reply batching](#reply-batching-in-116). Source: `src/core/config.h:1519`. |
 | `wb-small-pipe` | T | Canonical decimal 0..64 | `64` | Boot/GET | `wb_small_pipe` (Writeback) | 0 = half rule; default completes the whole ROB window; `src/core/config.h:845`. |
 | `wb-complete-wait-us` | T | Canonical decimal -1..2147483647 | `-1` | Boot/GET | `wb_complete_wait_us` (Writeback) | -1 = learned dispatch-to-Done latency, 1000..4000 us; 0 = unbounded; positive = incomplete-Op age in microseconds; `src/core/config.h:834`. |
 | `wb-complete-visits` | T | Canonical decimal 0..255 | `3` | Boot/GET | `wb_complete_visits` (Writeback) | Superseded: 0 = unbounded, positive = auto; explicit complete-wait-us in the same or higher-priority source wins; `src/core/config.h:848`. |
-| `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and rebalance shard ownership Source: `src/core/config.h:1538`. |
+| `key-lb` | T | u32, 0 or 1 | `1` | Boot/GET | `key_lb` | Sample key demand and [rebalance shard ownership](ARCHITECTURE.md#runtime-rebalancing). With `reorder 1`, shard moves wait while any worker reports held commands. The two drain stages share a 200 µs deadline. See `src/core/config.h:1610`. |
 | `key-lb-damping` | T | canonical signed decimal, -1..2147483647 | `-1` | Boot/GET | `tomokv_keylb_damping_band_pct`, `tomokv_keylb_damping_fire_pct`, `tomokv_keylb_damping_ticks` | 0 keeps the original key planner and allocates no damping sidecar; -1 derives damping from the decision window; positive N sets the level. Residual-band objective and bounded recent-move damping; `src/core/lbplanner.cc`. Source: `src/core/config.h:1543`. |
 | `client-lb` | T | u32, 0 or 1 | `0` | Boot/GET | `client_lb` | Disabled by default in 1.1.6; 1 samples client demand and permits later moves between IO threads. Source: `src/core/config.h:1548`. |
 | `accept-balance` | T | u32, 0..255 | `1` (1.1: `0`) | Boot/GET | — | Connection-count margin for placing a new plain TCP connection (only with `net-incoming-cpu 0`) or AF_UNIX connection on the least-loaded IO thread (in-flight handoffs counted); TLS stays on the accepting thread. 0 = the kernel's SO_REUSEPORT spread with no reservation array; see [Connection balancing in 1.1.1](#connection-balancing-in-111) Source: `src/core/config.h:1559`. |
@@ -136,16 +136,30 @@ measure all admission backpressure (AT4.11).
 
 A frame refused for shared capacity (a full atomic window, or a full owner inbox)
 stays in its connection's read buffer, and the connection joins an oldest-first
-capacity queue on its IO thread. Every IO pass retries the queued connections,
-oldest first, before it parses newly received input; a connection refused again
-keeps its place. A connection that holds no admitted atomic group is admitted
-above a window that refuses only because it is full: at most one such credit per
-connection, and at most the window size in total, so the groups in flight never
-exceed twice the window. The snapshot barrier still refuses new groups as
-before. This changes only which refused frame is parsed and admitted first,
-not what any command does; it applies to scatter groups, scripts, resumed
-blocking moves, EXEC and FLUSH, in both engines and on both network engines.
-`INFO stats` reports two cumulative counters, summed over IO threads:
+capacity queue on its IO thread. Before parsing new input, the IO thread
+retries the queue in order until a connection remains blocked. That
+connection keeps its place. When only the full window prevents admission, a connection with
+no admitted atomic group can borrow one credit. The server allows at most
+one window's worth of borrowed credits, so groups in flight never exceed
+twice the window. The snapshot barrier still refuses new groups. This waiver
+applies to scatter groups, scripts, resumed blocking moves, EXEC and FLUSH
+in both engines on io_uring and epoll.
+
+Before taking the waiver, a default-engine atomic MSET with more bytes
+buffered after its frame tries normal credits first for up to 4 ms from
+the IO pass in which it joined the queue. This lets several commands
+share a writeback group when credits return.
+Losing a race for a credit keeps the original deadline. At the first pass
+at or after the deadline the usual waiver applies, including on an active
+visit behind a blocked queue head. The IO can wake on a credit return or
+the deadline without further network input. The deadline limits batching
+delay only. A snapshot barrier, an outstanding group or the hard ceiling
+can still prevent admission. The strict engine and an MSET with no bytes
+following its frame remain eligible for the immediate waiver.
+A lost reservation race that still leaves room at queue entry does not
+increment `io_capacity_waits`.
+
+`INFO stats` reports two cumulative counters summed over IO threads.
 
 | Field | Meaning |
 |---|---|
@@ -213,7 +227,7 @@ cannot see it, for as long as another atomic commit is in flight. In both modes
 RESP3 pushes arrive when the observer's thread drains its inbox, so a reply
 reflecting a later write can precede an earlier write's tracking invalidation,
 keyspace event or pub/sub push. Redis appends pushes synchronously. See all
-[known limitations](RELEASE-1.2.md#known-limitations).
+[known limitations](RELEASE-1.2.1.md#known-limitations).
 
 **Strict order.** `strict-order 1`, given as a flag or in the configuration
 file, selects strict session order for the whole server. The rules, the litmus

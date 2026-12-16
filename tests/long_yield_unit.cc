@@ -49,6 +49,9 @@ struct CoreConcurrencyTest {
             Config cfg; cfg.databases = 1; cfg.shards = 16;
             cfg.enable_debug_command = DebugCommandMode::Yes;
             cfg.thread_mode = mode; cfg.reorder = reorder; cfg.read_local = local;
+#if TOMO_STRICT_BUILD
+            cfg.strict_order = 1;
+#endif
             cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
             cfg.slowlog_log_slower_than = -1; cfg.save.clear();
             cfg.net_io = NetIoEngine::Epoll;
@@ -121,17 +124,17 @@ struct CoreConcurrencyTest {
         void enqueue(const Task& task) {
             require(loop.self_->post_task(server.thread_mode() == ThreadMode::Fused ? owner : 0, task, loop.ring_, loop.self_->sig()), "post");
         }
-        void drain() {
+        uint32_t drain() {
             if constexpr (std::is_same_v<Loop, FusedExLoop>) {
                 if (server.cfg().reorder) {
-                    loop.template r7_drain_tasks<>(true);
+                    const auto n = loop.template r7_drain_tasks<>(true);
                     // These legacy witnesses begin at handler admission. Held-inbox
                     // scheduling and service are covered by reorder_held_unit.cc.
                     loop.held_admit_all(r7::BarrierAdmissions);
-                    return;
+                    return n;
                 }
             }
-            loop.template drain_tasks<>(true);
+            return loop.template drain_tasks<>(true);
         }
         void run(Request& r) { enqueue(r.task); drain(); }
         std::string sync(std::vector<std::string> args) {
@@ -159,25 +162,30 @@ struct CoreConcurrencyTest {
         f.loop.refresh_live_config();
         long_yield_diagnostics.yielding_entries = 0;
         const auto key = f.key();
-        // Arming does not change ordinary dispatch. Split mode always retains
-        // a suffix after one producer quantum, even without a pending continuation;
-        // fused mode keeps its original complete drain.
+        // Split retains one task after its producer quantum. A fused drain
+        // can leave a suffix only at its deadline, including on a cold first SET.
         std::vector<std::unique_ptr<Request>> work;
         for (unsigned i = 0; i < kSplitDrainCap + 1; ++i) {
             work.push_back(f.request(i & 1 ? std::vector<std::string>{"GET", key}
                                           : std::vector<std::string>{"SET", key, "value"}));
             f.enqueue(work.back()->task);
         }
-        f.drain();
         const bool split = f.server.thread_mode() == ThreadMode::Split;
-        for (unsigned i = 0; i < work.size(); ++i)
-            require((work[i]->op().state.load() == OpState::Done) ==
-                        (!split || i < kSplitDrainCap),
-                    "ordinary split drain retains exactly the post-quantum suffix");
-        if (split) {
-            f.drain(); // No new producer post/notification.
-            require(work.back()->op().state.load() == OpState::Done,
-                    "retained ordinary suffix completes on the next pass");
+        auto* budget = split ? nullptr : &f.server.fused_drain_budget(f.owner);
+        size_t done = 0;
+        for (size_t pass = 0; done < work.size(); ++pass) {
+            require(pass <= work.size(), "bounded ordinary drain progress");
+            const auto hits = split ? 0 : budget->hits.load();
+            done += f.drain();  // No new producer post or notification.
+            require(done <= work.size(), "ordinary drain accounts for each task once");
+            if (split)
+                require(done == (pass ? work.size() : kSplitDrainCap),
+                        "ordinary split drain retains exactly the post-quantum suffix");
+            else if (done < work.size())
+                require(budget->hits.load() == hits + 1, "only a fused deadline may defer tasks");
+            for (size_t i = 0; i < work.size(); ++i)
+                require((work[i]->op().state.load() == OpState::Done) == (i < done),
+                        "ordinary drain completes exactly the reported FIFO prefix");
         }
         require(long_yield_diagnostics.yielding_entries == 0,
                 "armed GET/SET batch never enters yielding executor");
@@ -451,7 +459,7 @@ struct CoreConcurrencyTest {
             if (path==0) { pending->client.mark_closing(); require(!pending->client.safe_to_release(),"SCAN disconnect waits"); }
             if (path==1) { f.server.shard(f.shard).store().clear(); scan_limit(f,0); }
             if (path==2 || path==4) { f.reclaim(); require(!f.loop.flip_quiesced(),"SCAN handoff waits"); }
-            if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
+            if constexpr (kSplitBuild) if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
                 f.server.flip_epoch_.store(1); f.server.flip_stage_.store(FlipStage::ExDrain);
                 f.loop.flip_control_pass(); require(!f.server.flip_acked(f.owner,FlipStage::ExDrain),"SCAN FLIP waits");
             }
@@ -473,7 +481,7 @@ struct CoreConcurrencyTest {
             require(pending->op().state.load()==OpState::Done,"SCAN lifecycle completed");
             require(!f.loop.long_yield_pending_ || f.loop.long_yield_pending_->empty(),"SCAN buffer and continuation released");
             if (path==2 || path==4) { f.reclaim(); require(f.loop.flip_quiesced(),"SCAN handoff drained"); }
-            if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
+            if constexpr (kSplitBuild) if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
                 f.loop.flip_control_pass(); require(f.server.flip_acked(f.owner,FlipStage::ExDrain),"SCAN FLIP drained");
                 f.server.flip_stage_.store(FlipStage::Idle);
             }
@@ -499,6 +507,32 @@ struct CoreConcurrencyTest {
         for (int64_t bit = start; bit <= end; ++bit)
             count += (uint8_t(value[bit / 8]) >> (7 - bit % 8)) & 1;
         return count;
+    }
+    // Exercise the release-sized budget before ranges() sets smaller limits.
+    // An exact-size command completes inside dispatch with the hook armed.
+    static void bitcount_boundary(auto& f) {
+        constexpr unsigned limit = 256 * 1024;
+        const auto key = f.key();
+        auto& stats = f.server.long_yield_stats(f.owner);
+        for (unsigned extra : {0u, 1u}) {
+            std::string value(limit, char(0xa5));
+            if (extra) value.push_back(char(0x7f));
+            require(f.sync({"SET", key, value}) == "+OK\r\n", "boundary seed");
+            const auto entries = long_yield_diagnostics.yielding_entries;
+            const auto slices = stats.slices.load(), resumes = stats.resumptions.load();
+            auto read = f.request({"BITCOUNT", key});
+            f.run(*read);
+            require(long_yield_diagnostics.yielding_entries == entries + 1,
+                    "boundary enters yielding executor once");
+            require((read->op().state.load() == OpState::Done) == (extra == 0) &&
+                    stats.slices.load() == slices + extra && stats.pins.load() == extra,
+                    "only the over-limit value suspends and pins");
+            f.finish(*read, extra);
+            require(stats.resumptions.load() == resumes + extra &&
+                    stats.slices.load() == slices + 2 * extra, "exact continuation work");
+            require(read->reply() == ":" + std::to_string(4 * limit + 7 * extra) + "\r\n",
+                    "full words and final byte counted once");
+        }
     }
     static void ranges(auto& f) {
         const auto key = f.key();
@@ -641,6 +675,7 @@ struct CoreConcurrencyTest {
     template<class Loop>
     static void split(bool local) {
         Fixture<Loop> f(false, local, ThreadMode::Split);
+        bitcount_boundary(f);
         ranges(f); ordering(f); lifetimes(f);
         f.limit(8);
         const auto key = f.key();
@@ -673,7 +708,9 @@ struct CoreConcurrencyTest {
         if (!reorder && !local)
             std::printf("longyield continuation bytes=%zu (plus list links and allocator overhead)\n",
                         sizeof(FusedExLoop::LongYieldPending));
-        Fixture<> f(reorder, local); ranges(f); ordering(f); lifetimes(f);
+        Fixture<> f(reorder, local);
+        bitcount_boundary(f);
+        ranges(f); ordering(f); lifetimes(f);
         const auto info = f.sync({"INFO","stats"});
         require(info.find("long_yield_commands:" + std::to_string(f.server.long_yield_stats(f.owner).commands.load()) + "\r\n") != std::string::npos,
                 "INFO mechanism commands");
@@ -683,12 +720,18 @@ struct CoreConcurrencyTest {
 };
 }
 int main() {
+#ifdef TOMO_LONG_YIELD_SPLIT_NEGATIVE
+    static_assert(tomo::kSplitBuild, "split controls require the split test build");
+#endif
     // Exercise admitted service with a valid ring, without requiring io_uring.
     tomo::g_ring_epoll_mode = true;
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(false), "registry");
 #if !defined(TOMO_LONG_YIELD_NO_PROGRESS) && !defined(TOMO_SCAN_YIELD_NO_PROGRESS)
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::arming_dispatch(f); }
-    { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::arming_dispatch(f); }
+    if constexpr (tomo::kSplitBuild) {
+        tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split);
+        tomo::CoreConcurrencyTest::arming_dispatch(f);
+    }
 #endif
 #ifdef TOMO_LONG_YIELD_ARM_ALL_CONTROL
     return 0;
@@ -696,13 +739,18 @@ int main() {
 #ifndef TOMO_LONG_YIELD_NO_PROGRESS
 #ifndef TOMO_SCAN_YIELD_NO_PROGRESS
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::rotation_diagnostics(f); }
-    { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::rotation_diagnostics(f); }
+    if constexpr (tomo::kSplitBuild) {
+        tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split);
+        tomo::CoreConcurrencyTest::rotation_diagnostics(f);
+    }
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::rotation_diagnostics(f, true); }
 
     for (unsigned rule : {tomo::kLongYieldRule}) {
         { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
-        { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
-        { tomo::CoreConcurrencyTest::Fixture<> f(false,true,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
+        if constexpr (tomo::kSplitBuild) {
+            { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
+            { tomo::CoreConcurrencyTest::Fixture<> f(false,true,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
+        }
     }
 #endif
 #endif
@@ -727,5 +775,5 @@ int main() {
     for (bool reorder : {false,true})
         for (bool local : {false,true}) tomo::CoreConcurrencyTest::run(reorder, local);
 #endif
-    tomo::CoreConcurrencyTest::split<tomo::ExLoop>(false);
+    if constexpr (tomo::kSplitBuild) tomo::CoreConcurrencyTest::split<tomo::ExLoop>(false);
 }

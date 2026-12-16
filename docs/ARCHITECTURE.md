@@ -128,12 +128,50 @@ network readiness and tagged eventfd mailboxes replace cross-ring messages.
 possible, with a userspace fallback. TCP listeners use IPv4 and `SO_REUSEPORT`;
 [unix_listener.h](../src/net/unix_listener.h) owns the optional Unix socket.
 
+### Fused executor drain
+
+A fused worker must return to its own connections even if other workers keep
+refilling its inbox. In both engines, the ordinary task drain in
+[ex_loop.h](../src/core/ex_loop.h) has a fixed 1,000 µs budget per call
+(`kFusedDrainBudgetUs` in [config.h](../src/core/config.h)). The masked pass
+and the unmasked idle audit use the same [drain](../src/core/fused_drain_budget.h).
+It reads the monotonic clock on entry, after setup and once per nonempty
+batch. Each batch sample checks the deadline and starts the next interval.
+A final sample includes any trailing probes or notification repair in the
+reported maximum.
+
+As in 1.2, a fresh scan starts at producer zero and visits lanes in increasing
+order. A masked scan takes each notification word just before visiting its
+producers. The idle audit clears all words up front and probes every lane.
+The worker gathers tasks in FIFO order within each lane, filling batches of
+32 across lane boundaries. A full batch runs through `exec_batch` before its
+last receive retires. A partial tail runs after the scan has finished.
+
+On a deadline hit the worker restores any unfinished lanes and checks all
+lane depths for quiet refills. It ORs the flags back so concurrent notifications
+survive. If the scan was interrupted and work remains, the worker resumes
+after the last producer served, advancing one position from the prior start
+on an exact wrap or setup expiry. A batch averaging more than 50 µs per task
+reduces the next batch to one. Below 50 µs the cap doubles up to 32. Equality
+leaves it unchanged. This includes gathering, execution and scheduling delay.
+The cursor and cap stay with the physical worker until the scan finishes.
+Even if a partial tail exceeds the deadline, arrivals during that tail get
+a fresh scan.
+
+One batch can cross the deadline. For example, a first batch of 32 tasks at
+2 ms each can occupy the worker for 64 ms. Individual commands run until they
+finish or yield. Exit bookkeeping takes additional time. A rotation can make
+several drain calls, and retries, snapshot work, interleaved local reads and
+the active reorder scheduler have separate service rules. The budget therefore
+gives no upper bound on reply latency. See the [INFO counters](info.md#fused-drain-statistics-in-121).
+
 ### Long commands
 
-The yielding paths are command-specific. `BITCOUNT` runs in
-slices of 262,144 bytes in both modes and `SCAN` in slices of 128 entries in
-`1s` ([long_yield.h](../src/cmd/long_yield.h),
-[ex_long_yield.inc](../src/core/ex_long_yield.inc)); between slices the owner
+The yielding paths are command-specific. `BITCOUNT` runs in slices of 262,144
+bytes in both modes. Aligning the step function to 64 bytes keeps its word
+loop in one instruction cache line in both release engines. `SCAN` runs in
+slices of 128 entries in `1s` ([long_yield.h](../src/cmd/long_yield.h),
+[ex_long_yield.inc](../src/core/ex_long_yield.inc)). Between slices the owner
 returns to its loop, and the suspended command is resumed by the long-command
 service of each rotation. The service follows one rule
 ([long_yield_budget.h](../src/core/long_yield_budget.h), `kLongYieldRule`): with
@@ -157,13 +195,22 @@ ordinary execution path under the same service rule. From 32 held entries the
 guarantee is `min(held / 32, 4, level)` quanta per rotation whatever short work
 is visible; the level rises by one per 100 ms that the queue stays that deep
 and decays the same way, so a short burst of long reads is absorbed at the
-lowest level and sustained pressure reaches the highest. A connection's order
-is kept: a command that cannot be held admits that connection's held commands
-first. Special commands drain that connection's held work; snapshot
-preparation, hand-off and shutdown drain the owner's held work. Replies still retire in issue order; with `--reorder 1`
+lowest level and sustained pressure reaches the highest.
+
+With held commands still queued, an idle io_uring worker can continue past
+either budget. Before each extra unit it checks for new work, pending IO,
+retries, local reads and transitions. It stops taking extra units once 1 ms
+has elapsed since service began. Epoll needs a poll to see new socket input,
+so it skips this extra service. If long reads exceed capacity, their queue
+can grow even while short commands on other connections stay fast.
+
+A command that cannot be held admits that connection's held commands first.
+Special commands drain that connection's held work. Snapshot preparation
+and shutdown drain the owner's held work. Held commands prevent a
+[shard move](#runtime-rebalancing). Replies still retire in issue order. With `--reorder 1`
 write-back serves a connection's ready replies at once when the next reply
 belongs to a command the parser stamped Long. None of these budgets is a
-wall-time latency guarantee: one handler that cannot yield runs to its end.
+wall-time latency guarantee because a handler that cannot yield runs to its end.
 
 ## Storage and reclamation
 
@@ -267,6 +314,13 @@ assemble one final reply. Read/probe and mutation phases differ by command;
 owner-to-owner follow-up tasks preserve the single-writer rule. A same-shard
 shortcut avoids a distributed group where the command permits it. The IO-owned
 [ScatterArenaPool](../src/cmd/xshard.h) recycles state after retirement.
+
+An atomic group normally needs a credit from the shared window. When it
+fills, a connection with no group in flight can borrow a credit. If bytes
+follow an atomic MSET in the input buffer, the default engine first allows
+up to 4 ms from queue entry for normal credits to return. This gives the
+parser a chance to group several replies in one send. The strict engine
+keeps the immediate waiver. See [atomic admission](configuration.md#atomic-admission).
 
 With `atomic 1`, grouped mutations install candidates on participating owners
 while their shared commit epoch remains undecided. Owner-private `AtomicEntry`
@@ -677,13 +731,20 @@ monitoring, and authorization respectively.
 The continuous balancer and the role controller have different jobs:
 
 - `key-lb 1` and `client-lb 1` independently enable shard-demand sampling and
-  client census/movement while retaining the current IO/executor counts. Both
-  default on.
+  client census/movement while retaining the current IO/executor counts. Key
+  balancing defaults to on and client migration defaults to off.
   [weighted_lb.h](../src/core/weighted_lb.h)
   partitions sampled demand while enforcing count balance; its policy derives
   sampling rates, jitter bands, move caps, and cooldowns. The controller in
   [server.h](../src/core/server.h) requires sustained evidence and coordinates
   owner or connection drains before moving work.
+  With `reorder 1`, [the planner](../src/core/lbplanner.cc) checks every
+  owner's published held count before pausing dispatch for a shard move.
+  Even an owner outside the move must quiesce, so any nonzero count defers
+  the move. If work arrives after the check, it still prevents executor
+  acknowledgement. The IO and executor drains share one 200 µs deadline.
+  Any IO thread can request cancellation on expiry. A running command
+  can outlast that deadline. Client moves keep their usual timeout.
 - `FLIP` (`tomokv-split` only) changes the role split of existing physical threads in `2s`.
   [flipctl.cc](../src/core/flipctl.cc), enabled by `flip-auto 1`, invokes the same
   actuator after observing workload fingerprints and capacity/cost evidence.

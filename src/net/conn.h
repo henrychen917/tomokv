@@ -824,7 +824,9 @@ public:
     // Parse backpressure is deliberately distinct from the semantic scatter barrier. Each owner
     // parks this connection's unconsumed head frame without publishing a ROB slot, and clears only
     // its own reason. The byte is a mask because atomic admission and FLIP can overlap.
-    bool parse_backpressure() const { return (parse_backpressure_ & (kAtomicBackpressure | kFlipBackpressure)) != 0; }
+    bool parse_backpressure() const {
+        return parse_backpressure_ & (kAtomicBackpressure | kFlipBackpressure | kBatchWait);
+    }
     bool atomic_backpressure() const { return parse_backpressure_ & kAtomicBackpressure; }
     void set_atomic_backpressure(bool v) {
         if (v)
@@ -856,7 +858,19 @@ public:
     // clears it before a migration or close takes the connection out of its FIFO.
     bool capacity_wait() const { return (parse_backpressure_ & kCapacityWait) != 0; }
     void set_capacity_wait(bool v) {
-        parse_backpressure_ = v ? parse_backpressure_ | kCapacityWait : parse_backpressure_ & ~kCapacityWait;
+        if (v)
+            parse_backpressure_ |= kCapacityWait;
+        else
+            parse_backpressure_ &= ~(kCapacityWait | kCapacityExpired | kBatchWait);
+    }
+    // A normal retry clears the hold, but only the original FIFO deadline
+    // ends the grace period. Losing another reservation cannot restart it.
+    bool capacity_expired() const { return parse_backpressure_ & kCapacityExpired; }
+    bool batch_wait() const { return parse_backpressure_ & kBatchWait; }
+    void hold_batch() { parse_backpressure_ |= kBatchWait; }
+    void retry_batch() { parse_backpressure_ &= ~kBatchWait; }
+    void expire_capacity_wait() {
+        parse_backpressure_ = (parse_backpressure_ & ~kBatchWait) | kCapacityExpired;
     }
     bool subscriber_mode() const { return (parse_backpressure_ & kSubscriberMode) != 0; }
     void set_subscriber_mode(bool v) {
@@ -1032,6 +1046,8 @@ private:
     static constexpr uint8_t kStrictOrderParked = 1u << 3;  // with kAtomicBackpressure only
 #endif
     static constexpr uint8_t kCapacityWait = 1u << 4;  // BUGS9: member of the IO capacity FIFO
+    static constexpr uint8_t kCapacityExpired = 1u << 5;  // may take the MSET waiver on this visit
+    static constexpr uint8_t kBatchWait = 1u << 6;     // buffered MSET awaiting room or expiry
     uint8_t parse_backpressure_ = 0;
     // Blocked, RESP3 and NO-TOUCH share one byte in the full 48..55 flag run. Keeping them
     // together preserves the placement of following fields in the 64-byte-aligned Client.

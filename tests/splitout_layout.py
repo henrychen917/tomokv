@@ -23,6 +23,9 @@ TYPES = ['Op', 'Client', 'ThreadCtx', 'Shard', 'FlatStore', 'AtomicEntry', 'Conf
 NAMESPACES = ['tomo', 'tomo_db0']
 # 6a7196c488 (bugs9): ordered retry of capacity-refused frames.
 ADDED = {'IoLoop': [(15992, 80, 'capacity_waiters_'), (16072, 8, 'capacity_refused_')]}
+# 814bd2d906 appends one worker-state pointer in existing Server tail padding.
+# The single-database Server omits database-specific state earlier in the class.
+DRAIN_POINTER = {'tomo': 743368, 'tomo_db0': 743048}
 SIZE_DELTAS = {'IoLoop': (15992, 16080)}
 # Members compiled out of the default build (replaced by same-size padding), by type.
 REMOVED = {
@@ -87,7 +90,7 @@ def ptype(binary, qualified, out, label):
     return top_level(text)
 
 
-def compare(type_name, pre, post):
+def compare(type_name, pre, post, namespace=None):
     (pre_members, pre_total), (post_members, post_total) = pre, post
     post_by_name = {name: (off, size) for off, size, name in post_members}
     removed = REMOVED.get(type_name.split('<')[0] if type_name.startswith('Rob') else type_name, set())
@@ -110,11 +113,15 @@ def compare(type_name, pre, post):
     pre_names = {name for _, _, name in pre_members}
     added = [dict(member=n, offset=o, size=s) for o, s, n in post_members if n not in pre_names]
     intentional = ADDED.get(type_name, [])
+    commit = '6a7196c488' if intentional else None
+    if type_name == 'Server':
+        intentional = [(DRAIN_POINTER[namespace], 8, 'fused_drain_budgets_')]
+        commit = '814bd2d906'
     unexpected_added = [a for a in added if not a['member'].endswith('_storage_') and
                         (a['offset'], a['size'], a['member']) not in intentional]
     for entry in intentional:
         if entry not in post_members:
-            problems.append(f'missing documented 6a7196c488 addition: {entry}')
+            problems.append(f'missing documented {commit} addition: {entry}')
     if unexpected_added:
         problems.append(f'unexpected POST members: {unexpected_added}')
     if ((pre_total != post_total or type_name in SIZE_DELTAS) and
@@ -122,7 +129,7 @@ def compare(type_name, pre, post):
         problems.append(f'total size PRE {pre_total} POST {post_total}')
     return dict(type=type_name, status='PASS' if not problems else 'FAIL', pre_size=pre_total,
                 post_size=post_total, members=len(pre_members), compiled_out=removed_rows,
-                padding_added=added, approved_additions_commit='6a7196c488' if intentional else None, problems=problems)
+                padding_added=added, approved_additions_commit=commit, problems=problems)
 
 
 def exception_controls():
@@ -144,7 +151,17 @@ def exception_controls():
             mutations.append((changed, 16080))
     for changed in mutations:
         assert compare('IoLoop', pre, changed)['status'] == 'FAIL', changed
-    print('PASS I-2 approved-addition controls: eight undocumented layout mutations rejected')
+    for namespace, offset in DRAIN_POINTER.items():
+        total = offset + 56
+        before = ([(offset - 8, 8, 'strict_order_counters_')], total)
+        member = 'fused_drain_budgets_'
+        good = (before[0] + [(offset, 8, member)], total)
+        assert compare('Server', before, good, namespace)['status'] == 'PASS'
+        for changed in (before, (good[0], total + 64),
+                        (before[0] + [(offset + 8, 8, member)], total),
+                        (before[0] + [(offset, 16, member)], total)):
+            assert compare('Server', before, changed, namespace)['status'] == 'FAIL', changed
+    print('PASS I-2 approved-addition controls: sixteen undocumented layout mutations rejected')
 
 
 def main():
@@ -160,7 +177,8 @@ def main():
     for namespace in NAMESPACES:
         for type_name in TYPES:
             qualified = f'{namespace}::{type_name}'
-            row = compare(type_name, ptype(a.pre, qualified, out, 'pre'), ptype(a.post, qualified, out, 'post'))
+            row = compare(type_name, ptype(a.pre, qualified, out, 'pre'),
+                          ptype(a.post, qualified, out, 'post'), namespace)
             row['namespace'] = namespace
             rows.append(row)
             print(row['status'], qualified, row['pre_size'], '->', row['post_size'],

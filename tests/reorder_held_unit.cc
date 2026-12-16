@@ -44,6 +44,9 @@ struct CoreConcurrencyTest {
             // Pass the raw knob through production initialization. Pre-resolving it
             // here hid boot/allocation defects from the previous split witness.
             config.reorder = reorder;
+#if TOMO_STRICT_BUILD
+            config.strict_order = mode == ThreadMode::Fused;
+#endif
             config.read_local = ReadLocal;
             config.atomic = config.key_lb = config.client_lb = 1;
             config.save.clear();
@@ -1051,12 +1054,210 @@ struct CoreConcurrencyTest {
                 result(a,t)==":-1\r\n","shutdown admits held task through ordinary path");
         finish(f);
     }
+    // Advance the fixture clock without sleeping. A blocked move must give
+    // dispatch back before even one slow unit.
+    static void record_lpos(Shard& shard, Op& op) {
+        require(shard.id() == op.shard, "held command executes on its original shard");
+        seen.push_back(op.hash);
+        clock_ns += op.spec->length_class() == 2 ? 500000 : 1000;
+        reply_ok(op.sink());
+    }
+
+    static void held_move(LbStage arrival) {
+        bool destination_pending = false;
+        F f(ThreadMode::Fused, 1);
+        init(f);
+        auto& s = f.server;
+        s.bind_owner_notify_pending(1, &destination_pending);
+        f.loop.lb_controller_armed_ = true;
+        const int32_t moving = f.sid(), staying = f.loop.self_->shards().back()->id();
+        require(moving != staying, "moving and stationary shards share an owner");
+        IoLoop peer;
+        peer.srv_ = &s;
+        peer.self_ = &s.thread(2);
+        peer.lb_controller_armed_ = true;
+        auto paused = [&] {
+            peer.lb_pass_begin();
+            return peer.lb_parse_paused([] { return 9; });
+        };
+        auto request = [&] {
+            auto& plan = *s.lb_plan_;
+            plan.lb_epoch = s.lb_epoch();
+            plan.flip_epoch = s.flip_epoch();
+            plan.choose_client = false;
+            plan.shards = {{uint32_t(moving), f.owner, 1, 1, 0}};
+            // The initial veto must also see debt remote from the coordinator.
+            const uint32_t coordinator = arrival == LbStage::PlanReady ? 3 : f.owner;
+            s.lb_coordinator_ = coordinator;
+            s.lb_stage_.store(LbStage::PlanReady, std::memory_order_seq_cst);
+            require(!paused(), "a proposed move leaves unrelated dispatch open");
+            return s.lb_consume_plan(coordinator);
+        };
+        auto published = [&] {
+            for (auto tid : s.placement().ifid_threads()) s.lb_ack(tid);
+            require(s.lb_begin_ex_drain(), "every producer reached its publication boundary");
+        };
+
+        auto slow = *command_lookup(Slice("LPOS")), get = *command_lookup(Slice("GET"));
+        slow.handler = slow.handler_notify = get.handler = get.handler_notify = record_lpos;
+        std::array<std::unique_ptr<Client>, 4> clients;
+        for (unsigned i = 0; i < clients.size(); ++i) {
+            clients[i] = std::make_unique<Client>(-1);
+            f.client(*clients[i], i + 1);
+        }
+        // Two opposite cross-shard follower chains plus one confined to each shard.
+        for (unsigned i = 0; i < 256; ++i) {
+            auto& c = *clients[i / 64];
+            auto t = task(f, c, i % 2 ? get : slow, i);
+            const bool move = i < 128 ? ((i / 64) != (i % 2)) : i < 192;
+            c.rob().at(t.op_id).shard = move ? moving : staying;
+            enqueue(f, t);
+        }
+        if (arrival != LbStage::PlanReady) {
+            // These old-route tasks are posted, but have not reached held admission.
+            const uint64_t before = now_ns();
+            require(request() && s.lb_stage() == LbStage::IoDrain, "race starts a real IO drain");
+            const uint64_t after = now_ns();
+            require(s.lb_deadline_ns() >= before + 200000 && s.lb_deadline_ns() <= after + 200000,
+                    "one 200 us deadline covers both reorder drains");
+            if (arrival == LbStage::ExDrain) published();
+            require(paused(), "late arrival actually encounters the global parse fence");
+        }
+        require(f.drain() == 256 && state(f).size == 256 && seen.empty() &&
+                    state(f).snapshot[r7::HeldNow] == 256 && !f.loop.flip_quiesced(),
+                "arm the published LPOS and follower backlog");
+        const auto old_observation = s.lb_observe_executor(f.owner);
+        if (arrival == LbStage::PlanReady) {
+            require(!request() && !s.lb_epoch() && !s.lb_deadline_ns(),
+                    "published held debt vetoes a move before any drain");
+        } else {
+            const auto start = clock_ns;
+            require(f.loop.held_owner_service([](void*) { return false; }) && clock_ns == start,
+                    "a raced drain reaches its IO tail without spending one slow unit");
+            if (arrival == LbStage::ExDrain)
+                require(!f.loop.lb_control_pass() && !s.lb_acked(f.owner),
+                        "an owner with debt cannot promise EX quiescence");
+            // Move the real deadline to the boundary instead of racing a wall timer.
+            // The coordinator takes no turns. Only an unrelated IO gets to intervene.
+            s.lb_deadline_ns_ = now_ns();
+            require(peer.lb_control_pass() && s.lb_policy_->stall.shard_timeouts == 1 &&
+                        s.lb_policy_->stall.shard_timeout_ns_max >= 200000,
+                    "first peer tail at expiry cancels a busy coordinator's drain");
+        }
+        require(!paused() && s.lb_stage() == LbStage::Idle && !s.lb_dispatch_paused() &&
+                    s.lb_transition_refused() == 1 && !s.lb_bucket_moves() &&
+                    s.worker_of_shard(moving) == f.owner && s.worker_of_shard(staying) == f.owner &&
+                    state(f).size == 256 && seen.empty(),
+                "dispatch reopens with all original owners and the entire queue intact");
+
+        Client independent(-1);
+        f.client(independent, 9);
+        enqueue(f, task(f, independent, get, 999));
+        f.drain();
+        require(seen == std::vector<uint64_t>{999}, "unrelated GET passes the undrained backlog");
+        for (unsigned i = 0; i < 256 && state(f).size; ++i)
+            f.loop.held_owner_service([](void*) { return true; });
+        require(seen.size() == 257 && !state(f).size, "every held task completes once");
+        for (unsigned i = 0; i < 256; ++i)
+            require(seen[i + 1] == i, "moving and stationary followers retain FIFO order");
+        for (auto& c : clients) require(c->rob().drain([](Op&) {}) == 64, "retire full ordered ROB");
+        require(f.loop.flip_quiesced() && request(), "an empty owner can retry a key move");
+        if (arrival == LbStage::ExDrain)
+            require(old_observation.stage == LbStage::ExDrain &&
+                        !s.lb_ack_observed(f.owner, old_observation) && !s.lb_acked(f.owner),
+                    "a late executor cannot acknowledge a replacement producer fence");
+        published();
+        for (auto tid : s.placement().ex_threads())
+            if (tid != f.owner) s.lb_ack(tid);
+        require(f.loop.lb_control_pass() && s.lb_all_ex_acked() && s.lb_commit_shard_plan(1000) &&
+                    s.lb_bucket_moves() == 1 && s.worker_of_shard(moving) == 1 &&
+                    s.worker_of_shard(staying) == f.owner && destination_pending && !paused(),
+                "a new quiescent plan transfers only the selected shard");
+        finish(f);
+    }
+
+    static void held_spare() {
+        F f(ThreadMode::Fused, 1);
+        init(f);
+        Client a(-1), b(-1), shorts(-1);
+        f.client(a, 1); f.client(b, 2); f.client(shorts, 3);
+        auto slow = *command_lookup(Slice("LPOS")), get = *command_lookup(Slice("GET"));
+        slow.handler = slow.handler_notify = get.handler = get.handler_notify = record_lpos;
+        IoLoop io;
+        io.self_ = f.loop.self_;
+        io.srv_ = &f.server;
+        auto ready = [](void* context) {
+            auto& io = *static_cast<IoLoop*>(context);
+            return io.self_->long_yield_inbound_ready(true) || io.ring_.long_yield_completion_ready();
+        };
+        for (unsigned pass = 0; pass < 16; ++pass) {
+            state(f).rotation_ns = clock_ns;
+            enqueue(f, task(f, shorts, get, 1000 + pass));
+            enqueue(f, task(f, a, slow, 2 * pass));
+            enqueue(f, task(f, b, slow, 2 * pass + 1));
+            f.drain();
+            require(state(f).size == 2 && !seen.empty() && seen.back() == 1000 + pass,
+                    "two real holds after a short");
+            const auto start = clock_ns;
+            f.loop.held_owner_service(ready, &io);
+            require(clock_ns - start == 1000000 && !state(f).size && seen.back() == 2 * pass + 1,
+                    "spare service keeps pace with two half-millisecond arrivals per quiet turn");
+        }
+#if TOMO_HELD_INFO
+        require(state(f).info.snapshot[r7::HeldInfo::SpareUnits] == 16,
+                "diagnostics count only units beyond the ordinary allowance");
+#endif
+        // A full deep budget is less than one LPOS. Check the extra-unit
+        // boundary, including a short becoming runnable during the extension.
+        seen.clear();
+        for (unsigned i = 0; i < 40; ++i) enqueue(f, task(f, a, slow, i));
+        f.drain();
+        require(state(f).size == 40 && seen.empty(), "arm a deep queue");
+        io.receive_work_pending_ = true;
+        f.loop.held_owner_service(ready, &io);
+        require(seen.size() == 1, "buffered input stops the extension");
+        io.receive_work_pending_ = false;
+        io.pending_serve_.push_back(&shorts);
+        f.loop.held_owner_service(ready, &io);
+        require(seen.size() == 2, "local writeback stops the extension");
+        io.pending_serve_.clear();
+        f.loop.held_owner_service(ready, &io);
+        require(seen.size() == 4, "deep service borrows idle time until the maintenance beat");
+        slow.handler = slow.handler_notify = record19;
+        f.loop.held_owner_service([](void*) { return seen.size() >= 12; });
+        require(seen.size() == 12 && state(f).size == 28,
+                "new short work interrupts extra service at the very next unit");
+        enqueue(f, task(f, shorts, get, 999));
+        f.drain();
+        require(seen.back() == 999 && state(f).size == 28, "new GET runs before any more held work");
+        finish(f);
+    }
+
+    static void reorderfix121() {
+        for (auto arrival : {LbStage::PlanReady, LbStage::IoDrain, LbStage::ExDrain})
+            held_move(arrival);
+        held_spare();
+        std::puts("PASS held moves, peer timeout, ordered retry and interruptible spare service");
+    }
+#ifdef TOMO_HELD_INFO_TEST
+#include "held_info_checks.inc"
+#endif
 };
 }
 #include "reorder_wb_checks.inc"
 int main(int argc,char** argv) {
     using T=tomo::CoreConcurrencyTest;
     T::require(tomo::command_registry_init(false),"registry");
+#ifdef TOMO_HELD_INFO_TEST
+    const bool no_hold = argc == 2 && std::strcmp(argv[1], "--held-info-no-hold") == 0;
+    if (no_hold) tomo::FusedExLoop::held_test_control_ = 1;
+    T::held_info_checks();
+    if (no_hold) T::require(false, "held INFO negative control survived");
+#endif
+    if (argc == 2 && std::strcmp(argv[1], "--reorderfix121") == 0) {
+        T::reorderfix121();
+        return 0;
+    }
     const unsigned control=argc==2 ? std::strtoul(argv[1],nullptr,10) : 0;
     tomo::FusedExLoop::held_test_control_=control;
 #if defined(TOMO_HELD_REMOVE_CONNECTION_BARRIER) || defined(TOMO_HELD_REMOVE_ALL_BARRIER)
@@ -1083,6 +1284,7 @@ int main(int argc,char** argv) {
     else if(control==3) T::special();
     else T::holds();
     if(control) { std::fprintf(stderr,"FAIL control did not falsify assertion\n"); return 2; }
+    T::reorderfix121();
     T::ownerless_runtime();
     T::deferred_order(); T::deferred_order(true); T::progress_order(); T::admission_cost(); T::unsampled_batches();
     tomo::held_wb_checks();

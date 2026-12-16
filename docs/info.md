@@ -90,6 +90,19 @@ no entry yet: most of the `atomic_*` counters, the cross-shard `script_*`
 counters, and the `foreign_read_*`, `client_scatter_*` and remaining `pubsub_*`
 counters.
 
+## Fused drain statistics in 1.2.1
+
+`INFO STATS` reports lifetime values for the [ordinary fused executor drain](ARCHITECTURE.md#fused-executor-drain).
+Each worker publishes its counters at drain exit. The totals can include
+samples from different instants and remain zero in split placement.
+
+| Field | Meaning |
+| --- | --- |
+| `fused_drain_budget_hits` | Calls that reached 1,000 µs at a deadline check, including setup expiry with pending lanes and a final batch that emptied the inbox. |
+| `fused_drain_max_us` | Longest sampled call across workers in microseconds, rounded up. Includes notification repair on deadline exits. |
+| `fused_drain_batches` | Nonempty batches dispatched across all workers, including partial tails and batches deferred by the executor. |
+| `fused_drain_capped_batches` | Batches dispatched with the adaptive cap below 32. A short tail at cap 32 counts only toward total batches. |
+
 ## Fields added or removed in 1.2
 
 | Field(s) | Section | Kind | Meaning |
@@ -402,7 +415,7 @@ are not repeated.
 
 | Field(s) | Meaning |
 | --- | --- |
-| `redis_version`, `tomokv_version` | Redis compatibility version (`7.4.10`) and the TomoKV version (`1.2-cpp`). |
+| `redis_version`, `tomokv_version` | Redis compatibility version (`7.4.10`) and the TomoKV version (`1.2.1-cpp`). |
 | `redis_mode` | Always `standalone`. |
 | `redis_git_sha1`, `redis_git_dirty`, `redis_build_id` | This executable's source commit (eight hex digits) and dirty flag, recorded at build time (`00000000` and `0` when the build did not record them), and the first eight bytes of its GNU build ID in hexadecimal (`0` when absent). They never describe a Redis build. |
 | `arch_bits` | Pointer width in bits. |
@@ -633,7 +646,7 @@ Counters are cumulative since startup and sampled without a common instant.
 | `tomokv_clientlb_moves`, `tomokv_clientlb_cross_domain_moves` | Client migrations, and those between L3 domains. |
 | `tomokv_keylb_hysteresis_refused` | Key or client balancing decisions not admitted because the imbalance had not stayed above the trigger band long enough (or the damping rule did not admit a plan). |
 | `tomokv_keylb_cooldown_refused` | Searches that found no move because the candidates were in their cooldown after a recent move. |
-| `tomokv_keylb_transition_refused` | Plans or moves given up because another transition, a snapshot, loading or a configuration change was in progress, or because a shard drain was refused or timed out. |
+| `tomokv_keylb_transition_refused` | Plans or moves given up because another transition, a snapshot, loading or a configuration change was in progress, or because a shard drain was refused or timed out. Includes shard moves deferred when any worker reports held commands with `reorder 1`. |
 | `tomokv_keylb_capacity_refused` | Plans or shard moves refused for lack of memory or shard capacity at the destination. |
 | `tomokv_keylb_hot_bucket_refused` | Ticks where one hot shard dominated the imbalance, which moving whole shards cannot fix. |
 | `tomokv_keylb_no_candidate` | Ticks or searches that ended without a useful move. |

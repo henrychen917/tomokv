@@ -147,6 +147,9 @@ void ExLoopT<Fused>::held_admit_unit(uint64_t start) {
     held.counts[r7::HeldAdmissions] += count;
     ++held.counts[r7::FollowerBatches];
     held.counts[r7::FollowerBatchTasks] += count;
+#if TOMO_HELD_INFO
+    held.info.follower_batch(count);
+#endif
     // Ordinary prefetch sweeps, sampling individual commands, never the run.
     // Full run time is charged to the existing service budget.
     learn_exec_batch_prefetched(tasks, count);
@@ -314,6 +317,9 @@ void ExLoopT<Fused>::held_batch(const Task* batch, uint32_t n, uint32_t ranks, b
             if (!held.size && (!long_yield_pending_ || long_yield_pending_->empty()))
                 long_yield_restart(held.service_end, held_clock());
             if (follower) ++held.counts[r7::FollowerHolds];
+#if TOMO_HELD_INFO
+            held.info.hold(rank, held.protected_now());
+#endif
             held.push(task, held_clock());
         } else {
             if (holdable && rank == 2 && !protect) ++held.counts[r7::UnprotectedRuns];
@@ -341,7 +347,7 @@ void ExLoopT<Fused>::held_batch(const Task* batch, uint32_t n, uint32_t ranks, b
 }
 
 template <bool Fused>
-uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context, Ring* prepared
+uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), IoLoop* context, Ring* prepared
 #ifdef TOMO_SIGNALACCT_WITNESS
     , void (*submitted)(void*), void* witness
 #endif
@@ -354,8 +360,18 @@ uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context,
     if (!pending()) {
         if (held.deep_active) { held.end_deep(held.service_end); held.publish(); }
         if (held.capacity > r7::kHeldCap) { held.release_empty(); held.publish(); }
+#if TOMO_HELD_INFO
+        // Publish fast-path/idle state at most once per millisecond, using the rotation clock.
+        // Do not advance the deep policy here: that would change release scheduling.
+        if (held.rotation_ns - held.info.counts[r7::HeldInfo::SnapshotNs] >= 1000000 &&
+            held.rotation_ns > held.info.counts[r7::HeldInfo::SnapshotNs]) held.publish();
+#endif
         return 0;
     }
+    // Late arrivals can race the planner's held snapshot. Reach the IO
+    // control tail before starting a non-preemptible unit in a shard drain.
+    // The debt still vetoes EX acknowledgement until the attempt expires.
+    if (lb_controller_armed_ && srv_->lb_dispatch_paused()) return 1;
     auto& diagnostics = long_yield_diagnostics;
     ++diagnostics.calls;
     if (!diagnostics.rotation_serviced && diagnostics.rotation_pending) ++diagnostics.serviced;
@@ -363,6 +379,10 @@ uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context,
     held.service_end = std::max(held.service_end, long_yield_service_end_);
     const uint64_t now = held_clock();
     if (long_yield_freeze(held.service_end, held.was_frozen, now, snapshot_blocks_tasks())) {
+#if TOMO_HELD_INFO
+        ++held.info.counts[r7::HeldInfo::ServiceFrozen];
+        held.publish();
+#endif
         ++diagnostics.frozen; return 1;
     }
     if (!held.service_end) held.service_end = long_yield_service_end_ ? long_yield_service_end_ : now;
@@ -388,6 +408,14 @@ uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context,
     auto scale = [multiplier](uint64_t value) {
         return value > UINT64_MAX / multiplier ? UINT64_MAX : value * multiplier;
     };
+#if TOMO_HELD_INFO
+    bool spending_spare = false;
+    ++held.info.counts[r7::HeldInfo::ServiceCalls];
+    if (!deep) ++held.info.counts[r7::HeldInfo::ShallowServices];
+    held.info.counts[r7::HeldInfo::ShortPhaseLastNs] = now - held.service_end;
+    held.info.counts[r7::HeldInfo::BudgetLastNs] =
+        std::max(deep ? 0 : scale(now - held.service_end), scale(long_yield_quantum_ns_));
+#endif
     const auto service = long_yield_service(
 #ifdef TOMO_HELD_UNIT
         deep && held_test_control_ != 11 ? 0 : scale(now - held.service_end),
@@ -397,17 +425,53 @@ uint32_t ExLoopT<Fused>::held_owner_service(bool (*ready)(void*), void* context,
         scale(long_yield_quantum_ns_),
         [&] { return held_clock(); }, [&] {
             if (self_->stop_flag().load(std::memory_order_relaxed)) return false;
+#if TOMO_HELD_INFO
+            if (spending_spare) ++held.info.counts[r7::HeldInfo::SpareUnits];
+#endif
             const uint64_t started = held_clock();
             if (held.size && (!held.continuation_turn || !long_yield_pending_ || long_yield_pending_->empty())) {
                 held_admit_unit(started);
                 held.continuation_turn = true;
             } else {
+#if TOMO_HELD_INFO
+                ++held.info.counts[r7::HeldInfo::ContinuationUnits];
+#endif
                 learn_long_yield_rotation(false, true);
                 held.continuation_turn = false;
             }
             held.counts[r7::UnitMaxNs] = std::max(held.counts[r7::UnitMaxNs], held_clock() - started);
             return true;
-        }, pending, [&] { return ready ? ready(context) : self_->long_yield_inbound_ready(); }, rule);
+        }, pending, [&] { return ready ? ready(context) : self_->long_yield_inbound_ready(); }, rule,
+        [&] {
+            // Beyond the budget, spend idle time only when we can check
+            // for new work before each unit. Nested snapshot progress has no
+            // IO probe and epoll cannot see new socket input without polling.
+            // Return for the millisecond maintenance beat even on a quiet ring.
+            if (!held.size || !ready || ready(context) || (context && context->r7_held_io_busy()) ||
+                held_clock() - now >= 1000000 || srv_->placement_transition_active() ||
+                snapshot_owner_state_ != SnapshotOwnerState::None || !stale_tasks_.empty() ||
+                !stale_releases_.empty() || !multi_retries_.empty() || !atomic_deferred_.empty() ||
+                !xshard_retries_.empty() || !ordered_deferred_.empty()) return false;
+#if TOMO_STRICT_BUILD
+            if (strict_has_gated()) return false;
+#endif
+            if constexpr (Fused)
+                if (fused_owner_ready() || (read_local_enabled() && read_local_impl().lane_count))
+                    return false;
+#if TOMO_HELD_INFO
+            spending_spare = true;
+#endif
+            return true;
+        });
+#if TOMO_HELD_INFO
+    held.info.counts[r7::HeldInfo::ServiceUnits] += service.slices;
+    held.info.counts[r7::HeldInfo::ServiceElapsedNs] += service.elapsed;
+    held.info.counts[r7::HeldInfo::ServiceMaxNs] =
+        std::max(held.info.counts[r7::HeldInfo::ServiceMaxNs], service.elapsed);
+    held.info.counts[r7::HeldInfo::ServiceGaveWay] += service.gave_way;
+    held.info.counts[r7::HeldInfo::ServiceTimed] += service.timed;
+    held.info.counts[r7::HeldInfo::ServiceDrained] += service.drained;
+#endif
     held.release_empty();
     if (deep) held.counts[r7::DeepUnits] += service.slices;
     held.service_end = long_yield_service_end_ = held_clock();
@@ -1793,6 +1857,9 @@ template <bool HasUnix, bool HasTls, bool kEp, bool Fused>
             // epoll callbacks, the wait, and resume/clear.
             Span idle(sig.idle_ns);
             if (wb_config_.policy == 1) wb_idle.park();
+#if !TOMO_STRICT_BUILD
+            if (!capacity_waiters_.empty()) capacity_batch_park();
+#endif
             const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);
             if constexpr (Fused) {
                 if (__builtin_expect(srv_->read_local_enabled(), false))
@@ -4170,8 +4237,29 @@ template <bool NoBorrow, uint32_t BatchOps, bool Strict>
                 goto ordinary_dispatch;
             {
                 ScatterDispatch scatter_dispatch;
-                const ScatterPrepare scatter_prepared = xshard_prepare(
+#if !TOMO_STRICT_BUILD
+                // The strict parser waits for unfinished operations between
+                // frames, so it cannot batch a run of atomic MSETs here.
+                if constexpr (!Strict) scatter_dispatch.buffered_suffix = pos < pass_rlen;
+#endif
+                auto scatter_prepared = xshard_prepare(
                     *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+#if !TOMO_STRICT_BUILD
+                if constexpr (!Strict) {
+                    if (scatter_prepared == ScatterPrepare::BatchWait) [[unlikely]] {
+                        // Leave this frame intact. MSET needs no snapshot slot, so
+                        // don't also park it behind script_window_resume's cut gate.
+                        c->hold_batch();
+                        capacity_wait_join(c);
+                        if (c->capacity_wait()) break;
+                        // FIFO allocation failed. No work was published or reserved.
+                        // Fall back once to the ordinary BUGS9 waiver immediately.
+                        scatter_dispatch.buffered_suffix = false;
+                        scatter_prepared = xshard_prepare(
+                            *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+                    }
+                }
+#endif
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
                 if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);

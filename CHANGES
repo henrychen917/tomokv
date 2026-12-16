@@ -1,0 +1,10 @@
+TomoKV 1.2.1
+
+* Fused workers check a 1 ms budget between ordinary executor batches so
+  a busy inbox cannot indefinitely delay service to local connections.
+* With reorder enabled, key balancing defers shard moves while owners hold
+  work. Drains share a 200 µs deadline and idle owners can serve more held work.
+* Aligned the BITCOUNT word loop to keep it within one cache line in both
+  release engines.
+* Restored pipelined MSET reply batching under load. The default engine gives
+  buffered atomic MSETs up to 4 ms to obtain normal credits before borrowing.

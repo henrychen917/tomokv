@@ -23,9 +23,11 @@ struct LongYieldService {
 // Rule is a service-entry snapshot: 0=A (full budget), 1=B (one slice),
 // 2=C (min(S,Q) guaranteed, then opportunistic up to max(S,Q)).
 struct LongYieldNoReady { bool operator()() const { return false; } };
-template<class Clock, class Slice, class Pending, class Ready = LongYieldNoReady>
+template<class Clock, class Slice, class Pending, class Ready = LongYieldNoReady,
+         class Spare = LongYieldNoReady>
 LongYieldService long_yield_service(uint64_t since_ns, uint64_t quantum_ns,
-                                   Clock clock, Slice slice, Pending pending, Ready ready = {}, uint32_t rule = 1) {
+                                   Clock clock, Slice slice, Pending pending, Ready ready = {},
+                                   uint32_t rule = 1, Spare spare = {}) {
     LongYieldService result;
     const uint64_t start = clock();
     const uint64_t budget =
@@ -44,7 +46,9 @@ LongYieldService long_yield_service(uint64_t since_ns, uint64_t quantum_ns,
 #endif
             ready()) { result.gave_way = 1; break; }
 #endif
-        if (result.slices && clock() - start >= budget) {
+        // Only the held scheduler can spend otherwise idle time. Recheck
+        // before EACH extra whole unit, including after a budget overshoot.
+        if (result.slices && clock() - start >= budget && !spare()) {
             result.timed = 1;
             break;
         }

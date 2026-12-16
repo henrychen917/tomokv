@@ -19,7 +19,7 @@ from r7shadow_pad import twin
 
 
 def controls(binary, output, inventory):
-    if inventory in ('v11', 'v12'):
+    if inventory in r7shadow_noop.NAMED_INVENTORIES:
         return v11_controls(binary, output, inventory)
     # Each later inventory keeps every earlier one's bodies and controls: paper1 = wave15 + delta.
     flipfix7 = inventory in ('flipfix7', 'wave15', 'paper1')
@@ -186,7 +186,7 @@ def controls(binary, output, inventory):
 
 
 def v11_controls(binary, output, inventory="v11"):
-    """Retarget all missing-body/clone controls to every emitted 1.1 body.
+    """Check every emitted name in the selected release inventory.
 
     This includes parsers, listener variants, owner turns, capped drains,
     promotion callbacks, scans and outlined command/execute bodies. The old
@@ -208,7 +208,7 @@ def v11_controls(binary, output, inventory="v11"):
             except AssertionError as error:
                 assert inventory + ' named inventory differs' in str(error), str(error)
             else:
-                raise AssertionError(f'{mutation} v11 body control survived: {name}')
+                raise AssertionError(f'{mutation} {inventory} body control survived: {name}')
     post.groups = {name: bodies for name, bodies in binary.groups.items() if '::flush_ready<' not in name}
     try:
         audit.compare(binary, post, output)
@@ -262,7 +262,7 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--engagement', action='store_true')
-    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1', 'v11', 'v12'), default='v12')
+    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1', *r7shadow_noop.NAMED_INVENTORIES), default='v121')
     args = parser.parse_args()
     if args.engagement:
         engagement(args.binary, args.output)
@@ -277,5 +277,5 @@ if __name__ == '__main__':
     negative = args.output / 'negative'
     negative.mkdir(exist_ok=True)
     binary = audit.Binary(args.binary, negative, literal_pools=True)
-    r7shadow_noop.off_roles(binary, shared=args.inventory in ('v11', 'v12'))
+    r7shadow_noop.off_roles(binary, shared=args.inventory in r7shadow_noop.NAMED_INVENTORIES)
     controls(binary, negative, args.inventory)

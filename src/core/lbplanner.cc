@@ -555,10 +555,22 @@ bool Server::/* TOMO_TOOL_BIND lb_consume_plan */ lb_consume_plan(uint32_t coord
     // the new plan unconsumed, without pausing traffic, until that immutable read ends.
     // Never wait while holding the shape mutex: an old reader may need it to refuse.
     if (plan.client_readers.load(std::memory_order_seq_cst) != 0) return false;
+    // Every executor must quiesce, even owners outside the move. Decline before
+    // pausing a single parser if any owner has published held work. This is only
+    // a hint: a stale zero or a late arrival is covered by the drain deadline.
+    if (!plan.choose_client && held_owners_) {
+        for (uint32_t tid = 0; tid < nthreads(); ++tid) {
+            if (!held_owners_[tid].snapshot[r7::HeldNow].load(std::memory_order_relaxed)) continue;
+            lb_prefer_client_ = true;
+            lb_transition_refused_.fetch_add(1, std::memory_order_relaxed);
+            lb_stage_.store(LbStage::Idle, std::memory_order_release);
+            return false;
+        }
+    }
     for (uint32_t tid = 0; tid < nthreads(); tid++)
         lb_ack_[tid].store(0, std::memory_order_relaxed);
     lb_epoch_.fetch_add(1, std::memory_order_acq_rel);
-    lb_deadline_ns_.store(now_ns() + LbAutotune::kMoveTimeoutNs, std::memory_order_release);
+    lb_deadline_ns_.store(now_ns() + lb_move_timeout_ns(plan.choose_client), std::memory_order_release);
     if (plan.choose_client) {
         lb_client_move_ = plan.client;
         lb_client_weight_spread_before_.store(
@@ -900,7 +912,7 @@ bool Server::/* TOMO_TOOL_BIND lb_controller_tick_pad */ lb_controller_tick_pad(
             lb_ack_[tid].store(0, std::memory_order_relaxed);
         lb_coordinator_ = coordinator;
         lb_epoch_.fetch_add(1, std::memory_order_acq_rel);
-        lb_deadline_ns_.store(now_ns() + LbAutotune::kMoveTimeoutNs, std::memory_order_release);
+        lb_deadline_ns_.store(now_ns() + lb_move_timeout_ns(choose_client), std::memory_order_release);
         if (choose_client) {
             lb_client_move_ = client_plan;
             lb_client_weight_spread_before_.store(

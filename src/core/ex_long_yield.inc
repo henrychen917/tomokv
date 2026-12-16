@@ -53,7 +53,9 @@ static uint64_t long_yield_popcount(const uint8_t* bytes, size_t length) {
     return count;
 }
 // A single step touches at most limit bytes, including masked edge bytes.
-static bool long_yield_step(LongYieldPending& p) {
+// GCC 13 puts the 17-byte POPCNT loop at +0x120. Keep its back edge in the
+// same cache line as its target, even when other objects move at link time.
+[[gnu::aligned(64)]] static bool long_yield_step(LongYieldPending& p) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(p.pin ? p.pin : p.integer.data());
     const uint64_t stop = std::min(p.end + 1, p.pos + p.limit);
     while (p.pos < stop && (p.pos == p.first || p.pos == p.end)) {

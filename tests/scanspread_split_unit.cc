@@ -171,6 +171,11 @@ struct CoreConcurrencyTest {
                     if (!w->cursor) ++w->laps;
                     ++scans;
                 }) == 1, "bounded SCAN completion");
+                // Direct ROB retirement skips the IO loop's quiescence backstop.
+                // Release the completed SCAN's broad barrier before its next cursor.
+                require(w->c.rob().quiesced() && w->c.barrier_held_by(BarrierOwner::Broad),
+                        "SCAN retired with its parse barrier armed");
+                w->c.barrier_release_quiesced();
             }
             bool done = true; for (auto& w : walks) done &= w->laps == 2;
             if (done) break;

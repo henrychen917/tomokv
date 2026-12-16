@@ -65,7 +65,7 @@ XshardElementResult xshard_set_contains(KvObj* object, Slice member, bool& conta
 XshardElementResult xshard_remove_set_element(Shard& shard, Slice key, uint64_t hash, Slice member);
 XshardElementResult xshard_insert_set_element(Shard& shard, Slice key, uint64_t hash, Slice member);
 
-enum class ScatterPrepare : uint8_t { NotScatter, Ready, Backpressure, Error };
+enum class ScatterPrepare : uint8_t { NotScatter, Ready, Backpressure, Error, BatchWait };
 // Defer keeps the owner inbox running while an administrative rendezvous waits
 // for other owners. Retry retains the existing ordered, owner-parking retry.
 enum class ScatterTaskResult : uint8_t { Complete, Retry, Defer };
@@ -258,10 +258,16 @@ struct ScatterDispatch {
     uint32_t nshards = 0;
     bool barrier = false;
     bool atomic_write = false;
+#if !TOMO_STRICT_BUILD
+    // Input in the existing tail padding. Only a parser with more input
+    // buffered can handle BatchWait. Internal dispatches never request it.
+    bool buffered_suffix = false;
+#endif
 };
 
 // Parses command-specific options and coalesces request key positions by shard.  Error means a
 // complete RESP error is already in op; Ready owns `state` until destroy or final completion.
+// BatchWait leaves no state or reservation and requests a bounded FIFO wait for normal credits.
 ScatterPrepare xshard_prepare(Server& server, Op& op, ScatterArenaPool& pool, uint32_t owner_io,
                               uint64_t origin_conn_id, ScatterDispatch& dispatch,
                               bool force_atomic = false, Client* origin_client = nullptr);

@@ -13,7 +13,7 @@ import subprocess
 import source_tokens as cpp
 
 from lbstall_artifacts import Elf
-from lbplanner_pad import body, normalized
+from lbplanner_pad import body, normalized, reorder_drain_reference
 from rlfence_artifacts import tables, moved_symbol
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,12 +101,15 @@ def source_proof():
         body(old("src/core/weighted_lb.h"), "weighted_lb_best_incremental_move")), "PRE search changed"
     for name in ("lb_consume_plan", "monitor_controllers", "lb_controller_tick_pad"):
         candidate_body = outside_config_transition(body(planner, name), int(name == "lb_consume_plan"))
+        reference = body(old("src/core/lbplanner.cc"), name)
         if name == "monitor_controllers":
             candidate_body = outside_parkwake_wakes(candidate_body)
-        assert normalized(candidate_body) == normalized(body(old("src/core/lbplanner.cc"), name)), name
+        else:
+            reference = reorder_drain_reference(reference, consume=name == "lb_consume_plan")
+        assert normalized(candidate_body) == normalized(reference), name
     assert normalized(body(planner, "lbosc3_level")) == normalized("{ return configured; }")
     return {"base": BASE, "zero_policy_equals_pre": True,
-            "scope": "PRE key policy outside a CONFIG transition; both arms retain cfgfix exclusion",
+            "scope": "Both arms retain CONFIG exclusion and reorder drain guards around the PRE key policy",
             "cfgfix_admission_gates": {"lb_controller_tick": 3, "lb_consume_plan": 1},
             "parkwake_monitor_wakes": len(PARKWAKE_MONITOR_WAKES),
             "pre_planner_sha256": hashlib.sha256(normalized(original).encode()).hexdigest()}

@@ -84,6 +84,9 @@ PLUMBING = (
                       static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
                       srv_->cfg().wb_complete_wait_us};''', 1),
     ('', 'std::deque<Client*> pending_serve_;', 1),
+    ('r7_held_io_busy', '''return g_ring_epoll_mode || receive_work_pending_ || !capacity_waiters_.empty() ||
+               !pending_serve_.empty() || ring_.buffered_completion_ready() ||
+               ring_.completion_service_needed();''', 1),
     ('flip_io_drained', '''if (!pending_serve_.empty() || !pending_releases_.empty() ||
         !pending_handoffs_.empty() || !flip_timers_drained() ||
         !client_migrations_.empty() || !epoll_closes_.empty() ||
@@ -323,6 +326,9 @@ SOURCE_CONTROLS = {
     'rule-detector': (POLICY, '', '\nstruct Window {};\n', f'{POLICY}: banned token struct Window'),
     'reorder-guard': (R7, 'if (!pending_serve_.empty()) {', 'if (pending_serve_.empty()) {',
                        f'{R7}: r7_flush_ready anchored writeback site'),
+    'held-io-busy': (IO, '!pending_serve_.empty() || ring_.buffered_completion_ready()',
+                     'pending_serve_.empty() || ring_.buffered_completion_ready()',
+                     f'{IO}: r7_held_io_busy anchored writeback site'),
     'io-stray-rule': (IO, 'void enqueue_serve(Client* c) {',
                       'void enqueue_serve(Client* c) { wb_rule::defer(*c);',
                       f'{IO}: unanchored writeback reference wb_rule'),

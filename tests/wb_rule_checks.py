@@ -82,8 +82,8 @@ MUTANTS = {
     "split-budget": ("split-phase", POLICY, "const size_t serve_budget = ready_now", "const size_t serve_budget = 16", "split-budget", "exact mode-specific budget"),
     "split-aof": ("split-phase", IO, "if (!aof.reply_gate_ready(aof_gate_target_)) {\n                    aof.register_send_gate_wait(self_->id());\n                    return work;", "if (false) {\n                    aof.register_send_gate_wait(self_->id());\n                    return work;", "split-aof", "AOF refusal precedes composite selection"),
     "split-ex": ("stages", "src/core/ex_loop.h",
-                 "template <uint32_t BatchOps = kGenthreadExBatchOps,\n              bool IofusedPrivateQueue = false>\n    uint32_t drain_tasks(",
-                 "template <uint32_t BatchOps = 2 * kGenthreadExBatchOps,\n              bool IofusedPrivateQueue = false>\n    uint32_t drain_tasks(",
+                 "return drain_tasks_split<BatchOps, IofusedPrivateQueue>(unmasked);",
+                 "return drain_tasks_split<2 * BatchOps, IofusedPrivateQueue>(unmasked);",
                  "split-ex", "default split EX chunk remains 32"),
     "parse": ("stages", IO, "sig.ops - batch_start_ops >= BatchOps", "sig.ops - batch_start_ops >= 2 * BatchOps", "fused-parse", "unchanged parser quantum"),
 }

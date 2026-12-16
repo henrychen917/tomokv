@@ -22,9 +22,11 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <type_traits>
 #include <vector>
 #include "shard.h"
 #include "signal.h"
+#include "fused_drain_budget.h"
 #include "../net/rob.h"  // ReadLocalArmStats: the armed lane's cold arm-on-demand counters
 #if TOMO_SPLIT_BUILD
 #include "flipctl.h"
@@ -77,7 +79,7 @@ struct alignas(64) AtomicAdmissionState {
     uint64_t deferred_examined_max = 0;
     uint64_t deferred_waiting_hwm = 0;
     // BUGS9 (tail padding of this line; size unchanged). Owner-written relaxed counters, read by
-    // INFO: connections that joined this IO's capacity FIFO (IoLoop::capacity_wait_join) and
+    // INFO: joins under observed capacity pressure (IoLoop::capacity_wait_join) and
     // groups the full-window waiver admitted above the limit (Server::atomic_admit_over).
     std::atomic<uint64_t> capacity_waits{0};
     std::atomic<uint64_t> window_over{0};
@@ -416,6 +418,7 @@ static_assert(sizeof(ReadLocalThreadState) == 376 + sizeof(ReadLocalHashStats),
 // Allocation helpers may return false or throw as their signatures/bodies specify. Ordinary
 // methods do not synchronize private vectors; remote access requires a drained owner.
 class /* TOMO_TOOL_BIND ThreadCtx */ ThreadCtx {
+    friend struct FusedDrainTest;
     friend struct FlipListenerState;
     friend uint32_t xshard_flush_snapshot_progress(Server&, ThreadCtx&);
 
@@ -809,6 +812,30 @@ public:
             }
         }
         return n;
+    }
+
+    template <bool IofusedPrivateQueue = false, typename Fn, typename Clock>
+    uint32_t drain_tasks_budgeted(FusedDrainBudget& budget, Fn&& fn, bool unmasked, Clock&& clock) {
+        static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_destructible_v<Task>);
+        alignas(Task) std::byte storage[sizeof(Task) * kGenthreadExBatchOps];
+        auto& batch = *reinterpret_cast<Task(*)[kGenthreadExBatchOps]>(storage);
+        auto recv = [&](uint32_t p, uint32_t slot) {
+            Task task;
+            const bool received = [&] {
+                if constexpr (IofusedPrivateQueue)
+                    return task_in_->recv_fused_private<kInboxSlots>(p, task);
+                else
+                    return task_in_->recv(p, task);
+            }();
+            if (!received) return false;
+            uint64_t age = 0;
+            if (task.enqueue_us_low && sig_.observe_queue_delay(task.enqueue_us_low, age))
+                sig_.observe_oldest_age(age);
+            std::construct_at(&batch[slot], task);
+            return true;
+        };
+        return budget.drain(task_notify_, *task_in_, nchan_, unmasked, recv,
+                            [&](uint32_t n) { fn(batch, n); }, clock);
     }
 
     // Snapshot drains take at most LaneCap tasks per producer per call. A capped

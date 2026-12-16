@@ -86,9 +86,6 @@ struct alignas(64) RlDrainCounters {
     }
 };
 static_assert(sizeof(RlDrainCounters) == 128);
-inline constexpr uint32_t kLongYieldRule = 2;
-inline constexpr uint64_t kLongYieldQuantumNs = 50000;
-
 
 // Value-only observation assembled by a connection owner and copied into the
 // Server's mutex-protected signal fold; it borrows no Client pointer.
@@ -243,6 +240,7 @@ bool fliplisten_reserve(/* TOMO_TOOL_BIND Server */ Server&, std::string&);
 // client-transfer push failure aborts. post_pubsub_event always queues its event and its
 // bool only assigns the wake marker, so false must not cause a duplicate post (see ThreadCtx).
 class Server {
+    friend struct FusedDrainTest;
     friend class IoLoop;
     friend struct FlipListenerState;
     friend bool fliplisten_reserve(Server&, std::string&);
@@ -539,6 +537,8 @@ public:
         // remasked at quiesced role changes; client/release/transfer arrays keep uniform
         // per-thread lanes, so conversion does not rewire the mesh.
         const uint32_t nthreads = placement_.total_threads();
+        if (thread_mode() == ThreadMode::Fused)
+            fused_drain_budgets_ = std::make_unique<FusedDrainBudget[]>(nthreads);
 #if TOMO_STRICT_BUILD
         ord_configure(nthreads);
 #endif
@@ -1255,6 +1255,11 @@ public:
     // Caller holds LbClientRead after acquiring ClientDrain. The published record stays
     // immutable until the read scope ends, even if FLIP/timeout withdraws the drain.
     LbClientMove lb_client_move() const { return lb_client_move_; }
+    // One maximum deep-service allowance for BOTH shard drains. A whole
+    // non-preemptible LPOS can outlast it, so any IO may end the attempt.
+    uint64_t lb_move_timeout_ns(bool client) const {
+        return !client && held_owners_ ? 4 * kLongYieldQuantumNs : LbAutotune::kMoveTimeoutNs;
+    }
     uint64_t lb_deadline_ns() const { return lb_deadline_ns_.load(std::memory_order_acquire); }
     struct LbObservation {
         uint64_t epoch;
@@ -1281,11 +1286,16 @@ public:
         return {lb_epoch(), lb_stage(), lb_ack_[tid].load(std::memory_order_acquire)};
     }
     bool lb_ack_observed(uint32_t tid, LbObservation observed) {
-        // A delayed IO may only publish its observed epoch and stage, never ExDrain.
+        // A delayed thread may only publish its observed epoch and stage.
         // CAS also prevents it from replacing a newer tag in the fused IO/EX slot.
         if (observed.ack == observed.tag()) return false;
         return lb_ack_[tid].compare_exchange_strong(observed.ack, observed.tag(),
                                                     std::memory_order_acq_rel);
+    }
+    LbObservation lb_observe_executor(uint32_t tid) const {
+        // Sample the epoch before rechecking ExDrain. Cancellation during the
+        // quiescence walk must never turn an EX ack into an IO or client ack.
+        return {lb_epoch(), lb_stage(), lb_ack_[tid].load(std::memory_order_acquire)};
     }
     void lb_ack(uint32_t tid) {
         lb_ack_[tid].store((lb_epoch() << 8) | static_cast<uint8_t>(lb_stage()),
@@ -1874,7 +1884,7 @@ public:
     void lb_note_transfer(uint32_t count) {
         const uint64_t deadline = lb_deadline_ns();
         if (!lb_policy_ || !deadline) return;
-        const uint64_t started = deadline - LbAutotune::kMoveTimeoutNs;
+        const uint64_t started = deadline - lb_move_timeout_ns(lb_stage() == LbStage::ClientMoving);
         const uint64_t finished = now_ns();
         if (finished >= started) lb_policy_->note_transfer(finished - started, count);
     }
@@ -3179,9 +3189,10 @@ public:
     // Client::has_atomic_group_io) is not refused by a full window. Admission to a full window was
     // unordered: the credits a retirement freed went to the fresh frames parsed first, on this IO
     // or another, and a connection whose whole pipeline waited unparsed with nothing in flight was
-    // refused for up to 10 s (docs/fix/bugs9). With the waiver such a frame waits only for its own
-    // connection's groups. Every admission path that serves a connection applies it (scatter
-    // groups and scripts, resumed blocking moves, EXEC, FLUSH), so none of them is starved by a
+    // refused for up to 10 s (docs/fix/bugs9). Buffered default-engine MSETs can first wait
+    // for normal credits until their FIFO deadline (capacity_wait.inc). Every admission path
+    // that serves a connection applies the waiver (scatter groups and scripts, resumed blocking
+    // moves, EXEC, FLUSH), so none of them is starved by a
     // window the others hold above its limit. Overshoot: one credit per connection without a
     // group, and at most the limit in total (admit_over_bounded); the snapshot barrier and atomic
     // mode refuse exactly as atomic_try_admit does.
@@ -3909,6 +3920,9 @@ public:
         for (const auto& stat : ex_weave_stats_)
             total += stat.counts[index].load(std::memory_order_relaxed);
         return total;
+    }
+    FusedDrainBudget& fused_drain_budget(uint32_t worker) {
+        return fused_drain_budgets_[worker];
     }
 #if TOMO_SPLIT_BUILD  // split executors' capped-drain statistics (tomokv-split)
     struct alignas(64) SplitDrainStats {
@@ -4889,6 +4903,8 @@ private:
     std::unique_ptr<std::atomic<uint32_t>[]> accept_inflight_;
     // No allocation at strict-order 0; no pre-existing Server offset changes.
     std::unique_ptr<StrictOrderCounters[]> strict_order_counters_;
+    // Fused only, one cache line per physical worker, independent of shard ownership.
+    std::unique_ptr<FusedDrainBudget[]> fused_drain_budgets_;
 };
 
 }  // namespace tomo

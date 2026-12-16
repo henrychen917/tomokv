@@ -939,6 +939,7 @@ private:
     friend struct CoreConcurrencyTest;
     friend struct TxnChainTest;
     friend struct SplitDrainTest;
+    friend struct FusedDrainTest;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
     inline static void (*test_after_done_)(Client*) = nullptr;
     inline static void (*test_after_drain_ack_)() = nullptr;
@@ -1876,9 +1877,10 @@ private:
             return 1u;  // retry after submit if the wake SQE was unavailable
         };
         if (lb_ack_wake_pending_) return wake_coordinator();
-        if (srv_->lb_acked(self_->id())) return 0;
+        const auto observed = srv_->lb_observe_executor(self_->id());
+        if (observed.stage != LbStage::ExDrain || observed.ack == observed.tag()) return 0;
         if (!flip_quiesced()) return 0;
-        srv_->lb_ack(self_->id());
+        if (!srv_->lb_ack_observed(self_->id(), observed)) return 0;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
         if (test_after_drain_ack_) test_after_drain_ack_();
 #endif
@@ -2253,10 +2255,9 @@ private:
         if (split_tasks_this_pass_ > maximum.load(std::memory_order_relaxed))
             maximum.store(split_tasks_this_pass_, std::memory_order_relaxed);
     }
-#endif
 
-    template <uint32_t BatchOps = kGenthreadExBatchOps, bool IofusedPrivateQueue = false>
-    uint32_t drain_tasks(bool unmasked = false) {
+    template <uint32_t BatchOps, bool IofusedPrivateQueue>
+    uint32_t drain_tasks_split(bool unmasked) {
         static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_destructible_v<Task>);
         alignas(Task) std::byte storage[sizeof(Task) * BatchOps];
         auto& batch = *reinterpret_cast<Task(*)[BatchOps]>(storage);
@@ -2270,30 +2271,42 @@ private:
         };
         // Return to ring submission after kSplitDrainCap tasks per producer, even
         // when an IO producer refills concurrently. Capped helpers re-flag suffixes.
-        bool split = srv_->thread_mode() == ThreadMode::Split;
-#if defined(TOMO_SPLITDRAIN_NEGATIVE) || defined(TOMO_SCANSPREAD_DRAIN_NEGATIVE)
-        split = false;
-#endif
         bool hit_bound = false;
-        const uint32_t n = split
-            ? (unmasked ? self_->template drain_tasks_unmasked_capped<IofusedPrivateQueue, kSplitDrainCap>(take, &hit_bound)
-                        : self_->template drain_tasks_capped<IofusedPrivateQueue, kSplitDrainCap>(take, &hit_bound))
-            : (unmasked ? self_->drain_tasks_unmasked<IofusedPrivateQueue>(take)
-                        : self_->drain_tasks<IofusedPrivateQueue>(take));
+#if defined(TOMO_SPLITDRAIN_NEGATIVE) || defined(TOMO_SCANSPREAD_DRAIN_NEGATIVE)
+        const uint32_t n = unmasked ? self_->drain_tasks_unmasked<IofusedPrivateQueue>(take)
+                                    : self_->drain_tasks<IofusedPrivateQueue>(take);
+#else
+        const uint32_t n = unmasked
+            ? self_->drain_tasks_unmasked_capped<IofusedPrivateQueue, kSplitDrainCap>(take, &hit_bound)
+            : self_->drain_tasks_capped<IofusedPrivateQueue, kSplitDrainCap>(take, &hit_bound);
+#endif
         if (held) exec_batch<IofusedPrivateQueue>(batch, held);
-#if TOMO_SPLIT_BUILD  // only split drains are capped (tomokv-split)
         if (hit_bound) {
             auto& stats = srv_->split_drain_stats(self_->id());
             stats.bounded.store(stats.bounded.load(std::memory_order_relaxed) + 1,
                                 std::memory_order_relaxed);
         }
         // Preserve the existing study's diagnostic surface, not its selection rule.
-        if (split && n) {
+        if (n) {
             // Every split drain counts now: owner-private load and store, not a locked add.
             auto& drains = srv_->scan_spread_stats(self_->id()).split_drains;
             drains.store(drains.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
+        self_->sig().ops += n;
+        return n;
+    }
 #endif
+
+    template <uint32_t BatchOps = kGenthreadExBatchOps, bool IofusedPrivateQueue = false>
+    __attribute__((noinline)) uint32_t drain_tasks(bool unmasked = false) {
+#if TOMO_SPLIT_BUILD
+        if (srv_->thread_mode() == ThreadMode::Split)
+            return drain_tasks_split<BatchOps, IofusedPrivateQueue>(unmasked);
+#endif
+        static_assert(BatchOps == kGenthreadExBatchOps);
+        auto execute = [&](auto& batch, uint32_t n) { exec_batch<IofusedPrivateQueue>(batch, n); };
+        const uint32_t n = self_->drain_tasks_budgeted<IofusedPrivateQueue>(
+            srv_->fused_drain_budget(self_->id()), execute, unmasked, [] { return now_ns(); });
         self_->sig().ops += n;
         return n;
     }
@@ -3725,7 +3738,7 @@ public:
         learning_->workers[self_->id()].publish(second);
         if (self_->id() == 0) learning_->fold(second);
     }
-    uint32_t r7_learning_owner_service(bool (*ready)(void*) = nullptr, void* context = nullptr, Ring* prepared = nullptr
+    uint32_t r7_learning_owner_service(bool (*ready)(void*) = nullptr, IoLoop* context = nullptr, Ring* prepared = nullptr
 #ifdef TOMO_SIGNALACCT_WITNESS
         , void (*submitted)(void*) = nullptr, void* witness = nullptr
 #endif
@@ -3788,7 +3801,7 @@ public:
     void held_admit_special(const Task& task);
     template <bool IofusedPrivateQueue = false>
     void held_batch(const Task* batch, uint32_t n, uint32_t ranks = UINT32_MAX, bool multi = false);
-    uint32_t held_owner_service(bool (*ready)(void*) = nullptr, void* context = nullptr, Ring* prepared = nullptr
+    uint32_t held_owner_service(bool (*ready)(void*) = nullptr, IoLoop* context = nullptr, Ring* prepared = nullptr
 #ifdef TOMO_SIGNALACCT_WITNESS
         , void (*submitted)(void*) = nullptr, void* witness = nullptr
 #endif

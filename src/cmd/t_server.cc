@@ -3655,6 +3655,22 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(word_ttl),
                 static_cast<unsigned long long>(word_unaligned));
         if (g_server) {
+            uint64_t drain_hits = 0, drain_max = 0, drain_batches = 0, drain_capped = 0;
+            if (g_server->thread_mode() == ThreadMode::Fused) {
+                for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                    const auto& stats = g_server->fused_drain_budget(t);
+                    drain_hits += stats.hits.load(std::memory_order_relaxed);
+                    drain_max = std::max(drain_max, stats.max_us.load(std::memory_order_relaxed));
+                    drain_batches += stats.batches.load(std::memory_order_relaxed);
+                    drain_capped += stats.capped_batches.load(std::memory_order_relaxed);
+                }
+            }
+            appendf(body, "fused_drain_budget_hits:%llu\r\nfused_drain_max_us:%llu\r\n"
+                          "fused_drain_batches:%llu\r\nfused_drain_capped_batches:%llu\r\n",
+                    static_cast<unsigned long long>(drain_hits),
+                    static_cast<unsigned long long>(drain_max),
+                    static_cast<unsigned long long>(drain_batches),
+                    static_cast<unsigned long long>(drain_capped));
 #if TOMO_SPLIT_BUILD  // split executors' capped-drain fields (tomokv-split)
             uint64_t bounded = 0, max_tasks = 0;
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
@@ -4490,6 +4506,11 @@ void cmd_info(Shard&, Op& op) {
         for (uint32_t tid = 0; tid < g_server->nthreads(); ++tid)
             napi_info(body, tid, g_server->serves_clients(tid));
     }
+#if TOMO_HELD_INFO
+    if (g_server && info_section(op, "HELD"))
+        r7::append_held_info(body, g_server->held_owners(), g_server->nthreads(),
+                             r7::held_fields, g_server->reorder_learning());
+#endif
     if (g_server && info_section(op, "WRITEBACK")) g_server->wb_policy_info(body);
     if (g_server && info_section(op, "LB", false)) lbsignals_info_section(*g_server, body);
     reply_verbatim(op.sink(), Slice(body.data(), body.size()), "txt", op.resp3());

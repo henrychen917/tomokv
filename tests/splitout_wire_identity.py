@@ -4,11 +4,11 @@
 All twenty session-order configurations (tests/strict_order_lane.py CONFIGS, strict order off):
 the sixteen fused ones boot the candidate tomokv, the four split ones boot the candidate
 tomokv-split; PRE is the pre-split default executable (504a9967e1) in the same configuration.
-Required: the COMMAND reply is byte-identical; CONFIG GET * is identical; INFO keeps every field
-in the same order except the FLIP/split fields the default build compiles out (the FLIP maneuver
-counters, the LB FLIP spreads and the split drain statistics), which must be absent from tomokv
-(listed per configuration) and all present in tomokv-split; the fused FLIP witnesses stay; stable INFO values
-are unchanged. Every server is LC_ALL=C, pinned, and stopped by its own PID (tests/rlhash_lane).
+COMMAND and CONFIG GET * must be byte-identical. INFO must retain its field order apart from
+the two documented Stats additions and the FLIP/split fields compiled out of tomokv. Those
+fields stay in tomokv-split. The fused FLIP witnesses stay in both. Require the exact product
+version transition and preserve all other stable INFO values. Each server runs with LC_ALL=C,
+pinned and stopped by its own PID (tests/rlhash_lane).
 
   python3 tests/splitout_wire_identity.py --pre PRE --post TOMOKV --post-split TOMOKV_SPLIT \
       --output DIR [--cores 0-7] [--port 22200]
@@ -35,36 +35,55 @@ REMOVED = ['io_threads', 'ex_threads', 'flip_target_io', 'flip_target_ex', 'flip
            'lb_flip_bucket_weight_spread_before', 'lb_flip_bucket_weight_spread_after',
            'lb_flip_client_weight_spread_before', 'lb_flip_client_weight_spread_after',
            'lb_flip_bucket_bytes_spread_before', 'lb_flip_bucket_bytes_spread_after']
-# 6a7196c488 (bugs9): documented full-window waiver and ordered capacity retry.
-ADDED = {'atomic_window_over': '6a7196c488', 'io_capacity_waits': '6a7196c488'}
-ADDED_AFTER = 'atomic_window_stalls'
+# Both the public 1.1.7 and pre-split fixtures predate these two Stats changes.
+# Each tuple is the exact sequence immediately following the named field.
+INFO_ADDITIONS = {
+    'word_publish_unaligned': ('fused_drain_budget_hits', 'fused_drain_max_us',
+                               'fused_drain_batches', 'fused_drain_capped_batches'),
+    'atomic_window_stalls': ('atomic_window_over', 'io_capacity_waits'),
+}
+ADDED = {key: '814bd2d906' for key in INFO_ADDITIONS['word_publish_unaligned']}
+ADDED.update({key: '6a7196c488' for key in INFO_ADDITIONS['atomic_window_stalls']})
 FLIPCTL_PREFIX = 'flipctl_'  # the live controller report (tomokv-split); tomokv keeps the fused form
 
 
 def require_info_order(before, after, removed):
     kept = [key for key in before if key not in removed]
-    assert kept.count(ADDED_AFTER) == 1, 'frozen INFO lost the approved addition anchor'
-    anchor = kept.index(ADDED_AFTER) + 1
-    expected = kept[:anchor] + list(ADDED) + kept[anchor:]
-    assert after == expected, 'INFO schema/order changed beyond 6a7196c488 additions'
+    assert not set(ADDED).intersection(kept), 'frozen INFO already contains an approved addition'
+    expected = kept.copy()
+    for anchor, fields in INFO_ADDITIONS.items():
+        assert kept.count(anchor) == 1, ('frozen INFO lost its unique anchor', anchor)
+        index = expected.index(anchor) + 1
+        expected[index:index] = fields
+    assert after == expected, 'INFO schema/order changed beyond approved Stats additions'
     return kept
 
 
+def require_version(before, after):
+    assert before['tomokv_version'] == '1.2-cpp', 'wrong pre-split version'
+    assert after['tomokv_version'] == '1.2.1-cpp', 'wrong release version'
+
+
 def exception_controls():
-    before = ['first', ADDED_AFTER, 'last']
-    good = ['first', ADDED_AFTER, *ADDED, 'last']
+    before = ['first', *INFO_ADDITIONS, 'last']
+    good = ['first']
+    for anchor, fields in INFO_ADDITIONS.items():
+        good.extend((anchor, *fields))
+    good.append('last')
     require_info_order(before, good, [])
-    bad = [good[:-1], good + ['undocumented'],
-           ['first', ADDED_AFTER, *reversed(ADDED), 'last'],
-           ['first', *ADDED, ADDED_AFTER, 'last'],
-           [ADDED_AFTER, *ADDED, 'first', 'last']]
+    bad = [good[:-1], good + ['undocumented']]
+    for key in ADDED:
+        i = good.index(key)
+        bad.append(good[:i] + good[i + 1:])
+        bad.append(good[:i] + [key] + good[i:])
+        bad.append(good[:i - 1] + [key, good[i - 1]] + good[i + 1:])
     for after in bad:
         try:
             require_info_order(before, after, [])
         except AssertionError:
             continue
         raise AssertionError('INFO schema negative control survived: ' + repr(after))
-    print('PASS I-3 approved-addition controls: five undocumented schema changes rejected')
+    print(f'PASS I-3 approved-addition controls: {len(bad)} undocumented schema changes rejected')
 
 
 def capture(binary, out, a, cfg):
@@ -119,7 +138,8 @@ def main():
                 assert removed == expected, ('INFO removals differ from the split/FLIP set', name,
                                              sorted(set(removed) ^ set(expected)))
             kept = require_info_order(before[1], after[1], removed)
-            stable = [k for k in kept if k.startswith(('read_local_', 'redis_version', 'tomokv_version'))]
+            require_version(before[2], after[2])
+            stable = [k for k in kept if k.startswith(('read_local_', 'redis_version'))]
             stable += [k for k in ('thread_mode', 'fused_threads', 'shards', 'arch_bits', 'multiplexing_api',
                                    'atomic', 'reorder', 'read_local', 'allocator', 'io_threads', 'ex_threads')
                        if k in kept]

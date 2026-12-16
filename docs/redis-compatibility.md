@@ -1,6 +1,6 @@
 # Redis compatibility
 
-TomoKV v1.2 targets Redis 7.4 command semantics on a single node and supports
+TomoKV v1.2.1 targets Redis 7.4 command semantics on a single node and supports
 RESP2 and RESP3, including `HELLO 3`. Use Redis client libraries or `redis-cli`
 to connect. A supported command name does not imply support for every Redis
 subcommand, option, encoding, or operational feature.
@@ -50,7 +50,8 @@ Boot-only `--strict-order 1` makes each connection's writes take effect for
 every client in the order sent, makes multi-key reads observe one instant and
 acknowledges a write only after every client can see it; pipelined reads of
 different keys stay unordered. See the README's differences from Redis, the
-[1.2 measurements and limitations](RELEASE-1.2.md) and the
+[1.2 ordering measurements](RELEASE-1.2.md), the
+[1.2.1 limitations](RELEASE-1.2.1.md#known-limitations) and the
 [session-order reference](configuration.md#session-ordering), including delayed
 RESP3 pushes, snapshot visibility, PUBLISH costs and sampled DBSIZE/INFO counts
 (`DBSIZE NOW` is exact).

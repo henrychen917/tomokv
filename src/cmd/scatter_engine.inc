@@ -2625,13 +2625,24 @@ template <bool ScriptOnly>
     }
 #endif
     if (atomic_group && !force_atomic) {
-        if (!server.atomic_try_admit(owner_io, admission_generation,
-                                     kind == Kind::Script || script_guard)
-            && !atomic_window_waiver(server, owner_io, origin_client, admission_generation,
-                                     kind == Kind::Script || script_guard)
-        ) {
-            if (routes != route_stack) delete[] routes;
-            return ScatterPrepare::Backpressure;
+        const bool force = kind == Kind::Script || script_guard;
+        if (!server.atomic_try_admit(owner_io, admission_generation, force)) {
+#if !TOMO_STRICT_BUILD
+            // A waiver here often admits just one frame. The next needs a
+            // normal credit and closes the parser's writeback group. Retry
+            // on normal credits up to the original FIFO deadline, including
+            // when earlier groups have retired since the first refusal.
+            if (kind == Kind::Mset && dispatch.buffered_suffix && origin_client &&
+                !origin_client->has_atomic_group_io() && !origin_client->capacity_expired() &&
+                server.atomic_window_full_only(force)) {
+                if (routes != route_stack) delete[] routes;
+                return ScatterPrepare::BatchWait;
+            }
+#endif
+            if (!atomic_window_waiver(server, owner_io, origin_client, admission_generation, force)) {
+                if (routes != route_stack) delete[] routes;
+                return ScatterPrepare::Backpressure;
+            }
         }
         admitted = true;
     }

@@ -11,6 +11,9 @@
 #include <span>
 #include <new>
 #include "thread.h"
+#if TOMO_HELD_INFO
+#include "held_info.h"
+#endif
 // Serverless bounds witnesses; no release-build counters or storage.
 #ifndef TOMO_R7_SCAN_VISIT
 #define TOMO_R7_SCAN_VISIT() ((void)0)
@@ -20,7 +23,9 @@ namespace tomo::r7 {
 inline constexpr uint64_t kHeldDeepStepNs = 100000000;
 // Below 32 held, rule C guarantees min(S,Q), opportunistically max(S,Q).
 // From 32 held, rule A guarantees multiplier*Q per rotation, where
-// multiplier = min(held/32, 4, level). Visible short work waits at most
+// multiplier = min(held/32, 4, level). A quiet IO pass may continue after
+// either budget, checking readiness before every additional unit and
+// returning for the millisecond beat. Visible short work waits at most
 // multiplier*Q + Lmax per rotation (below 32: min(S,Q)+Lmax), except forced
 // connection admissions, barriers and counted allocation/capacity last resorts.
 // The level rises per 100 ms under pressure, at most 1 + accumulated deep
@@ -169,6 +174,9 @@ struct alignas(64) HeldOwner {
     bool fail_growth = false;
     unsigned growth_control = 0;
 #endif
+#if TOMO_HELD_INFO
+    HeldInfo info;
+#endif
     // Attribute intervals to the previously observed regime. Upward residue
     // survives short dips; downward residue restarts on deep re-entry. A down
     // step clears upward residue, so a quiet 3T fully restores burst behavior.
@@ -296,6 +304,9 @@ struct alignas(64) HeldOwner {
     void publish() {
         counts[HeldNow] = size;
         counts[HeldCapacity] = capacity;
+#if TOMO_HELD_INFO
+        info.publish(*this);
+#endif
         for (unsigned i = 0; i < HeldCounters; ++i)
             snapshot[i].store(counts[i], std::memory_order_relaxed);
     }

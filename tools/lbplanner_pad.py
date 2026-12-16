@@ -35,6 +35,31 @@ def normalized(text):
     return cpp.compact(text)
 
 
+def reorder_drain_reference(reference, *, consume=False):
+    """Apply the exact reorder changes to the frozen reference, before comparing all tokens."""
+    server = cpp.split_build_view(cpp.read(ROOT / 'src/core/server.h'))
+    assert normalized(body(server, 'lb_move_timeout_ns')) == normalized(
+        '{ return !client && held_owners_ ? 4 * kLongYieldQuantumNs : LbAutotune::kMoveTimeoutNs; }')
+    argument = 'plan.choose_client' if consume else 'choose_client'
+    reference = cpp.Source(reference).replace(
+        'now_ns() + LbAutotune::kMoveTimeoutNs', f'now_ns() + lb_move_timeout_ns({argument})')
+    if consume:
+        # Both damping arms use the monitor's plan consumer. The historical
+        # IO-side planner has no PlanReady stage and only shares the deadline.
+        anchor = 'if (plan.client_readers.load(std::memory_order_seq_cst) != 0) return false;'
+        reference = reference.replace(anchor, anchor + """
+            if (!plan.choose_client && held_owners_) {
+                for (uint32_t tid = 0; tid < nthreads(); ++tid) {
+                    if (!held_owners_[tid].snapshot[r7::HeldNow].load(std::memory_order_relaxed)) continue;
+                    lb_prefer_client_ = true;
+                    lb_transition_refused_.fetch_add(1, std::memory_order_relaxed);
+                    lb_stage_.store(LbStage::Idle, std::memory_order_release);
+                    return false;
+                }
+            }""")
+    return reference
+
+
 def source_proof():
     def pre(path):
         return subprocess.check_output(['git', 'show', BASE + ':' + path], cwd=ROOT, text=True)
@@ -59,7 +84,9 @@ def source_proof():
             needle = 'ratio < release || ratio == 0'
             assert reference.count(needle) == 1, 'missing frozen CT19 disjunct'
             reference = reference.replace(needle, 'ratio < release')
-            cleanup = 'CT19: zero ratio is already below the strictly positive release band'
+            reference = reorder_drain_reference(reference)
+            cleanup = ('CT19 removes a redundant zero-ratio check. Reorder shard drains '
+                       'use the same short timeout in both planner arms.')
         a = normalized(reference)
         if name == 'lb_control_actuate_pad':
             # stallfix: the LB hosting twin must also use observed-stage acknowledgements.

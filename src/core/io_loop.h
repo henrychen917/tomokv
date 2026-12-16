@@ -600,6 +600,14 @@ public:
 #endif
     void bind_fused_executor(FusedExLoop* executor) { fused_executor_ = executor; }
 
+    // Even with empty inboxes and no new CQEs, IO may owe a buffered
+    // parse, reply or ring entry. Epoll needs a poll to see socket input.
+    bool r7_held_io_busy() const {
+        return g_ring_epoll_mode || receive_work_pending_ || !capacity_waiters_.empty() ||
+               !pending_serve_.empty() || ring_.buffered_completion_ready() ||
+               ring_.completion_service_needed();
+    }
+
     void fused_executor_completion(Client* client) {
         if (!client || client->dead()) return;
         // A completion notice also drives blocked/scatter continuations. WB's
@@ -958,6 +966,9 @@ private:
             // epoll callbacks, the wait, and resume/clear.
             Span idle(sig.idle_ns);
             if (wb_config_.policy == 1) wb_idle.park();
+#if !TOMO_STRICT_BUILD
+            if (!capacity_waiters_.empty()) capacity_batch_park();
+#endif
             const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);
             if constexpr (Fused) {
                 if (__builtin_expect(srv_->read_local_enabled(), false))
@@ -2514,6 +2525,14 @@ private:
         }
         if (stage != LbStage::ClientDrain) lb_client_wake_pending_ = false;
         if (stage == LbStage::Idle || stage == LbStage::ClientMoving) return 0;
+        // The coordinator itself can be executing a slow held command. Let
+        // the first available IO tail enforce the shared reorder deadline.
+        if ((stage == LbStage::IoDrain || stage == LbStage::ExDrain) &&
+            srv_->held_owners() && srv_->lb_timed_out()) {
+            srv_->lb_stage_timed_out();
+            lb_schedule_wake_all();
+            return 1;
+        }
         if (stage == LbStage::IoDrain) {
             // This control tail is outside dispatch: all owner samples taken by this IO
             // have either been posted (including quiet batches) or abandoned for reparse.
@@ -4986,8 +5005,29 @@ private:
                 goto ordinary_dispatch;
             {
                 ScatterDispatch scatter_dispatch;
-                const ScatterPrepare scatter_prepared = xshard_prepare(
+#if !TOMO_STRICT_BUILD
+                // The strict parser waits for unfinished operations between
+                // frames, so it cannot batch a run of atomic MSETs here.
+                if constexpr (!Strict) scatter_dispatch.buffered_suffix = pos < pass_rlen;
+#endif
+                auto scatter_prepared = xshard_prepare(
                     *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+#if !TOMO_STRICT_BUILD
+                if constexpr (!Strict) {
+                    if (scatter_prepared == ScatterPrepare::BatchWait) [[unlikely]] {
+                        // Leave this frame intact. MSET needs no snapshot slot, so
+                        // don't also park it behind script_window_resume's cut gate.
+                        c->hold_batch();
+                        capacity_wait_join(c);
+                        if (c->capacity_wait()) break;
+                        // FIFO allocation failed. No work was published or reserved.
+                        // Fall back once to the ordinary BUGS9 waiver immediately.
+                        scatter_dispatch.buffered_suffix = false;
+                        scatter_prepared = xshard_prepare(
+                            *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+                    }
+                }
+#endif
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
                 if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);
@@ -7132,10 +7172,6 @@ public:
     uint32_t msr_held_ = 0;
     RecvMultishotCounters* msr_stats_ = nullptr;
     RecvBufferRing msr_ring_;
-    // BUGS9 capacity FIFO (capacity_wait.inc), appended so existing offsets stay fixed: members in
-    // refusal order, and the member the current parse refused for capacity (cleared per retry).
-    std::deque<Client*> capacity_waiters_;
-    Client* capacity_refused_ = nullptr;
 #include "capacity_wait.inc"
 };
 // Emit strict parsers only in strict_order.cc. Their code must not compete

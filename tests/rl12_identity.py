@@ -13,15 +13,11 @@ import json
 from pathlib import Path
 import subprocess
 from rlhash_identity import capture
-from splitout_wire_identity import REMOVED as SPLITOUT_REMOVED
+from splitout_wire_identity import REMOVED as SPLITOUT_REMOVED, require_info_order
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests/fixtures/rl12-public117-wire.json.gz'
 PUBLIC_TAG = 'v1.1.7'
-# The only approved INFO schema additions since public 1.1.7 (bugs9, release notes "New INFO stats fields"):
-# exactly these two keys, in this order, directly after this anchor key of INFO stats.
-APPROVED_INFO_ANCHOR = 'atomic_window_stalls'
-APPROVED_INFO_ADDITIONS = ['atomic_window_over', 'io_capacity_waits']
 
 
 def pack(captured, port):
@@ -41,23 +37,19 @@ def pack(captured, port):
 
 def compare(before, after):
     assert before['command'] == after['command'], 'COMMAND wire changed'
-    keys = before['info_keys']
+    removed = []
     if after['info_values'].get('thread_mode') == '1s' and 'flip_completed' not in after['info_keys']:
         # splitout: tomokv compiles split mode and FLIP out; exactly these INFO fields go (the 2s
         # cells run tomokv-split, which keeps every field: tests/splitroute.py).
-        keys = [k for k in keys if k not in SPLITOUT_REMOVED]
-    assert keys.count(APPROVED_INFO_ANCHOR) == 1, 'frozen INFO schema lost its anchor key'
-    assert not set(APPROVED_INFO_ADDITIONS) & set(keys), 'frozen INFO schema already holds an approved addition'
-    anchor = keys.index(APPROVED_INFO_ANCHOR) + 1
-    keys = keys[:anchor] + APPROVED_INFO_ADDITIONS + keys[anchor:]
-    assert keys == after['info_keys'], 'INFO schema/order changed beyond the approved additions'
+        removed = SPLITOUT_REMOVED
+    require_info_order(before['info_keys'], after['info_keys'], removed)
     assert before['debug'] == after['debug'], 'DEBUG RL-DRAIN changed at read-local 0'
     pairs = list(zip(after['config'][::2], after['config'][1::2]))
     assert pairs.count(('strict-order', '0')) == 1, 'strict-order must be the sole approved CONFIG addition'
     config = [x for pair in pairs if pair[0] != 'strict-order' for x in pair]
     assert before['config'] == config, 'CONFIG changed beyond strict-order 0'
     assert before['info_values']['tomokv_version'] == '1.1.7-cpp', 'wrong frozen public version'
-    assert after['info_values']['tomokv_version'] == '1.2-cpp', 'wrong release version'
+    assert after['info_values']['tomokv_version'] == '1.2.1-cpp', 'wrong release version'
     for k in before['stable']:
         if k == 'tomokv_version':
             continue  # Exact release transition checked above; fixture stays frozen.

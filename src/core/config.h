@@ -510,6 +510,13 @@ inline constexpr bool kSplitBuild = TOMO_SPLIT_BUILD != 0;
 inline constexpr bool thread_mode_split(ThreadMode mode) {
     return kSplitBuild && mode == ThreadMode::Split;
 }
+
+// Executor service budgets. The ordinary fused inbox checks its deadline between
+// batches. A task costing more than a long-command quantum warrants a smaller batch.
+inline constexpr uint32_t kFusedDrainBudgetUs = 1000;
+inline constexpr uint32_t kLongYieldRule = 2;
+inline constexpr uint64_t kLongYieldQuantumNs = 50'000;
+
 enum class TlsAuthClients : uint8_t { Yes = 0, No = 1, Optional = 2 };
 
 // Owned scalar encoding settings with static name/alias metadata. Boot or the serialized

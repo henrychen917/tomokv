@@ -2,16 +2,17 @@
 
 TomoKV is a C++20 in-memory key-value server for Linux, built for research into
 single-node database execution. It speaks the Redis RESP2/RESP3 protocol and
-works with Redis clients. Shards have a single executor owner; networking and
-execution can run on separate threads or together on each thread, with optional
-local reads and runtime rebalancing.
+works with Redis clients. Each worker handles networking and execution and owns a share of the
+shards. Local reads and runtime rebalancing are optional.
 
 ## Status
 
-**v1.2 — Redis 7.4 compatible within the supported surface.** TomoKV is a
+**v1.2.1 — Redis 7.4 compatible within the supported surface.** TomoKV is a
 research system. Compatibility does not include every Redis command, option,
 configuration directive, or persistence format. See the
 [compatibility guide](docs/redis-compatibility.md) for the boundaries. The
+[1.2.1 release notes](docs/RELEASE-1.2.1.md) cover the [four fixes](CHANGES),
+measurements and known limitations. The
 [1.2 release notes](docs/RELEASE-1.2.md) cover the single fused executable,
 strict session order, correctness and durability fixes, measurements and
 limitations; the
@@ -44,6 +45,17 @@ changes, upgrade steps, fixed defects, and known limitations.
   load balancing, and an optional strict session order (`--strict-order 1`).
   The split thread mode and automatic ratio control are no longer in
   `tomokv`; they remain in the test executable `tomokv-split`.
+
+During an [ordinary inbox drain](docs/ARCHITECTURE.md#fused-executor-drain),
+a fused worker checks a 1 ms budget between batches so it can return to its own
+connections even under continuous load. One batch can run past the deadline.
+
+With [`--reorder 1`](docs/ARCHITECTURE.md#long-commands), workers can hold
+long reads to let short commands through. The key balancer defers shard moves
+while any worker reports held commands. Idle io_uring workers can use spare
+time to catch up. Under pressure, the default engine gives a buffered atomic
+MSET [up to 4 ms](docs/configuration.md#atomic-admission) to obtain a normal
+credit. This improves reply batching but can raise tail latency.
 
 The scope is single node. Cluster management, replication, Sentinel, modules,
 and cross-server migration are absent. Some related command names return a
@@ -96,6 +108,7 @@ separate arguments, such as `--port 7000`.
 | `--wb-complete-wait-us -1` | Policy-1 completion age: auto 1000..4000 µs (default), `0` unbounded, positive fixed; replaces visit counting |
 | `--net-incoming-cpu 1` | Default TCP/TLS placement on the incoming packet CPU, then same-L3 IO, then kernel hash fallback; requires pinning |
 | `--net-busy-poll-us 0` / `--net-prefer-busy-poll 0` | Optional kernel NAPI polling budget and preference; both off by default; inspect INFO NAPI |
+| `--reorder 1` | Hold long reads to let short commands through (default `0`) |
 | `--client-lb 0` | Client migration off by default; `1` enables it. Key load balancing remains on |
 | `--uring-recv-ring -1` | io_uring receive buffer ring per IO thread: `-1` automatic (default since 1.1.5), `0` the 1.1.4 adaptive receive, `N` fixed buffers |
 | `--pass-requests -1` | io_uring loop: requests parsed per pass: `-1` automatic (default since 1.1.5), `0` unbounded, `N` fixed |
@@ -107,7 +120,7 @@ separate arguments, such as `--port 7000`.
 The process affinity mask must contain enough CPUs for the requested placement.
 Fused mode uses all allowed CPUs unless `--place` selects a subset; at most 128
 threads are supported. `--thread-mode 2s` and `--flip-auto 1` are refused with
-a message in 1.2. With no explicit `--net-io`, an
+a message since 1.2. With no explicit `--net-io`, an
 unavailable io_uring backend falls back to epoll with a warning. Use
 `--net-incoming-cpu 0` when disabling worker pinning with `--no-pin`.
 Snapshots are scheduled by default; `--save ""` disables the periodic schedule.
@@ -161,7 +174,7 @@ are the intended differences in behavior:
   [INFO fields](docs/info.md).
 - **Strict mode** needs `/proc`, requires `--atomic 1` and is chosen at startup.
 
-The [1.2 known limitations](docs/RELEASE-1.2.md#known-limitations) list the
+The [1.2.1 known limitations](docs/RELEASE-1.2.1.md#known-limitations) list the
 remaining defects and costs, including the inherited epoll and CLIENT PAUSE
 limitations.
 
@@ -186,7 +199,8 @@ prints the network test plan without starting workloads.
   and [control plane](docs/architecture/control-plane.md)
 - [Configuration](docs/configuration.md) and [INFO fields](docs/info.md)
 - [Redis compatibility](docs/redis-compatibility.md)
-- [1.2 release notes](docs/RELEASE-1.2.md), [1.1.7 release notes](docs/RELEASE-1.1.7.md),
+- [1.2.1 release notes](docs/RELEASE-1.2.1.md), [1.2 release notes](docs/RELEASE-1.2.md),
+  [1.1.7 release notes](docs/RELEASE-1.1.7.md),
   [1.1.6 release notes](docs/RELEASE-1.1.6.md),
   [1.1.5 release notes](docs/RELEASE-1.1.5.md),
   [1.1.4 release notes](docs/RELEASE-1.1.4.md),

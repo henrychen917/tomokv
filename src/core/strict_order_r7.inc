@@ -1512,8 +1512,29 @@ template <bool NoBorrow, uint32_t BatchOps, bool Strict>
                 goto ordinary_dispatch;
             {
                 ScatterDispatch scatter_dispatch;
-                const ScatterPrepare scatter_prepared = xshard_prepare(
+#if !TOMO_STRICT_BUILD
+                // The strict parser waits for unfinished operations between
+                // frames, so it cannot batch a run of atomic MSETs here.
+                if constexpr (!Strict) scatter_dispatch.buffered_suffix = pos < pass_rlen;
+#endif
+                auto scatter_prepared = xshard_prepare(
                     *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+#if !TOMO_STRICT_BUILD
+                if constexpr (!Strict) {
+                    if (scatter_prepared == ScatterPrepare::BatchWait) [[unlikely]] {
+                        // Leave this frame intact. MSET needs no snapshot slot, so
+                        // don't also park it behind script_window_resume's cut gate.
+                        c->hold_batch();
+                        capacity_wait_join(c);
+                        if (c->capacity_wait()) break;
+                        // FIFO allocation failed. No work was published or reserved.
+                        // Fall back once to the ordinary BUGS9 waiver immediately.
+                        scatter_dispatch.buffered_suffix = false;
+                        scatter_prepared = xshard_prepare(
+                            *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
+                    }
+                }
+#endif
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
                 if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);

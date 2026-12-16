@@ -106,6 +106,10 @@ ifeq ($(TOMO_SPLIT_BUILD),1)
   override CXXFLAGS += -DTOMO_SPLIT_BUILD=1
   override TOMO_STRICT_ENGINE_LINK := 0
 endif
+# Opt-in diagnostics; use a separate BUILD_ROOT. The unset/0 recipes stay unchanged.
+ifeq ($(TOMO_HELD_INFO),1)
+  override CXXFLAGS += -DTOMO_HELD_INFO=1
+endif
 BUILD_ROOT ?= build
 ifeq ($(TOMO_SPLIT_BUILD),1)
 BIN      := $(BUILD_ROOT)/tomokv-split
@@ -659,6 +663,27 @@ build/encodingfix-unit: build/tests/encodingfix_unit.o $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm
 DB0_TEST_OBJ := $(filter-out $(BUILD_ROOT)/db0/src/main.o,$(DB0_OBJ))
+
+# Exercise the production drain with virtual monotonic time. Strict tests use the
+# release engine objects and share the default Lua VM, just like the combined link.
+FUSED_DRAIN_UNITS := $(BUILD_ROOT)/fused-drain-budget-unit $(BUILD_ROOT)/fused-drain-budget-db0-unit
+$(BUILD_ROOT)/fused-drain-budget-db0-unit: private DRAIN_TEST_FLAGS := -DTOMO_SINGLE_DATABASE=1 -Dtomo=$(DB0_NAMESPACE)
+$(BUILD_ROOT)/fused-drain-budget-db0-unit: $(DB0_TEST_OBJ)
+ifeq ($(TOMO_STRICT_ENGINE_LINK)/$(TOMO_STRICT_ENGINE),1/)
+FUSED_DRAIN_STRICT_UNITS := $(BUILD_ROOT)/fused-drain-budget-strict-unit $(BUILD_ROOT)/fused-drain-budget-strict-db0-unit
+FUSED_DRAIN_UNITS += $(FUSED_DRAIN_STRICT_UNITS)
+$(FUSED_DRAIN_STRICT_UNITS): private DRAIN_TEST_FLAGS := -DTOMO_STRICT_BUILD=1 -DTOMO_STRICT_ENGINE=1
+$(BUILD_ROOT)/fused-drain-budget-strict-unit: private DRAIN_TEST_FLAGS += -Dtomo=tomo_strict
+$(BUILD_ROOT)/fused-drain-budget-strict-db0-unit: private DRAIN_TEST_FLAGS += -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_strict_db0
+$(FUSED_DRAIN_STRICT_UNITS): $(filter-out %/src/main.o,$(STRICT_ENGINE_OBJ))
+endif
+$(FUSED_DRAIN_UNITS): tests/fused_drain_budget_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(DRAIN_TEST_FLAGS) -I. $< $(filter %.o,$^) -o $@ -Wl,--wrap=clock_gettime $(JELIBS) $(LDLIBS) -lm
+.PHONY: fused-drain-budget-units
+fused-drain-budget-units: $(FUSED_DRAIN_UNITS)
+	@set -e; for unit in $^; do "$$unit"; done
+
 # Production owner code embedded so the commit/notification gap is deterministic.
 $(BUILD_ROOT)/wave15-stream-unit: tests/wave15_stream_unit.cc tests/atomic_survivors_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -2217,3 +2242,16 @@ $(BUILD_ROOT)/rlhash-view-unit: tests/rlhash_view_unit.cc $(RLHASH_UNIT_OBJ) $(w
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLHASH_TEST_FLAGS) -I. $< $(RLHASH_UNIT_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 $(BUILD_ROOT)/rlhash-core-unit: tests/rlhash_core_unit.cc tests/core_concurrency_unit.cc tests/rlhash_core_checks.inc $(RLHASH_UNIT_OBJ) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLHASH_TEST_FLAGS) -I. $< $(RLHASH_UNIT_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+
+# Held INFO uses the existing serverless scheduler fixture and production command objects.
+# Explicit targets only: no gate row or EXPECT inventory changes.
+$(BUILD_ROOT)/held-info-unit: tests/reorder_held_unit.cc tests/held_info_checks.inc tests/reorder_wb_checks.inc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_HELD_INFO_TEST -I. $< $(filter-out $(BUILD_ROOT)/src/core/reorder.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+$(BUILD_ROOT)/held-info-db0-unit: tests/reorder_held_unit.cc tests/held_info_checks.inc tests/reorder_wb_checks.inc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_HELD_INFO_TEST -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(filter-out $(BUILD_ROOT)/db0/src/core/reorder.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+.PHONY: held-info-units
+held-info-units: $(BUILD_ROOT)/held-info-unit $(BUILD_ROOT)/held-info-db0-unit
+	./$(BUILD_ROOT)/held-info-unit
+	./$(BUILD_ROOT)/held-info-db0-unit

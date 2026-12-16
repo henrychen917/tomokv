@@ -61,6 +61,7 @@ __attribute__((noinline)) bool Server::lb_refuse_stalled(uint64_t epoch, LbStall
         (stage != LbStage::ClientDrain && stage != LbStage::IoDrain && stage != LbStage::ExDrain))
         return false;
     const uint64_t now = now_ns();
+    const uint64_t timeout = lb_move_timeout_ns(stage == LbStage::ClientDrain);
 #ifdef TOMO_LB_STALL_OBSERVE_ONLY
     // Diagnostic compile-time control: report the refusal predicate and pending duration while
     // leaving timeout-based refusal in charge. There is no runtime selector.
@@ -68,8 +69,8 @@ __attribute__((noinline)) bool Server::lb_refuse_stalled(uint64_t epoch, LbStall
         auto& state = lb_policy_->stall;
         state.refused[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
         const uint64_t deadline = lb_deadline_ns();
-        if (deadline && now >= deadline - LbAutotune::kMoveTimeoutNs)
-            note_max(state.pending_ns_max, now - (deadline - LbAutotune::kMoveTimeoutNs));
+        if (deadline && now >= deadline - timeout)
+            note_max(state.pending_ns_max, now - (deadline - timeout));
     }
     return false;
 #endif
@@ -88,8 +89,8 @@ __attribute__((noinline)) bool Server::lb_refuse_stalled(uint64_t epoch, LbStall
         auto& state = lb_policy_->stall;
         state.refused[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
         const uint64_t deadline = lb_deadline_ns();
-        if (deadline && now >= deadline - LbAutotune::kMoveTimeoutNs)
-            note_max(state.pending_ns_max, now - (deadline - LbAutotune::kMoveTimeoutNs));
+        if (deadline && now >= deadline - timeout)
+            note_max(state.pending_ns_max, now - (deadline - timeout));
     }
     // This release is serialized against BOTH the commit and stage advancement. No peer may
     // resume dispatch while a coordinator is still transferring an acknowledged shard vector.
@@ -99,7 +100,10 @@ __attribute__((noinline)) bool Server::lb_refuse_stalled(uint64_t epoch, LbStall
 }
 
 void Server::lb_stage_timed_out() {
-    std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
+    // Several reorder IOs may observe expiry together. A busy commit or
+    // cancellation wins this pass. An outstanding drain stays runnable.
+    std::unique_lock transition_lock(shape_transition_mu_, std::try_to_lock);
+    if (!transition_lock) return;
     const LbStage stage = lb_stage();
     if (stage == LbStage::Idle || stage == LbStage::ClientMoving) return;
     const uint64_t now = now_ns();
@@ -118,7 +122,7 @@ void Server::lb_stage_timed_out() {
                 lb_shard_last_move_ms_[move.sid] = now / 1000000;
             if (lb_policy_) {
                 auto& state = lb_policy_->stall;
-                const uint64_t duration = now - (deadline - LbAutotune::kMoveTimeoutNs);
+                const uint64_t duration = now - (deadline - lb_move_timeout_ns(false));
                 state.shard_timeouts.fetch_add(1, std::memory_order_relaxed);
                 note_max(state.shard_timeout_ns_max, duration);
                 note_max(state.pending_ns_max, duration);
