@@ -179,6 +179,33 @@ def walk(frames):
     return violations
 
 
+def groups(frames):
+    """(marker, parts) of each group whose marker is here: its control frame, and the frames that end its parts."""
+    place = {(frame.sid, frame.sequence): frame for frame in frames if not frame.control}
+    for frame in frames:
+        for kind, _key, _length, _ticket, pos in frame.records() if frame.control else ():
+            if KIND_NAMES.get(kind) != "GCMT":
+                continue
+            names = pos + RECORD_HEADER_BYTES
+            parts = [(u32(frame.payload, at), u32(frame.payload, at + 4)) for at in
+                     range(names + 4, names + 4 + 8 * u32(frame.payload, names), 8)]
+            yield frame, [place[part] for part in parts if part in place]
+
+
+def held_out(frames):
+    """Markers behind a large record that began when their group had all its parts in the file."""
+    begin, larges = None, []
+    for frame in frames:
+        if frame.flags & LARGE_BEGIN:
+            begin = frame.index
+        if frame.flags & LARGE_END and begin is not None:
+            larges.append((begin, frame.index))
+            begin = None
+    return [marker for marker, parts in groups(frames) if parts and any(
+        max(part.index for part in parts) < first and last < marker.index
+        for first, last in larges)]
+
+
 def line(frame):
     return "#%-5d @%-10d %-7s seq=%-6d flags=%-4s len=%-7d %s" % (
         frame.index, frame.offset, frame.stream, frame.sequence, frame.flag_text(),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MULTI/EXEC correctness battery for lane t-execfix.  Usage: tests/execfix.py HOST PORT
+"""MULTI/EXEC correctness battery for regression.  Usage: tests/execfix.py HOST PORT
 
 Boot requirement: --enable-debug-command yes (DEBUG SHARD is the geometry oracle; without it every
 "cross-shard" arm below could silently be a same-shard arm and prove nothing).  The battery flips
@@ -43,7 +43,7 @@ Every arm below asserts its mechanism was actually engaged, not merely that the 
   * `atomic_gauge_underflows` must stay 0, and the battery fails if the counter is missing rather
     than passing on a build that cannot report it.
 The must-report-non-zero control for those two counters is a binary with the resolver ranking
-reverted; its transcript is in NOTES-EXECFIX.md.  It is not in-tree because it is a source revert,
+reverted.  It is not in-tree because it is a source revert,
 not a runtime switch.
 """
 
@@ -441,8 +441,7 @@ def arm_gauge(conn, mode):
     fired in a group pass unrelated to the command that corrupted the accounting.  A light workload
     can therefore be wrong without the counter moving, so this arm runs the heavy mix (hundreds of
     transactions of INCRBY/APPEND/RPUSH over a small key set) rather than a handful of rounds.  On a
-    binary with the resolver ranking reverted this arm reports non-zero; that transcript is in
-    NOTES-EXECFIX.md and is what makes the zero here non-vacuous.
+    binary with the resolver ranking reverted this arm reports non-zero.
     """
     import random
 

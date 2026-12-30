@@ -1,0 +1,14 @@
+# Strict order: COPY found a value of k0 that not everybody could see yet. The read right behind it, on the same connection, found the
+# one before.
+# modes: strict strict-reorder strict-readlocal strict-epoll
+# tries: 400
+place 0:0 1:0 0:0 2:0 3:0
+hook ATOMIC-COMMIT-DELAY 150
+start SET k0 1 ; SET k1 1
+c1 +0 MSET k0 11 k1 11 ; APPEND k0 12 ; APPEND k0 13 ; APPEND k0 14 ; MSET k0 21 k1 21 ; APPEND k0 22 ; APPEND k0 23
+c2 +0 MSET k3 21 k4 21 ; MSET k3 22 k4 22 ; MSET k3 23 k4 23 ; MSET k3 24 k4 24 ; MSET k3 25 k4 25
+c3 +100 COPY k0 k2 REPLACE ; GET k0 ; COPY k0 k2 REPLACE ; GET k0
+c4 +300 COPY k0 k2 REPLACE ; GET k0 ; COPY k0 k2 REPLACE ; GET k0
+c5 +500 COPY k0 k2 REPLACE ; GET k0 ; COPY k0 k2 REPLACE ; GET k0
+c6 +700 COPY k0 k2 REPLACE ; GET k0 ; COPY k0 k2 REPLACE ; GET k0
+end

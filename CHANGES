@@ -1,10 +1,44 @@
-TomoKV 1.2.1
+TomoKV 1.3
 
-* Fused workers check a 1 ms budget between ordinary executor batches so
-  a busy inbox cannot indefinitely delay service to local connections.
-* With reorder enabled, key balancing defers shard moves while owners hold
-  work. Drains share a 200 µs deadline and idle owners can serve more held work.
-* Aligned the BITCOUNT word loop to keep it within one cache line in both
-  release engines.
-* Restored pipelined MSET reply batching under load. The default engine gives
-  buffered atomic MSETs up to 4 ms to obtain normal credits before borrowing.
+* Fairness: a batch of a connection is taken in, executed and answered as a
+  whole, and every worker's connections get the same share of its passes. With
+  128 connections pipelining MSETs, 1.2.1 gave those of one worker a third of
+  the turns of the others. With 900 connections on 4 workers the p99 of such a
+  batch falls from 600 ms to 15 ms.
+
+* MGETs beside MSETs, transactions or scripts with several keys run 60 to 80%
+  faster in the default order. At most eight of them used to be under way per
+  worker while such a write was open anywhere.
+
+* Writes to a large list, a bitmap, a geo set or with SMOVE cost what they
+  change. They used to copy the whole object: 5 to 18 ms for 100,000 elements.
+
+* Memory of overwritten and deleted values goes back while the load runs. MSETs
+  could grow the process by gigabytes in seconds.
+
+* Key balancing measures what each shard costs and what a move costs. It moves
+  a shard only when that pays, one at a time, without stopping other shards.
+  Loaded workers level their work as well.
+
+* Connections move as well, by default (client-lb 1). A worker that lastingly
+  has more to do than the others gives some of its connections away, without
+  closing them.
+
+* With --reorder 1 the server finds out by itself how much time short commands
+  get beside long reads. Beside BITCOUNTs of 64 KB eight workers complete five
+  times as many GETs as without it, and a third fewer BITCOUNTs.
+
+* The strict order no longer returns the old value of a key that the same
+  connection has just written.
+
+* After a crash the append-only file ends with a complete command, never with
+  half of an MSET, RENAME or DEL. A log that cannot be written refuses writes
+  until it is repaired.
+
+* Expired keys go at once instead of in samples, and keys with deadlines no
+  longer slow down commands on other keys.
+
+* tomokv-split, FLIP and twelve tuning options are gone. See "Upgrade and
+  rollback" in docs/RELEASE-1.3.md before replacing an older version.
+
+See docs/RELEASE-1.3.md for all repairs, measurements and known limitations.

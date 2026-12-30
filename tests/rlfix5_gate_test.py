@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FixtureSelection(unittest.TestCase):
-    def selection(self, *, release=0, split=0, build=0, fresh=0, external=''):
+    def selection(self, *, release=0, build=0, fresh=0, external=''):
         source = (ROOT / 'tests/gate.sh').read_text()
         body = source[source.index('job_rlfix5(){'):source.index('\njob_rlfix3_info(){')]
         # Stop at the first row, before the oracle or any listener is started.
@@ -18,10 +18,7 @@ class FixtureSelection(unittest.TestCase):
 py(){ return 0; }
 cmp(){ return 0; }
 tools/build_fresh.sh(){ return "$RELEASE_RC"; }
-make(){
-  case "$*" in *TOMO_SPLIT_BUILD=1*) return "$SPLIT_RC";; esac
-  return "$FRESH_RC"
-}
+make(){ return "$FRESH_RC"; }
 pausable(){
   printf '%s\n' "$@" > "$TMPDIR/build-argv"
   return "$BUILD_RC"
@@ -30,11 +27,11 @@ row_begin(){ printf '%s\n' "$unit_root"; exit 0; }
 '''
         with tempfile.TemporaryDirectory(prefix='rlfix5-gate-') as directory:
             env = dict(os.environ, TMPDIR=directory, RUN_DIR=directory, PORT='21500',
-                       RELEASE_RC=str(release), SPLIT_RC=str(split), BUILD_RC=str(build), FRESH_RC=str(fresh),
+                       RELEASE_RC=str(release), BUILD_RC=str(build), FRESH_RC=str(fresh),
                        GATE_RLFIX5_UNITS=external, LC_ALL='C')
             result = subprocess.run(['bash', '-c', mocks + body + '\njob_rlfix5 monotonic'],
                                     cwd=ROOT, env=env, text=True, capture_output=True, check=True)
-            if not external and release == 0 and split == 0:
+            if not external and release == 0:
                 argv = (Path(directory) / 'build-argv').read_text().splitlines()
                 self.assertIn('RLFIX5_BUILD_DIR=' + directory + '/rlfix5/counts', argv)
                 self.assertIn('RLFIX5_REPORT_DIR=' + directory + '/rlfix5/reports', argv)
@@ -58,10 +55,6 @@ row_begin(){ printf '%s\n' "$unit_root"; exit 0; }
 
     def test_stale_release_rejected(self):
         actual, missing = self.selection(release=1)
-        self.assertEqual(actual, missing)
-
-    def test_stale_split_objects_rejected(self):
-        actual, missing = self.selection(split=1)
         self.assertEqual(actual, missing)
 
     def test_explicit_pre_fixture(self):

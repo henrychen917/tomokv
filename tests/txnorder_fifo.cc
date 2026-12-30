@@ -264,11 +264,10 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.atomic = std::atoi(argv[3]);
-    cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.net_io = std::string(argv[4]) == "epoll" ? NetIoEngine::Epoll : NetIoEngine::Uring;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owner geometry");
@@ -282,10 +281,9 @@ int main(int argc, char** argv) {
         defaults(server);
     else if (name == "F6")
         fifo_order(server, true);
-    else if (name == "F7") {
+    else if (name == "F7")
         for (int shape = 1; shape <= 7; ++shape) exhaustive(server, shape);
-        txnorder_checks(server, "txnorder_f2");
-    } else if (name == "F8")
+    else if (name == "F8")
         lifetimes(server);
     else if (name == "F9")
         promotions(server);

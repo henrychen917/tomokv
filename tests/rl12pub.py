@@ -20,6 +20,7 @@ def main():
     a = p.parse_args()
     out = Path(a.output).resolve(); out.mkdir(parents=True, exist_ok=True)
     subprocess.run(['make', '-C', str(ROOT), '-q', *[target for _, target in TARGETS]], check=True)
+    expected = 12 * 2 * 2 * 2  # cases, parser, read-local, atomic
     rows = []
     for flavor, target in TARGETS:
         command = (['setarch', 'x86_64', '-R'] if flavor == 'tsan' else []) + [
@@ -30,8 +31,8 @@ def main():
         with logfile.open('w') as log:
             rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=120).returncode
         armed = logfile.read_text().count('ARMED rl12pub ')
-        row = dict(flavor=flavor, status='PASS' if rc == 0 and armed == 120 else 'FAIL',
-                   returncode=rc, armed=armed, expected=120, log=str(logfile), argv=command,
+        row = dict(flavor=flavor, status='PASS' if rc == 0 and armed == expected else 'FAIL',
+                   returncode=rc, armed=armed, expected=expected, log=str(logfile), argv=command,
                    sha256=hashlib.sha256((ROOT / target).read_bytes()).hexdigest())
         rows.append(row); print(json.dumps(row), flush=True)
         (out / 'result.json').write_text(json.dumps(rows, indent=2) + '\n')

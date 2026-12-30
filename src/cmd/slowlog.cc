@@ -84,7 +84,9 @@ std::atomic<uint64_t> g_slowlog_next_id{0};
 
 std::atomic<uint64_t> g_entries_recorded{0};
 std::atomic<uint64_t> g_escalations{0};
-struct alignas(64) BatchCounter { std::atomic<uint64_t> value{0}; };
+struct alignas(64) BatchCounter {
+    std::atomic<uint64_t> value{0};
+};
 std::array<BatchCounter, kMaxThreads> g_batches_timed{};
 std::atomic<uint64_t> g_latency_events{0};
 
@@ -95,18 +97,18 @@ constexpr size_t kLatencyMaxSamples = 160;
 
 struct LatencySample {
     int64_t unix_seconds = 0;
-    uint32_t latency_ms = 0;
+    uint64_t latency_ms = 0;
 };
 
 struct LatencyEvent {
     std::deque<LatencySample> samples;
-    uint32_t max_latency_ms = 0;
+    uint64_t max_latency_ms = 0;
 };
 
 std::mutex g_latency_mu;
 std::unordered_map<std::string, LatencyEvent> g_latency;
 
-void latency_add(const char* event, int64_t now_ms, uint32_t latency_ms) {
+void latency_add(const char* event, int64_t now_ms, uint64_t latency_ms) {
     const int64_t seconds = now_ms / 1000;
     std::lock_guard<std::mutex> lock(g_latency_mu);
     LatencyEvent& slot = g_latency[event];
@@ -259,10 +261,16 @@ void slowlog_finish(uint32_t thread_id, SlowlogEntry& entry, uint64_t duration_n
                     const SlowlogArm& arm) {
     if (arm.latency_ms) {
         const uint64_t duration_ms = duration_ns / 1000000;
-        if (duration_ms >= arm.latency_ms)
-            latency_add("command", now_ms, static_cast<uint32_t>(duration_ms));
+        if (duration_ms >= arm.latency_ms) latency_add("command", now_ms, duration_ms);
     }
     if (arm.slowlog_us < 0 || entry.duration_us < static_cast<uint64_t>(arm.slowlog_us)) return;
+    // The worker's copy is from before the command. Like Redis, judge it by the setting in force at
+    // its end: the CONFIG SET that turns the log off is not logged itself. A command of EXEC brings
+    // the setting of its own end, which a later command of the same EXEC may have changed.
+    if (!arm.at_end) {
+        const int64_t live = g_slowlog_threshold.load(std::memory_order_acquire);
+        if (live < 0 || entry.duration_us < static_cast<uint64_t>(live)) return;
+    }
     if (!g_slowlog_max_len.load(std::memory_order_acquire) || thread_id >= g_slowlog.size()) return;
 
     entry.id = g_slowlog_next_id.fetch_add(1, std::memory_order_relaxed);
@@ -473,7 +481,7 @@ void cmd_latency(Shard&, Op& op) {
         std::string text;
         {
             std::lock_guard<std::mutex> lock(g_latency_mu);
-            uint32_t worst = 0;
+            uint64_t worst = 0;
             const char* worst_event = nullptr;
             for (const auto& entry : g_latency)
                 if (entry.second.max_latency_ms > worst) {
@@ -488,9 +496,9 @@ void cmd_latency(Shard&, Op& op) {
             } else {
                 char line[256];
                 std::snprintf(line, sizeof(line),
-                              "The worst event class is '%s', peaking at %u ms. Use LATENCY "
+                              "The worst event class is '%s', peaking at %llu ms. Use LATENCY "
                               "HISTORY %s to see when, and SLOWLOG GET to see which commands.",
-                              worst_event, worst, worst_event);
+                              worst_event, static_cast<unsigned long long>(worst), worst_event);
                 text = line;
             }
         }
@@ -521,11 +529,13 @@ void cmd_latency(Shard&, Op& op) {
                                    ->latency_ms) +
                 " ms (all time high " + std::to_string(event.max_latency_ms) + " ms)\n";
             // Eight rows of vertical bars, oldest sample on the left, exactly like redis's shape.
-            const uint32_t peak = event.max_latency_ms ? event.max_latency_ms : 1;
+            const uint64_t peak = event.max_latency_ms ? event.max_latency_ms : 1;
             for (int row = 8; row >= 1; row--) {
                 for (const LatencySample& sample : event.samples)
-                    text.push_back(
-                        sample.latency_ms * 8 / peak >= static_cast<uint32_t>(row) ? '#' : ' ');
+                    text.push_back(__uint128_t(sample.latency_ms) * 8 / peak >=
+                                           static_cast<uint32_t>(row)
+                                       ? '#'
+                                       : ' ');
                 text.push_back('\n');
             }
         }
@@ -584,7 +594,12 @@ __attribute__((noipa)) bool diagnostic_redact_argument(const Op& op, uint32_t in
         }
     } else if (eq_icase(op.cmd_name(), "CONFIG") && argc >= 4 && argc % 2 == 0 &&
                eq_icase(op.arg(1), "SET")) {
-        return index >= 3 && index % 2 == 1 && eq_icase(op.arg(index - 1), "requirepass");
+        // The settings that Redis marks sensitive, whether or not this server uses them.
+        if (index < 3 || index % 2 == 0) return false;
+        for (const char* name : {"requirepass", "masterauth", "masteruser", "tls-key-file-pass",
+                                 "tls-client-key-file-pass"})
+            if (eq_icase(op.arg(index - 1), name)) return true;
+        return false;
     } else if (eq_icase(op.cmd_name(), "ACL") && argc >= 3 &&
                (eq_icase(op.arg(1), "SETUSER") || eq_icase(op.arg(1), "DELUSER") ||
                 (argc == 3 && eq_icase(op.arg(1), "GETUSER")))) {

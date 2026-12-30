@@ -14,8 +14,8 @@
 // listed words. Internal fields are identified separately from user-facing knobs.
 //
 // Compile-time bounds live with their consumers: kRobWindow in net/rob.h,
-// kEmbedThreshold in store/kvobj.h, ValueSlot::kInline in cmd/scatter_engine.inc,
-// and kCommonBytes in cmd/xshard.h. Op and Client have fixed 384/1984-byte layouts.
+// and ValueSlot::kInline in cmd/scatter_engine.inc.
+// Op and Client have fixed 384/1984-byte layouts.
 
 #pragma once
 
@@ -36,6 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "../base/platform.h"
+#include "../base/geometry.h"
 #include "wb_rule.h"
 #include "client_hz.h"
 #include "version.h"
@@ -84,8 +86,6 @@ inline constexpr ProcessConfigSpec /* TOMO_TOOL_BIND process_configs */ process_
     {"loglevel", "notice", "debug, verbose, notice, warning, nothing", false},
     {"pidfile", "", nullptr, true},
     {"supervised", "no", "upstart, systemd, auto, no", true},
-    {"pass-requests", "-1", "integer", true, false, false, false, 1, -1, INT_MAX},
-    {"uring-recv-ring", "-1", "integer", true, false, false, false, 1, -1, 1024},
     {"key-load-delay", "0", "integer", false, true},
 #include "redis_config_compat.inc"
 };
@@ -103,15 +103,16 @@ inline int cfg_process_find(Slice name) {
         if (name.eq_icase(process_configs[i].name)) return static_cast<int>(i);
     return -1;
 }
-inline bool cfg_process_normalize_value(int index, Slice input, std::string& out, std::string& error) {
+inline bool cfg_process_normalize_value(int index, Slice input, std::string& out,
+                                        std::string& error) {
     const auto& spec = process_configs[index];
     const auto range_error = [&] {
         error = "argument must be between " + std::to_string(spec.minimum) + " and " +
                 std::to_string(spec.maximum) + " inclusive";
         return false;
     };
-    if (spec.choices && (!std::strcmp(spec.choices, "memory") ||
-                         !std::strcmp(spec.choices, "memory-percent"))) {
+    if (spec.choices &&
+        (!std::strcmp(spec.choices, "memory") || !std::strcmp(spec.choices, "memory-percent"))) {
         const bool percent = !std::strcmp(spec.choices, "memory-percent");
         uint64_t bytes = 0;
         if (!cfg_parse_memory(input.p, input.n, bytes)) {
@@ -120,7 +121,8 @@ inline bool cfg_process_normalize_value(int index, Slice input, std::string& out
             if (percent && input.n > 1 && input.p[input.n - 1] == '%') {
                 const auto parsed = std::from_chars(input.p, input.p + input.n - 1, value);
                 parsed_percent = parsed.ec == std::errc{} && parsed.ptr == input.p + input.n - 1 &&
-                                 value >= 0 && std::to_string(value) == input.sv().substr(0, input.n - 1);
+                                 value >= 0 &&
+                                 std::to_string(value) == input.sv().substr(0, input.n - 1);
             }
             if (!parsed_percent) {
                 error = percent ? "argument must be a memory or percent value"
@@ -133,7 +135,8 @@ inline bool cfg_process_normalize_value(int index, Slice input, std::string& out
         }
         if (percent && static_cast<int64_t>(bytes) < 0) {
             if (static_cast<int64_t>(bytes) < spec.minimum) {
-                error = "percentage argument must be less or equal to " + std::to_string(-spec.minimum);
+                error =
+                    "percentage argument must be less or equal to " + std::to_string(-spec.minimum);
                 return false;
             }
             out = std::to_string(uint64_t(0) - bytes) + '%';
@@ -161,11 +164,6 @@ inline bool cfg_process_normalize_value(int index, Slice input, std::string& out
         }
         if (value < spec.minimum || (value >= 0 && static_cast<uint64_t>(value) > spec.maximum))
             return range_error();
-        if (!std::strcmp(spec.name, "uring-recv-ring") && value > 0 &&
-            (value < 16 || (value & (value - 1)))) {
-            error = "uring-recv-ring wants -1, 0, or a power of two in 16..1024";
-            return false;
-        }
         out = std::to_string(value);
         return true;
     }
@@ -198,10 +196,12 @@ inline bool cfg_process_normalize(int index, Slice input, std::string& out, std:
             return false;
         }
         if ((!std::strcmp(spec.name, "replicaof") || !std::strcmp(spec.name, "slaveof")) &&
-            Slice(words[0]).eq_icase("no") && Slice(words[1]).eq_icase("one")) out.clear();
+            Slice(words[0]).eq_icase("no") && Slice(words[1]).eq_icase("one"))
+            out.clear();
     }
     if (spec.inert_only && out != spec.value) {
-        error = "TomoKV is single-node: replication, cluster and modules are unsupported; only the inert Redis default is accepted";
+        error =
+            "TomoKV is single-node: replication, cluster and modules are unsupported; only the inert Redis default is accepted";
         return false;
     }
     return true;
@@ -494,28 +494,10 @@ enum class PersistIoEngine : uint8_t { Normal = 0, Uring = 1 };
 // Boot-latched network engine for every IO thread: uring by default, or epoll where
 // io_uring is unavailable or unwanted. This choice also selects persistence IO.
 enum class NetIoEngine : uint8_t { Uring = 0, Epoll = 1 };
-// Boot-latched loop architecture: 2s uses dedicated IO and executor threads; 1s gives
-// every selected physical thread both loop objects. split/fused are accepted aliases.
-enum class ThreadMode : uint8_t { Split = 0, Fused = 1 };
-// Split mode (2s) and the FLIP role controller exist only in the tomokv-split TEST build
-// (TOMO_SPLIT_BUILD=1: `make tomokv-split`, build/split/tomokv-split, never installed).
-// The default build compiles both out: it is fused (1s) only, refuses --thread-mode 2s and
-// --flip-auto 1 at boot naming tomokv-split, and accepts --thread-mode 1s and --flip-auto 0
-// as no-ops. kSplitBuild is a compile-time constant, so split-only branches fold away.
-#ifndef TOMO_SPLIT_BUILD
-#define TOMO_SPLIT_BUILD 0
-#endif
-inline constexpr bool kSplitBuild = TOMO_SPLIT_BUILD != 0;
-// A split-mode boot of the split build. Always false (a constant) in the default build.
-inline constexpr bool thread_mode_split(ThreadMode mode) {
-    return kSplitBuild && mode == ThreadMode::Split;
-}
+enum class ThreadMode : uint8_t { Fused = 1 };
 
-// Executor service budgets. The ordinary fused inbox checks its deadline between
-// batches. A task costing more than a long-command quantum warrants a smaller batch.
-inline constexpr uint32_t kFusedDrainBudgetUs = 1000;
-inline constexpr uint32_t kLongYieldRule = 2;
-inline constexpr uint64_t kLongYieldQuantumNs = 50'000;
+inline constexpr uint32_t kLongYieldRule =
+    2;  // the only rule for paused commands that is left (INFO)
 
 enum class TlsAuthClients : uint8_t { Yes = 0, No = 1, Optional = 2 };
 
@@ -622,19 +604,25 @@ enum ShutdownFlags : uint8_t {
     ShutdownNowFlag = 4,
     ShutdownForceFlag = 8
 };
+inline constexpr struct {
+    const char* name;
+    uint8_t flag;
+} kShutdownWords[] = {{"default", 0},
+                      {"save", ShutdownSaveFlag},
+                      {"nosave", ShutdownNoSaveFlag},
+                      {"now", ShutdownNowFlag},
+                      {"force", ShutdownForceFlag}};
 __attribute__((noipa)) inline bool cfg_shutdown_flags(Slice input, uint8_t& flags,
                                                       const char*& error) {
     flags = 0;
-    static constexpr const char* names[] = {"default", "save", "nosave", "now", "force"};
-    static constexpr uint8_t values[] = {0, 1, 2, 4, 8};
     for (uint32_t begin = 0;;) {
         uint32_t end = begin;
         while (end < input.n && input.p[end] != ' ') ++end;
         const std::string word(input.p + begin, end - begin);
         bool found = false;
-        for (unsigned i = 0; i < 5; ++i) {
-            if (!::strcasecmp(word.c_str(), names[i])) {
-                flags |= values[i];
+        for (const auto& known : kShutdownWords) {
+            if (!::strcasecmp(word.c_str(), known.name)) {
+                flags |= known.flag;
                 found = true;
                 break;
             }
@@ -656,11 +644,10 @@ __attribute__((noipa)) inline bool cfg_shutdown_flags(Slice input, uint8_t& flag
 __attribute__((noipa)) inline std::string cfg_shutdown_string(uint8_t flags) {
     if (!flags) return "default";
     std::string result;
-    static constexpr const char* names[] = {"save", "nosave", "now", "force"};
-    for (unsigned i = 0; i < 4; ++i)
-        if (flags & (1u << i)) {
+    for (const auto& word : kShutdownWords)
+        if (flags & word.flag) {
             if (!result.empty()) result += ' ';
-            result += names[i];
+            result += word.name;
         }
     return result;
 }
@@ -671,14 +658,9 @@ __attribute__((noipa)) inline std::string cfg_shutdown_string(uint8_t flags) {
 // require CONFIG serialization and explicit Server publication. No synchronization
 // is provided by this type, and copying it does not extend borrowed-string lifetimes.
 struct Config {
-    // Boot placement string; default null derives placement from ratio/allowed CPUs.
+    // The default placement uses all allowed CPUs.
     const char* place = nullptr;
-    // IO thread count from --ratio; default 0 means unset internally. Explicit ratios
-    // require positive IO and EX counts; -1 has no auto meaning and cannot form a valid shape.
-    // Split mode only: validate_config rejects --ratio with 1s.
-    uint32_t even_ifid = 0;
-    // EX thread count from --ratio; default 0 means unset internally; same rules as even_ifid.
-    uint32_t even_ex = 0;
+    uint32_t reserved_placement[2]{};
     // Boot shard:executor_tid map; default null assigns homes; an explicit empty map is invalid.
     const char* shard_home = nullptr;
     // Internal representation of the --shards -1 sentinel.
@@ -689,22 +671,14 @@ struct Config {
     // Boot affinity switch; default true. --no-pin (or file pin no) disables pinning.
     // There is no numeric argument or 0/-1 sentinel.
     bool pin_threads = true;
-    // Live embedding overhead percentage; occupies existing alignment padding.
-    uint8_t embed_budget = 25;
-    // Boot-only accept placement; default 1 since 1.1.1. A new plain TCP or AF_UNIX
-    // connection goes to the IO thread with the fewest connections (in-flight handoffs
-    // included) when the accepting thread holds at least this margin more; TLS stays on
-    // the accepting thread. 0 = the kernel's SO_REUSEPORT spread, no reservation array.
-    // Turning it off needs a restart. Uses the two existing alignment bytes before key_lb.
-    uint16_t accept_balance = 1;
+    uint8_t reserved_embedding = 0;  // preserve the following placement fields
+    uint16_t reserved_accept = 0;    // keep key_lb at its locked offset
     // Boot key-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
     // The shared controller is allocated only if either balancer is enabled.
     uint32_t key_lb = 1;
-    // Boot client-balancing switch; default 0, 0 disables its signals/windows, -1 invalid.
-    uint32_t client_lb = 0;
-    // Boot automatic role-split switch; default 0/off, 1 enables, -1 invalid; unavailable
-    // in 1s. Only its controller arms fingerprint sampling; trigger bands learn quiet jitter.
-    uint32_t flip_auto = 0;
+    // Boot client-balancing switch; default 1, 0 disables its signals/windows, -1 invalid.
+    uint32_t client_lb = 1;
+    uint32_t reserved_control = 0;
     // TCP port number; default 6379, 0 disables the plaintext listener, -1 invalid.
     uint16_t port = 6379;
     // Boot UNIX socket mode in octal; default 0, 0 skips chmod, -1 invalid; maximum 0777.
@@ -755,9 +729,8 @@ struct Config {
     bool appendonly = false;
     // AOF sync-policy enum; default everysec; accepts always, everysec or no.
     AppendFsyncPolicy appendfsync = AppendFsyncPolicy::Everysec;
-    // Boot mode enum; default 2s/split in tomokv-split, 1s/fused (the only mode) in tomokv.
-    ThreadMode thread_mode = kSplitBuild ? ThreadMode::Split : ThreadMode::Fused;
-    // Boot GET/MGET local-read switch; default 0/off, 1 enables in 1s or shard-less 2s IO,
+    ThreadMode thread_mode = ThreadMode::Fused;
+    // Boot GET/MGET local-read switch; default 0/off,
     // -1 invalid. Armed writes use immutable replacement and QSBR; local replies copy.
     uint32_t read_local = 0;
     // AOF base filename; default "appendonly.aof"; nonempty plain name required.
@@ -786,9 +759,9 @@ struct Config {
     // Live request bulk bound in bytes; default 512 MiB, 0/-1 invalid; range 1 MiB..LONG_MAX.
     // The independent 32-bit Slice/receive-cursor representation still bounds actual frames.
     uint64_t proto_max_bulk_len = 512ull * 1024 * 1024;
-    // Live owner-GET borrow threshold in bytes; default 2048, 0 disables, -1 invalid.
-    // Multi-key gather uses min(zc-min, ValueSlot::kInline); local-read replies always copy.
-    uint32_t zc_min = 2048;
+    // Request only. The owner uses a separately published, unsigned crossover.
+    // The signed request fills the existing gap before maxmemory.
+    int64_t zc_min = 2048;
     // Live eviction budget in bytes; default 0 disables eviction-path work, -1 invalid.
     uint64_t maxmemory = 0;
     // Live eviction-policy enum; default noeviction; parse_maxmemory_policy lists accepted names.
@@ -798,7 +771,7 @@ struct Config {
     // Cross-shard write-group switch, changeable at runtime; default 1 since 1.1.2, -1 invalid.
     // 1 gives multi-key writes and snapshot reads one committed decision; collapse retains
     // the winning committed value. 0 leaves EXEC, script and read cuts active.
-    // Credits derive as min(16 * shards, 1024).
+    // How many keys may be open follows what the owners need (atomic_admission.h).
     uint32_t atomic = 1;
     // Live owned collection limits; defaults/units/sentinels are in EncodingConfig.
     // The Lua instruction bound lives in scripting.cc; unused interpreters allocate nothing.
@@ -807,7 +780,7 @@ struct Config {
     // Numeric strings 0/-1 are not notification flags.
     uint32_t notify_events = 0;
     // Boot fused shadow-priority switch; default 0 uses allocation-free FIFO, 1 enables,
-    // -1 invalid. Split mode resolves either accepted value to 0.
+    // -1 invalid. Workers always run fused.
     uint32_t reorder = 0;
     // Remembered-key bound per IO owner, fixed at boot: tracking.cc reads Config directly.
     // Default 1000000, 0 unlimited, -1 invalid. Unlike Redis, CONFIG SET refuses it.
@@ -815,11 +788,7 @@ struct Config {
     uint64_t tracking_table_max_keys = 1000000;
     // Boot TLS port number; default 0 disables TLS (no SSL_CTX or BIO registry), -1 invalid.
     uint16_t tls_port = 0;
-    // Boot-only CPU placement defaults on; NAPI busy polling defaults off. Use the six pre-existing padding
-    // bytes before tls_cert_file so Config and all later offsets stay fixed.
-    uint8_t net_incoming_cpu = 1;
-    uint8_t net_prefer_busy_poll = 0;
-    uint32_t net_busy_poll_us = 0;
+    uint8_t reserved_network[6]{};
     // Boot certificate path; default null; required when TLS is enabled.
     const char* tls_cert_file = nullptr;
     // Boot private-key path; default null; required when TLS is enabled.
@@ -855,25 +824,16 @@ struct Config {
     bool latency_percentiles_explicit = false;
     // Borrowed boot configuration path; default null makes CONFIG REWRITE report no destination.
     const char* conf_path = nullptr;
-    // Boot writeback selector; default 2 (IF/ID groups), 0 flushes all, 1 composite, -1 invalid.
-    int32_t wb_policy = wb_rule::default_policy();
-    // Boot first-incomplete-Op age bound in microseconds; -1 learns ordinary
-    // dispatch-to-Done latency (1..4 ms), 0 unbounded, N > 0 fixed. In existing padding.
-    int32_t wb_complete_wait_us = -1;
+    int32_t reserved_writeback[2]{};
     // Live query buffer bound in bytes; default 1 GiB, 0/-1 invalid; range 1 MiB..LONG_MAX.
     uint64_t client_query_buffer_limit = 1024ull * 1024 * 1024;
     // Live node roll-over budgets: default 4096 bytes and 100 entries.
     // Zero disables the corresponding limit; -1 invalid for both uint32 values.
     StreamLimits stream_limits;
-    // Boot planner damping level; default -1 derives damping, 0 disables damping,
-    // positive values set a level (dimensionless, up to INT32_MAX).
-    int32_t key_lb_damping = -1;
-    // Boot small-pipeline threshold in operations; default 64, 0 uses the half rule,
-    // -1 invalid; range 0..kRobWindow.
-    uint32_t wb_small_pipe = wb_rule::kSmallPipe;
-    // Superseded boot spelling; default 3, 0 requests unbounded, 1..255 request auto.
-    // An explicit complete-wait-us in the same or higher-priority source takes precedence.
-    uint32_t wb_complete_visits = wb_rule::kCompleteVisits;
+    // Live byte limit of a string that is stored with its key (string_embeds); default 1024,
+    // 0 never, -1 invalid.
+    uint32_t embed_max = 1024;
+    uint32_t reserved_policy[2]{};
     // Internal borrowed-password byte count; default 0 falls back to strlen for C-string callers.
     uint32_t requirepass_size = 0;
     // Live client-cron frequency in Hz; default 10, 0 clamps to 1, -1 invalid.
@@ -890,6 +850,16 @@ struct Config {
 };
 static_assert(sizeof(Config) == 624, "Config footprint changed; update the documented accounting");
 
+inline bool cfg_listener_address(const char* address, in_addr& ipv4) {
+    return ::inet_pton(AF_INET, address, &ipv4) == 1;
+}
+
+inline bool cfg_tls_auth_valid(const Config& cfg, TlsAuthClients mode) {
+    return !cfg.tls_port || mode == TlsAuthClients::No ||
+           (cfg.tls_ca_cert_file && *cfg.tls_ca_cert_file) ||
+           (cfg.tls_ca_cert_dir && *cfg.tls_ca_cert_dir);
+}
+
 inline const char* cfg_process_value(const Config& cfg, size_t index) {
     return cfg.process_config_id
                ? process_config_values.at(cfg.process_config_id - 1)[index].c_str()
@@ -904,20 +874,27 @@ inline ProcessConfigValues& cfg_process_sidecar(Config& cfg) {
     }
     return process_config_values.at(cfg.process_config_id - 1);
 }
+// Generated Redis descriptors also supply the grammar for options which
+// have acquired a live consumer since the compatibility table was pinned.
+inline bool cfg_process_ignored(const ProcessConfigSpec& spec) {
+    return spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") &&
+           std::strcmp(spec.name, "maxmemory-clients");
+}
 inline void cfg_process_store(Config& cfg, size_t index, std::string value) {
     if (!cfg.process_config_id && value == process_configs[index].value) return;
     auto& sidecar = cfg_process_sidecar(cfg);
     const auto& spec = process_configs[index];
-    if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") && value != spec.value)
-        ++sidecar.ignored_options;
-    if (!std::strcmp(spec.name, "busy-reply-threshold") || !std::strcmp(spec.name, "lua-time-limit")) {
+    if (cfg_process_ignored(spec) && value != spec.value) ++sidecar.ignored_options;
+    if (!std::strcmp(spec.name, "busy-reply-threshold") ||
+        !std::strcmp(spec.name, "lua-time-limit")) {
         sidecar[cfg_process_find(Slice("busy-reply-threshold"))] = value;
         sidecar[cfg_process_find(Slice("lua-time-limit"))] = value;
     }
     // Redis's legacy CPU-list spellings name the same boot setting.
-    static constexpr const char* cpu_aliases[][2] = {
-        {"server-cpulist", "server_cpulist"}, {"bio-cpulist", "bio_cpulist"},
-        {"aof-rewrite-cpulist", "aof_rewrite_cpulist"}, {"bgsave-cpulist", "bgsave_cpulist"}};
+    static constexpr const char* cpu_aliases[][2] = {{"server-cpulist", "server_cpulist"},
+                                                     {"bio-cpulist", "bio_cpulist"},
+                                                     {"aof-rewrite-cpulist", "aof_rewrite_cpulist"},
+                                                     {"bgsave-cpulist", "bgsave_cpulist"}};
     for (const auto& pair : cpu_aliases)
         if (!std::strcmp(spec.name, pair[0]) || !std::strcmp(spec.name, pair[1])) {
             sidecar[cfg_process_find(Slice(pair[0], std::strlen(pair[0])))] = value;
@@ -933,12 +910,13 @@ inline void cfg_report_compatibility_warnings(const Config& cfg, std::FILE* diag
     const auto& sidecar = process_config_values.at(cfg.process_config_id - 1);
     for (size_t index = 0; index < kProcessConfigCount; ++index) {
         const auto& spec = process_configs[index];
-        if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") &&
-            sidecar[index] != spec.value)
-            std::fprintf(diagnostics, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
+        if (cfg_process_ignored(spec) && sidecar[index] != spec.value)
+            std::fprintf(diagnostics, "WARNING: ignored Redis option %s has a non-default value\n",
+                         spec.name);
     }
     for (const auto& address : sidecar.skipped_ipv6_addresses)
-        std::fprintf(diagnostics, "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n", address.c_str());
+        std::fprintf(diagnostics, "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n",
+                     address.c_str());
 }
 
 // Final-save budget: zero is unlimited. No clock is read by this pure helper.
@@ -958,14 +936,12 @@ inline Slice cfg_requirepass(const Config& cfg) {
 // Boot-latched shadow-scheduling capability; the offline layout twin disables it.
 bool reorder_available();
 
-// Capability query for INFO and serverless fixtures. Boot validation refuses
-// split priority requests before the offline twin can disable scheduling.
-inline int32_t reorder_for_mode(int32_t requested, ThreadMode mode) {
-    return thread_mode_split(mode) ? 0 : requested;
-}
+inline int32_t reorder_for_mode(int32_t requested, ThreadMode) { return requested; }
 
 inline constexpr uint32_t cfg_default_shards(uint32_t executors) {
-    return executors >= 32 ? 256 : 8 * executors;
+    // Keep the inherited fresh-store control pending the funded E/2E comparison.
+    constexpr auto per_owner = 8u;
+    return executors >= kMaxShards / per_owner ? kMaxShards : per_owner * executors;
 }
 
 // epoll owns no io_uring ring and therefore uses syscall persistence IO.
@@ -1116,26 +1092,11 @@ inline bool EncodingConfig::parse(uint32_t key, Slice input, int64_t& out, bool 
     return key == ListSize ? out >= INT_MIN && out <= INT_MAX : out >= 0 && out <= LONG_MAX;
 }
 
-// Boot-owned source precedence, shared across directives in one parse. --ratio and
-// --place are mutually exclusive within a source; a later source replaces the earlier
-// choice. No pointers, publication or synchronization; parsing errors may leave progress.
+// Boot-only source precedence. Later sources replace earlier choices.
 struct ConfigParseState {
-    int ratio_source = 0;  // 0 = unset, 1 = conf, 2 = cli
-    int place_source = 0;
     int save_source = 0;
-    int wb_wait_source = 0;  // explicit new knob: file=1, CLI=2; supersedes legacy visits
-    bool quiet_compatibility_warnings = false;  // First image's database-selection parse only.
+    bool quiet_compatibility_warnings = false;  // First image is selecting the database engine.
 };
-
-// Keep this boot-only conversion out of the already large parser/IO translation unit.
-__attribute__((noipa)) inline bool cfg_parse_key_lb_damping(const char* value, int32_t& out) {
-    int64_t level;
-    if (!cfg_parse_i64(value, level) || level < -1 || level > INT32_MAX ||
-        std::to_string(level) != value)
-        return false;
-    out = static_cast<int32_t>(level);
-    return true;
-}
 
 enum : int { kConfigParsed = 0, kConfigError = 1, kConfigHelp = 2 };
 
@@ -1152,7 +1113,14 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
     // Phase 1: walk tokens with length-aware value access and source precedence.
     const int argc = static_cast<int>(args.size());
     for (int i = 0; i < argc; i++) {
-        auto next = [&](const char* d) { return (i + 1 < argc) ? args[++i] : d; };
+        // Some string directives accept an empty string. A missing token must
+        // never silently restore a default over an earlier file directive.
+        bool missing_value = false;
+        auto next = [&](const char* fallback) {
+            if (i + 1 < argc) return args[++i];
+            missing_value = true;
+            return fallback;
+        };
         auto value_slice = [&](const char* value) {
             return Slice(value, value ? (lengths ? (*lengths)[i] : std::strlen(value)) : 0);
         };
@@ -1202,16 +1170,18 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 }
             }
             std::string normalized, error;
-            const Slice input = spec.arity == 1 ? value_slice(value)
-                                               : Slice(combined.data(), combined.size());
+            const Slice input =
+                spec.arity == 1 ? value_slice(value) : Slice(combined.data(), combined.size());
             if (!value || !cfg_process_normalize(process, input, normalized, error)) {
                 std::fprintf(diagnostics, "%s: %s\n", a,
                              value ? error.c_str() : "wrong number of arguments");
                 return kConfigError;
             }
-            if (!st.quiet_compatibility_warnings && spec.compatibility &&
-                std::strcmp(spec.name, "shutdown-timeout") && normalized != spec.value)
-                std::fprintf(diagnostics, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
+            if (!st.quiet_compatibility_warnings && cfg_process_ignored(spec) &&
+                normalized != spec.value)
+                std::fprintf(diagnostics,
+                             "WARNING: ignored Redis option %s has a non-default value\n",
+                             spec.name);
             cfg_process_store(cfg, process, std::move(normalized));
             continue;
         }
@@ -1293,12 +1263,17 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                     ++sidecar.skipped_ipv6_binds;
                     sidecar.skipped_ipv6_addresses.emplace_back(address);
                     if (!st.quiet_compatibility_warnings)
-                        std::fprintf(diagnostics, "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n", address);
+                        std::fprintf(
+                            diagnostics,
+                            "WARNING: skipped IPv6 bind address %s (IPv4 listeners only)\n",
+                            address);
                     continue;
                 }
-                if (::inet_pton(AF_INET, address, &ipv4) != 1 ||
+                if (!cfg_listener_address(address, ipv4) ||
                     (selected && std::strcmp(selected, address))) {
-                    std::fprintf(diagnostics, "--bind requires one distinct IPv4 address; multiple IPv4 listeners require accept-dispatch support\n");
+                    std::fprintf(
+                        diagnostics,
+                        "--bind requires one distinct IPv4 address; multiple IPv4 listeners require accept-dispatch support\n");
                     return kConfigError;
                 }
                 selected = address;
@@ -1509,22 +1484,10 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
             }
         } else if (!std::strcmp(a, "--thread-mode")) {
             const char* value = next(nullptr);
-            if (value && (!std::strcmp(value, "2s") || !std::strcmp(value, "split"))) {
-#if TOMO_SPLIT_BUILD
-                cfg.thread_mode = ThreadMode::Split;
-#else
-                std::fprintf(diagnostics,
-                             "--thread-mode %s is unavailable: tomokv is fused (1s) only; split "
-                             "mode (2s) and FLIP live in the tomokv-split test build "
-                             "(make tomokv-split)\n",
-                             value);
-                return kConfigError;
-#endif
-            } else if (value && (!std::strcmp(value, "1s") || !std::strcmp(value, "fused")))
+            if (value && (!std::strcmp(value, "1s") || !std::strcmp(value, "fused")))
                 cfg.thread_mode = ThreadMode::Fused;
             else {
-                std::fprintf(diagnostics,
-                             "--thread-mode wants 2s or 1s (split/fused are aliases)\n");
+                std::fprintf(diagnostics, "--thread-mode wants 1s or fused\n");
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--read-local")) {
@@ -1534,34 +1497,13 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
             }
         }
         // Phase 4: resolve placement and execution controls, then persistence and data limits.
-        // Role counts span the whole server; placement spreads them across L3 domains.
-        else if (!std::strcmp(a, "--ratio")) {
-            if (st.place_source == source) {
-                std::fprintf(diagnostics, "--ratio and --place are mutually exclusive\n");
-                return kConfigError;
-            }
-            if (st.place_source) {
-                cfg.place = nullptr;
-                st.place_source = 0;
-            }
-            st.ratio_source = source;
-            const char* v = next("");
-            unsigned a2 = 0, b = 0, c = 0;
-            const int got = std::sscanf(v, "%u:%u:%u", &a2, &b, &c);
-            if (got != 2 || a2 == 0 || b == 0) {
-                std::fprintf(
-                    diagnostics,
-                    "--ratio wants global ifid:ex (e.g. 30:34); 3s was deleted 2026-08-24\n");
-                return kConfigError;
-            }
-            cfg.even_ifid = a2;
-            cfg.even_ex = b;
-        } else if (!std::strcmp(a, "--shards")) {
+        else if (!std::strcmp(a, "--shards")) {
             // Accept a complete uint32 decimal or exactly -1; partial numeric strings are invalid.
             const char* value = next(nullptr);
             if (value && !std::strcmp(value, "-1"))
                 cfg.shards = Config::kShardsAuto;
-            else if (!cfg_parse_u32(value, cfg.shards) || cfg.shards == 0 || cfg.shards > 256) {
+            else if (!cfg_parse_u32(value, cfg.shards) || cfg.shards == 0 ||
+                     cfg.shards > kMaxShards) {
                 std::fprintf(diagnostics, "--shards wants -1 (auto) or 1..256\n");
                 return kConfigError;
             }
@@ -1576,45 +1518,9 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--reorder wants 0 or 1\n");
                 return kConfigError;
             }
-        } else if (!std::strcmp(a, "--wb-policy")) {
-            const char* value = next(nullptr);
-            if (!value || (std::strcmp(value, "0") && std::strcmp(value, "1") && std::strcmp(value, "2"))) {
-                std::fprintf(diagnostics, "--wb-policy wants 0, 1 or 2\n");
-                return kConfigError;
-            }
-            cfg.wb_policy = std::atoi(value);
-        } else if (!std::strcmp(a, "--wb-complete-wait-us")) {
-            int32_t parsed;
-            if (!cfg_parse_key_lb_damping(next(nullptr), parsed)) {
-                std::fprintf(diagnostics, "--wb-complete-wait-us wants -1, 0 or a positive integer (max INT32_MAX)\n");
-                return kConfigError;
-            }
-            if (source >= st.wb_wait_source) {
-                cfg.wb_complete_wait_us = parsed;
-                st.wb_wait_source = source;
-            }
-        } else if (!std::strcmp(a, "--wb-small-pipe") || !std::strcmp(a, "--wb-complete-visits")) {
-            const bool small = !std::strcmp(a, "--wb-small-pipe");
-            const char* value = next(nullptr);
-            const char* error = nullptr;
-            uint32_t parsed = 0;
-            const unsigned limit = small ? kRobWindow : UINT8_MAX;
-            if (!value || !cfg_parse_u32_limit(value_slice(value), false, parsed, error) ||
-                parsed > limit) {
-                std::fprintf(diagnostics, "%s wants an integer in 0..%u\n", a, limit);
-                return kConfigError;
-            }
-            (small ? cfg.wb_small_pipe : cfg.wb_complete_visits) = parsed;
-            if (!small && source > st.wb_wait_source)
-                cfg.wb_complete_wait_us = parsed == 0 ? 0 : -1;
         } else if (!std::strcmp(a, "--key-lb")) {
             if (!cfg_parse_u32(next(nullptr), cfg.key_lb) || cfg.key_lb > 1) {
                 std::fprintf(diagnostics, "--key-lb wants 0 or 1\n");
-                return kConfigError;
-            }
-        } else if (!std::strcmp(a, "--key-lb-damping")) {
-            if (!cfg_parse_key_lb_damping(next(nullptr), cfg.key_lb_damping)) {
-                std::fprintf(diagnostics, "--key-lb-damping wants -1, 0 or a positive integer\n");
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--client-lb")) {
@@ -1622,27 +1528,6 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--client-lb wants 0 or 1\n");
                 return kConfigError;
             }
-        } else if (!std::strcmp(a, "--accept-balance")) {
-            uint32_t value = 0;
-            if (!cfg_parse_u32(next(nullptr), value) || value > 255) {
-                std::fprintf(diagnostics, "--accept-balance wants 0..255\n");
-                return kConfigError;
-            }
-            cfg.accept_balance = static_cast<uint16_t>(value);
-        } else if (!std::strcmp(a, "--flip-auto")) {
-            if (!cfg_parse_u32(next(nullptr), cfg.flip_auto) || cfg.flip_auto > 1) {
-                std::fprintf(diagnostics, "--flip-auto wants 0 or 1\n");
-                return kConfigError;
-            }
-#if !TOMO_SPLIT_BUILD
-            if (cfg.flip_auto) {
-                std::fprintf(diagnostics,
-                             "--flip-auto 1 is unavailable: tomokv is fused (1s) only; FLIP and "
-                             "split mode (2s) live in the tomokv-split test build "
-                             "(make tomokv-split)\n");
-                return kConfigError;
-            }
-#endif
         } else if (!std::strcmp(a, "--maxmemory")) {
             if (!cfg_parse_memory(next(nullptr), cfg.maxmemory)) {
                 std::fprintf(diagnostics, "--maxmemory wants a Redis memory value (0 disables)\n");
@@ -1775,18 +1660,6 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 std::fprintf(diagnostics, "--appendfsync wants always, everysec or no\n");
                 return kConfigError;
             }
-        } else if (!std::strcmp(a, "--net-incoming-cpu") ||
-                   !std::strcmp(a, "--net-prefer-busy-poll") ||
-                   !std::strcmp(a, "--net-busy-poll-us")) {
-            uint32_t value = 0;
-            const bool timeout = !std::strcmp(a, "--net-busy-poll-us");
-            if (!cfg_parse_u32(next(nullptr), value) || value > (timeout ? INT_MAX : 1u)) {
-                std::fprintf(diagnostics, "%s wants %s\n", a, timeout ? "0..2147483647" : "0 or 1");
-                return kConfigError;
-            }
-            if (timeout) cfg.net_busy_poll_us = value;
-            else if (!std::strcmp(a, "--net-incoming-cpu")) cfg.net_incoming_cpu = value;
-            else cfg.net_prefer_busy_poll = value;
         } else if (!std::strcmp(a, "--net-io")) {
             const char* value = next(nullptr);
             if (cfg_eq_icase(value, "uring"))
@@ -1863,21 +1736,26 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--embed-budget")) {
-            const char* v = next(nullptr);
-            uint32_t percent = 0;
-            if (!v || !cfg_parse_u32(v, percent) || percent > 100) {
-                std::fprintf(diagnostics, "--embed-budget wants a percentage from 0 to 100\n");
+            std::fprintf(diagnostics,
+                         "--embed-budget was removed. --embed-max sets the longest string that is "
+                         "stored with its key\n");
+            return kConfigError;
+        } else if (!std::strcmp(a, "--embed-max")) {
+            const char* value = next(nullptr);
+            const char* error = "missing argument";
+            if (!value || !cfg_parse_u32_limit(value_slice(value), true, cfg.embed_max, error)) {
+                std::fprintf(diagnostics, "%s: %s\n", a, error);
                 return kConfigError;
             }
-            cfg.embed_budget = static_cast<uint8_t>(percent);
         } else if (!std::strcmp(a, "--zc-min")) {
             const char* v = next(nullptr);
-            if (!cfg_parse_u32(v, cfg.zc_min)) {
-                std::fprintf(
-                    diagnostics,
-                    "--zc-min wants a uint32 byte count (0 disables; 2048 suggested when enabled)\n");
+            uint32_t bytes = 0;
+            if (!v || value_slice(v).n != std::strlen(v) ||
+                (std::strcmp(v, "-1") && !cfg_parse_u32(v, bytes))) {
+                std::fprintf(diagnostics, "--zc-min wants -1, 0 or a positive uint32 byte count\n");
                 return kConfigError;
             }
+            cfg.zc_min = *v == '-' ? int64_t{-1} : bytes;
         } else if (!std::strcmp(a, "--atomic")) {
             if (!cfg_parse_u32(next(nullptr), cfg.atomic) || cfg.atomic > 1) {
                 std::fprintf(diagnostics, "--atomic wants 0 or 1\n");
@@ -1898,15 +1776,6 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 return kConfigError;
             }
         } else if (!std::strcmp(a, "--place")) {
-            if (st.ratio_source == source) {
-                std::fprintf(diagnostics, "--ratio and --place are mutually exclusive\n");
-                return kConfigError;
-            }
-            if (st.ratio_source) {
-                cfg.even_ifid = cfg.even_ex = 0;
-                st.ratio_source = 0;
-            }
-            st.place_source = source;
             cfg.place = next("");
         } else if (!std::strcmp(a, "--help")) {
             // Phase 5: report help or reject an unmatched option.
@@ -1916,34 +1785,17 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "  conf file: `name value` per line, # comments; same names as the flags\n"
                 "  without the leading --; `pin no` spells --no-pin. CLI flags override the\n"
                 "  file. See tomokv.conf in the repo root for the annotated full set.\n"
-#if TOMO_SPLIT_BUILD
-                "  threading: --thread-mode 2s|1s --read-local 0|1 (defaults 2s, 0)\n"
-                "             (split/fused are mode aliases)\n"
-#else
                 "  threading: --thread-mode 1s --read-local 0|1 (defaults 1s, 0)\n"
-                "             (fused alias; split mode 2s and FLIP: tomokv-split test build)\n"
-#endif
+                "             (fused is an alias for 1s)\n"
                 "    --strict-order 0|1 (default 0) per-connection program order in every mode\n"
                 "    --reorder 0|1 (default 0) fused off/on shadow priority; 1 requires --thread-mode 1s\n"
-                "    --wb-policy 0|1|2 (default 2) flush-all|composite half|IF/ID groups\n"
-                "    --wb-small-pipe 0..64 (default 64; 0 = half rule)\n"
-                "    --wb-complete-wait-us -1|0|N (default -1: auto op age, 1000..4000us; 0 = unbounded)\n"
-                "    --wb-complete-visits 0..255 (superseded; 0 = unbounded, positive = auto)\n"
                 "  placement (default derived from allowed CPUs):\n"
-                "    --ratio io:ex               global counts, split mode only\n"
                 "    --place role@cpu,...        explicit CPUs; roles are ifid, ex\n"
-                "    --shards -1|N               default auto: min(8*executors, 256)\n"
+                "    --shards -1|N               auto: recover recorded count, else min(8*workers, 256)\n"
                 "    --shard-home shard:tid,...  complete shard-to-executor map; allows empty fillers\n"
                 "  load balancing: --key-lb 0|1 --client-lb 0|1 (defaults 1 and 0)\n"
-                "  accept placement: --accept-balance 0..255 (boot-only, default 1, 0 = kernel spread)\n"
-                "  key planner: --key-lb-damping -1|0|N (default -1, 0 = PRE policy)\n"
-#if TOMO_SPLIT_BUILD
-                "  flip controller: --flip-auto 0|1\n"
-#else
-                "  flip controller: --flip-auto 0 (accepted no-op; FLIP: tomokv-split)\n"
-#endif
-                "    --zc-min N                  owner GET borrows at >= N bytes (0=off; local reads copy)\n"
-                "    --embed-budget PERCENT      embedding allocation overhead (0..100; default 25)\n"
+                "    --zc-min N                  GET/MGET loan bytes (default 2048, 0=off, -1=measured at boot; TLS copies)\n"
+                "    --embed-max BYTES           longest string stored with its key (default 1024, 0=never)\n"
                 "  cache: --maxmemory BYTES --maxmemory-policy POLICY\n"
                 "         --maxmemory-samples N (1..64, default 5)\n"
                 "  limits: --maxclients N --timeout SECONDS --tcp-keepalive SECONDS\n"
@@ -1951,10 +1803,6 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "          --tcp-backlog N --client-output-buffer-limit CLASS HARD SOFT SECONDS ...\n"
                 "          --unixsocket PATH --unixsocketperm OCTAL\n"
                 "  network engine: --net-io uring|epoll (boot-only; default uring)\n"
-                "  NIC placement: --net-incoming-cpu 0|1 (default 1; requires pinning)\n"
-                "  NAPI polling: --net-busy-poll-us N --net-prefer-busy-poll 0|1 (default 0)\n"
-                "    --uring-recv-ring -1|0|N (boot-only; default -1=auto; N=16..1024, power of two)\n"
-                "    --pass-requests -1|0|N (boot-only; default -1=auto; requests per IO pass)\n"
                 "  TLS: --tls-port N --tls-cert-file PATH --tls-key-file PATH\n"
                 "       --tls-ca-cert-file PATH --tls-ca-cert-dir PATH\n"
                 "       --tls-auth-clients yes|no|optional --tls-protocols LIST\n"
@@ -1970,6 +1818,7 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "    --auto-aof-rewrite-percentage N --auto-aof-rewrite-min-size BYTES\n"
                 "    --aof-use-rdb-preamble yes --aof-timestamp-enabled yes|no\n"
                 "    --aof-load-truncated yes|no (boot-only recovery policy)\n"
+                "    --check-aof DIRECTORY|MANIFEST [--fix [--yes] [--from-damage]] (no server: checks, cuts)\n"
                 "  compatibility: --databases N --proto-max-bulk-len BYTES --client-query-buffer-limit BYTES\n"
                 "  security: --requirepass PASSWORD --protected-mode 0|1|yes|no\n"
                 "            --enable-debug-command no|yes|local --aclfile PATH\n"
@@ -1989,17 +1838,33 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
                 "    (ziplist and hash/zset compact aliases accepted)\n"
                 "  HyperLogLog: --hll-sparse-max-bytes BYTES (boot-only; default 3000)\n"
                 "  streams: --stream-node-max-bytes N --stream-node-max-entries N\n"
-                "  misc: --hash mix64|siphash\n"
-                "  (--mode/--wb/--nodes died with 3s, 2026-08)\n",
+                "  misc: --hash mix64|siphash\n",
                 prog);
             return kConfigHelp;
         } else {
             if (!std::strcmp(a, "--include") || !std::strcmp(a, "--rename-command") ||
                 !std::strcmp(a, "--loadmodule")) {
-                std::fprintf(diagnostics, "%s is unsupported: include needs ordered recursive file expansion; rename-command needs registry and ACL remapping; modules cannot be loaded\n", a);
+                std::fprintf(
+                    diagnostics,
+                    "%s is unsupported: include needs ordered recursive file expansion; rename-command needs registry and ACL remapping; modules cannot be loaded\n",
+                    a);
                 return kConfigError;
             }
             std::fprintf(diagnostics, "unknown argument '%s' (see --help)\n", a);
+            // An option of 1.2 stops the server, even one that is set to zero. Say that it is known.
+            for (const char* old :
+                 {"ratio", "flip-auto", "wb-policy", "wb-small-pipe", "wb-complete-wait-us",
+                  "wb-complete-visits", "pass-requests", "uring-recv-ring", "accept-balance",
+                  "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll", "key-lb-damping"})
+                if (!std::strncmp(a, "--", 2) && !std::strcmp(a + 2, old))
+                    std::fprintf(diagnostics,
+                                 "'%s' ended with TomoKV 1.2. Remove it, see "
+                                 "\"Upgrading to 1.3\" in the configuration guide.\n",
+                                 old);
+            return kConfigError;
+        }
+        if (missing_value) {
+            std::fprintf(diagnostics, "%s: wrong number of arguments\n", a);
             return kConfigError;
         }
     }
@@ -2011,31 +1876,6 @@ inline int /* TOMO_TOOL_BIND parse_config_args */ parse_config_args(
 // locale object, without publishing state. Returns Parsed or the first Error with a
 // stderr diagnostic; numeric field validation also relies on the individual parsers.
 inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cfg) {
-    if (cfg.net_incoming_cpu > 1 || cfg.net_prefer_busy_poll > 1 ||
-        cfg.net_busy_poll_us > INT_MAX || (cfg.net_incoming_cpu && !cfg.pin_threads)) {
-        std::fprintf(stderr, "invalid network polling settings; --net-incoming-cpu requires pinning\n");
-        return kConfigError;
-    }
-    if (cfg.embed_budget > 100) {
-        std::fprintf(stderr, "--embed-budget wants a percentage from 0 to 100\n");
-        return kConfigError;
-    }
-    if (cfg.wb_small_pipe > kRobWindow || cfg.wb_complete_visits > UINT8_MAX) {
-        std::fprintf(stderr, "--wb-small-pipe wants 0..64; --wb-complete-visits wants 0..255\n");
-        return kConfigError;
-    }
-    if (cfg.wb_complete_wait_us < -1) {
-        std::fprintf(stderr, "--wb-complete-wait-us wants -1, 0 or a positive integer\n");
-        return kConfigError;
-    }
-    if (cfg.wb_policy < 0 || cfg.wb_policy > 2) {
-        std::fprintf(stderr, "--wb-policy wants 0, 1 or 2\n");
-        return kConfigError;
-    }
-    if (cfg.accept_balance > 255) {
-        std::fprintf(stderr, "--accept-balance wants 0..255\n");
-        return kConfigError;
-    }
     if (cfg.key_lb > 1 || cfg.client_lb > 1) {
         std::fprintf(stderr, "--key-lb and --client-lb want 0 or 1\n");
         return kConfigError;
@@ -2044,30 +1884,12 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
         std::fprintf(stderr, "--shard-home must contain shard:thread pairs\n");
         return kConfigError;
     }
-    if (thread_mode_split(cfg.thread_mode) && cfg.read_local) {
-        std::fprintf(stderr, "--read-local 1 requires --thread-mode 1s\n");
-        return kConfigError;
-    }
-    if (thread_mode_split(cfg.thread_mode) && cfg.reorder == 1) {
-        std::fprintf(stderr, "--reorder 1 requires --thread-mode 1s\n");
-        return kConfigError;
-    }
     if (cfg.strict_order > 1) {
         std::fprintf(stderr, "--strict-order wants 0 or 1\n");
         return kConfigError;
     }
     if (cfg.reorder > 1) {
         std::fprintf(stderr, "--reorder wants 0 or 1\n");
-        return kConfigError;
-    }
-    if (!thread_mode_split(cfg.thread_mode) && (cfg.even_ifid || cfg.even_ex)) {
-        std::fprintf(
-            stderr,
-            "--ratio is unavailable with --thread-mode 1s: every thread handles networking and execution\n");
-        return kConfigError;
-    }
-    if (!thread_mode_split(cfg.thread_mode) && cfg.flip_auto) {
-        std::fprintf(stderr, "--flip-auto is unavailable with --thread-mode 1s\n");
         return kConfigError;
     }
     if (cfg.databases < 1 || cfg.databases > 256) {
@@ -2085,6 +1907,10 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
         return kConfigError;
     }
     freelocale(collate);
+    if (!cfg.port && !cfg.tls_port && !(cfg.unixsocket && *cfg.unixsocket)) {
+        std::fprintf(stderr, "boot requires a TCP, TLS or Unix listener\n");
+        return kConfigError;
+    }
     if (cfg.port && cfg.tls_port && cfg.port == cfg.tls_port) {
         std::fprintf(stderr, "port and tls-port must be different listeners\n");
         return kConfigError;
@@ -2098,9 +1924,7 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
             std::fprintf(stderr, "tls-port requires tls-key-file\n");
             return kConfigError;
         }
-        if (cfg.tls_auth_clients != TlsAuthClients::No &&
-            (!cfg.tls_ca_cert_file || !*cfg.tls_ca_cert_file) &&
-            (!cfg.tls_ca_cert_dir || !*cfg.tls_ca_cert_dir)) {
+        if (!cfg_tls_auth_valid(cfg, cfg.tls_auth_clients)) {
             std::fprintf(
                 stderr,
                 "tls-auth-clients yes or optional requires tls-ca-cert-file or tls-ca-cert-dir\n");
@@ -2113,7 +1937,7 @@ inline int /* TOMO_TOOL_BIND validate_config */ validate_config(const Config& cf
             "Configuring Redis with users defined in redis.conf and at the same setting an ACL file path is invalid. This setup is very likely to lead to configuration errors and security holes, please define either an ACL file or declare users directly in your redis.conf, but not both.\n");
         return kConfigError;
     }
-    if (cfg.shards != Config::kShardsAuto && (cfg.shards == 0 || cfg.shards > 256)) {
+    if (cfg.shards != Config::kShardsAuto && (cfg.shards == 0 || cfg.shards > kMaxShards)) {
         std::fprintf(stderr, "shards must be between 1 and 256\n");
         return kConfigError;
     }
@@ -2313,9 +2137,10 @@ inline bool load_conf_file(const char* path, std::vector<std::string>& store,
             config_file_error(lineno, first, "wrong number of arguments");
             return false;
         }
-        const bool variadic = (process >= 0 && process_configs[process].arity != 1) ||
-            words[0] == "rename-command" || words[0] == "loadmodule" ||
-            words[0] == "bind" || words[0] == "user" || words[0] == "save" || words[0] == "client-output-buffer-limit" ||
+        const bool variadic =
+            (process >= 0 && process_configs[process].arity != 1) || words[0] == "rename-command" ||
+            words[0] == "loadmodule" || words[0] == "bind" || words[0] == "user" ||
+            words[0] == "save" || words[0] == "client-output-buffer-limit" ||
             words[0] == "shutdown-on-sigint" || words[0] == "shutdown-on-sigterm" ||
             words[0] == "latency-tracking-info-percentiles";
         if ((valueless && words.size() != 1) ||

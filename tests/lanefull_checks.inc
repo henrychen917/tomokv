@@ -1,20 +1,22 @@
 // Included inside CoreConcurrencyTest. Real parser/executor and INFO handlers; no listener,
-// worker, socket traffic or measurement. Mutation recipes live in `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tools/lanefull_controls.py`.
+// worker, socket traffic or measurement.
 inline static uint64_t lane_owner_publications = 0;
 static void lane_published(const Task&) { ++lane_owner_publications; }
 
 template <bool Fused>
 static void lanefull_dispatch(uint32_t databases, bool mget) {
     Fixture<Fused> f(false, 8, 16, databases, 6, true);
-    ExLoopT<true> reader;
+    ExLoop reader;
     reader.srv_ = &f.server;
     reader.self_ = &f.server.thread(f.io_id);
-    reader.cached_now_ms_ = reader.realtime_ms();
+    reader.cached_now_ms_ = now_realtime_ms();
     reader.read_local_.impl = std::make_unique<ReadLocalExImpl>();
     auto& lane = reader.read_local_impl();
     lane.lane = std::make_unique<ReadLocalExImpl::LaneEntry[]>(kInboxSlots);
     lane.lane_fallbacks = std::make_unique<ReadLocalFallbackReason[]>(kInboxSlots);
     require(lane.deferred.init(&f.server, reader.self_), "lanefull: QSBR fixture initialized");
+    reader.self_->bind_read_local_retire_sink(*lane.deferred.sink());
+    reader.self_->set_read_local_lane_active(true);
     reader.bind_fused_completion(nullptr, [](void*, Client*) {});
     reader.refresh_live_config();
     f.io.fused_executor_ = &reader;
@@ -82,8 +84,14 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
         std::vector<unsigned> replies(count, 0);
         unsigned retired = 0;
         for (unsigned pass = 0; pass < 256 && retired < count * depth; ++pass) {
+            // F2 owns the retry turn after a lane-capacity refusal. A fresh
+            // parser entry is forbidden until that turn releases the client.
+            f.io.capacity_wait_retry([&](Client* c) {
+                require(parse(*c) == IoLoop::DispatchResult::Progress,
+                        "lanefull: retained parser makes progress on its turn");
+            });
             for (unsigned i = 0; i < count; ++i) {
-                if (clients[i].rpos() == clients[i].rlen()) continue;
+                if (clients[i].rpos() == clients[i].rlen() || clients[i].capacity_wait()) continue;
                 require(parse(clients[i]) == IoLoop::DispatchResult::Progress,
                         "lanefull: deferred parser retains progress");
                 require(lane_owner_publications == 0,
@@ -94,6 +102,7 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
                             "lanefull: unconsumed input has admitted work to drain");
                 }
             }
+            require(lane_owner_publications == 0, "lanefull: retry never hands off a clean read");
             reader.drain_local_reads();
             for (unsigned i = 0; i < count; ++i) {
                 clients[i].rob().drain([&](Op& op) {
@@ -127,20 +136,21 @@ static void lanefull_dispatch(uint32_t databases, bool mget) {
         // Watermark service is now capacity pressure too: it runs before the next
         // connection batch. GET batches still exceed the cap; MGET's one-command
         // fence limits it to one lane entry per connection before the watermark.
-        pressure[phase] = full[phase] +
-            f.server.rl_drain_counters(f.io_id).parser_drains.load() - parser_before;
+        pressure[phase] =
+            full[phase] + f.server.rl_drain_counters(f.io_id).parser_drains.load() - parser_before;
     }
-    std::fprintf(stderr, "lanefull pressure db=%u mget=%u full=%llu/%llu/%llu pressure=%llu/%llu/%llu quota=%llu\n",
-                databases, mget, (unsigned long long)full[0], (unsigned long long)full[1],
-                (unsigned long long)full[2], (unsigned long long)pressure[0],
-                (unsigned long long)pressure[1], (unsigned long long)pressure[2],
-                (unsigned long long)quota[1]);
+    std::fprintf(
+        stderr,
+        "lanefull pressure db=%u mget=%u full=%llu/%llu/%llu pressure=%llu/%llu/%llu quota=%llu\n",
+        databases, mget, (unsigned long long)full[0], (unsigned long long)full[1],
+        (unsigned long long)full[2], (unsigned long long)pressure[0],
+        (unsigned long long)pressure[1], (unsigned long long)pressure[2],
+        (unsigned long long)quota[1]);
     require(pressure[1] > pressure[0], "lanefull: capped pressure must exceed uncapped pressure");
-    require(mget ? full[1] == 0 && pressure[1] > 0 : full[1] > 0,
-            "lanefull: GET reaches lane-full; fenced MGET reaches watermark service");
-    require(mget || quota[1] > 0, "lanefull: fair-share quota window did not open");
+    require(full[1] > 0, "lanefull: GET and MGET reach lane-full");
     require(full[2] == full[0] && quota[2] == quota[0] && pressure[2] == pressure[0],
             "lanefull: cap reset must restore derived-lane admission");
+    f.leave_read_local();
     lane.deferred.drain_shutdown();
     for (uint32_t sid = 0; sid < f.server.nshards(); ++sid)
         f.server.shard(sid).store().configure_read_local(false, {});
@@ -218,7 +228,6 @@ inline static constexpr LaneCounter lane_counters[] = {
     {"read_local_fallback_seq_churn", 128, true, false},
     {"read_local_fallback_generation", 136, true, false},
     {"read_local_defer_lane_full", 152, false, false},
-    {"read_local_defer_quota", 160, false, false},
     {"read_local_mget_local_hits", 168, false, false},
     {"read_local_mget_fallback_multi", 176, false, true},
     {"read_local_mget_fallback_watch", 184, false, true},
@@ -237,8 +246,6 @@ inline static constexpr LaneCounter lane_counters[] = {
     {"read_local_arms", 296, false, false},
     {"read_local_write_ring_sidecars", 304, false, false},
     {"read_local_write_ring_records", 312, false, false},
-    {"read_local_fallback_order_fence", 144, true, false},  // rlorder: in the aggregate
-    {"read_local_order_fence_opens", 288, false, false},    // rlorder
 };
 static void lanefull_info(uint32_t databases, bool legacy_schema = false) {
     Fixture<true> f(false, 8, 16, databases, 6, true);
@@ -259,6 +266,10 @@ static void lanefull_info(uint32_t databases, bool legacy_schema = false) {
         op.push_arg(Slice("STATS"));
         command_lookup(Slice("INFO"))->handler(f.server.shard(0), op);
         const std::string body(op.reply.data(), op.reply.size());
+        for (const char* key :
+             {"read_local_defer_quota:", "read_local_fallback_order_fence:",
+              "read_local_order_fence_opens:", "read_local_hash_fallback_order_fence:"})
+            require(body.find(key) == std::string::npos, "retired read-local diagnostic");
         // Presence is explicit; absence is never parsed as the numeric zero.
         for (const char* key :
              {"read_local_fallback_lane_full:", "read_local_mget_fallback_lane_full:"})

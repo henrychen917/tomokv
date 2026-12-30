@@ -105,7 +105,15 @@ struct Collapse11Rig {
         client.rob().publish();
         for (uint32_t i = 0; i < dispatch.nshards; ++i)
             post(Task{&client, id, xshard_dispatch_shard(dispatch, i), dispatch.state});
+        // S1 may end this visit after the first whole fragment. Keep B
+        // stopped and charge at most one pass per posted A fragment.
         pass(f.source);
+        if (!pending(s1) || !pending(s2)) {
+            require(pending(s1) != pending(s2) && op.state.load() != OpState::Done &&
+                        f.server.thread(f.source).notified_task_depth_capped(2) == 1,
+                    "one A fragment left across an S1 cut");
+            pass(f.source);
+        }
         require(op.state.load() != OpState::Done && pending(s1) && pending(s2),
                 "owner A installed its two records; the group waits for owner B");
         pass(f.destination);

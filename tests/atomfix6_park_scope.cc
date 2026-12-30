@@ -39,7 +39,7 @@ struct CoreConcurrencyTest {
         }
     }
     template <bool Fused>
-    [[gnu::noinline]] static void poll(ExLoopT<Fused>& loop) {
+    [[gnu::noinline]] static void poll(ExLoop& loop) {
         loop.service_atomic_deferred();
     }
     template <bool Fused>
@@ -48,16 +48,15 @@ struct CoreConcurrencyTest {
         cfg.atomic = 1;
         cfg.databases = kSingleDatabase ? 1 : 16;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.thread_mode = ThreadMode::Fused;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         Server server;
         need(server.prepare_boot(cfg) && server.init(cfg), "gate geometry");
         command_bind_server(&server);
         const auto owner = server.worker_of_shard(0);
-        auto loop = std::make_unique<ExLoopT<Fused>>();
+        auto loop = std::make_unique<ExLoop>();
         loop->srv_ = &server;
         loop->self_ = &server.thread(owner);
         loop->cached_now_ms_ = 1000;

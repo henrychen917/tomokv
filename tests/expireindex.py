@@ -2,7 +2,7 @@
 # ExpireIndex growth/shrink battery.
 #   python3 tests/expireindex.py <host> <port>
 #
-# Guards two efficiency defects that were REPRODUCED on a live server (see NOTES-XPERF2.md):
+# Guards two efficiency defects that were REPRODUCED on a live server:
 #   1. growing the volatile-key sidecar moved every entry in ONE pass, so a single ordinary SET
 #      stalled its executor -- and therefore its whole shard -- for 18ms at 734k volatile keys and
 #      77ms at 2.9M.  Vanilla redis 7.4 is flat at ~32us over the same range.
@@ -244,7 +244,7 @@ def leg_zero_transition(c):
           "expires=%d want>=%d" % (reached, ZERO_BURST))
     ratio = zero / ctl
     # Induce by restoring the all-time-high table memset at live->0 (measured PRE 2.03x,
-    # POST 1.01x in NOTES-XPERF2.md). This is a release performance claim, not delete semantics.
+    # POST 1.01x). This is a release performance claim, not delete semantics.
     release_check("live->0 DEL <= %.2fx a neighbouring DEL" % MAX_ZERO_RATIO, ratio <= MAX_ZERO_RATIO,
           "ctl=%.2fus zero=%.2fus ratio=%.2f" % (ctl, zero, ratio))
     # NEGATIVE CONTROL: same burst size, no deadlines. The DEL that empties the keyspace then never

@@ -396,7 +396,7 @@
       ],
       "category": "D",
       "name": "aclkeys",
-      "detail": "Restricted BLPOP timeout is treated as a key before parking. Leave 337/338 to aclkeys; retain the first audit's witness patch and failure logs, and require mainline's strict parked-client witness on the eventual production fix.",
+      "detail": "Restricted BLPOP timeout is treated as a key before parking.",
       "witnesses": []
     },
     {

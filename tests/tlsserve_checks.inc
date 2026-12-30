@@ -172,7 +172,7 @@ void okay_reply(Op& op) {
     if constexpr (Coded)
         op.reply_code_ = static_cast<uint8_t>(ReplyCode::Ok);
     else
-        op.reply.append("+OK\r\n", 5);
+        op.sink().append("+OK\r\n", 5);
 }
 
 template <Transport T, bool Ep, bool Coded, unsigned Call>
@@ -205,7 +205,7 @@ void matrix() {
             std::memcpy(op.direct, "+DIRECT\r\n", 9);
             op.direct_len = 9;
             std::string spill(4097, 's');
-            op.reply.append(spill.data(), spill.size());
+            op.sink().append(spill.data(), spill.size());
             require(call(f) && staged(f.c) == "+DIRECT\r\n" + spill, "direct-spill-bytes");
             f.accounting(1, 1);
         });
@@ -376,7 +376,7 @@ inline void run() {
             [](void*, Client&) { return false; }, &now, &signals);
         Op* op = c.rob().acquire();
         require(op, "suppressed borrow acquired");
-        op->reply.append("$8\r\n", 4);
+        op->sink().append("$8\r\n", 4);
         op->zc_ptr = state.payload.data();
         op->zc_len = 8;
         op->zc_shard = 7;

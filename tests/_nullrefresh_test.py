@@ -236,17 +236,15 @@ class PromotionControls(unittest.TestCase):
         binary = cls.root / 'build/frozen-server'
         shutil.copy2(shutil.which('true'), binary)  # ELF identity fixture, never run.
         cls.binary = dict(path=str(binary), sha256=receipt.object_file(binary)[1])
-        # Keep all 181 cells and every raw ABBA block. Two server threads are
-        # sufficient to retain both split roles; duplicating their counters 16x
-        # only inflates JSON/copies/replay in each mutation control. The separate
-        # saturation suite retains inactive-peer and many-thread role checks.
+        # Keep the full fused inventory and every raw ABBA block. Two workers
+        # cover peer accounting without replicating counters in every mutation.
         # Geometry here is metadata, never an instruction to run on these CPUs.
         cls.env = dict(uname=list(os.uname()), python_runtime=cls.fp['python'],
             server_physical=[0, 1], server_smt=[], server_cpus=[0, 1],
             load_physical=list(range(32, 64)), load_smt=[],
             load_cpus=list(range(32, 64)), split_ratio='1:1',
             port=8700, permitted_ports=[8700], load_instance_ceiling=16,
-            keys=2000000, data_bytes=64, key_pattern='P:P', atomic='per-cell', split_flip_auto=0,
+            keys=2000000, data_bytes=64, key_pattern='P:P', atomic='per-cell',
             memtier_path=str(binary), memtier_sha256=cls.binary['sha256'], memtier_version='identity fixture; never executed',
             population_by_arm={'A': 'wire', 'B': 'wire'})
         config = fixture_measurements()
@@ -501,7 +499,9 @@ class PromotionControls(unittest.TestCase):
                                       output=self.root / 'build/epoll-freeze.json')
             receipt.freeze_null(self.root, args)
             campaign = receipt.read_json(args.output)
-            self.assertEqual(campaign['inventory']['count'], 32)
+            expected = [f'h{i:02}-epoll' for i in range(1, 17)]
+            self.assertEqual(campaign['inventory']['count'], len(expected))
+            self.assertEqual([cell['id'] for cell in campaign['inventory']['cells']], expected)
             self.assertEqual(campaign['inventory']['path'], 'tests/netio_cells.txt')
             receipt.current_campaign(self.root, campaign)
             previous = self.standing.read_bytes()
@@ -875,7 +875,8 @@ class PromotionControls(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         with self.assertRaisesRegex(ValueError, 'comparison reporting-only:'):
                             evidence.validate_comparison(changed, promoted, now=time.time())
-                print('UNRESOLVED freeze/promote + comparison: 180 PASS evidence, h01 reporting-only; old veto/refusal-removal detected')
+                print(f'UNRESOLVED freeze/promote + comparison with {len(cells) - 1} PASS cells, '
+                      'h01 reporting-only, old veto/refusal-removal detected')
         finally:
             config_path.write_bytes(original)
 
@@ -1119,7 +1120,7 @@ class ExemptionControls(unittest.TestCase):
         fp = instrument_fingerprint(ROOT)
         env = copy.deepcopy(PromotionControls.env)
         cells = [abba.Cell('tail32', '1s', 0, 1, 1, 'REORDER', 32, 512, score='p999', mix='8:2'),
-                 abba.Cell('latency', '2s', 0, 1, 1, 'GET', 1, 512),
+                 abba.Cell('latency', '1s', 0, 1, 1, 'GET', 1, 512),
                  abba.Cell('deep_rate', '1s', 0, 1, 1, 'GET', 32, 512, score='rate')]
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             path = Path(tmp) / 'calibration.json'

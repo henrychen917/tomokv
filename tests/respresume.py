@@ -18,7 +18,7 @@ import statistics
 import threading
 import time
 
-from _lib import Conn, RespError, encode
+from _lib import Conn, RespError, encode, landed
 from netcap import client_rows, wait_for
 
 
@@ -183,14 +183,8 @@ def neighbour(args):
     with closing(Conn(args.host, args.port, timeout=15)) as b:
         assert b.must('CONFIG', 'GET', 'client-lb') == [b'client-lb', b'0'], 'freeze owners'
         owner = b.must('DEBUG', 'IO-THREAD')
-        a = None
-        for _ in range(128):
-            c = Conn(args.host, args.port, timeout=15)
-            if c.must('DEBUG', 'IO-THREAD') == owner:
-                a = c
-                break
-            c.close()
-        assert a is not None, 'no same-owner neighbour found; cannot skip'
+        a = landed(lambda: Conn(args.host, args.port, timeout=15),
+                   lambda c: c.must('DEBUG', 'IO-THREAD'), owner)
         with closing(a):
             ident = a.must('CLIENT', 'ID')
             payload = trickle_frame(2000000)

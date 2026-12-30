@@ -632,7 +632,7 @@ def main():
     p.add_argument("--geometry", choices=("auto", "debug", "none"), default="auto")
     p.add_argument("--require-atomic", type=int, choices=(0, 1), default=None,
                    help="fail setup unless CONFIG GET atomic returns this (TomoKV)")
-    p.add_argument("--require-mode", choices=("1s", "2s"))
+    p.add_argument("--require-mode", choices=('1s',))
     p.add_argument("--require-read-local", type=int, choices=(0, 1))
     p.add_argument("--require-reorder", type=int, choices=(0, 1))
     p.add_argument("--json", default=None, help="write the summary JSON here")

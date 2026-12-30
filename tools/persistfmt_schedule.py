@@ -36,7 +36,7 @@ bool persistfmt_marker(const char* suffix, uint32_t producer = UINT32_MAX) {
 }
 '''
 text = text.replace('namespace tomo {', 'namespace tomo {\n' + declaration, 1)
-writer_guard = '    if (!configured_ || writer.id() != writer_tid_ || fd_ < 0 || failed()) return 0;'
+writer_guard = '    if (!writer_is(writer.id()) || fd_ < 0) return 0;'
 assert text.count(writer_guard) == 1
 text = text.replace(writer_guard, writer_guard + '''
     // Leave the fused writer free to finish its FLUSH owner work before the
@@ -47,7 +47,7 @@ text = text.replace(writer_guard, writer_guard + '''
         return 0;
     }
 ''')
-before_gate = '        if (!reply_gate_ready(front.target)) {'
+before_gate = '        if (!reached(front.target)) {'
 assert text.count(before_gate) == 1
 text = text.replace(before_gate, '''
         if (persistfmt_armed() && persistfmt_schedule.load() < 2) {

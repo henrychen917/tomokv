@@ -1,146 +1,162 @@
-// BUGS9: ordered retry of frames refused for shared capacity. Included at the end of IoLoop's
-// class body (its members are appended there, so every existing IoLoop offset stays fixed).
-//
-// Why. A frame refused by a full owner inbox (the plain scatter arm's room check,
-// dispatch_atomic_scatter, the ordinary post) or by a full atomic window stays unconsumed in its
-// connection's read buffer, and was retried only at that connection's next visit of the active
-// set. Every IO pass parses the fresh frames of its receive completions (epoll readiness) first,
-// and those took the inbox room the previous pass's owner turns had freed and the credits its
-// retirements had returned. Under whole-pipeline multi-key bursts the connections whose clients
-// kept sending cycled through that capacity, while a connection that had lost once (its whole
-// pipeline buffered, nothing in flight, its client waiting for replies) was refused on every
-// visit: up to 10 s in the bugs9 diagnostic (docs/fix/bugs9: 64 connections on 2 IO threads,
-// pipelines of 32 MSET frames of 32 keys; full window at --atomic 1, full inboxes at --atomic 0;
-// io_uring and epoll alike).
-//
-// What. Arrival order among the refused: a connection joins this IO's FIFO when a frame of it is
-// refused for capacity, and every pass retries the members, oldest first, BEFORE that pass's
-// receive completions parse anything. A member refused again keeps its place and ends the retry
-// (the room is gone and the members behind it would only be refused too); any other outcome
-// (dispatched up to its batch, no complete frame, closing, held for another reason) leaves the
-// FIFO, and its later frames compete as before. A member held by the full window keeps its place
-// too. The FIFO orders one IO; the window is shared by every IO, whose fresh frames could still
-// take each freed credit first, so the window refusals also need the full-window waiver
-// (Server::atomic_admit_over: a connection that holds no admitted group is admitted above a full
-// window, overshoot bounded by the limit). It applies on every admission path that serves a
-// connection (scatter groups, scripts, resumed blocking moves, EXEC, FLUSH): a waiver for some
-// paths only kept the window above its limit and starved the others (blockwake f8: a resumed
-// BLMOVE behind MSET hogs). Only the order in which refused frames are parsed and admitted
-// changes, never what a command does. Cost: one predicted-false test per pass; the rest runs only
-// after a refusal. A close or a migration takes the connection out first (capacity_wait_forget),
-// so every member is a live connection of this IO.
+// Included inside IoLoop. Only the line may retry an enrolled head, even
+// when a new receive, completion or active walk also visits the connection.
+#include "admission_line.inc"
 
-// The default engine gives buffered MSETs a chance to use normal credits
-// before borrowing. Timestamp the FIFO entry once, including an initial
-// refusal with older groups in flight. A retry can become waiver-eligible
-// when those retire. Keep the timestamp off the Client's routing line.
-struct CapacityWaiter {
-    Client* client;
-#if !TOMO_STRICT_BUILD
-    uint64_t joined_us;
-#endif
-};
-std::deque<CapacityWaiter> capacity_waiters_;
-Client* capacity_refused_ = nullptr;  // cleared before each FIFO parse
+// After arm_blocked, subscribe once even if fresh and published work
+// both wait. A replacement needs the snapshot bit clear, even when the
+// ordinary credit pool is exhausted or a census barrier is still raised.
+bool capacity_credit_ready() {
+    const auto& local = self_->atomic_admission_state();
+    if (!local.credit_wait && !local.queued && !multi_barrier_) return false;
+    return srv_->atomic_credit_wait_arm(self_->id()) ||
+           (multi_barrier_ && !srv_->txn_retry_held());
+}
 
-[[gnu::cold, gnu::noinline]] void capacity_wait_join(Client* c) {
-    capacity_refused_ = c;
-    if (c->capacity_wait()) return;
-    try {
-#if TOMO_STRICT_BUILD
-        capacity_waiters_.push_back({c});
-#else
-        capacity_waiters_.push_back({c, wb_clock_.now_us});
-#endif
-    } catch (const std::bad_alloc&) {
-        c->retry_batch();  // no FIFO entry to wake this hold
-        return;  // still retried at its active visits, as before
-    }
-    c->set_capacity_wait(true);
-    // A lost credit CAS can request a batch retry while there is still
-    // room. Keep INFO's BUGS9 witness specific to observed capacity pressure.
-    if (c->batch_wait() && srv_->atomic_credit_pool()) return;
-    auto& joins = self_->atomic_admission_state().capacity_waits;
-    joins.store(joins.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-}
-[[gnu::cold, gnu::noinline]] void capacity_wait_forget(Client* c) {
-    if (!c->capacity_wait()) return;
-    c->set_capacity_wait(false);
-    for (auto it = capacity_waiters_.begin(); it != capacity_waiters_.end(); ++it)
-        if (it->client == c) {
-            capacity_waiters_.erase(it);
-            break;
-        }
-}
-bool capacity_wait_window_held(Client* c) const {
-    if (!c->atomic_backpressure() || srv_->atomic_can_admit(self_->id())) return false;
-#if TOMO_STRICT_BUILD
-    if (c->strict_order_parked()) return false;  // its own order, not the window
-#endif
-    return true;
-}
-#if !TOMO_STRICT_BUILD
-// One normal window turns over in ~0.75 ms at 1.37M groups/s. Allow
-// several turnovers, using the monotonic IO pass cut, never a sleep in
-// the parser. A blocked head must not extend another connection's wait.
-static constexpr uint32_t kBatchGraceUs = 4'000;
-void capacity_batch_resume() {
-    if (capacity_waiters_.empty()) return;
-    const bool room = srv_->atomic_can_admit(self_->id());
-    if (!room && wb_clock_.now_us - capacity_waiters_.front().joined_us < kBatchGraceUs) return;
-    // Join times are ordered. Only the unexpired suffix can still defer.
-    for (auto it = capacity_waiters_.rbegin();
-         it != capacity_waiters_.rend() && !it->client->capacity_expired(); ++it) {
-        if (wb_clock_.now_us - it->joined_us >= kBatchGraceUs)
-            it->client->expire_capacity_wait();
-        else if (room && it->client->batch_wait())
-            it->client->retry_batch();
+// What came while a frame waited goes along with it, as if it had come at once. A batch that arrives
+// in two pieces would otherwise wait twice, because its second piece has to queue behind everyone.
+void capacity_take_along(CapacityWaiter& head, PassRequests* pass) {
+    Client* c = head.client;
+    PassRequests::Gate* gate = nullptr;
+    if (pass)
+        if (auto it = pass->paused.find(c); it != pass->paused.end() &&
+            it->second.client_id == c->id() && it->second.dispatch == head.frame) gate = &it->second;
+    if (gate && gate->window_open) return;  // a visit that was interrupted
+    head.bytes = c->rlen() - c->rpos();
+    head.end = head.frame + kRobWindow - c->rob().in_flight();
+    if (gate) {
+        gate->bytes = head.bytes;
+        gate->end = head.end;
     }
 }
-// The pre-park sweep resets credit_wait. Publish again for a buffered
-// MSET and cap the park at the earliest deadline, even behind a blocked
-// head. atomic_credit_wait_arm rechecks for room after arming the wake.
-[[gnu::cold, gnu::noinline]] void capacity_batch_park() {
-    for (const auto& waiter : capacity_waiters_) {
-        if (!waiter.client->batch_wait()) continue;
-        self_->atomic_admission_state().credit_wait = true;
-        const uint64_t age = wb_clock_.now_us - waiter.joined_us;
-        wb_clock_.defer_for(age < kBatchGraceUs ? kBatchGraceUs - age : 0);
-        break;
-    }
-}
-#endif
-// Parse is the caller's parser entry (run_loop passes parse_entry; its R7 copy r7_parse_entry).
+
 template <class Parse>
 [[gnu::cold, gnu::noinline]] uint32_t capacity_wait_retry(Parse&& parse) {
     uint32_t work = 0;
-#if !TOMO_STRICT_BUILD
-    capacity_batch_resume();
-#endif
-    for (size_t visits = capacity_waiters_.size(); visits && !capacity_waiters_.empty(); --visits) {
-        Client* c = capacity_waiters_.front().client;
-        if (!c->closing() && c->rpos() < c->rlen() && !c->scatter_barrier()) {
-#if !TOMO_STRICT_BUILD
-            if (c->batch_wait()) break;  // still full, grace remains: keep first claim
-#endif
-            if (c->atomic_backpressure()) {
-                script_window_resume(*srv_, scatter_pool_, self_->id(), *c);
-                if (capacity_wait_window_held(c)) break;  // keeps its place
-            }
-            if (!c->parse_backpressure()) {
-                capacity_refused_ = nullptr;
-                const uint32_t rpos = c->rpos();
-                parse(c);
-                if (c->rpos() != rpos) work++;
-                // A protocol error can close it inside the parse; the close already forgot it.
-                if (capacity_waiters_.empty() || capacity_waiters_.front().client != c) continue;
-                mark_active(c);
-                if (capacity_refused_ == c) break;  // refused again: keeps its place
-            }
+    self_->task_line().fresh = {};
+    auto* pass = pass_requests_local;
+    // Preserve the list's resource order while draining a finite cohort.
+    // A ready head that re-refuses cannot take another turn ahead of the
+    // unvisited tail. Later joins do not lengthen an inherited cohort.
+    const bool carried = std::exchange(capacity_carried_, false) && pass &&
+                         std::any_of(capacity_waiters_.begin(), capacity_waiters_.end(),
+                                     [](const auto& h) { return h.owed; });
+    const auto io = self_->id();
+    auto& local = self_->atomic_admission_state();
+    // Skip barred groups for this walk, leaving their order intact. Every actual group
+    // admission checks again. A change during the walk is also seen before parking.
+    const bool barred = local.queued.groups && srv_->group_barred(io);
+    bool shut = !srv_->atomic_window_room(io) && !srv_->atomic_window_patience(io);
+    bool whole = true;
+    std::optional<Server::DispatchPass> controls;  // taken once for all turns, as in the active walk
+    auto cursor = capacity_waiters_.begin();
+    for (size_t left = capacity_waiters_.size(); left && cursor != capacity_waiters_.end(); --left) {
+        if (!carried && !capacity_mixed_ && (shut || !local.queued.eligible(barred))) {
+            whole = false;
+            break;
         }
-        capacity_waiters_.pop_front();
+        auto it = cursor++;
+        auto& head = *it;
+        const bool owed = std::exchange(head.owed, false);
+        Client* c = head.client;
+        if (!c) { capacity_waiters_.erase(it); continue; }
+        if (capacity_only_room(head) &&
+            (shut || !atomic_window::Line::eligible(head.credit, barred)))
+            continue;
+        const bool gone = head.move ? !c->blocked() : (!c->has_input() || c->scatter_barrier());
+        if (c->closing() || gone || head.frame != c->rob().dispatch_id()) {
+            capacity_credit(head);
+            capacity_waiters_.erase(it);
+            c->set_capacity_wait(false);
+            mark_active(c);  // the walk may have left it to this line
+            continue;
+        }
+        // The seal that had stopped this frame is over. The walk would find that out behind this
+        // visit, and then nothing brings this worker back for the frame.
+        if (c->boundary_backpressure() && !srv_->handoff_sealed(io) && !boundary_dispatch_paused())
+            c->set_boundary_backpressure(false);
+        if (c->atomic_backpressure()) script_window_resume(*srv_, scatter_pool_, io, *c);
+        if (c->parse_backpressure()) continue;  // a script or cut can still be waiting
+        if (!capacity_changed(head) && !capacity_fits(head)) {
+            capacity_protect(head);
+            continue;
+        }
+        if (pass) {
+            if ((carried && !owed) || pass->full()) {
+                head.owed = !carried || owed;
+                capacity_carried_ |= head.owed;
+                if (atomic_window::Line::eligible(head.credit, barred)) shut = true;
+                ++pass->skipped;
+                capacity_protect(head);
+                self_->task_line().changed.store(true, std::memory_order_release);
+                continue;
+            }
+            ++pass->wait_visits;
+            pass->retried.insert(c);
+            pass->retrying = true;
+        }
+        if (controls) controls->renew();
+        else controls.emplace(*srv_, io);
+        if (!std::exchange(head.begun, true)) capacity_take_along(head, pass);
+        capacity_turn_ = &head;
+        capacity_refused_ = nullptr;
+        // A rise in the middle of the walk belongs to the first skipped waiter.
+        local.turn = !shut;
+        const auto before = c->rpos();
+        if (head.move) {
+            if (capacity_resume_move(c)) {
+                enqueue_serve(c);
+                ++work;
+            }
+        } else parse(c);
+        local.turn = false;
+        shut = shut || !srv_->atomic_window_room(io);
+        if (pass) pass->retrying = false;
+        // A protocol error can unlink and close the current member.
+        if (!capacity_turn_) continue;
+        capacity_turn_ = nullptr;
+        const auto bytes = c->rpos() - before;
+        const bool advanced = bytes || c->rob().dispatch_id() != head.frame;
+        work += advanced;
+        head.bytes -= std::min(head.bytes, bytes);
+        mark_active(c);
+        if (capacity_refused_ == c) {
+            if (!head.demand.empty()) {
+                if (capacity_fits(head))
+                    self_->task_line().changed.store(true, std::memory_order_release);
+                capacity_protect(head);
+            }
+            continue;
+        }
+        // Stopped by a sealed shard, not by a turn that was used up. The frame is pinned, and its
+        // place in line is kept.
+        if (c->boundary_backpressure() && srv_->handoff_sealed(io) && c->has_frame() &&
+            id_before(c->rob().dispatch_id(), head.end)) {
+            head.frame = c->rob().dispatch_id();
+            head.demand = {};
+            capacity_credit(head);
+            capacity_mixed_ = true;
+            continue;
+        }
+        if (advanced && head.bytes && id_before(c->rob().dispatch_id(), head.end) &&
+            !c->parse_backpressure() && !c->scatter_barrier() && !c->rob().full()) {
+            // A parser batch boundary interrupts, but does not extend, the visit.
+            head.frame = c->rob().dispatch_id();
+            head.demand = {};
+            capacity_credit(head);
+            capacity_mixed_ = true;
+            continue;
+        }
+        capacity_credit(head);
+        capacity_waiters_.erase(it);
         c->set_capacity_wait(false);
     }
+    if (capacity_cancelled_) {
+        capacity_waiters_.remove_if([](const auto& head) { return !head.client; });
+        capacity_cancelled_ = false;
+    }
     capacity_refused_ = nullptr;
+    if (whole && capacity_mixed_)
+        capacity_mixed_ = std::any_of(capacity_waiters_.begin(), capacity_waiters_.end(),
+                                      [](const auto& h) { return !capacity_only_room(h); });
     return work;
 }

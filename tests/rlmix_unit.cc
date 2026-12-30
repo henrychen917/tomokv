@@ -26,7 +26,7 @@ struct CoreConcurrencyTest {
     template <bool ReadLocal, bool FusedExecutor = ReadLocal>
     struct Fixture {
         Server server;
-        ExLoopT<FusedExecutor> loop;
+        ExLoop loop;
         uint32_t owner;
         uint64_t key_serial = 0;
         Fixture(ThreadMode mode, int32_t reorder, uint32_t databases = 1)
@@ -43,10 +43,9 @@ struct CoreConcurrencyTest {
             }
             require(count == 8, "eight allowed CPUs required, no skip");
             require(server.topo_.declare(domain.c_str()), "declare fixture topology");
-            require(mode == ThreadMode::Fused ? server.placement_.build_fused(server.topo_, nullptr)
-                                              : server.placement_.build_even(server.topo_, 6, 2),
+            require(mode == ThreadMode::Fused && server.placement_.build_fused(server.topo_, nullptr),
                     "place fixture");
-            require(server.placement_.reserve_runtime_roles(8), "reserve fixture roles");
+            require(server.placement_.total_threads() == 8, "reserve fixture roles");
             Config config;
             config.databases = databases;
             config.thread_mode = mode;
@@ -61,20 +60,23 @@ struct CoreConcurrencyTest {
             require(server.nthreads() == 8 && server.nshards() == 16, "gate geometry");
             loop.srv_ = &server;
             loop.self_ = &server.thread(owner);
-            require(mode == ThreadMode::Fused
-                        ? loop.self_->init_task_inbox_local_fused()
-                        : loop.self_->init_task_inbox_local(server.placement().ifid_threads(),
-                                                            server.placement().ex_threads()),
+            const auto slots = task_lane_slots(server.nthreads(), server.nshards());
+            require(loop.self_->init_task_inbox_local_fused(slots),
                     "allocate the production task inbox");
             loop.cached_now_ms_ = 1000;
             if constexpr (ReadLocal) {
                 loop.read_local_.impl = std::make_unique<ReadLocalExImpl>();
                 loop.read_local_impl().lane =
-                    std::make_unique<ReadLocalExImpl::LaneEntry[]>(kInboxSlots);
+                    std::make_unique<ReadLocalExImpl::LaneEntry[]>(slots);
                 loop.read_local_impl().lane_fallbacks =
-                    std::make_unique<ReadLocalFallbackReason[]>(kInboxSlots);
+                    std::make_unique<ReadLocalFallbackReason[]>(slots);
+                loop.read_local_impl().lane_mask = slots - 1;
+                loop.read_local_impl().lane_admit_cap = slots;
                 auto& deferred = loop.read_local_impl().deferred;
                 require(deferred.init(&server, loop.self_), "owner QSBR queue");
+                loop.self_->bind_read_local_retire_sink(*deferred.sink());
+                loop.self_->set_read_local_lane_active(true);
+                loop.self_->publish_read_local_quiescent(server.read_local_epoch());
                 for (Shard* sh : loop.self_->shards())
                     sh->store().configure_read_local(true, *deferred.sink());
             }
@@ -91,6 +93,9 @@ struct CoreConcurrencyTest {
         }
         ~Fixture() {
             if constexpr (ReadLocal) {
+                loop.self_->require_read_local_quiescent();
+                loop.self_->set_read_local_lane_active(false);
+                loop.self_->publish_read_local_parked(server.read_local_epoch());
                 loop.read_local_impl().deferred.drain_shutdown();
                 for (Shard* sh : loop.self_->shards()) sh->store().configure_read_local(false, {});
             }
@@ -114,9 +119,8 @@ struct CoreConcurrencyTest {
         }
     };
 
-    // Every turn appends 32 owner tasks and 288 local GETs. Two preloaded owner
-    // chunks keep owner work pending even after every captured producer is serviced.
-    // Distinct client ROBs avoid making network/WB progress a prerequisite of the test.
+    // Overfill the local lane by one whole pipeline on every turn. Distinct ROBs
+    // let us check ordered wire replies without relying on socket or WB progress.
     static void schedule() {
         Fixture<true> f(ThreadMode::Fused, 0);
         IoLoop io;
@@ -154,71 +158,48 @@ struct CoreConcurrencyTest {
             reads += frame(false, i % 2 ? missing_key : read_key);
             read_reply += i % 2 ? "$-1\r\n" : "$1\r\nv\r\n";
         }
-        for (unsigned i = 0; i < 2; ++i)
-            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(add(writes, write_reply));
-        constexpr unsigned read_pipelines = 9;
-        uint32_t high = 0;
-        for (unsigned turn = 0; turn < 12; ++turn) {
-            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(add(writes, write_reply));
-            for (unsigned i = 0; i < read_pipelines; ++i) {
-                const auto& counters = f.server.rl_drain_counters(f.owner);
-                const auto entries = counters.parser_entries.load();
-                const auto drains = counters.parser_drains.load();
-                io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(add(reads, read_reply));
-                require(counters.parser_entries.load() - entries <= 512 &&
-                            counters.parser_drains.load() - drains <= 1,
-                        "each parser invocation performs at most one 512-entry drain");
-                high = std::max(high, f.loop.read_local_impl().lane_count);
-            }
-            // The early quantum and production owner-boundary callback, with no idle tail.
-            f.loop.drain_local_reads_bounded(kReadLocalDrainChunkOps);
-            const auto before = io.self_->notified_task_depth_capped(UINT32_MAX);
-            bool remains = false;
-            f.loop.drain_tasks_read_local_interleaved(true, remains);
-            require(remains && before - io.self_->notified_task_depth_capped(UINT32_MAX) ==
-                                   kReadLocalOwnerTaskChunkOps,
-                    "owner makes progress every turn with continuous pending work");
-            f.loop.note_rl_drain_turn();
-            if (f.loop.read_local_impl().lane_pressure)
-                --f.loop.read_local_impl().lane_pressure;
-        }
+        auto& lane = f.loop.read_local_impl();
+        const auto slots = lane.lane_admit_cap;
+        require(slots == 8 * 32, "eight producer waves of local handles");
         const auto& stats = io.self_->read_local_stats();
-        const auto& c = f.server.rl_drain_counters(f.owner);
-        std::printf("rlmix read_pipelines=%u high=%u full=%llu quota=%llu pressure=%llu "
-                    "carry=%llu boundary_entries=%llu boundary_max=%llu parser_entries=%llu\n",
-                    read_pipelines, high, (unsigned long long)stats.defer_lane_full,
-                    (unsigned long long)stats.defer_quota,
-                    (unsigned long long)c.pressure_episodes.load(),
-                    (unsigned long long)c.carry.load(),
-                    (unsigned long long)c.boundary_entries.load(),
-                    (unsigned long long)c.boundary_max.load(),
-                    (unsigned long long)c.parser_entries.load());
-        std::fflush(stdout);
-        require(c.boundaries.load() == 12 && c.boundary_max.load() <= 32,
-                "one fixed 32-entry local turn per retired owner chunk");
-#ifdef TOMO_RLMIX_NO_WATERMARK_CONTROL
-        require(stats.defer_lane_full > 0 && stats.defer_quota > 0 &&
-                    c.pressure_episodes.load() > 0,
-                "removing watermark restores full lane and quota feedback");
+        const auto& counters = f.server.rl_drain_counters(f.owner);
+        constexpr unsigned turns = 12;
+        for (unsigned turn = 0; turn < turns; ++turn) {
+            const auto hits = stats.hits;
+            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(add(writes, write_reply));
+            for (unsigned i = 0; i < slots / 32; ++i)
+                io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(add(reads, read_reply));
+            auto* last = add(reads, read_reply);
+            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(last);
+            require(lane.lane_count == slots && stats.hits == hits &&
+                    last->capacity_wait() && last->has_frame() && !last->rob().in_flight(),
+                    "parser fills lane without draining or consuming the refused frame");
+            const auto before = io.self_->notified_task_depth_capped(UINT32_MAX);
+            const auto entries = counters.boundary_entries.load();
+            f.loop.drain_tasks_read_local_interleaved<false, kGenthreadExBatchOps>();
+            require(before == 32 && !io.self_->notified_task_depth_capped(UINT32_MAX) &&
+                    counters.boundary_entries.load() - entries == slots &&
+                    stats.hits == hits + slots && lane.lane_count == 0,
+                    "owner and captured local prefix both finish through the shared sweep");
+#ifndef TOMO_RLMIX_NO_RETRY_CONTROL
+            io.capacity_wait_retry([&](Client* c) {
+                io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(c);
+            });
 #endif
-        require(stats.defer_lane_full == 0 && stats.defer_quota == 0 &&
-                    c.pressure_episodes.load() == 0 && !f.loop.read_local_impl().lane_pressure,
-                "watermark never fills lane or arms quota under nine-to-one arrivals");
-        require(c.parser_entries.load() > 0, "parser watermark drain actually ran");
-        // Complete all deferred input, then compare every connection's ordered wire reply.
-        bool complete = false;
-        for (unsigned pass = 0; pass < 64 && !complete; ++pass) {
-            f.loop.drain_local_reads();
-            f.loop.drain_tasks(true);
-            complete = true;
-            for (auto& client : clients) {
-                io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(client.get());
-                complete &= client->rpos() == client->rlen();
-            }
+            require(!last->capacity_wait() && last->rpos() == last->rlen() &&
+                    f.loop.drain_local_reads() == 32 && stats.hits == hits + slots + 32,
+                    "released space resumes the refused pipeline exactly once");
+            f.loop.note_rl_drain_turn();
         }
-        require(complete, "bounded cleanup of deferred parser input");
-        f.loop.drain_local_reads();
-        f.loop.drain_tasks(true);
+        require(counters.boundaries.load() == turns * slots / kReadLocalDrainChunkOps &&
+                counters.boundary_max.load() == kReadLocalDrainChunkOps,
+                "bounded local chunks across the shared owner sweep");
+        require(stats.defer_lane_full == turns && !stats.defer_quota &&
+                !lane.lane_demotion_demand, "one physical refusal per wave and no debt");
+        std::printf("rlmix turns=%u slots=%u full=%llu boundary_entries=%llu boundary_max=%llu\n",
+                    turns, slots, (unsigned long long)stats.defer_lane_full,
+                    (unsigned long long)counters.boundary_entries.load(),
+                    (unsigned long long)counters.boundary_max.load());
         for (size_t i = 0; i < clients.size(); ++i) {
             std::string actual;
             clients[i]->rob().drain([&](Op& op) {
@@ -232,7 +213,7 @@ struct CoreConcurrencyTest {
         }
     }
 
-    static void run(bool writes, unsigned quota) {
+    static void run(bool writes, unsigned cap) {
         Fixture<true> f(ThreadMode::Fused, 0);
         IoLoop io;
         io.srv_ = &f.server;
@@ -254,13 +235,9 @@ struct CoreConcurrencyTest {
         const auto base = client.rob().dispatch_id();
         io.mark_active(&client);
         auto& lane = f.loop.read_local_impl();
-        // Controlled pressure input, not a claim to reproduce a network schedule.
-        // active_.size()==1, so cap==quota gives the production quota formula.
-        if (quota) {
-            lane.lane_admit_cap = quota;
-            f.loop.note_local_read_lane_full();
-            --lane.lane_pressure;  // a decayed window must not be rearmed by quota refusals
-        }
+        // Limit usable handles to force partial prefixes within one ROB window.
+        if (cap) lane.lane_admit_cap = cap;
+        const unsigned reads = writes ? 29 : 32;
         std::vector<std::string> keys;
         for (unsigned i = 0; i < 32; ++i) keys.push_back(f.key());
         std::string wire;
@@ -274,10 +251,16 @@ struct CoreConcurrencyTest {
         client.commit_read(wire.size());
         std::vector<unsigned> batches;
         unsigned passes = 0;
-        while (client.rpos() < client.rlen()) {
+        while (client.has_input()) {
             require(++passes <= 32, "bounded parse passes");
             const auto before = client.rob().dispatch_id();
-            io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(&client);
+            auto parse = [&](Client* c) { io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(c); };
+            if (client.capacity_wait()) io.capacity_wait_retry(parse);
+            else parse(&client);
+            const unsigned remaining = reads - io.self_->read_local_stats().hits;
+            require(lane.lane_count == std::min<unsigned>(lane.lane_admit_cap, remaining) &&
+                    client.capacity_wait() == (remaining > lane.lane_admit_cap),
+                    "fill precisely the available handles before a refusal");
             batches.push_back(client.rob().dispatch_id() - before);
 #ifdef TOMO_RLMIX_PREFIX_CONTROL
             // Removed independent completion: model the proposed older-write prefix hold.
@@ -293,20 +276,17 @@ struct CoreConcurrencyTest {
                         "ROB still holds every younger reply");
             }
         }
-        if (quota)
-            require(lane.lane_pressure == kReadLocalLanePressureRotations - 1,
-                    "quota deferrals never rearm their own pressure window");
-        const unsigned reads = writes ? 29 : 32;
-        const unsigned expected = quota ? (reads - 1) / quota : 0;
+        const unsigned expected = (reads - 1) / lane.lane_admit_cap;
         const auto& stats = io.self_->read_local_stats();
-        require(stats.defer_quota == expected && stats.defer_lane_full == 0,
-                "exact quota refusal count, no full-lane refusal");
+        require(!stats.defer_quota && stats.defer_lane_full == expected &&
+                !client.capacity_wait() && passes == expected + 1,
+                "each physical refusal costs exactly one additional parse pass");
         require(io.self_->read_local_arm_stats_or_null()->write_ring_records == (writes ? 3u : 0u),
                 "established mixed stream records exactly three precise writes");
         require(stats.hits == reads && lane.lane_count == 0 && lane.lane_demotion_demand == 0,
                 "every read completed and all lane/demotion credits returned");
-        std::printf("rlmix writes=%u quota=%u hits=%llu defer_quota=%llu lane_full=%llu parse_batches=",
-                    writes ? 3 : 0, quota,
+        std::printf("rlmix writes=%u cap=%u hits=%llu defer_quota=%llu lane_full=%llu parse_batches=",
+                    writes ? 3 : 0, cap,
                     (unsigned long long)stats.hits, (unsigned long long)stats.defer_quota,
                     (unsigned long long)stats.defer_lane_full);
         for (auto n : batches) std::printf("%u,", n);
@@ -322,9 +302,9 @@ struct CoreConcurrencyTest {
 int main() {
     using T = tomo::CoreConcurrencyTest;
     T::require(tomo::command_registry_init(false), "command registry");
-    for (unsigned quota : {0u, 4u, 17u}) {
-        T::run(false, quota);
-        T::run(true, quota);
+    for (unsigned cap : {0u, 4u, 17u}) {
+        T::run(false, cap);
+        T::run(true, cap);
     }
     T::schedule();
     return 0;

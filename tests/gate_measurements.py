@@ -200,7 +200,7 @@ def configured_reference(commit, measurements=None):
     path = Path(record["path"])
     require(path.is_file() and sha256(path) == record["sha256"],
             f"configured reference digest mismatch/unavailable: {path}")
-    return path, {**record, "source": "gate_measurements.json", "ref": "origin/cpp"}
+    return path, {**record, "source": "gate_measurements.json", "ref": "origin/HEAD"}
 
 
 def validate_fast_calibration(report, fingerprint):
@@ -475,7 +475,7 @@ def self_test():
     class Measurements(unittest.TestCase):
         def setUp(self):
             self.config = load()
-            self.cell = {"id": "unit", "mode": "2s", "read_local": 1, "overlap": 1,
+            self.cell = {"id": "unit", "mode": "1s", "read_local": 1, "overlap": 1,
                          "reorder": 1, "op": "GET", "depth": 32, "conns": 512,
                          "atomic": 1, "score": "rate", "mix": "-", "instances": 0}
             self.placement = dict(server_physical=list(range(32)), server_smt=[],

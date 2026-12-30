@@ -1,0 +1,7 @@
+# A script that had not written the last time ran without claims. When it wrote, it and an EXEC each came before the other (also v1.2.1).
+# modes: default readlocal reorder strict
+# tries: 400
+place 1:1 2:1
+start MSET k0 1 k1 1
+c1 +0 EVAL @some 2 k0 k1 0 ; EVAL @some 2 k0 k1 12 ; EVAL @some 2 k0 k1 0 ; EVAL @some 2 k0 k1 13
+c2 +0 MULTI ; GET k1 ; APPEND k0 21 ; EXEC ; MULTI ; GET k1 ; APPEND k0 22 ; EXEC ; MULTI ; GET k1 ; APPEND k0 23 ; EXEC

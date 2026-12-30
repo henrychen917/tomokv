@@ -20,7 +20,7 @@ bugs15: --require-acked makes an acknowledged write lost under everysec/no FORBI
 crash must not lose an acknowledged write under any policy: its record reached the kernel before
 the reply); --durable-only (the default engine, which promises no cross-shard commit-order prefix)
 keeps only the durable/acknowledged checks FORBIDDEN and reports prefix/observed rows as info.
-rel21 (owner decision 3): the acknowledged-write hold under everysec/no is a strict-engine guarantee
+rel21: the acknowledged-write hold under everysec/no is a strict-engine guarantee
 (the default engine holds completions under always only, as before bugs15): with --strict 0 an
 acknowledged write lost under everysec/no is reported (acked_lost_*) and never FORBIDDEN, even with
 --require-acked; a default-engine everysec/no row run with --durable-only has no gated check left, so its
@@ -257,7 +257,7 @@ def trial(a, t, out):
     log_text = (root / 'server-2.log').read_text(errors='replace')
     row['reload_warnings'] = [l for l in log_text.splitlines() if 'AOF warning' in l]
     forbidden_kinds = {v['kind'] for v in violations}
-    # rel21 (owner decision 3): --require-acked gates the strict engine only.
+    # rel21: --require-acked gates the strict engine only.
     if not a.require_acked or a.strict == 0:
         forbidden_kinds.discard('acked-lost-everysec')
     if a.durable_only:
@@ -320,7 +320,7 @@ def main():
     errors = [r for r in rows if r.get('forbidden') is None]
     forbidden = [r for r in rows if r.get('forbidden')]
     cuts = sum(1 for r in rows if r.get('reload_warnings'))
-    # rel21 (owner decision 3): a default-engine everysec/no row with --durable-only gates nothing.
+    # rel21: a default-engine everysec/no row with --durable-only gates nothing.
     informational = a.strict == 0 and a.fsync in ('everysec', 'no') and a.durable_only
     status = 'FAIL' if errors or forbidden else ('INFO' if informational else 'PASS')
     summary = dict(label=a.label, binary=str(a.binary), fsync=a.fsync, net=a.net,

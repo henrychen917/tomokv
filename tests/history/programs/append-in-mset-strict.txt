@@ -1,0 +1,6 @@
+# The same in strict order (v1.2.1).
+# modes: strict strict-all
+# tries: 1000
+place 0:1 2:1
+c1 +0 APPEND k1 17 ; APPEND k0 18 ; APPEND k1 19 ; APPEND k0 20 ; MSET k0 721 k1 721
+c2 +0 APPEND k0 22 ; MSET k0 723 k1 723 ; APPEND k1 24 ; APPEND k1 25

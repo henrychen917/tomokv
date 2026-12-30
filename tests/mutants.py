@@ -401,7 +401,7 @@ def row_command(args, tree, row, output):
     if 'feature' in row:
         argv = [sys.executable, tree / 'tests/feature_gate.py', '--cell', row['feature'],
                 '--binary', tree / 'build/tomokv', '--server-cpus', args.server_cpus,
-                '--load-cpus', args.load_cpus, '--ratio', '6:2', '--port', str(args.port),
+                '--load-cpus', args.load_cpus, '--port', str(args.port),
                 '--output', output / 'feature']
     elif 'live' in row:
         # The same script owns boot and battery, so its signal/finally path tears down the exact
@@ -610,7 +610,7 @@ def live_row(args):
     output = Path(args.output)
     report = dict(reached=False, passed=False, arming_passed=False,
                   clean_shutdown=False, cleanup_complete=False)
-    argv = ['--shards', '16', '--ratio', '6:2', '--atomic', str(row.get('atomic', 1))]
+    argv = ['--shards', '16', '--atomic', str(row.get('atomic', 1))]
     if row['live'] == 'cache':
         argv = ['--thread-mode', '1s', '--shards', '64', '--atomic', '1', '--read-local', '1']
     from _gate_process import install_signals, pin_driver

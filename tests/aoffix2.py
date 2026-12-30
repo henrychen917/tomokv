@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict PS4.1-.5/.7-.9 regressions, adapted from round4-read/tests/persist.
+"""Strict PS4.1-.5/.7-.9 regressions.
 
 Each invocation owns its processes and fresh data. No shared audit paths/binaries.
 Timing receipts include host load and per-CPU activity; --observe records timing
@@ -131,15 +131,10 @@ class Server:
                 '--dir', str(self.data), '--protected-mode', 'no']
         if not ARGS.oracle and not defaults:
             argv += ['--shards', '16', '--thread-mode', ARGS.mode, '--net-io', ARGS.engine,
-                     '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0',
-                     '--read-local', '0', '--reorder', '0', '--enable-debug-command', 'yes']
+                     '--key-lb', '0', '--client-lb', '0', '--read-local', '0', '--reorder', '0', '--enable-debug-command', 'yes']
             if single:
                 argv += ['--place', 'ifid@' + str(cpus(ARGS.cores)[0])]
-            elif ARGS.mode == '2s' and '--place' not in extra:
-                argv += ['--ratio', ARGS.ratio]
         argv += list(extra)
-        from splitroute import route
-        argv = route(argv)
 
         def limits():
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -219,10 +214,10 @@ def wait_rewrite(c, counter='aof_rewrites', count=1):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         info = c.info()
-        # Redis's counter is total_rewrites, TomoKV's is aof_rewrites.
-        actual = info.get(counter, info.get('aof_rewrites', info.get('aof_current_rewrite_time_sec', '0')))
-        if int(actual) >= count and info['aof_rewrite_in_progress'] == '0' and \
-                info.get('aof_rewrite_scheduled', '0') == '0':
+        # Total rewrites cannot witness a failed rewrite. Require the named
+        # event and both idle flags before examining the resulting files.
+        if int(info[counter]) >= count and info['aof_rewrite_in_progress'] == '0' and \
+                info['aof_rewrite_scheduled'] == '0':
             return info
         time.sleep(.01)
     raise AssertionError(info)
@@ -395,7 +390,7 @@ def off_writer(s):
 
 
 def tlswake():
-    """Report-only PFPERSIS.1 shape from `git show v1.0:docs/round4/pf-persist-tls/shapes.py`.
+    """Report-only PFPERSIS.1 shape.
 
     TLS 1.3, depth 32, 1/4/16 KiB, eight batches, idle then 1 ms PINGs.
     """
@@ -408,8 +403,6 @@ def tlswake():
                     '-subj', '/CN=localhost', '-keyout', str(key), '-out', str(cert)],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     place = f'ifid@{selected[0]}'
-    if ARGS.mode == '2s':
-        place += f',ex@{selected[1]}'
     extra = ['--place', place, '--tls-port', str(ARGS.tls_port), '--tls-cert-file', str(cert),
              '--tls-key-file', str(key), '--tls-auth-clients', 'no', '--tls-protocols', 'TLSv1.3']
     for rep in range(3):
@@ -456,7 +449,7 @@ def tlswake():
 def latency():
     before = load()
     # defaults really means the shipped geometry and balancers; only persistence
-    # and the temporary destination/port differ, as in ack_default.py.
+    # and the temporary destination/port differ.
     opt = aof()
     if ARGS.shape == 'defaults' and ARGS.policy != 'off':
         opt = ['--appendonly', 'yes', '--appendfsync', ARGS.policy]
@@ -592,8 +585,7 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--tls-port', type=int)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--engine', choices=('uring', 'epoll'), default='uring')
     parser.add_argument('--policy', choices=('off', 'no', 'everysec', 'always'), default='everysec')
     parser.add_argument('--oracle', action='store_true')

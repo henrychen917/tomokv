@@ -1,0 +1,8 @@
+# LMPOP beside a script and a transaction, keys on two workers.
+# modes: strict default
+# tries: 1500
+place 1:0 0:0 1:1 0:1
+start LPUSH k1 11
+c1 +0 MULTI ; TOUCH k1 k3 k0 ; EXISTS k1 k3 ; EXEC
+c2 +0 EVAL @push 2 k3 k0 18
+c3 +0 LMPOP 4 k0 k1 k3 k2 LEFT COUNT 2

@@ -118,13 +118,19 @@ bool auth_dispatch_entry(IoLoop& loop, Client& client, Op& op, uint32_t consumed
     if (unauthenticated_output_limit_exceeded(client)) {
         client.advance_parse(consumed);
         loop.finish_prebuilt(&client, op);
+        // Redis counts this end as one by an output limit and writes it to the log as such. The
+        // rest of the burst comes past here again; it is still one end.
+        if (!client.closing()) {
+            loop.srv_->note_client_output_buffer_limit_disconnect();
+            std::fprintf(stderr, "Client id=%llu closed for overcoming of output buffer limits.\n",
+                         static_cast<unsigned long long>(client.id()));
+        }
         loop.close_client(&client);
         return true;
     }
     if (auth_allowed_without_credentials(op)) return false;
     client.advance_parse(consumed);
     loop.self_->note_command_rejected(op.spec->id);
-    loop.flip_fingerprint_note(*op.spec, op);
     reply_err(op.sink(), auth_noauth_error(op));
     loop.finish_prebuilt(&client, op);
     return true;

@@ -65,7 +65,7 @@ def held(args, admin, key, value):
 
 def run(args):
     extra = ['--databases', '1', '--read-local', str(args.read_local),
-             '--net-incoming-cpu', '0', '--client-output-buffer-limit', 'normal 0 0 0']
+             '--client-output-buffer-limit', 'normal 0 0 0']
     if args.tls:
         certs = args.output / 'certs'
         tls.generate(str(certs))
@@ -105,7 +105,7 @@ def run(args):
                     break
             assert len(keys) == 2
             pair = list(keys.values())
-            for size in (1023, 1024, 1025, 2048, 8192):
+            for size in (1024, 2047, 2048, 2049, 8192):
                 value = b'm' * size
                 for key in pair:
                     assert c.cmd('SET', key, value) == b'OK'
@@ -115,7 +115,7 @@ def run(args):
                 assert all(c.read() == [value, value] for _ in range(32))
                 after = info(admin, 'stats')
                 sends = int(after[b'zc_sends']) - int(before[b'zc_sends'])
-                assert bool(sends) == (size >= 1024 and not args.tls and not args.read_local), (size, sends)
+                assert bool(sends) == (size >= 2048 and not args.tls and not args.read_local), (size, sends)
                 emit(gather_bytes=size, sends=sends)
             # Concurrent SET, same-size overwrite, DEL and immediate EXPIRE.
             # Every reply must be one whole installed version or an absent key.

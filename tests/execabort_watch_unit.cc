@@ -40,12 +40,11 @@ struct Fixture {
     explicit Fixture(bool fused, int atomic) {
         Config cfg;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.atomic = atomic;
         cfg.databases = kSingleDatabase ? 1 : 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         cpu_set_t allowed;
         require(sched_getaffinity(0, sizeof(allowed), &allowed) == 0, "read permitted cores");
@@ -98,6 +97,14 @@ struct Fixture {
         multi_retire(client, request.op, deferred);
         return request.reply();
     }
+    // A command that the transaction entry answers itself or leaves to its caller.
+    std::pair<MultiIoAction, std::string> entry(std::vector<std::string> args) {
+        Request request(std::move(args));
+        MultiExecState* state = nullptr;
+        const auto action = multi_handle_io(server, client, request.op, io, state);
+        require(!state, "nothing to dispatch");
+        return {action, request.reply()};
+    }
     unsigned watches() {
         unsigned count = 0;
         for (unsigned s = 0; s < server.nshards(); ++s) count += server.shard(s).has_watches();
@@ -135,17 +142,50 @@ struct Fixture {
 
 int main(int argc, char** argv) {
     require(argc >= 2 && argc <= 4,
-            "usage: execabort-watch-unit 1s|2s [armed|no-watch|no-error|no-arm] [0|1]");
+            "usage: execabort-watch-unit 1s|2s [armed|no-watch|no-error|no-arm|queue] [0|1]");
     const std::string mode = argv[1], selection = argc >= 3 ? argv[2] : "armed";
     const std::string control = selection == "armed" ? "" : selection;
     const std::string atomic_selection = argc == 4 ? argv[3] : "both";
     require(mode == "1s" || mode == "2s", "known mode");
-    require(
-        control.empty() || control == "no-watch" || control == "no-error" || control == "no-arm",
-        "known control");
+    require(control.empty() || control == "no-watch" || control == "no-error" ||
+                control == "no-arm" || control == "queue",
+            "known control");
     require(atomic_selection == "both" || atomic_selection == "0" || atomic_selection == "1",
             "known atomic arm");
     require(command_registry_init(false), "command registry");
+    if (selection == "queue") {
+        // What Redis decides when a command is queued: QUIT runs at once, and a command with an
+        // unknown subcommand or a subcommand with a wrong number of arguments is refused, which
+        // makes EXEC abort. Both were answered QUEUED.
+        Fixture fixture(mode == "1s", 0);
+        using Entry = std::pair<MultiIoAction, std::string>;
+        require(fixture.multi({"MULTI"}) == "+OK\r\n", "MULTI reply");
+        require(fixture.multi({"SET", "execabort:watched", "discarded"}) == "+QUEUED\r\n",
+                "SET queued");
+        require(fixture.entry({"QUIT"}).first == MultiIoAction::NotHandled,
+                "QUIT is left to run at once");
+        require(fixture.entry({"CONFIG", "GET", "maxmemory"}) ==
+                    Entry{MultiIoAction::LocalDone, "+QUEUED\r\n"},
+                "a subcommand that exists is queued");
+        require(fixture.entry({"CONFIG", "NOSUCH"}) ==
+                    Entry{MultiIoAction::LocalRejected,
+                          "-ERR unknown subcommand 'NOSUCH'. Try CONFIG HELP.\r\n"},
+                "an unknown subcommand is refused when it is queued");
+        require(fixture.multi({"EXEC"}) ==
+                    "-EXECABORT Transaction discarded because of previous errors.\r\n",
+                "EXEC aborts behind the refused command");
+        require(fixture.multi({"MULTI"}) == "+OK\r\n", "second MULTI");
+        require(fixture.entry({"CLIENT", "SETNAME"}) ==
+                    Entry{MultiIoAction::LocalRejected,
+                          "-ERR wrong number of arguments for 'client|setname' command\r\n"},
+                "a subcommand with a wrong number of arguments is refused when it is queued");
+        require(fixture.multi({"EXEC"}) ==
+                    "-EXECABORT Transaction discarded because of previous errors.\r\n",
+                "EXEC aborts behind the second refusal");
+        std::printf("PASS execabort-watch db=%s mode=%s control=queue\n",
+                    kSingleDatabase ? "db0" : "namespaced", mode.c_str());
+        return 0;
+    }
     for (int atomic : {0, 1}) {
         if (atomic_selection != "both" && atomic_selection != std::to_string(atomic)) continue;
         Fixture fixture(mode == "1s", atomic);

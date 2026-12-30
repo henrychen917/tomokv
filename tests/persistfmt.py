@@ -376,13 +376,12 @@ def aof_failure_attempt(command, attempt):
                      if line.startswith('thread ')]
             writer = max(int(row[1]) for row in roles if row[2] in ('io', 'fused'))
             assert c.cmd('SET', 'before', 'ok') == b'OK'
-            if command != 'SET':
-                increments = list((s.data / 'appendonlydir').glob('*.incr.tomo'))
-                assert len(increments) == 1, increments
-                size = increments[0].stat().st_size
-                assert size > 80, 'preloaded increment did not persist'
-                resource.prlimit(s.p.pid, resource.RLIMIT_FSIZE, (size, size))
-                h.emit('wave13_flush_aof_limit', command=command, attempt=attempt, bytes=size)
+            increments = list((s.data / 'appendonlydir').glob('*.incr.tomo'))
+            assert len(increments) == 1, increments
+            size = increments[0].stat().st_size
+            assert size > 80, 'preloaded increment did not persist'
+            resource.prlimit(s.p.pid, resource.RLIMIT_FSIZE, (size, size))
+            h.emit('wave13_flush_aof_limit', command=command, attempt=attempt, bytes=size)
             schedule.touch()
             os.set_blocking(wfd, False)
             try:
@@ -392,7 +391,7 @@ def aof_failure_attempt(command, attempt):
                 pass
             os.set_blocking(wfd, True)
             if command == 'SET':
-                c.send('SET', 'full', b'z' * 200000)
+                c.send('SET', 'full', b'z' * 100)
             else:
                 c.send(command, 'SYNC')
             try:
@@ -473,8 +472,7 @@ if __name__ == '__main__':
     parser.add_argument('--scheduled-binary', type=Path)
     parser.add_argument('--cores', required=True)
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--ratio', default='6:2')
-    parser.add_argument('--mode', choices=['1s', '2s'], required=True)
+    parser.add_argument('--mode', choices=['1s'], required=True)
     parser.add_argument('--engine', choices=['epoll', 'uring'], required=True)
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--repeats', type=int, default=1)
@@ -492,8 +490,7 @@ if __name__ == '__main__':
             subprocess.run([sys.executable, 'tests/wiredump.py', '127.0.0.1', str(ARGS.port),
                 '--oracle-port', str(ARGS.port + 1), '--atomic', str(atomic), '--boot',
                 '--target-bin', str(ARGS.binary), '--oracle-bin', str(ARGS.oracle_binary),
-                '--cores', ARGS.cores, '--mode', ARGS.mode, '--engine', ARGS.engine,
-                '--ratio', ARGS.ratio], check=True)
+                '--cores', ARGS.cores, '--mode', ARGS.mode, '--engine', ARGS.engine], check=True)
     elif ARGS.case == 'aof-failure':
         for command in ("SET", "FLUSHALL", "FLUSHDB"):
             aof_failure(command)

@@ -278,6 +278,19 @@ static int singlematch (int c, const char *p, const char *ep) {
 static const char *match (MatchState *ms, const char *s, const char *p);
 
 
+/*
+** TomoKV: each optional or repeated item is one more level of C recursion.
+** Lua 5.1 does not bound it, and a long pattern overflows the stack. This is
+** the error of later Lua versions, but not at their fixed depth: the limit is
+** the stack of the thread that runs (scripting.cc).
+*/
+extern int tomo_lua_stack_low (void);
+
+static void check_depth (MatchState *ms) {
+  if (tomo_lua_stack_low()) luaL_error(ms->L, "pattern too complex");
+}
+
+
 static const char *matchbalance (MatchState *ms, const char *s,
                                    const char *p) {
   if (*p == 0 || *(p+1) == 0)
@@ -301,6 +314,7 @@ static const char *matchbalance (MatchState *ms, const char *s,
 static const char *max_expand (MatchState *ms, const char *s,
                                  const char *p, const char *ep) {
   ptrdiff_t i = 0;  /* counts maximum expand for item */
+  check_depth(ms);
   while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
     i++;
   /* keeps trying to match with the maximum repetitions */
@@ -315,6 +329,7 @@ static const char *max_expand (MatchState *ms, const char *s,
 
 static const char *min_expand (MatchState *ms, const char *s,
                                  const char *p, const char *ep) {
+  check_depth(ms);
   for (;;) {
     const char *res = match(ms, s, ep+1);
     if (res != NULL)
@@ -417,6 +432,7 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
       switch (*ep) {
         case '?': {  /* optional */
           const char *res;
+          if (m) check_depth(ms);
           if (m && ((res=match(ms, s+1, ep+1)) != NULL))
             return res;
           p=ep+1; goto init;  /* else return match(ms, s, ep+1); */

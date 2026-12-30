@@ -18,7 +18,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_HITS = 20  # Owner policy; `git show v1.0:docs/lottery/constants-ledger.md`, LOTTERY-K.
+DEFAULT_HITS = 20
 
 
 def upper_bound(hits, failures=0, confidence=.95):
@@ -63,7 +63,7 @@ def write_json(path, value):
 
 def registry():
     rows = json.loads((ROOT / 'tests/lottery_rows.json').read_text())
-    if len(rows) != 58 or len({r['id'] for r in rows}) != len(rows):
+    if len(rows) != 57 or len({r['id'] for r in rows}) != len(rows):
         raise ValueError('class-B occurrence inventory changed; review registry')
     if any(r.get('observable') not in ('existing', 'witness') or not r.get('requires')
            for r in rows):

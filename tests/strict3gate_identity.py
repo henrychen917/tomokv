@@ -15,6 +15,7 @@ import sys
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
 from lbstall_artifacts import Elf
+from splitout_layout import SERVER_SIZES
 
 FIELDS=['Op','Client','ThreadCtx','Shard','FlatStore','Rob<64>','AtomicEntry','Config','ExLoop','FusedExLoop','Server']
 
@@ -37,7 +38,13 @@ def main():
             elf=Elf(obj);symbol=next(s for s in elf.symbols if s['name']=='i2_layout')
             section=elf.sections[symbol['sec']];start=section[4]+symbol['value']-section[3]
             sizes.append(list(struct.unpack('<'+str(len(FIELDS))+'Q',elf.data[start:start+symbol['size']])))
-        assert sizes[0]==sizes[1],(db0,sizes)
+        # The pressure flags are the only new bytes. splitout_layout.py
+        # also checks their member name, offset and extent in linked DWARF.
+        index=FIELDS.index('Server')
+        assert tuple(image[index] for image in sizes)==SERVER_SIZES['tomo_db0' if db0 else 'tomo'],(db0,sizes)
+        expected=sizes[0].copy()
+        expected[index]+=256
+        assert expected==sizes[1],(db0,sizes)
         rows.append(dict(namespace='db0' if db0 else 'generic',status='PASS',sizes=dict(zip(FIELDS,sizes[1]))))
     (out/'i2-layouts.json').write_text(json.dumps(rows,indent=2)+'\n')
     symbols=subprocess.check_output(['nm','-C','--defined-only',str(a.binary.resolve())],text=True)

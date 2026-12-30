@@ -12,6 +12,7 @@
 #include "src/core/io_loop.h"
 #include <array>
 #include <cstdio>
+#include <thread>
 #include <memory>
 #include <string>
 
@@ -25,30 +26,28 @@ struct CoreConcurrencyTest {
     }
     struct Fixture {
         Server server;
-        std::array<ExLoopT<false>, 8> owners;
+        std::array<ExLoop, 8> owners;
         std::array<IoLoop, 8> ios;
         Fixture() {
             Config cfg;
             cfg.databases = 16;
             cfg.shards = 16;
-            cfg.even_ifid = 6;
-            cfg.even_ex = 2;
-            cfg.thread_mode = ThreadMode::Split;
-            cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+            cfg.thread_mode = ThreadMode::Fused;
+            cfg.key_lb = cfg.client_lb = 0;
             require(server.prepare_boot(cfg) && server.init(cfg), "fixture initialization");
             require(server.nthreads() == 8, "exact eight-thread fixture");
             command_bind_server(&server);
             for (unsigned tid = 0; tid < 8; ++tid) {
                 auto& thread = server.thread(tid);
-                require(thread.init_task_inbox_local(server.placement().ifid_threads(),
-                                                     server.placement().ex_threads()),
-                        "task lanes");
+                require(thread.init_task_inbox_local_fused(), "task lanes");
                 auto& owner = owners[tid];
                 owner.srv_ = &server;
                 owner.self_ = &thread;
                 owner.cached_now_ms_ = 1000;
                 server.bind_owner_notify_pending(tid, &owner.notify_keyless_pending_);
                 owner.refresh_live_config();
+                ios[tid].bind_fused_executor(&owner);
                 ios[tid].srv_ = &server;
                 ios[tid].self_ = &thread;
             }
@@ -56,7 +55,7 @@ struct CoreConcurrencyTest {
         ~Fixture() { command_bind_server(nullptr); }
         void io_control() {
             for (auto tid : server.placement().ifid_threads())
-                (void)ios[tid].template flip_control_pass<false>();
+                (void)ios[tid].template boundary_control_pass<false>();
         }
     };
 
@@ -64,37 +63,40 @@ struct CoreConcurrencyTest {
         Fixture f;
         Server& server = f.server;
         const auto ex = server.placement().ex_threads();
-        require(ex.size() == 2, "two executors");
+        require(ex.size() == 8 && ex == server.placement().ifid_threads(), "eight fused owners");
         Client swapper(-1);
         swapper.set_id(77);
         swapper.set_ifid_thread(0);
         server.thread(0).add_client(&swapper);
         uint64_t token = 0;
-        require(server.atomic_try_admit(0, token, true) && server.atomic_inflight() == 1,
+        require(server.atomic_try_admit(0, token, 1, true) && server.atomic_inflight() == 1,
                 "one admitted group whose reply has not retired");
         require(!server.database_boundary_begin(swapper, 0, swapper.rob().dispatch_id()),
                 "boundary starts with a drain");
-        for (unsigned pass = 0; pass < 4 && server.flip_stage() != FlipStage::DatabaseExDrain;
-             ++pass)
+        for (unsigned pass = 0;
+             pass < 4 && server.boundary_stage() != BoundaryStage::DatabaseExDrain; ++pass)
             f.io_control();
-        require(server.flip_stage() == FlipStage::DatabaseExDrain, "IO drain acknowledged");
+        require(server.boundary_stage() == BoundaryStage::DatabaseExDrain, "IO drain acknowledged");
         // The window: owed, not quiesced (atomic_inflight). A zero return lets the executor's
         // empty-pass budget run out and park with the ack owed (nothing wakes it).
         for (unsigned pass = 0; pass < 3; ++pass)
             for (auto tid : ex) {
-                require(!server.flip_acked(tid, FlipStage::DatabaseExDrain), "not quiesced yet");
-                require(f.owners[tid].flip_control_pass() != 0,
+                require(!server.boundary_acked(tid, BoundaryStage::DatabaseExDrain),
+                        "not quiesced yet");
+                require(f.ios[tid].boundary_control_pass<false>() != 0,
                         "executor owing the DatabaseExDrain ack reported no work (would park)");
             }
         server.atomic_retire_group(0, token);
         for (auto tid : ex) {
-            require(f.owners[tid].flip_control_pass() != 0, "acknowledging pass");
-            require(server.flip_acked(tid, FlipStage::DatabaseExDrain),
+            require(f.ios[tid].boundary_control_pass<false>() != 0, "acknowledging pass");
+            require(server.boundary_acked(tid, BoundaryStage::DatabaseExDrain),
                     "acknowledged after retirement");
         }
-        for (unsigned pass = 0; pass < 4 && server.flip_stage() != FlipStage::DatabaseRun; ++pass)
+        for (unsigned pass = 0; pass < 4 && server.boundary_stage() != BoundaryStage::DatabaseRun;
+             ++pass)
             f.io_control();
-        require(server.flip_stage() == FlipStage::DatabaseRun, "boundary reached DatabaseRun");
+        require(server.boundary_stage() == BoundaryStage::DatabaseRun,
+                "boundary reached DatabaseRun");
         server.database_boundary_end(swapper, swapper.rob().dispatch_id());
         require(!server.database_boundary_active(), "boundary ended");
         server.thread(0).remove_client(&swapper);
@@ -134,7 +136,7 @@ struct CoreConcurrencyTest {
         Fixture f;
         Server& server = f.server;
         const uint32_t io = server.placement().ifid_threads().front();
-        const uint32_t ex = server.placement().ex_threads().front();
+        const uint32_t ex = server.placement().ex_threads().back();
         ThreadCtx& sender = server.thread(io);
         Client filler(-1), late(-1);
         filler.set_id(91);
@@ -143,7 +145,7 @@ struct CoreConcurrencyTest {
         late.set_ifid_thread(io);
         Ring ring;
         unsigned posted = 0;
-        while (sender.post_client(ex, &filler, ring, server.thread(ex).sig())) ++posted;
+        while (sender.post<Door::Client>(server.thread(ex), ring, &filler) == Posted::Yes) ++posted;
         require(posted == kInboxSlots, "the EX->IO client channel filled");
         auto& owner = f.owners[ex];
         const uint64_t refusals = server.thread(ex).sig().notify_drop;
@@ -152,7 +154,7 @@ struct CoreConcurrencyTest {
         require(late.retire_queued().load(), "the refused notice keeps its claim");
         require(server.notify_retries(ex).size() == 1 && owner.notify_retries_pending(),
                 "the refused notice is queued for a repost");
-        require(owner.flip_quiesced() == false, "a queued notice blocks quiescence");
+        require(owner.owner_quiesced() == false, "a queued notice blocks quiescence");
         unsigned drained = 0;
         sender.drain_clients([&](Client* c) {
             require(c == &filler, "filler first");
@@ -187,6 +189,31 @@ struct CoreConcurrencyTest {
         require(seen.announced && seen.pending, "announce ran after the request was published");
         std::puts("PASS parkwake F10 rendezvous: parked members are rung after publication");
     }
+
+    // The first CONFIG SET port of a client can come before the last worker has entered its loop.
+    static void rendezvous_waits_for_a_starting_worker() {
+        using C = DebugSleepCoordinator<8, 50>;
+        for (bool leaves : {false, true}) {
+            C coordinator;
+            C::Worker member(coordinator, 3);
+            std::atomic<unsigned> ran{0};
+            std::thread late([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                C::Worker worker(coordinator, 5);
+                if (leaves) return;
+                while (!coordinator.pending()) std::this_thread::yield();
+                coordinator.park(5);
+            });
+            const bool started = coordinator.exclusive(
+                3, leaves ? 3 : 2, &ran,
+                [](void* p, unsigned) { static_cast<std::atomic<unsigned>*>(p)->fetch_add(1); });
+            late.join();
+            require(
+                started == !leaves && ran.load() == (leaves ? 0u : 2u),
+                leaves ? "a worker that left is not waited for" : "both workers ran the action");
+        }
+        std::puts("PASS parkwake rendezvous: a worker that is still starting is waited for");
+    }
 #endif
 };
 }  // namespace tomo
@@ -198,6 +225,7 @@ int main() {
     tomo::CoreConcurrencyTest::f11_epoch_across_park();
     tomo::CoreConcurrencyTest::f12_notice_retry();
     tomo::CoreConcurrencyTest::f10_rendezvous_announce();
+    tomo::CoreConcurrencyTest::rendezvous_waits_for_a_starting_worker();
 #endif
     std::puts("PASS parkwake unit");
 }

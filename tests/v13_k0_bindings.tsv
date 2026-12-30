@@ -1,0 +1,253 @@
+src/cmd/cmdgap.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/functions.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/functions.cc	TOMO_TOOL_BIND function_snapshot_save	} bool | function_snapshot_save ( std
+src/cmd/geo.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/hll.cc	TOMO_TOOL_BIND hll	tomo :: | hll { namespace
+src/cmd/hll.cc	TOMO_TOOL_BIND count	} uint64_t | count ( Slice
+src/cmd/info_stats.cc	TOMO_TOOL_BIND info_stats_tick	} bool | info_stats_tick ( Server
+src/cmd/lcs.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/multi.inc	TOMO_TOOL_BIND multi_cancel_decision	endif uint64_t | multi_cancel_decision ( MultiDecision
+src/cmd/multi.inc	TOMO_TOOL_BIND execute_watch_phase	inline bool | execute_watch_phase ( MultiExecState
+src/cmd/multi.inc	TOMO_TOOL_BIND txn_wound	endif bool | txn_wound ( const
+src/cmd/multidb.cc	TOMO_TOOL_BIND multidb_size	} uint64_t | multidb_size ( Shard
+src/cmd/multidb.cc	TOMO_TOOL_BIND multidb_stats	} void | multidb_stats ( Shard
+src/cmd/pfdebug.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/scatter_engine.inc	TOMO_TOOL_ANCHOR aoforder-expiry	scatter ; | const bool by_step
+src/cmd/scatter_engine.inc	TOMO_TOOL_ANCHOR lottery-read-fragment	) ; | if ( shard
+src/cmd/scatter_engine.inc	TOMO_TOOL_ANCHOR lottery-move-remove	) { | if ( is_atomic_pop_kind
+src/cmd/scripting.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/server_tail.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/slowlog.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/storesize.cc	TOMO_TOOL_BIND storesize_published_route	) bool | storesize_published_route ( )
+src/cmd/storesize.cc	TOMO_TOOL_BIND storesize_replace	FlatStore :: | storesize_replace ( const
+src/cmd/storesize.cc	TOMO_TOOL_BIND storesize_deadline	FlatStore :: | storesize_deadline ( const
+src/cmd/t_hash.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_hash_ttl.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_list.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_server.cc	TOMO_TOOL_BIND init_config	; void | init_config ( const
+src/cmd/t_server.cc	TOMO_TOOL_BIND find_config	ConfigValue * | find_config ( Slice
+src/cmd/t_server.cc	TOMO_TOOL_BIND cmd_debug_impl	} void | cmd_debug_impl ( Shard
+src/cmd/t_server.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_set.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_stream.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_stream_groups.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_string.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_zset.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/t_zset_ops.cc	TOMO_TOOL_BIND kTable	const CommandSpec | kTable [ ]
+src/cmd/tracking.cc	TOMO_TOOL_BIND tracking_handle_event	) ; | tracking_handle_event ( local
+src/cmd/tracking.cc	TOMO_TOOL_BIND tracking_forward_stale	) ; | tracking_forward_stale ( event
+src/cmd/txn_group.inc	TOMO_TOOL_BIND txn_group_ready	} bool | txn_group_ready ( ScatterState
+src/cmd/txn_group.inc	TOMO_TOOL_ANCHOR woundfix-group-blind-abort	) ; | state . aborted
+src/cmd/txn_key_queue.h	TOMO_TOOL_BIND TxnWaiter	; struct | TxnWaiter ; struct
+src/cmd/txn_key_queue.inc	TOMO_TOOL_BIND txn_unlink_waiter	{ void | txn_unlink_waiter ( TxnWaiter
+src/cmd/txn_key_queue.inc	TOMO_TOOL_BIND txn_link_waiter	} void | txn_link_waiter ( TxnKeyQueue
+src/cmd/txn_retry_queue.h	TOMO_TOOL_BIND TxnRetryQueues	{ struct | TxnRetryQueues ; struct
+src/cmd/txn_retry_queue.h	TOMO_TOOL_BIND MultiOwnerRetryNode	; struct | MultiOwnerRetryNode { MultiOwnerRetryNode
+src/cmd/txn_retry_queue.h	TOMO_TOOL_BIND link	} void | link ( MultiOwnerRetryNode
+src/cmd/txn_retry_queue.h	TOMO_TOOL_BIND unlink	} void | unlink ( MultiOwnerRetryNode
+src/core/climon_mask.h	TOMO_TOOL_FUNCTION climon-mask-word	} ; | static constexpr uint32_t
+src/core/climon_mask.h	TOMO_TOOL_BIND word	constexpr uint32_t | word ( uint32_t
+src/core/climon_mask.h	TOMO_TOOL_BIND io	( uint32_t | io ) {
+src/core/config.h	TOMO_TOOL_BIND process_configs	constexpr ProcessConfigSpec | process_configs [ ]
+src/core/config.h	TOMO_TOOL_BIND settings	constexpr Setting | settings [ Count
+src/core/config.h	TOMO_TOOL_BIND parse_config_args	inline int | parse_config_args ( const
+src/core/config.h	TOMO_TOOL_BIND validate_config	inline int | validate_config ( const
+src/core/ex_long_yield.inc	TOMO_TOOL_R7 start	) ; | const uint64_t started
+src/core/ex_long_yield.inc	TOMO_TOOL_END start	0 ; | bool finished =
+src/core/ex_long_yield.inc	TOMO_TOOL_R7 finish	endif } | if ( p
+src/core/ex_long_yield.inc	TOMO_TOOL_END finish	abandon ) | latency_tracking_part ( self_
+src/core/ex_loop.h	TOMO_TOOL_BIND ExLoop	; class | ExLoop { public
+src/core/ex_loop.h	TOMO_TOOL_FUNCTION fused_baseline_pass	} ; | uint32_t fused_baseline_pass (
+src/core/ex_loop.h	TOMO_TOOL_BIND fused_baseline_pass	; uint32_t | fused_baseline_pass ( )
+src/core/ex_loop.h	TOMO_TOOL_FUNCTION fused_pass_impl	include "fused_owner_turn.inc" | template < uint32_t
+src/core/ex_loop.h	TOMO_TOOL_BIND fused_pass_impl	> uint32_t | fused_pass_impl ( )
+src/core/ex_loop.h	TOMO_TOOL_BIND drain_tasks	did += | drain_tasks < BatchOps
+src/core/ex_loop.h	TOMO_TOOL_BIND drain_tasks_read_local_interleaved	did += | drain_tasks_read_local_interleaved < IofusedPrivateQueue
+src/core/ex_loop.h	TOMO_TOOL_FUNCTION fused_baseline_sweep	; } | uint32_t fused_baseline_sweep (
+src/core/ex_loop.h	TOMO_TOOL_BIND fused_baseline_sweep	} uint32_t | fused_baseline_sweep ( )
+src/core/ex_loop.h	TOMO_TOOL_FUNCTION fused_sweep_impl	; } | template < uint32_t
+src/core/ex_loop.h	TOMO_TOOL_BIND fused_sweep_impl	> uint32_t | fused_sweep_impl ( )
+src/core/ex_loop.h	TOMO_TOOL_FUNCTION sweep	; } | template < uint32_t
+src/core/ex_loop.h	TOMO_TOOL_BIND sweep	> uint32_t | sweep ( )
+src/core/genthread.cc	TOMO_TOOL_FUNCTION pin_fused_thread	namespace { | void pin_fused_thread (
+src/core/genthread.cc	TOMO_TOOL_BIND pin_fused_thread	{ void | pin_fused_thread ( int
+src/core/genthread.cc	TOMO_TOOL_FUNCTION IoLoop::run_fused	} } | void IoLoop ::
+src/core/genthread.cc	TOMO_TOOL_BIND run_fused	IoLoop :: | run_fused ( )
+src/core/genthread.cc	TOMO_TOOL_FUNCTION run_fused_server	; } | int run_fused_server (
+src/core/genthread.cc	TOMO_TOOL_BIND run_fused_server	} int | run_fused_server ( Server
+src/core/genthread_pipeline.h	TOMO_TOOL_BIND kGenthreadIfidBatchOps	constexpr uint32_t | kGenthreadIfidBatchOps = kTaskGather
+src/core/genthread_pipeline.h	TOMO_TOOL_BIND kGenthreadExBatchOps	constexpr uint32_t | kGenthreadExBatchOps = kTaskGather
+src/core/io_loop.h	TOMO_TOOL_BIND IoLoop	ThreadCtx ) | IoLoop { friend
+src/core/io_loop.h	TOMO_TOOL_FUNCTION run_loop	include "pubsub.inc" | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND run_loop	> void | run_loop ( )
+src/core/io_loop.h	TOMO_TOOL_R7 bind	) ; | IoTenure tenure (
+src/core/io_loop.h	TOMO_TOOL_END bind	) ; | Ring :: RegisteredFd
+src/core/io_loop.h	TOMO_TOOL_R7 db_hook	) { | DatabaseMapTestHooks :: loop_pass
+src/core/io_loop.h	TOMO_TOOL_END db_hook	) ; | continue ; }
+src/core/io_loop.h	TOMO_TOOL_BIND lb_pass_begin	# endif | lb_pass_begin ( )
+src/core/io_loop.h	TOMO_TOOL_R7 begin	save_cron_writer_ ; | if constexpr (
+src/core/io_loop.h	TOMO_TOOL_END begin	) ; | reap_dead ( )
+src/core/io_loop.h	TOMO_TOOL_R7 bell_before	) { | if ( owner_bell
+src/core/io_loop.h	TOMO_TOOL_END bell_before	) ) | did += fused_executor_
+src/core/io_loop.h	TOMO_TOOL_R7 turn_before	did += | fused_executor_ -> fused_owner_turn
+src/core/io_loop.h	TOMO_TOOL_END turn_before	( ) | ; } did
+src/core/io_loop.h	TOMO_TOOL_R7 service	Fused ) | did += fused_executor_
+src/core/io_loop.h	TOMO_TOOL_END service	long_yield_owner_service ( | [ ] (
+src/core/io_loop.h	TOMO_TOOL_R7 bell_after	) { | if ( owner_bell
+src/core/io_loop.h	TOMO_TOOL_END bell_after	) ) | did += fused_executor_
+src/core/io_loop.h	TOMO_TOOL_R7 turn_after	did += | fused_executor_ -> fused_owner_turn
+src/core/io_loop.h	TOMO_TOOL_END turn_after	( ) | ; } did
+src/core/io_loop.h	TOMO_TOOL_BIND lb_control_pass	did += | lb_control_pass ( )
+src/core/io_loop.h	TOMO_TOOL_R7 park_before	) && | ! fused_executor_ ->
+src/core/io_loop.h	TOMO_TOOL_END park_before	( ) | # if TOMO_STRICT_BUILD
+src/core/io_loop.h	TOMO_TOOL_FUNCTION arm_tls_recv	} } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND arm_tls_recv	> void | arm_tls_recv ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION epoll_pass	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND epoll_pass	> uint32_t | epoll_pass ( int
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_cqe	} } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_cqe	> void | on_cqe ( io_uring_cqe
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_accept	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_accept	> void | on_accept ( io_uring_cqe
+src/core/io_loop.h	TOMO_TOOL_FUNCTION epoll_accept	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND epoll_accept	> uint32_t | epoll_accept ( UrKind
+src/core/io_loop.h	TOMO_TOOL_FUNCTION admit_fd	} } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND admit_fd	> void | admit_fd ( int
+src/core/io_loop.h	TOMO_TOOL_FUNCTION admit_retained_fd	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND admit_retained_fd	) void | admit_retained_fd ( int
+src/core/io_loop.h	TOMO_TOOL_FUNCTION adopt_client	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND adopt_client	> void | adopt_client ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_recv	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_recv	> void | on_recv ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_recv_multishot	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_recv_multishot	> void | on_recv_multishot ( io_uring_cqe
+src/core/io_loop.h	TOMO_TOOL_FUNCTION drive_tls	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND drive_tls	> bool | drive_tls ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_tls_socket_poll	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_tls_socket_poll	> void | on_tls_socket_poll ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION on_tls_recv	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND on_tls_recv	> void | on_tls_recv ( Client
+src/core/io_loop.h	TOMO_TOOL_BIND ReadLocalDemotionPlan	} class | ReadLocalDemotionPlan { private
+src/core/io_loop.h	TOMO_TOOL_FUNCTION fused_demote_local_read_batch	public : | bool fused_demote_local_read_batch (
+src/core/io_loop.h	TOMO_TOOL_BIND fused_demote_local_read_batch	: bool | fused_demote_local_read_batch ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION dispatch_atomic_scatter	endif } | __attribute__ ( (
+src/core/io_loop.h	TOMO_TOOL_BIND dispatch_atomic_scatter	) bool | dispatch_atomic_scatter ( Client
+src/core/io_loop.h	TOMO_TOOL_FUNCTION parse_and_dispatch	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND parse_and_dispatch	> DispatchResult | parse_and_dispatch ( Client
+src/core/io_loop.h	TOMO_TOOL_R7 reader	if TOMO_STRICT_BUILD | if ( strict_read_dispatch_entry
+src/core/io_loop.h	TOMO_TOOL_END reader	continue ; | # endif if
+src/core/io_loop.h	TOMO_TOOL_R7 salt	) ; | TOMO_ASSERT ( scatter_dispatch
+src/core/io_loop.h	TOMO_TOOL_END salt	) ; | # endif rob
+src/core/io_loop.h	TOMO_TOOL_FUNCTION sweep	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND sweep	> uint32_t | sweep ( )
+src/core/io_loop.h	TOMO_TOOL_FUNCTION visit_active_rotating	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_FUNCTION flush_ready	; } | template < bool
+src/core/io_loop.h	TOMO_TOOL_BIND flush_ready	> uint32_t | flush_ready ( )
+src/core/lbplanner.cc	TOMO_TOOL_BIND lb_controller_tick	Server :: | lb_controller_tick ( uint32_t
+src/core/lbplanner.cc	TOMO_TOOL_BIND monitor_controllers	Server :: | monitor_controllers ( )
+src/core/pubsub.inc	TOMO_TOOL_BIND pubsub_deliver_one	} void | pubsub_deliver_one ( const
+src/core/pubsub.inc	TOMO_TOOL_BIND pubsub_home_publish	} uint64_t | pubsub_home_publish ( PubSubEvent
+src/core/reorder.cc	TOMO_TOOL_BIND reorder_available	) bool | reorder_available ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7	} namespace | r7 { __attribute__
+src/core/reorder.cc	TOMO_TOOL_BIND shadow_available	) bool | shadow_available ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7_fused_baseline_pass	ExLoop :: | r7_fused_baseline_pass ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7_fused_pass_impl	) return | r7_fused_pass_impl < kGenthreadExBatchOps
+src/core/reorder.cc	TOMO_TOOL_BIND r7_fused_baseline_sweep	ExLoop :: | r7_fused_baseline_sweep ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7_fused_sweep_impl	) return | r7_fused_sweep_impl < kGenthreadExBatchOps
+src/core/reorder.cc	TOMO_TOOL_BIND r7_sweep	did = | r7_sweep < BatchOps
+src/core/reorder.cc	TOMO_TOOL_BIND r7_run_loop	IoLoop :: | r7_run_loop ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7_fused_demote_local_read_batch	) -> | r7_fused_demote_local_read_batch ( client
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_cqe	) { | r7_on_cqe < HasTls
+src/core/reorder.cc	TOMO_TOOL_BIND r7_epoll_pass	did += | r7_epoll_pass < HasUnix
+src/core/reorder.cc	TOMO_TOOL_BIND r7_flush_ready	did += | r7_flush_ready < HasTls
+src/core/reorder.cc	TOMO_TOOL_BIND r7_visit_active_rotating	IoLoop :: | r7_visit_active_rotating ( )
+src/core/reorder.cc	TOMO_TOOL_BIND r7_drive_tls	void ) | r7_drive_tls < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_arm_tls_recv	tls ) | r7_arm_tls_recv < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_admit_fd	IoLoop :: | r7_admit_fd ( int
+src/core/reorder.cc	TOMO_TOOL_BIND r7_admit_retained_fd	) ; | r7_admit_retained_fd < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_adopt_client	) ) | r7_adopt_client < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_tls_recv	++ ; | r7_on_tls_recv < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_epoll_accept	IoLoop :: | r7_epoll_accept ( UrKind
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_accept	IoLoop :: | r7_on_accept ( io_uring_cqe
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_recv	Recv : | r7_on_recv < false
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_recv_multishot	kEp ) | r7_on_recv_multishot < Fused
+src/core/reorder.cc	TOMO_TOOL_BIND r7_on_tls_socket_poll	TlsReadPoll : | r7_on_tls_socket_poll < kEp
+src/core/reorder.cc	TOMO_TOOL_BIND r7_parse_and_dispatch	IoLoop :: | r7_parse_and_dispatch ( Client
+src/core/reorder_sites.r7	TOMO_TOOL_R7 db_hook
+src/core/reorder_sites.r7	TOMO_TOOL_END db_hook
+src/core/reorder_sites.r7	TOMO_TOOL_R7 bind
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	) ; | if constexpr (
+src/core/reorder_sites.r7	TOMO_TOOL_END bind
+src/core/reorder_sites.r7	TOMO_TOOL_R7 fused_demote_local_read_batch
+src/core/reorder_sites.r7	TOMO_TOOL_END fused_demote_local_read_batch
+src/core/reorder_sites.r7	TOMO_TOOL_R7 busy_pos
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	) ; | const auto pass_rpos
+src/core/reorder_sites.r7	TOMO_TOOL_END busy_pos
+src/core/reorder_sites.r7	TOMO_TOOL_R7 busy_check
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	) ; | if ( !
+src/core/reorder_sites.r7	TOMO_TOOL_END busy_check
+src/core/reorder_sites.r7	TOMO_TOOL_R7 reader
+src/core/reorder_sites.r7	TOMO_TOOL_END reader
+src/core/reorder_sites.r7	TOMO_TOOL_R7 salt
+src/core/reorder_sites.r7	TOMO_TOOL_END salt
+src/core/reorder_sites.r7	TOMO_TOOL_R7 bell_before
+src/core/reorder_sites.r7	TOMO_TOOL_END bell_before
+src/core/reorder_sites.r7	TOMO_TOOL_R7 turn_before
+src/core/reorder_sites.r7	TOMO_TOOL_END turn_before
+src/core/reorder_sites.r7	TOMO_TOOL_R7 bell_after
+src/core/reorder_sites.r7	TOMO_TOOL_END bell_after
+src/core/reorder_sites.r7	TOMO_TOOL_R7 turn_after
+src/core/reorder_sites.r7	TOMO_TOOL_END turn_after
+src/core/reorder_sites.r7	TOMO_TOOL_R7 learn_decl
+src/core/reorder_sites.r7	TOMO_TOOL_END learn_decl
+src/core/reorder_sites.r7	TOMO_TOOL_R7 learn_body
+src/core/reorder_sites.r7	TOMO_TOOL_END learn_body
+src/core/reorder_sites.r7	TOMO_TOOL_R7 start
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	) ; | if ( !
+src/core/reorder_sites.r7	TOMO_TOOL_END start
+src/core/reorder_sites.r7	TOMO_TOOL_R7 finish
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	) ; | if ( !
+src/core/reorder_sites.r7	TOMO_TOOL_END finish
+src/core/reorder_sites.r7	TOMO_TOOL_R7 parse_and_dispatch
+src/core/reorder_sites.r7	TOMO_TOOL_END parse_and_dispatch
+src/core/reorder_sites.r7	TOMO_TOOL_R7 begin
+src/core/reorder_sites.r7	TOMO_TOOL_END begin
+src/core/reorder_sites.r7	TOMO_TOOL_R7 park_before
+src/core/reorder_sites.r7	TOMO_TOOL_ORIGINAL	fused_executor_ || | ) if (
+src/core/reorder_sites.r7	TOMO_TOOL_END park_before
+src/core/reorder_sites.r7	TOMO_TOOL_R7 service
+src/core/reorder_sites.r7	TOMO_TOOL_END service
+src/core/script_busy.inc	TOMO_TOOL_R7 busy_pos	Progress ; | auto & rob
+src/core/script_busy.inc	TOMO_TOOL_END busy_pos	) ; | bool remote_busy_wait =
+src/core/script_busy.inc	TOMO_TOOL_R7 busy_check	spec ; | const bool busy_escape
+src/core/script_busy.inc	TOMO_TOOL_END busy_check	) ; | if ( remote_busy_wait
+src/core/server.h	TOMO_TOOL_BIND Server	listener_reserve ( | Server & ,
+src/core/server.h	TOMO_TOOL_BIND climon_armed_	{ return | climon_armed_ . load
+src/core/shard.h	TOMO_TOOL_BIND Shard	} class | Shard { public
+src/core/shard.h	TOMO_TOOL_BIND init	; void | init ( Server
+src/core/shard.h	TOMO_TOOL_BIND watch_append_reservation	endif bool | watch_append_reservation ( const
+src/core/signal.h	TOMO_TOOL_BIND net_input_bytes	uint64_t > | net_input_bytes { 0
+src/core/signal.h	TOMO_TOOL_BIND net_output_bytes	uint64_t > | net_output_bytes { 0
+src/core/thread.h	TOMO_TOOL_BIND ThreadCtx	; class | ThreadCtx { friend
+src/core/thread.h	TOMO_TOOL_BIND note_command	) void | note_command ( uint16_t
+src/core/thread.h	TOMO_TOOL_BIND command_calls	} uint64_t | command_calls ( uint32_t
+src/core/thread.h	TOMO_TOOL_BIND command_rejected_calls	} uint64_t | command_rejected_calls ( uint32_t
+src/core/thread.h	TOMO_TOOL_BIND command_failed_calls	} uint64_t | command_failed_calls ( uint32_t
+src/core/thread.h	TOMO_TOOL_BIND total_commands	} uint64_t | total_commands ( )
+src/core/thread.h	TOMO_TOOL_BIND sample_depth	] bool | sample_depth ( uint64_t
+src/net/uring.h	TOMO_TOOL_BIND kWaitTimeoutMs	constexpr unsigned | kWaitTimeoutMs = 50
+src/persist/aof.cc	TOMO_TOOL_BIND fail	manager_ -> | fail ( "out of memory allocating AOF chunk"
+src/persist/aof.cc	TOMO_TOOL_BIND defer_completion	AofManager :: | defer_completion ( uint32_t
+src/persist/aof.cc	TOMO_TOOL_BIND producers_stopped	AofManager :: | producers_stopped ( )
+src/persist/aof.cc	TOMO_TOOL_BIND worker_shutdown	AofManager :: | worker_shutdown ( uint32_t
+src/persist/aof.h	TOMO_TOOL_BIND AofManager	; class | AofManager ; class
+src/persist/aof.h	TOMO_TOOL_BIND append_function_journal	; void | append_function_journal ( Slice
+src/store/flatstore.h	TOMO_TOOL_BIND FlatStore	; class | FlatStore ; struct
+src/store/flatstore.h	TOMO_TOOL_BIND make_word	static uint64_t | make_word ( uint16_t
+src/store/flush.cc	TOMO_TOOL_BIND atomic_flush_erase	FlatStore :: | atomic_flush_erase ( AtomicEntry
+src/store/flush.cc	TOMO_TOOL_BIND atomic_flush_resolved_size	FlatStore :: | atomic_flush_resolved_size ( uint64_t
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_init_raw_string	KvObj * | kvobj_init_raw_string ( void
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_init_int	KvObj * | kvobj_init_int ( void
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_new_string	KvObj * | kvobj_new_string ( Slice
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_new_typeval	KvObj * | kvobj_new_typeval ( Slice
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_new_embedded_typeval	KvObj * | kvobj_new_embedded_typeval ( Slice
+src/store/kvobj.h	TOMO_TOOL_BIND kvobj_reheader	KvObj * | kvobj_reheader ( KvObj

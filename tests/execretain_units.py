@@ -1,6 +1,6 @@
 import subprocess
 for binary in ('execretain-unit', 'execretain-db0-unit', 'execretain-control-unit', 'execretain-control-db0-unit'):
-    for case in ('exec', 'pipeline', 'list', 'pipeline-split', 'list-split', 'arena', 'sealed', 'state-limit', 'metadata-limit', 'small', 'steady', 'alternating', 'burst', 'idle', 'children', 'r1-steady', 'r1-alternating', 'r1-children'):
+    for case in ('exec', 'pipeline', 'list', 'pipeline-split', 'list-split', 'arena', 'sealed', 'state-limit', 'metadata-limit', 'small', 'steady', 'alternating', 'burst', 'idle', 'silent', 'children', 'r1-steady', 'r1-alternating', 'r1-children'):
         result = subprocess.run(['./build/' + binary, case], capture_output=True, text=True)
         expected_failure = case.startswith('r1-') or ('control' in binary and case in ('exec', 'arena', 'state-limit', 'metadata-limit', 'burst'))
         assert (result.returncode != 0) == expected_failure, (binary, case, result.stdout, result.stderr)

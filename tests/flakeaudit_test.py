@@ -139,7 +139,7 @@ class PersistenceWitnessTests(unittest.TestCase):
                 ns["wait_save_idle"](timeout=1)
 
     def test_raw_load_keeps_exact_success_and_corruption_oracles(self):
-        refusal = b"-ERR loading is not allowed while FLIP is in progress\r\n"
+        refusal = b"-ERR loading is not allowed during a placement transition\r\n"
         corrupt = b"-ERR Error trying to load the AOF, check server logs.\r\n"
         for expected in (b"+OK\r\n", corrupt):
             with self.subTest(expected=expected):
@@ -147,7 +147,7 @@ class PersistenceWitnessTests(unittest.TestCase):
                 client.command = client.cmd
                 waits = []
                 ns = definitions("aof.py", ["bulk_payload", "expect_loadaof"],
-                                 dict(c=client, time=Clock(), wait_flip_idle=lambda *args: waits.append(args)))
+                                 dict(c=client, time=Clock(), wait_placement_idle=lambda *args: waits.append(args)))
                 self.assertEqual(ns["expect_loadaof"](expected), expected)
                 self.assertEqual(len(waits), 2)
                 self.assertEqual(client.commands, [("DEBUG", "LOADAOF")] * 2)
@@ -157,12 +157,12 @@ class PersistenceWitnessTests(unittest.TestCase):
                 self.assertEqual(waits[0][0].command("INFO", "SERVER", "LB"), b"x:y")
 
     def test_raw_load_never_retries_data_errors_or_accepts_two_refusals(self):
-        refusal = b"-ERR loading is not allowed while FLIP is in progress\r\n"
+        refusal = b"-ERR loading is not allowed during a placement transition\r\n"
         for reply, calls in ((b"-ERR corruption\r\n", 1), (refusal, 2), (b"+OK\n", 1)):
             client = Observer([reply])
             client.command = client.cmd
             ns = definitions("aof.py", ["expect_loadaof"],
-                             dict(c=client, time=Clock(), wait_flip_idle=lambda *args: None))
+                             dict(c=client, time=Clock(), wait_placement_idle=lambda *args: None))
             with self.assertRaises(AssertionError):
                 ns["expect_loadaof"](b"+OK\r\n")
             self.assertEqual(len(client.commands), calls)

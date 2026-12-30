@@ -34,6 +34,7 @@ struct SlowlogArm {
     // Milliseconds. 0 means the latency monitor is disabled.
     uint32_t latency_ms = 0;
     bool latency_tracking = false;  // existing padding; no SlowlogArm size change
+    bool at_end = false;            // slowlog_us was read when the command ended; padding, too
     bool armed() const { return slowlog_us >= 0 || latency_ms != 0 || latency_tracking; }
 };
 

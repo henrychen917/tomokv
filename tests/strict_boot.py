@@ -112,23 +112,19 @@ def main():
     def row(name, **fields):
         rows.append(dict(name=name,status='PASS',**fields)); print('PASS',name,flush=True)
     base=['--port',str(a.port),'--shards','16','--read-local','0',
-          '--key-lb','0','--client-lb','0','--flip-auto','0','--save','']
-    for mode in ('1s','2s'):
+          '--key-lb','0','--client-lb','0', '--save','']
+    for mode in ('1s',):
         for databases in (1,16):
             for source in ('flags','file','both'):
                 name=f'{mode}-db{databases}-{source}'; cell=out/name;cell.mkdir(exist_ok=True)
                 cfg=cell/'server.conf'
                 cfg.write_text('strict-order 1\natomic 1\n')
                 args=[*base,'--thread-mode',mode,'--databases',str(databases)]
-                if mode=='2s': args+=['--ratio','6:2']
                 if source=='flags': args+=['--strict-order','1','--atomic','1']
                 elif source=='file': args=[str(cfg),*args]
                 else:
                     cfg.write_text('strict-order 0\natomic 0\n')
                     args=[str(cfg),*args,'--strict-order','1','--atomic','1']
-                if mode == '2s':
-                    refuse(binary,args,a.cores,cell,'--thread-mode 2s is unavailable: tomokv is fused (1s) only');row(name)
-                    continue
                 with launch(binary,args,a.cores,cell,a.port) as proc:
                     process=one_process(proc,binary)
                     c=_lib.Conn('127.0.0.1',a.port)

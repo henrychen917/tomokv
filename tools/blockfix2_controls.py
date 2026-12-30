@@ -156,7 +156,7 @@ def check_tcl(args):
     record = json.loads((OUT / args.case / 'receipt.json').read_text())
     assert record['post_sha256'] == redis_tcl.sha(args.binary), 'POST control binding changed'
     rows = []
-    for mode in ('1s', '2s'):
+    for mode in ('1s',):
         for arm, binary in [('POST', args.binary), ('BROKEN', OUT / args.case / 'tomokv')]:
             run = argparse.Namespace(output=dest / mode / arm, binary=binary.resolve(),
                 cores=args.cores, port=args.port, baseport=args.port + 2, mode=mode,
@@ -211,7 +211,7 @@ def check_refusal(args):
     assert receipt['post_sha256'] == redis_tcl.sha(args.binary), 'POST control binding changed'
     args.output.mkdir(parents=True, exist_ok=True)
     for target in ('blockfix2-unit', 'blockfix2-db0-unit'):
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             result = subprocess.run(['taskset', '-c', args.cores, str(OUT / 'refusal' / target), mode],
                                     text=True, capture_output=True, timeout=30)
             output = result.stdout + result.stderr
@@ -228,7 +228,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=ROOT / 'build/tomokv')
     parser.add_argument('--cores', default='16-23')
     parser.add_argument('--port', type=int, default=20480)
-    parser.add_argument('--redis-root', type=Path, default=Path('/home/user/Projects/redis'))
+    parser.add_argument('--redis-root', type=Path, default=Path('/opt/redis74'))
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     if args.action == 'build': build_all(args.cases.split(','))

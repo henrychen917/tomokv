@@ -1,0 +1,22 @@
+# Strict order: a transaction that only reads has one moment. KEYS did not find a key whose time was up, but which still had its place in the
+# table. Somebody set it again, and the next command of the transaction found it. The reader asked whether as many keys had come or gone.
+# modes: strict strict-all strict-one-db
+# tries: 400
+place 0:0 1:0 2:1
+start SET k0 5 PX 1 ; SET k1 5
+c1 +900 MULTI ; KEYS * ; EXISTS k0 ; KEYS * ; EXEC
+c1 +0 MULTI ; KEYS * ; EXISTS k0 ; EXEC
+c1 +0 MULTI ; KEYS * ; KEYS * ; EXEC
+c1 +0 MULTI ; KEYS * ; EXISTS k0 ; EXEC
+c1 +0 MULTI ; KEYS * ; KEYS * ; EXEC
+c1 +0 MULTI ; KEYS * ; EXISTS k0 ; EXEC
+c2 +1000 SET k0 61 PX 1
+c2 +1000 SET k0 62 PX 1
+c2 +1000 SET k0 63 PX 1
+c3 +1100 SET k0 64 PX 1
+c3 +1000 SET k0 65 PX 1
+c4 +950 MULTI ; KEYS * ; EXISTS k0 ; KEYS * ; EXEC
+c4 +0 MULTI ; KEYS * ; KEYS * ; EXEC
+c4 +0 MULTI ; KEYS * ; EXISTS k0 ; EXEC
+c4 +0 MULTI ; KEYS * ; KEYS * ; EXEC
+end

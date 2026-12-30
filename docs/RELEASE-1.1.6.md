@@ -9,7 +9,7 @@ and the earlier notes they link.
 
 | Area | 1.1.6 behavior | 1.1.5 behavior |
 | --- | --- | --- |
-| Reply batching | `wb-policy 2` is the default: requests parsed together on a connection form a group. Complete groups are sent together; an unfinished heavy command, a busy owner or a byte threshold can release a partial group. Later input cannot extend an earlier group's hold. | `wb-policy 1`: composite completion/half-prefix batching. |
+| Reply batching | `wb-policy 2` is the default: requests parsed together on a connection form a group. Complete groups are sent together; an unfinished heavy command, a busy worker or a byte threshold can release a partial group. Later input cannot extend an earlier group's hold. | `wb-policy 1`: composite completion/half-prefix batching. |
 | NIC-core placement | `net-incoming-cpu 1` is the default: new TCP/TLS connections use the IO thread on the incoming packet CPU, then an IO sharing its L3, then kernel hash fallback. Requires pinning; bypasses accept balancing for TCP. | Plain TCP used least-loaded IO placement; TLS stayed on its accepting thread. |
 | Client load balancing | `client-lb 0` by default. Set `1` to allow later connection migration; FLIP can still move clients. Key balancing stays on. | `client-lb 1` by default. |
 | Request records | 64-byte-aligned, 384-byte records reduce cache-line sharing between threads. | 336-byte records. |
@@ -24,7 +24,7 @@ loop bookkeeping reduce cross-core work. The network measurements below improve
 at every measured size; the read-heavy eight-core loopback cell shows the cost
 of group bookkeeping.
 
-See [configuration](configuration.md#reply-batching-in-116) for policies 0/1/2,
+See [configuration](configuration.md) for policies 0/1/2,
 completion waiting, placement fallbacks and busy polling, and
 [INFO fields](info.md#writeback) for monitoring. Busy polling is optional and off
 by default; accepting its kernel configuration does not establish a benefit.

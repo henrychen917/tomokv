@@ -4,7 +4,7 @@ import subprocess
 
 for binary in ("./build/execpoll-unit", "./build/execpoll-db0-unit"):
     print("IMAGE " + binary, flush=True)
-    for mode in ("1s", "2s"):
+    for mode in ("1s",):
         for shape in ("same", "distributed"):
             for count, kind in ((2, "GETSET"), (8, "GETSET"), (32, "GETSET"), (8, "SET")):
                 subprocess.run([binary, mode, shape, str(count), kind, "4"], check=True)
@@ -13,14 +13,14 @@ for binary in ("./build/execpoll-unit", "./build/execpoll-db0-unit"):
         subprocess.run([binary, mode, "distributed", "8", "GETSET", "4", "on", "0"], check=True)
     subprocess.run([binary, "1s", "distributed", "8", "GETSET", "8"], check=True)
 
-    for mode in ("1s", "2s"):
+    for mode in ("1s",):
         for atomic in ("0", "1"):
             subprocess.run([binary, mode, "distributed", "8", "GETSET", "4", "late", atomic], check=True)
         for scenario in ("error", "close", "abort", "wound"):
             subprocess.run([binary, mode, "distributed", "8", "GETSET", "4", "on", "1", scenario], check=True)
 
 for image in ("", "-db0"):
-    for mode in ("1s", "2s"):
+    for mode in ("1s",):
         for control, reason in (("noguard", "guard prevents unchanged barrier executions"),
                                 ("nosignal", "bounded EXEC liveness"),
                                 ("backstop", "conflict-free has no backstop resumptions")):

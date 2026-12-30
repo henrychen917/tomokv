@@ -59,7 +59,7 @@ def generator_sources():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-root", type=pathlib.Path,
-                        default=os.environ.get("REDIS74_ROOT", "/tmp/claude-1000/redis74"))
+                        default=os.environ.get("REDIS74_ROOT", "/opt/redis74"))
     args = parser.parse_args()
     registered = registered_commands()
     rows = generated_rows()

@@ -27,20 +27,28 @@ public:
     // No callback may depend on normal command execution during this interval.
     // `announce` runs on the caller right after the request is published: members reach their
     // pass-boundary check only when they run, so it must ring the parked ones.
+    // `serve` runs on every member while it waits for the others: one that is still on its way can
+    // be in the middle of a command that needs a member who is here. False: that is not this one.
     bool exclusive(unsigned origin, unsigned participants, void* context,
                    void (*action)(void*, unsigned), void (*announce)(void*, unsigned) = nullptr,
-                   void* announce_context = nullptr) {
+                   void* announce_context = nullptr, bool (*serve)(void*, unsigned) = nullptr) {
         Lock lock(mutex_);
+        // The server is ready, and answers, before its last worker has entered its loop: that one
+        // is waited for like a member on its way. One that has left does not come back.
+        const auto limit = Clock::now() + kRendezvousWindow;
+        while (workers_.count() < participants && !left_ && Clock::now() < limit &&
+               !interrupted_.load(std::memory_order_relaxed))
+            changed_.wait_until(lock, std::min(limit, Clock::now() + kSignalPoll));
         if (pending() || origin >= Workers || !workers_.test(origin) ||
             workers_.count() != participants)
             return false;
-        Control control{this, context, action, {}, {}, {}};
+        Control control{this, context, action, serve, {}, {}, {}};
         Control* empty = nullptr;
         if (!control_.compare_exchange_strong(empty, &control)) return false;
         control.members = workers_;
         ++generation_;
         arrived_.reset();
-        deadline_ = Clock::now() + std::chrono::seconds(5);
+        deadline_ = Clock::now() + kRendezvousWindow;
         interrupted_.store(false, std::memory_order_relaxed);
         pending_.store(true, std::memory_order_release);
         if (announce) announce(announce_context, origin);
@@ -53,17 +61,25 @@ public:
     class Worker {
     public:
         Worker(DebugSleepCoordinator& pause, unsigned tid) : pause_(pause), tid_(tid) {
+            here_ = tid;
             Lock lock(pause_.mutex_);
             pause_.workers_.set(tid_);
+            pause_.changed_.notify_all();
         }
         ~Worker() {
+            here_ = Workers;
             Lock lock(pause_.mutex_);
             pause_.workers_.reset(tid_);
+            pause_.left_ = true;
             pause_.arrived_.reset(tid_);
             pause_.changed_.notify_all();
         }
 
+        // The member that the calling thread is, or Workers if it is none.
+        static unsigned here() { return here_; }
+
     private:
+        static inline constinit thread_local unsigned here_ = Workers;
         DebugSleepCoordinator& pause_;
         unsigned tid_;
     };
@@ -155,6 +171,7 @@ private:
         DebugSleepCoordinator* owner;
         void* context;
         void (*action)(void*, unsigned);
+        bool (*serve)(void*, unsigned);
         std::bitset<Workers> completed, departed, members;
         bool started = false;
     };
@@ -162,6 +179,7 @@ private:
     void control_park(Lock& lock, unsigned tid, Control& control) {
         arrived_.set(tid);
         changed_.notify_all();
+        bool serves = control.serve;
         while (pending() && !control.started) {
             if ((arrived_ & control.members) == control.members) {
                 control.started = true;
@@ -174,6 +192,12 @@ private:
                 pending_.store(false, std::memory_order_release);
                 changed_.notify_all();
                 break;
+            }
+            if (serves) {
+                lock.unlock();
+                serves = control.serve(control.context, tid);
+                lock.lock();
+                continue;  // who arrived meanwhile has notified nobody here
             }
             changed_.wait_until(lock, std::min(deadline_, Clock::now() + kSignalPoll));
         }
@@ -199,6 +223,7 @@ private:
     static constexpr auto kCollectWindow = std::chrono::milliseconds(2 * WaitMs);
     static constexpr auto kRetryWindow = std::chrono::milliseconds(WaitMs);
     static constexpr auto kSignalPoll = kRetryWindow;
+    static constexpr auto kRendezvousWindow = std::chrono::seconds(5);
     Clock::time_point sleep_deadline(Clock::time_point now) const {
         const auto room =
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::time_point::max() - now);
@@ -217,7 +242,7 @@ private:
     std::condition_variable changed_;
     std::bitset<Workers> workers_, arrived_;
     uint64_t ticket_ = 0, generation_ = 0;
-    bool unmanaged_ = false;
+    bool unmanaged_ = false, left_ = false;
     Phase phase_ = Phase::Collect;
     Clock::time_point deadline_{};
     std::chrono::microseconds duration_{};

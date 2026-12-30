@@ -17,6 +17,22 @@ bool acl_pattern_allowed(const AclSelector& perm, Slice value) {
 __attribute__((noinline)) AclDeniedReason acl_check_metadata_keys(
     const AclSelector& perm, const CommandSpec& spec, uint32_t argc, const void* argument_context,
     Slice (*argument_at)(const void*, uint32_t), uint32_t* denied_arg) {
+    struct Check {
+        const AclSelector& perm;
+        const void* context;
+        Slice (*at)(const void*, uint32_t);
+        uint32_t denied = UINT32_MAX;
+    } check{perm, argument_context, argument_at};
+    if (command_metadata_visit_fixed_keys(spec, argc, &check, [](void* data, uint32_t arg) {
+            Check& check = *static_cast<Check*>(data);
+            if (acl_pattern_allowed(check.perm, check.at(check.context, arg))) return true;
+            check.denied = arg;
+            return false;
+        })) {
+        if (check.denied == UINT32_MAX) return AclDeniedReason::None;
+        if (denied_arg) *denied_arg = check.denied;
+        return AclDeniedReason::Key;
+    }
     // Use precisely the same subcommand resolution and rich key specs as COMMAND GETKEYS.
     // Legacy routing ranges cannot describe timeouts, key counts, or keyless HELP arms.
     // This scratch view borrows argument bytes; it exists only for restricted ACL users.

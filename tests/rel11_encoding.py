@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Release 1.1 encoding observations. Correctness only; owns every PID it boots.
+"""String encoding observations with the archived 1.1 table. Correctness only; owns every PID it boots.
 
 The JSON receipt keeps replies, value digests, lengths, types and expiry checks,
 as well as encodings. Markdown has one row per observation, including restarts.
-Run with the pinned release binary; no source-derived encoding oracle is used.
+Live layout checks use each boot's INFO receipt and independent allocator classes.
 """
 import argparse
 import contextlib
@@ -17,6 +17,7 @@ import subprocess
 import time
 
 from _lib import Conn, RespError, info, wait_ready
+from v13_e8_encoding import encoding
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "rel11:{k}:key"
@@ -93,8 +94,29 @@ def cd415_expected(seed, command_index, target):
     return tuple(names[code] for code in codes)
 
 
+def live_mutation(server, seed, index, value):
+    """Expected write, PEXPIRE and PERSIST encodings for CD4.15's key k."""
+    op = MUTATIONS[index]
+    size = len(value or b"")
+    if index in (2, 6):  # empty SETRANGE and BITFIELD GET leave the seed alone
+        if value is None:
+            return (None,) * 3
+        if seed == "int5":
+            return (b"int",) * 3
+        write = encoding(server, 1, size)
+    elif op[0] == "APPEND":
+        size += len(op[1])
+        write = encoding(server, 1, size) if value is None else b"raw"
+    else:
+        # Nonempty SETRANGE and each writing bitmap operation unshare.
+        size = max(1, size)
+        write = b"raw"
+    reheader = encoding(server, 1, size, ttl=True)
+    return write, reheader, reheader
+
+
 def encoding_contract_markdown():
-    """The same literals drive CD4.15/CD4.9 and the checked documentation table."""
+    """The pinned 1.1 observations remain reproducible in the historical table."""
     lines = ["| Case | Redis 7.4.10 | TomoKV 1.1 | Reason |",
              "| --- | --- | --- | --- |"]
     for (seed, index), (redis, tomo) in CD415_ENCODINGS.items():
@@ -108,7 +130,7 @@ def encoding_contract_markdown():
         lines.append(f"| CD4.15 {seed}: `{command}` (write / PEXPIRE / PERSIST) | {names(False)} | {names(True)} | {reason} |")
     for size, (redis, tomo) in WATCH_ENCODINGS.items():
         if redis != tomo:
-            lines.append(f"| CD4.9 successful SET, {size} bytes | {redis.decode()} | {tomo.decode()} | Owner builds inside the object block; below the prebuild boundary. |")
+            lines.append(f"| CD4.9 successful SET, {size} bytes | {redis.decode()} | {tomo.decode()} | Worker builds inside the object block; below the prebuild boundary. |")
     return "\n".join(lines) + "\n"
 
 
@@ -166,6 +188,7 @@ def state(c, key):
 class Battery:
     def __init__(self, c, target):
         self.c, self.target, self.rows = c, target, {}
+        self.server = info(c, "server") if target else None
 
     def add(self, label, key=KEY, replies=(), ttl=None, evidence=None):
         assert label not in self.rows, label
@@ -322,30 +345,29 @@ class Battery:
                     self.add(f"move/{placement}/{command}/{n}", destination, [reply], -1, evidence)
                     c.must("DEL", source, destination)
 
-    def budgets(self, boot_budget):
+    def layouts(self):
+        # Keep identical observation labels on the oracle and all target boots.
         c = self.c
-        for n in (192, 193, 256, 512, 513, 1024, 1025):
-            self.reset()
-            c.must("SET", KEY, b"a" * n)
-            self.add(f"budget/boot={boot_budget}/length={n}", ttl=-1)
-        # A CONFIG update is not itself a rebuild. Compare existing, same-value
-        # overwrite and forced fresh construction separately at each setting.
-        for old, new in ((0, 25), (25, 0), (0, 100), (100, 0), (25, 100), (100, 25)):
-            for n in (193, 256, 512, 513, 1024):
-                if self.target:
-                    c.must("CONFIG", "SET", "embed-budget", old)
+        for phase, limited in (("enable", False), ("disable", True)):
+            if self.target:
+                c.must("CONFIG", "SET", "maxmemory", 1 << 30 if limited else 0)
+            for n in (192, 193, 256, 512, 513, 1024, 1025):
                 self.reset()
                 c.must("SET", KEY, b"a" * n)
                 if self.target:
-                    c.must("CONFIG", "SET", "embed-budget", new)
-                    assert int(c.must("CONFIG", "GET", "embed-budget")[1]) == new
-                base = f"budget/live={old}->{new}/length={n}"
-                self.add(base + "/existing", ttl=-1)
-                self.add(base + "/same SET", replies=[c.must("SET", KEY, b"a" * n)], ttl=-1)
-                self.reset()
-                self.add(base + "/fresh SET", replies=[c.must("SET", KEY, b"a" * n)], ttl=-1)
+                    c.must("CONFIG", "SET", "maxmemory", 0 if limited else 1 << 30)
+                base = f"layout/{phase}/length={n}"
+                for action in ("existing", "same SET", "fresh SET"):
+                    if action == "fresh SET":
+                        self.reset()
+                    replies = [] if action == "existing" else [c.must("SET", KEY, b"a" * n)]
+                    if self.target:
+                        assert c.must("OBJECT", "ENCODING", KEY) == encoding(self.server, len(KEY), n)
+                    self.add(base + "/" + action, replies=replies, ttl=-1)
+                if self.target:
+                    c.must("CONFIG", "SET", "maxmemory", 1 << 30 if limited else 0)
         if self.target:
-            c.must("CONFIG", "SET", "embed-budget", boot_budget)
+            c.must("CONFIG", "SET", "maxmemory", 0)
 
     def pressure(self):
         """All pressure assertions live here so evict11 can revise one group."""
@@ -354,7 +376,6 @@ class Battery:
         key = "rel11:pressure:probe"
         ballast = SRC
         if self.target:
-            c.must("CONFIG", "SET", "embed-budget", 25)
             sid = int(c.must("DEBUG", "SHARD", key))
             for i in range(1024):
                 ballast = f"rel11:pressure:{i}"
@@ -365,15 +386,10 @@ class Battery:
             assert int(c.must("DEBUG", "SHARD", ballast)) == sid
         c.must("SET", ballast, b"p" * 65536)
         if self.target:
-            # Enabling maxmemory creates accounted idle-clock storage. Include
-            # it in the shard's charge before positioning either bound.
             c.must("CONFIG", "SET", "maxmemory", 16 * 1024 * 1024)
-            c.must("SET", key, b"a" * 512)
+        for step, basis_points in enumerate((7499, 7501, 8749, 8751, 8749, 7501, 7499)):
             c.must("DEL", key)
-        for step, (basis_points, short) in enumerate(((7499, 0), (7501, 0), (8749, 0), (8751, 1),
-                                                      (8749, 1), (7501, 1), (7499, 0))):
-            c.must("DEL", key)
-            evidence = {"target_fill_basis_points": basis_points, "expected_short": short}
+            evidence = {"target_fill_basis_points": basis_points}
             if self.target:
                 assert c.must("KEYS", "*") == [ballast.encode()], "pressure cohort contains exactly one key"
                 previous = None
@@ -387,7 +403,7 @@ class Battery:
                     time.sleep(.001)
                 else:
                     raise AssertionError("pressure shard accounting never settled")
-                # LBSIGNALS publishes objects plus retained/idle metadata; the
+                # LBSIGNALS publishes the dataset. The
                 # configured budget also charges 12 slot bytes per live key.
                 used = charge[1] + 12 * charge[0]
                 share = used * 10000 // basis_points
@@ -396,9 +412,10 @@ class Battery:
             c.must("SET", key, b"a" * 512)
             if self.target:
                 fields = embed_state(c)[sid]
-                assert fields["memory_short"] == short, (evidence, fields)
+                assert set(fields) == {"external", "embedded_free"}, fields
+                assert c.must("OBJECT", "ENCODING", key) == encoding(self.server, len(key), 512)
                 evidence.update(fields)
-            label = f"pressure/step={step}/fill={basis_points}/short={short}"
+            label = f"pressure/step={step}/fill={basis_points}"
             self.add(label, key, ttl=-1, evidence=evidence)
         c.must("CONFIG", "SET", "maxmemory", 0)
         c.must("FLUSHALL")
@@ -496,7 +513,7 @@ def embed_state(c):
 
 
 class Server:
-    def __init__(self, args, label, target, mode="1s", atomic=0, budget=25, aof=False):
+    def __init__(self, args, label, target, mode="1s", atomic=0, aof=False):
         self.args, self.label, self.target = args, label, target
         self.directory = args.output / label
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -511,8 +528,8 @@ class Server:
         if target:
             self.argv += ["--shards", "16", "--databases", "1", "--net-io", "epoll",
                           "--atomic", str(atomic), "--read-local", "0", "--key-lb", "0",
-                          "--client-lb", "0", "--flip-auto", "0", "--embed-budget", str(budget)]
-            self.argv += ["--ratio", "6:2"] if mode == "2s" else ["--thread-mode", "1s"]
+                          "--client-lb", "0"]
+            self.argv += ["--thread-mode", "1s"]
 
     def start(self):
         with socket.socket() as guard:
@@ -529,11 +546,11 @@ class Server:
         if self.target:
             for field in ("shards", "thread_mode", "atomic", "read_local", "net_io"):
                 expected = {"shards": "16", "read_local": self.argv[self.argv.index("--read-local") + 1], "net_io": "epoll",
-                            "thread_mode": "2s" if "--ratio" in self.argv else "1s",
+                            "thread_mode": "1s",
                             "atomic": self.argv[self.argv.index("--atomic") + 1]}[field]
                 assert observed[field] == expected, (field, observed[field], expected)
-            expected_budget = self.argv[self.argv.index("--embed-budget") + 1]
-            assert self.c.must("CONFIG", "GET", "embed-budget")[1].decode() == expected_budget
+            assert self.c.must("CONFIG", "GET", "embed-budget") == []
+            assert "inline_boot_status" not in observed and "inline_max" not in observed
         (self.directory / "argv.json").write_text(json.dumps(self.argv) + "\n")
         return self
 
@@ -562,7 +579,7 @@ def run_leg(args, label, target, mode="1s", atomic=0):
     rows = {}
     with Server(args, label, target, mode, atomic) as s:
         b = Battery(s.c, target)
-        b.lengths(); b.builders(); b.movers(); b.afterwards(); b.budgets(25); b.pressure()
+        b.lengths(); b.builders(); b.movers(); b.afterwards(); b.layouts(); b.pressure()
         collection_keys = b.collections()
         # Keep independent strings across a real process restart.
         persisted = []
@@ -584,14 +601,6 @@ def run_leg(args, label, target, mode="1s", atomic=0):
             assert {k: v for k, v in state(s.c, key).items() if k != "encoding"} == {
                 k: v for k, v in before[key].items() if k != "encoding"}, (name, "snapshot changed data")
         rows.update(b.rows)
-    for budget in (0, 100):
-        with Server(args, f"{label}-budget{budget}", target, mode, atomic, budget) as s:
-            b = Battery(s.c, target)
-            # Runtime transitions are identical questions at every boot; record once.
-            for n in (192, 193, 256, 512, 513, 1024, 1025):
-                b.reset(); s.c.must("SET", KEY, b"a" * n)
-                b.add(f"budget/boot={budget}/length={n}", ttl=-1)
-            rows.update(b.rows)
     with Server(args, label + "-aof", target, mode, atomic, aof=True) as s:
         b = Battery(s.c, target)
         kept = b.collections()
@@ -618,13 +627,13 @@ def summarize(results, output):
     labels = list(results)
     findings = []
     counts = {name: {"agree": 0, "differ": 0} for name in labels[1:]}
-    table = ["| Case | Redis 7.4.10 | Fused a0 | Fused a1 | Split a0 | Split a1 |",
-             "| --- | --- | --- | --- | --- | --- |"]
+    table = ["| Case | Redis 7.4.10 | Fused a0 | Fused a1 |",
+             "| --- | --- | --- | --- |"]
     for case, reference in oracle.items():
         encs = [results[name][case]["encoding"] for name in labels]
         table.append("| " + " | ".join([case.replace("|", "\\|")] + encs) + " |")
         if len(set(encs[1:])) != 1:
-            findings.append(dict(case=case, finding="TomoKV modes/atomic settings disagree", encodings=encs))
+            findings.append(dict(case=case, finding="TomoKV atomic settings disagree", encodings=encs))
         for name in labels[1:]:
             row = results[name][case]
             counts[name]["agree" if row["encoding"] == reference["encoding"] else "differ"] += 1
@@ -665,14 +674,13 @@ def negative_controls(args):
             raise AssertionError((label, "broken expectation was accepted"))
     for target in (False, True):
         with Server(args, "negative-encoding-" + str(target), target) as s:
-            wrong = dict(contract.CD415_ENCODINGS)
-            original = list(wrong["missing", 0]); original[int(target)] = "RRR"
-            wrong["missing", 0] = tuple(original)
-            with patch.object(contract, "CD415_ENCODINGS", wrong):
+            name = "live_mutation" if target else "cd415_expected"
+            with patch.object(datafix2_encoding, name, return_value=(b"raw",) * 3):
                 rejects("CD4.15 target" if target else "CD4.15 oracle",
                         lambda: datafix2_encoding.probe(s.c, "encoding"), "documented encoding")
-    with Server(args, "negative-budget0", True, budget=0) as s:
-        rejects("CD4.9 embed-budget 0", lambda: wave7.prebuilt_watch_effects(s.c, True), "1024")
+    with Server(args, "negative-layout", True) as s:
+        with patch.object(contract, "encoding", return_value=b"int"):
+            rejects("CD4.9 incorrect layout", lambda: wave7.prebuilt_watch_effects(s.c, True), "513")
     # The real product disarms prebuilding with read-local=1. Falsely claiming
     # read-local=0 must fail the 8193-byte counter, even though encoding is raw.
     server = Server(args, "negative-prebuild-disarmed", True)
@@ -781,7 +789,7 @@ def main():
         return 0
     results = {}
     for label, target, mode, atomic in (("Redis", False, "1s", 0), ("Fused a0", True, "1s", 0),
-            ("Fused a1", True, "1s", 1), ("Split a0", True, "2s", 0), ("Split a1", True, "2s", 1)):
+            ("Fused a1", True, "1s", 1)):
         results[label] = run_leg(args, label.replace(" ", "-"), target, mode, atomic)
         (args.output / "observations.json").write_text(json.dumps(results, indent=2) + "\n")
     summary = summarize(results, args.output)

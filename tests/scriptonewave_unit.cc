@@ -155,14 +155,9 @@ struct Wave {
         for (const auto& task : pending) if (!execute(task)) tasks.push_back(task);
         if (auto* node = server.multi_retry_lane(0).head.exchange(nullptr)) {
             require(node == &state->group_attempt()->retry && !node->next, "unique IO handoff");
-            if (state->group_attempt()->script_front_waiting) {
-                script_front_resume<false>(server, server.thread(0), ring, *state, op);
-                if (op.state.load() == OpState::Done) ++finals;
-            } else {
                 require(allow_retry, "unexpected wounded retry");
                 script_escalate_redispatch<false>(server, server.thread(0), ring, pool, *state);
                 state = op.scatter_state();
-            }
         }
     }
     void finish(bool allow_retry = false) {
@@ -254,7 +249,6 @@ void blind(Server& server, bool completing) {
         require(!script.state->pending.load(), "wounded B already completed its credit");
         auto* old = script.state->group_attempt();
         const auto age = old->age_ns;
-        old->retry_after_ns.store(0);  // deterministic backoff expiry; no sleeping
         script.turn(true);
         require(script.state->group_attempt()->age_ns == age,
                 "retry inherits age");
@@ -314,7 +308,6 @@ void wound_states(Server& server) {
     store.atomic_script_unpin(hash, slice(args[5]));
     blocker.finish();
     older.finish();
-    previous->group_attempt()->retry_after_ns.store(0);
     victim.turn(true);
     require(victim.state != previous && !victim.finals && server.script_run_attempts() == runs,
             "wounded attempt never runs Lua or finalizes before retry");
@@ -325,51 +318,24 @@ void wound_states(Server& server) {
     require(server.script_run_attempts() == runs + 1, "only retry runs Lua");
     victim.retire();
 }
-void optimistic_cancel(Server& server) {
-    // Production optimistic APPLY must still publish a cancel target. Unlike
-    // atomhot's synthetic record this exercises the publication classification.
-    auto args = script_args(server, 2, "onewave-optimistic");
-    ScatterRun run(server, args);  // forced child preparation selects optimistic path
-    run.phase(ScriptPhase::Pin);
-    run.state->script_cut = server.atomic_snapshot();
-    run.phase(ScriptPhase::Read);
-    run.phase(ScriptPhase::Run);
-    require(server.script_try_certification(), "optimistic certification");
-    run.state->script_certifier = true;
-    run.state->script_ticket = server.atomic_commit_reserve();
-    run.state->script_ticket_live = true;
-    run.phase(ScriptPhase::Validate);
-    run.state->script_apply_after_unpin = true;
-    run.phase(ScriptPhase::Unpin);
-    run.phase(ScriptPhase::Apply);
-    ScatterState writer;
-    auto& store = server.shard(0).store();
-    cancel_applied_scripts(store, FlatStore::hash_key(slice(args[3])), slice(args[3]), &writer);
-    require(run.state->aborted.load() && run.state->epoch.load() == kAtomicCancelledEpoch,
-            "optimistic undecided record cancelled by scatter writer");
-    server.atomic_commit_publish();
-    run.state->script_ticket_live = false;
-    server.script_finish_certification();
-    run.state->script_certifier = false;
-}
 }
 int main(int argc, char** argv) {
     require(command_registry_init(false), "registry");
     Config cfg;
-    cfg.wb_policy = 1;  // State-only schedule: the callback ring is intentionally unopened.
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 2; cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.enable_debug_command = DebugCommandMode::Yes;
     cfg.net_io = NetIoEngine::Epoll;
-    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.atomic = argc > 2 ? std::atoi(argv[2]) : 1;
     onewave_test_control = argc > 3 ? std::atoi(argv[3]) : 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless setup");
     command_bind_server(&server);
+    fixed_window(server);  // the blind groups of these schedules overlap
     for (const auto* value : {"0", "1", "2"})
         require(local(server, {"DEBUG", "SCRIPT-ONEWAVE", value})[0] == '-', "removed selector rejected");
     bool notify_pending[kMaxThreads] = {};
@@ -386,7 +352,6 @@ int main(int argc, char** argv) {
     else if (control == 4) wound_states(server);
     else if (control == 5) wound_window(server);
     else if (control == 9) abort_after_read(server);
-    else if (control == 10) optimistic_cancel(server);
     else {
         conflict_free(server);
         if (!control) {
@@ -395,15 +360,16 @@ int main(int argc, char** argv) {
             blind(server, false);
             blind(server, true);
             abort_after_read(server);
-            optimistic_cancel(server);
             wound_states(server);
             wound_window(server);
         }
     }
     const auto info = local(server, {"INFO", "stats"});
-    const char* fields[] = {"place_invocations", "arrival_parks", "wait_polls", "blind_restarts", "wounds"};
+    const char* fields[] = {"place_invocations", nullptr, "wait_polls", "blind_restarts", "wounds"};
     for (unsigned i = 0; i < static_cast<unsigned>(Counter::Count); ++i)
-        require(info.find(std::string("script_onewave_") + fields[i] + ":" +
+        // Parks on arrival are not in INFO: there are none any more.
+        require(!fields[i] ? server.script_onewave_stat(static_cast<Counter>(i)) == 0 :
+                info.find(std::string("script_onewave_") + fields[i] + ":" +
                     std::to_string(server.script_onewave_stat(static_cast<Counter>(i))) + "\r\n") !=
                     std::string::npos, "INFO exposes exact study counters");
     release_records(server);

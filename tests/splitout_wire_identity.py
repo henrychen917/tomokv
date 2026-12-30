@@ -5,16 +5,17 @@ All twenty session-order configurations (tests/strict_order_lane.py CONFIGS, str
 the sixteen fused ones boot the candidate tomokv, the four split ones boot the candidate
 tomokv-split; PRE is the pre-split default executable (504a9967e1) in the same configuration.
 COMMAND and CONFIG GET * must be byte-identical. INFO must retain its field order apart from
-the two documented Stats additions and the FLIP/split fields compiled out of tomokv. Those
+the documented Server and Stats additions and the FLIP/split fields compiled out of tomokv. Those
 fields stay in tomokv-split. The fused FLIP witnesses stay in both. Require the exact product
 version transition and preserve all other stable INFO values. Each server runs with LC_ALL=C,
-pinned and stopped by its own PID (tests/rlhash_lane).
+pinned and stopped by its own PID.
 
   python3 tests/splitout_wire_identity.py --pre PRE --post TOMOKV --post-split TOMOKV_SPLIT \
       --output DIR [--cores 0-7] [--port 22200]
 """
 import argparse
 import json
+import re
 from pathlib import Path
 import _lib
 from read_local_hash import WireFile
@@ -40,10 +41,15 @@ REMOVED = ['io_threads', 'ex_threads', 'flip_target_io', 'flip_target_ex', 'flip
 INFO_ADDITIONS = {
     'word_publish_unaligned': ('fused_drain_budget_hits', 'fused_drain_max_us',
                                'fused_drain_batches', 'fused_drain_capped_batches'),
-    'atomic_window_stalls': ('atomic_window_over', 'io_capacity_waits'),
+    'atomic_window_stalls': ('io_capacity_waits',),
+    'tls_empty_drain_guards': ('atomic_group_claimed_writes',),
 }
+# B4 follows the variable T0 ring inventory, immediately before shard zero.
+PLACEMENT = ('placement_seed_id', 'placement_shards')
 ADDED = {key: '814bd2d906' for key in INFO_ADDITIONS['word_publish_unaligned']}
 ADDED.update({key: '6a7196c488' for key in INFO_ADDITIONS['atomic_window_stalls']})
+ADDED.update({key: '643b132e75' for key in INFO_ADDITIONS['tls_empty_drain_guards']})
+ADDED.update({key: '90b5eeea62' for key in PLACEMENT})
 FLIPCTL_PREFIX = 'flipctl_'  # the live controller report (tomokv-split); tomokv keeps the fused form
 
 
@@ -55,21 +61,29 @@ def require_info_order(before, after, removed):
         assert kept.count(anchor) == 1, ('frozen INFO lost its unique anchor', anchor)
         index = expected.index(anchor) + 1
         expected[index:index] = fields
-    assert after == expected, 'INFO schema/order changed beyond approved Stats additions'
+    assert kept.count('embed_budget_shard_0') == 1, 'missing B4 boundary'
+    i = expected.index('embed_budget_shard_0')
+    expected[i:i] = PLACEMENT
+    assert after == expected, 'INFO schema/order changed beyond approved additions'
     return kept
+
+
+def require_placement(before, after):
+    assert re.fullmatch(r'(mix64|siphash)-[0-9a-f]{16}', after['placement_seed_id'])
+    assert after['placement_shards'] == before['shards'], 'B4 placement shard count'
 
 
 def require_version(before, after):
     assert before['tomokv_version'] == '1.2-cpp', 'wrong pre-split version'
-    assert after['tomokv_version'] == '1.2.1-cpp', 'wrong release version'
+    assert after['tomokv_version'] == '1.3-cpp', 'wrong release version'
 
 
 def exception_controls():
-    before = ['first', *INFO_ADDITIONS, 'last']
+    before = ['first', *INFO_ADDITIONS, 'embed_budget_shard_0', 'last']
     good = ['first']
     for anchor, fields in INFO_ADDITIONS.items():
         good.extend((anchor, *fields))
-    good.append('last')
+    good.extend((*PLACEMENT, 'embed_budget_shard_0', 'last'))
     require_info_order(before, good, [])
     bad = [good[:-1], good + ['undocumented']]
     for key in ADDED:
@@ -139,6 +153,7 @@ def main():
                                              sorted(set(removed) ^ set(expected)))
             kept = require_info_order(before[1], after[1], removed)
             require_version(before[2], after[2])
+            require_placement(before[2], after[2])
             stable = [k for k in kept if k.startswith(('read_local_', 'redis_version'))]
             stable += [k for k in ('thread_mode', 'fused_threads', 'shards', 'arch_bits', 'multiplexing_api',
                                    'atomic', 'reorder', 'read_local', 'allocator', 'io_threads', 'ex_threads')

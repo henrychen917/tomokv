@@ -30,10 +30,13 @@ def negative_controls(a,out):
                      '--cpus',a.cpus,'--reader-cpus',a.reader_cpus,'--implementation',impl,
                      '--duration-ms','20','--delay-min-us','5000','--delay-max-us','5000']
             log=out/('negative-control-'+impl+'.log')
-            with log.open('w') as f:
-                proc=subprocess.run(command,stdout=f,stderr=subprocess.STDOUT,timeout=30,
-                                    env={**os.environ,'LC_ALL':'C'})
-            diagnostic=log.read_text()
+            # With fewer cores than threads the ring of the bench can fill up first. Such a run shows nothing.
+            for attempt in range(16):
+                with log.open('w') as f:
+                    proc=subprocess.run(command,stdout=f,stderr=subprocess.STDOUT,timeout=30,
+                                        env={**os.environ,'LC_ALL':'C'})
+                diagnostic=log.read_text()
+                if proc.returncode==0 or 'completion ring capacity' not in diagnostic: break
             assert proc.returncode!=0 and 'invariant failed: watermark cover' in diagnostic,diagnostic
             rows.append(dict(implementation=impl,status='PASS',returncode=proc.returncode,argv=command))
             print(f'PASS negative-control {impl}: premature watermark rejected',flush=True)

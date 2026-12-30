@@ -4,8 +4,8 @@
 // keys in argv, so the router can resolve every owner before the first byte is read. SORT's BY and
 // GET patterns do not: `SORT mylist BY weight_*` names one key per ELEMENT of mylist, and the
 // element values are not known until mylist has already been read on its owner. The scatter engine
-// therefore resolves those names in a second read wave and gives this ordering core the gathered
-// values. No shard/store access lives in this file.
+// therefore resolves those names in owner waves. BY precedes ordering and LIMIT. Only selected rows
+// participate in GET. No shard/store access lives in this file.
 //
 // Patterns are SUBSTITUTION TEMPLATES, not globs.  The first '*' is replaced by the element and
 // nothing else is special; a backslash escapes nothing.  A "->field" beginning after that '*' with
@@ -13,8 +13,10 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "../base/slice.h"
+#include "long_work.h"
 
 namespace tomo {
 
@@ -22,6 +24,17 @@ namespace tomo {
 bool sort_locale_valid(const char* name);
 bool sort_locale_set(const char* name);
 void sort_locale_install(void* prepared);
+
+// Token searches stop at the first NUL. Substitution and field lengths still
+// come from the entire RESP argument. Use the same boundary during routing.
+inline std::string_view sort_pattern_tokens(Slice pattern) {
+    const auto raw = pattern.sv();
+    return raw.substr(0, raw.find('\0'));
+}
+
+inline bool sort_pattern_reads_key(Slice pattern) {
+    return sort_pattern_tokens(pattern).find('*') != std::string_view::npos;
+}
 
 struct SortPattern {
     Slice raw;
@@ -53,27 +66,24 @@ struct SortSpec {
 
 enum class SortStatus : uint8_t { Ok, ConversionError, Oom };
 
-// Values gathered by the scatter engine, indexed in the source's natural element order. GET values
-// are flattened as element-index * spec.gets.size() + GET-index. A clear presence byte is the
-// reference's NULL (missing key, wrong type, or absent/lapsed hash field).
+// Weights use source order. The ordering pass returns source indices for
+// the selected page only. Non-self GETs initially occupy null result slots.
+// The scatter engine fills those slots at the original snapshot/time cut.
+// The immediate path (no derived keys) needs neither weights nor indices.
 struct SortResolved {
-    const std::vector<std::string>* by_values = nullptr;
-    const std::vector<uint8_t>* by_present = nullptr;
-    const std::vector<std::string>* get_values = nullptr;
-    const std::vector<uint8_t>* get_present = nullptr;
+    std::vector<std::string> by_values;
+    std::vector<uint8_t> by_present;
+    std::vector<uint32_t> page;
 };
 
-// Orders `elements` (already in the source's natural order) per `spec`, applies LIMIT, then
-// projects the GET patterns.  `values`/`present` are parallel: a false `present` is a RESP null,
-// and an empty string when the result is being STOREd.  With no GET patterns every row is present
-// and holds the element itself.
-//
-// `resolved` is non-null when BY/GET contains a `*`; every value in it was read by the concrete
-// key's owner under the command's one snapshot/time cut. It may be null only when no lookup is
-// needed.
-SortStatus sort_run(const SortSpec& spec, const SortResolved* resolved,
+SortStatus sort_run(const SortSpec& spec, SortResolved* resolved,
                     std::vector<std::string>& elements, std::vector<std::string>& values,
                     std::vector<uint8_t>& present);
+// The same as work that goes on in slices. Everything it is given must outlive it. Running out of
+// memory is an exception here.
+LongWork sort_rows(const SortSpec& spec, SortResolved* resolved, std::vector<std::string>& elements,
+                   std::vector<std::string>& values, std::vector<uint8_t>& present,
+                   SortStatus& status);
 
 // Exported by t_hash.cc / t_hash_ttl.cc for the hash-field form of a pattern.  Both are read-only:
 // a lapsed field reads as absent rather than being reaped, because the reaping path is written for

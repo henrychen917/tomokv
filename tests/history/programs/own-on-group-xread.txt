@@ -1,0 +1,8 @@
+# The same with XADD and XREAD.
+# modes: default
+# tries: 1500
+# open: an own version brings the group with it that it stands on
+place 0:0 1:0
+start XADD k0 7-* f 11 ; XADD k1 7-* f 12
+c1 +0 MULTI ; XADD k0 7-* f 13 ; XADD k1 7-* f 14 ; EXEC
+c2 +0 XADD k0 7-* f 15 ; XREAD STREAMS k0 k1 0 0

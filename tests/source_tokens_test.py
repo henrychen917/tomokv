@@ -4,11 +4,33 @@ import unittest
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 import source_tokens as cpp
 
 
 class TokensTest(unittest.TestCase):
+    def test_format_preserves_the_boundary_of_a_touching_marker(self):
+        import format as formatter
+        before = 'int/* TOMO_TOOL_BIND bar */ foo;'
+        formatter.preserve(before, 'int /* TOMO_TOOL_BIND bar */ foo;', 'input')
+        with self.assertRaisesRegex(ValueError, 'detached a tool anchor'):
+            formatter.preserve(before, 'int foo /* TOMO_TOOL_BIND bar */;', 'input')
+
+    def test_assertion_scope_after_extracted_open_brace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / 'src'
+            src.mkdir()
+            (src / 'v13_sample.inc').write_text(
+                '#if defined(TOMO_V13_OPEN)\nnamespace ns {\n'
+                '#else\n#error "Missing inclusion site for v13_sample.inc"\n#endif\n')
+            (src / 'sample.cc').write_text(
+                '#define TOMO_V13_OPEN\n#include "v13_sample.inc"\n#undef TOMO_V13_OPEN\n'
+                'void Owner::run() { TOMO_ASSERT(ok); }\n}\n')
+            self.assertEqual(cpp.canonical_symbol('Owner::run', root), 'ns::Owner::run')
+            self.assertEqual(cpp.canonical_symbol('Other::run', root), 'Other::run')
+
     def test_layout_and_comments(self):
         text = cpp.Source('x /* ignored */ -> y (\n 1, 2 );')
         self.assertEqual(text.count('x->y(1,2);'), 1)
@@ -69,7 +91,8 @@ class TokensTest(unittest.TestCase):
         makefile = (root / 'Makefile').read_text()
         rules = re.findall(r'^([^#\n]+): (?:override )?CXXFLAGS \+=', makefile, re.M)
         sources = {match for rule in rules for match in re.findall(r'(src/[\w/]+)\.o', rule)}
-        self.assertGreater(len(sources), 20)
+        # Per-file inline budgets were retired. These are the remaining special objects.
+        self.assertEqual(sources, {'src/main', 'src/core/genthread', 'src/cmd/info_stats'})
         for source in sources:
             self.assertTrue((root / (source + '.cc')).is_file(),
                             'per-object budget lost its source: ' + source)
@@ -102,19 +125,11 @@ class TokensTest(unittest.TestCase):
                           'static constexpr uint32_t renamed(uint32_t owner)\n'
                           '{ return owner\n >> 6; }')
         self.assertIn('{ return 0; }', str(controls.climon_mask(mask)))
-        threshold = cpp.Source('/* TOMO_TOOL_ANCHOR l4-prebuild-threshold */\n'
-                               '# define RENAMED_LIMIT /* policy */ 512\n# endif')
-        self.assertEqual(controls.prebuild_threshold(threshold), '512')
-        for control, source in ((controls.climon_mask, mask),
-                                (controls.prebuild_threshold, threshold)):
-            for broken in (cpp.Source(str(source).replace('TOMO_TOOL_', 'MISSING_')),
-                           source + source):
-                with self.assertRaises(ValueError):
-                    control(broken)
+        for broken in (cpp.Source(str(mask).replace('TOMO_TOOL_', 'MISSING_')), mask + mask):
+            with self.assertRaises(ValueError):
+                controls.climon_mask(broken)
         with self.assertRaises(ValueError):
             controls.climon_mask(cpp.Source(str(mask).replace('>> 6', '>> 7')))
-        with self.assertRaises(ValueError):
-            controls.prebuild_threshold(cpp.Source(str(threshold).replace('512', '512 + 1')))
 
 
 if __name__ == '__main__':

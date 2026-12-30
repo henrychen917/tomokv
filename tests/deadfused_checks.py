@@ -9,10 +9,13 @@ import reorder_noop as audit
 
 
 def main():
-    for trace in ('transient', 'delayed-drain', 'mget-fence'):
+    for trace in ('transient', 'delayed-drain', 'mget-fence', 'mget-fence-pending'):
         lane.self_test(trace)
     for trace, message in (
             ('mget-fence-old', 'RL1: N MGET lane hits before ROB retirement'),
+            ('mget-fence-early', 'RL1: N MGET lane hits before ROB retirement'),
+            ('mget-fence-demoted', 'MGET demoted while the write was held'),
+            ('mget-fence-wrong', 'unexpected path for resumed MGET'),
             ('mget-fence-unarmed', 'MGET fence window never opened after 3 fresh arms'),
             ('mget-fence-stale', 'MGET pipeline replies/order/RYOW')):
         try:

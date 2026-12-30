@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strict R7-off witness, with linkage/caller proof for armed-only local clones.
 
-The original audit compared pre-R7 mainline against R7 (169 bodies). Comparing
+The original audit compared pre-R7 maintainer against R7 (169 bodies). Comparing
 R7 itself also sees two R7 ThreadCtx callbacks and two TU-local parser clones in
 reorder.cc. Prove their armed-only provenance; keep the original byte normalizer
 and every off-path occurrence, register, branch, immediate and layout operand.
@@ -131,7 +131,7 @@ def splitlocal_inventory(binary, namespaces, *, overlap_removed=False, flipliste
 
 
 def fliplisten_inventory(binary, namespaces):
-    """Six additional physical parser bodies per runtime from fliplisten.cc.
+    """Six additional physical parser bodies per runtime from the earlier listener implementation.
 
     Keep every instruction comparison; require each exact new closure and each
     extra clone. This is the isolated fliplisten POST's +6/+6 inventory, not a
@@ -325,7 +325,7 @@ def paper1_inventory_delta(expected):
     inventory exactly: bins/aofblock-POST-e25f8b6f, bins/blockrace-POST-37ad4491 (xshard
     budgets re-derived to 168498/171965), bins/tornread-PART1-2be78502,
     bins/tornread-PART2-b30bc3bb and tornhold's pre-hold merge af4dffe990 (tornread +
-    aofblock + readability phase 2; `git show v1.0:docs/tornhold-integration.json`). Only
+    aofblock + readability phase 2). Only
     bins/tornhold-HOLD-18eb7a98 changes it, and the combined landing's inventory equals
     that link's, so the integration adds nothing of its own. t6wound is harness-only and
     readability phase 2 is binary-identical. The added body stays in the strict byte
@@ -340,7 +340,9 @@ def paper1_inventory_delta(expected):
     return expected
 
 
-LINKED_INVENTORIES = ('v12', 'v121')
+LINKED_DELTAS = {'v121': ('v121',), 'v122': ('v121', 'v122'),
+                 'v13': ('v121', 'v122', 'v13')}
+LINKED_INVENTORIES = ('v12', *LINKED_DELTAS)
 NAMED_INVENTORIES = ('v11', *LINKED_INVENTORIES)
 
 
@@ -354,12 +356,20 @@ def v11_inventory(binary, version="v11"):
     """
     assert version in NAMED_INVENTORIES
     fixtures = Path(__file__).parent / 'fixtures'
-    base = 'v12' if version == 'v121' else version
+    base = 'v12' if version in LINKED_DELTAS else version
     expected = json.loads((fixtures / f'reorder-{base}-inventory.json').read_text())['bodies']
-    if version == 'v121':
-        # Keep the frozen 1.2 receipt selectable. The new drain replaces the
-        # two lane walks per engine/DB, and strict inlines prefetch into exec_batch.
-        delta = json.loads((fixtures / 'reorder-v121-delta.json').read_text())
+    # Replay exact changes in order so each earlier inventory stays selectable.
+    # 1.2.1 replaces the lane walks. 1.2.2 adds the drain progress callback
+    # and separate receive and timing helpers in the linked image.
+    for patch in LINKED_DELTAS.get(version, ()):
+        if patch == 'v13':
+            # R0 removes the split executor and de-templates its fused sibling.
+            # Check the projection before applying the exact outlining delta.
+            assert sum('ExLoopT<false>' in n for n in expected) == 8
+            expected = {n.replace('ExLoopT<true>', 'ExLoop'): count
+                        for n, count in expected.items() if 'ExLoopT<false>' not in n}
+            assert len(expected) == 640
+        delta = json.loads((fixtures / f'reorder-{patch}-delta.json').read_text())
         for name, count in delta['removed'].items():
             assert expected[name] == count, name
             del expected[name]
@@ -485,7 +495,7 @@ if __name__ == '__main__':
     parser.add_argument('pre')
     parser.add_argument('post')
     parser.add_argument('output')
-    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1', *NAMED_INVENTORIES), default='v121',
+    parser.add_argument('--inventory', choices=('r7', 'wbrule', 'splitlocal', 'overlapaxe', 'wave5', 'execfair', 'wave6', 'latencyfix', 'wave8', 'exec1s', 'wave10', 'wave14', 'flipfix7', 'wave15', 'paper1', *NAMED_INVENTORIES), default='v13',
                         help='wbrule/splitlocal retain historical inventories; overlapaxe requires the surviving bodies')
     args = parser.parse_args()
     out = Path(args.output)
@@ -544,11 +554,11 @@ if __name__ == '__main__':
         # FlatStore::scan<...> .constprop.0 clone (+1): 146 -> 145. DB0 keeps
         # the two unique-key bodies and inlines scan (146). Budget-only trials
         # retaining those helper bodies change other hot bodies; retain POST.
-        # See `git show v1.0:docs/moverfix2/README.md` for symbols, IPA decisions and trials.
+        # Compare the linked symbols across builds.
         # wave4: both edits compose additively: normal 146+1-1 = 146, DB0 146+1 = 147.
         expected['tomo'] -= 1
     if args.inventory in ('wave5', 'execfair', 'wave6'):
-        # All seven frozen lane links are inventoried in `git show v1.0:docs/wave5/r7-inventory`.
+        # The comparison covers seven frozen links.
         # Only fliplisten adds bodies: headline 146/147 + 6/6 = merged 152/153.
         for binary in (pre, post): fliplisten_inventory(binary, expected)
         for namespace in expected: expected[namespace] += 6

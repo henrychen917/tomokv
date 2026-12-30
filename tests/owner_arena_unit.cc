@@ -94,8 +94,10 @@ extern "C" void* __wrap_mallocx(size_t n, int flags) {
 #endif
     recycle_alloc.mallocs++;
     if (fail_size == n && fail_occurrence && --fail_occurrence == 0) {
-        if (persistent_allocation_failure) fail_occurrence = 1;
-        else fail_size = 0;
+        if (persistent_allocation_failure)
+            fail_occurrence = 1;
+        else
+            fail_size = 0;
         allocation_failed = true;
         return nullptr;
     }
@@ -196,13 +198,12 @@ struct Fixture {
         Config config;
         config.databases = 1;
         config.shards = 16;
-        config.even_ifid = 6;
-        config.even_ex = 2;
-        config.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        config.thread_mode = ThreadMode::Fused;
         config.read_local = read_local;
         config.atomic = 1;
         config.key_lb = config.client_lb = 1;
-        config.flip_auto = 0;
+
         config.save.clear();
         require(server.prepare_boot(config) && server.init(config), "16-shard fixture initialized");
         require(server.nthreads() == 8, "fixture needs exactly eight allowed CPUs");
@@ -268,6 +269,22 @@ struct Fixture {
                             "parked fixture readers release every live retirement");
                 });
     }
+    // Every injected failure must reach mallocx at the requested occurrence.
+    // Unarmed atomic strings can reuse both blocks from the shard pool.
+    // Armed external strings use the owner's cache after grace.
+    void empty_reserve() {
+        for (const auto sid : {sid_a, sid_b})
+            on(sid, [&] {
+                auto& store = server.shard(sid).store();
+                while (const auto before = store.spare_bytes()) {
+                    store.atomic_trim_spares(0);
+                    require(store.spare_bytes() < before, "atomic pool drain makes progress");
+                }
+            });
+        if (armed)
+            for (unsigned tid : {source, destination})
+                workers[tid]->call([&] { queues[tid].sink()->block_cache->release_all(); });
+    }
     void move(int32_t sid, uint32_t destination_owner, bool range) {
         release_records();
         drain();
@@ -330,11 +347,23 @@ struct Request {
         op.spec = command_lookup(op.arg(0));
         require(op.spec, "registered command");
         ScatterDispatch dispatch;
-        require(xshard_prepare(f.server, op, pool, 0, client.id(), dispatch, true) ==
+        // A forced EXEC child omits the standalone MSETNX existence barrier.
+        require(xshard_prepare(f.server, op, pool, 0, client.id(), dispatch, false, &client) ==
                     ScatterPrepare::Ready,
                 "scatter prepared");
         state = dispatch.state;
         require(state && state->atomic_write && state->nsub >= 2, "real atomic multi-shard path");
+        if (state->kind == Kind::Msetnx) {
+            require(state->barrier && state->group_attempt(), "NX owner claims armed");
+            // The first attempt waits nowhere for its other owners (txn_first_visit).
+            for (unsigned i = 0; i < state->nsub; ++i) {
+                const auto sid = state->groups[i].shard;
+                f.on(sid, [&] {
+                    require(txn_group_arrive(*state, f.server.shard(sid), op),
+                            "an NX participant needs no other one before it places");
+                });
+            }
+        }
         for (unsigned i = 0; i < state->key_count; i++)
             require(!state->keys[i].stable_object && !state->keys[i].key_anchor,
                     "prepare must leave record allocation to the shard owner");
@@ -442,18 +471,13 @@ void aborts(Fixture& f) {
         Request seed(f, {"MSET", a, old, b, old, c, old, d, old});
         seed.finish();
     }
-    auto empty_reserve = [&] {
-        if (!f.armed) return;
-        for (unsigned tid : {f.source, f.destination})
-            f.workers[tid]->call([&] { f.queues[tid].sink()->block_cache->release_all(); });
-    };
     // Fail each of the first/second headers/payloads on each owner. A later-owner failure must
     // roll back already installed private values as well as reclaim the unlinked candidate span.
     // Inspect the ledger AFTER Request destruction so IO-owned anchors cannot hide a leak.
     for (bool payload_failure : {false, true}) {
         for (unsigned failing_group : {0u, 1u}) {
             for (unsigned occurrence : {1u, 2u}) {
-                empty_reserve();
+                f.empty_reserve();
                 allocation_audit.start(header_bytes, payload_bytes);
                 {
                     Request request(f, {"MSET", a, fresh, b, fresh, c, fresh, d, fresh});
@@ -479,7 +503,7 @@ void aborts(Fixture& f) {
                 const unsigned complete_values = 2 * failing_group + occurrence - 1;
                 // Abort reclamation may retain eligible blocks after grace. Explicit
                 // owner release makes the original no-leak ledger check final frees.
-                empty_reserve();
+                f.empty_reserve();
                 allocation_audit.finish(complete_values + payload_failure, complete_values);
             }
         }
@@ -488,7 +512,7 @@ void aborts(Fixture& f) {
     require(good_size(kvobj_alloc_size(absent.size(), fresh.size(), false, Enc::Extern)) ==
                 header_bytes,
             "NX candidate uses the audited header class");
-    empty_reserve();
+    f.empty_reserve();
     allocation_audit.start(header_bytes, payload_bytes);
     {
         Request nx(f, {"MSETNX", absent, fresh, c, fresh});
@@ -500,7 +524,7 @@ void aborts(Fixture& f) {
         nx.expect(absent, nullptr);
         nx.expect(c, &old);
     }
-    empty_reserve();
+    f.empty_reserve();
     allocation_audit.finish(1, 1);
 }
 
@@ -541,13 +565,18 @@ void live_cache_handoff(Fixture& f) {
     const std::string prefix(256, 'c');
     const auto a = f.key(f.sid_a, prefix + "cache-a-"), b = f.key(f.sid_b, prefix + "cache-b-");
     const std::string first(64, 'a'), second(64, 'b'), third(64, 'c'), fourth(64, 'd');
-    const size_t capacity = good_size(kvobj_alloc_size(a.size(), first.size(), false, Enc::Raw));
-    require(capacity == good_size(kvobj_alloc_size(b.size(), first.size(), false, Enc::Raw)),
-            "both owner caches use the same record class");
-    const uint32_t cls = kv_block_class(capacity);
-    require(cls < KvBlockCache::kClasses, "handoff record is eligible for the owner cache");
     auto* a_first = f.set(f.sid_a, a, first);
     auto* b_first = f.set(f.sid_b, b, first);
+    // Use the actual boot-selected representation. A separate value
+    // consumes another block when the replacement takes the header.
+    const auto capacity = sallocx(a_first, 0);
+    require(capacity == sallocx(b_first, 0) && a_first->encoding() == b_first->encoding(),
+            "both owner caches use the same record class");
+    const auto payload =
+        a_first->encoding() == Enc::Extern ? sallocx(a_first->external_ptr(), 0) : 0;
+    const uint32_t cls = kv_block_class(capacity);
+    require(cls < KvBlockCache::kClasses && (!payload || kv_block_class(payload) != cls),
+            "handoff record has a distinct, eligible class");
     require(f.set(f.sid_a, a, second) != a_first && f.set(f.sid_b, b, second) != b_first,
             "armed SET replaces live blocks before recycling");
     f.drain();
@@ -562,7 +591,7 @@ void live_cache_handoff(Fixture& f) {
         CacheState state{};
         f.workers[tid]->call([&] {
             const auto& cache = *f.queues[tid].sink()->block_cache;
-            state = {cache.heads[cls], cache.class_nodes[cls],
+            state = {cache.top(cls), cache.class_nodes[cls],
                      cache.bytes.load(std::memory_order_relaxed)};
         });
         return state;
@@ -603,7 +632,7 @@ void live_cache_handoff(Fixture& f) {
                 "post-handoff predecessor stays immutable");
         const auto held_cache = cache_state(new_owner);
         require(held_cache.nodes + 1 == new_cache.nodes &&
-                    held_cache.bytes + capacity == new_cache.bytes,
+                    held_cache.bytes + capacity + payload == new_cache.bytes,
                 "reader-held record has not returned to the destination cache");
         f.server.thread(5).publish_read_local_parked(f.server.read_local_epoch());
         f.drain();
@@ -619,6 +648,15 @@ void live_cache_handoff(Fixture& f) {
 
 void atomic_pool_handoff(Fixture& f) {
     for (unsigned length : {64u, 192u}) {
+        // A preceding round trip can leave a foreign-born payload in
+        // either cache or its allocator tcache. Check fresh provenance.
+        if (f.armed)
+            for (auto tid : {f.source, f.destination})
+                f.workers[tid]->call([&] {
+                    f.queues[tid].sink()->block_cache->release_all();
+                    require(!mallctl("thread.tcache.flush", nullptr, nullptr, nullptr, 0),
+                            "empty worker tcache before checking fresh arenas");
+                });
         const std::string prefix(1024 + length, 'p');
         const auto a = f.key(f.sid_a, prefix + "pool-a-"), b = f.key(f.sid_b, prefix + "pool-b-");
         const std::string first(length, 'j'), second(length, 'k'), third(length, 'l');
@@ -627,6 +665,14 @@ void atomic_pool_handoff(Fixture& f) {
             seed.finish();
         }
         auto* recycled = f.find(f.sid_a, a);
+        auto* peer = f.find(f.sid_b, b);
+        const bool owner_pool = f.armed && recycled->encoding() == Enc::Extern;
+        const auto cls = kv_block_class(kvobj_capacity(recycled));
+        auto top = [&](unsigned tid) {
+            void* block = nullptr;
+            f.workers[tid]->call([&] { block = f.queues[tid].sink()->block_cache->top(cls); });
+            return block;
+        };
         const auto birth_arena = arena_of(recycled);
         require(birth_arena == f.workers[f.source]->arena,
                 "pooled record begins on the source owner");
@@ -634,8 +680,10 @@ void atomic_pool_handoff(Fixture& f) {
             Request warm(f, {"MSET", a, second, b, second});
             warm.finish();
         }
-        require(f.find(f.sid_a, a) != recycled,
-                "first atomic value was displaced into its shard pool");
+        require(f.find(f.sid_a, a) != recycled, "first atomic value was displaced");
+        if (owner_pool)
+            require(top(f.source) == recycled && top(f.destination) == peer,
+                    "both external headers entered their physical owners' caches");
         f.move(f.sid_a, f.destination, false);
         {
             Request request(f, {"MSET", a, third, b, third});
@@ -643,12 +691,20 @@ void atomic_pool_handoff(Fixture& f) {
             // A warmed shard pool legitimately carries old-arena blocks across migration. Check
             // exact reuse AND new bytes: requiring destination arena identity here would mistake
             // allocator provenance for the core that initializes the replacement or L3 residency.
-            request.expect(a, &third, false);
+            request.expect(a, &third, owner_pool);
             request.expect(b, &third);
-            auto* reused = f.find(f.sid_a, a);
-            require(reused == recycled && arena_of(reused) == birth_arena &&
-                        birth_arena != f.workers[f.destination]->arena,
-                    "new owner reuses the migrated shard's historical-arena block");
+            if (owner_pool) {
+                // Armed external values reuse the physical destination's
+                // blocks, in execution order, never the source's cache.
+                const auto sid = request.state->groups[0].shard;
+                require(f.find(sid, sid == f.sid_a ? a : b) == peer && top(f.source) == recycled,
+                        "destination consumes its first block and leaves the source alone");
+            } else {
+                auto* reused = f.find(f.sid_a, a);
+                require(reused == recycled && arena_of(reused) == birth_arena &&
+                            birth_arena != f.workers[f.destination]->arena,
+                        "new owner reuses the migrated shard's historical-arena block");
+            }
         }
         f.move(f.sid_a, f.source, true);
     }

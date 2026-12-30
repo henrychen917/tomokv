@@ -35,10 +35,9 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = std::atoi(argv[2]);
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.thread_mode = std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.thread_mode = ThreadMode::Fused;
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     Server server;
     need(server.prepare_boot(cfg) && server.init(cfg));

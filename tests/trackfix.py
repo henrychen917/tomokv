@@ -64,8 +64,7 @@ class Peer:
             equal(len(topo.roles), 8, 'eight threads')
             equal(len(topo.shard_owner), 16, 'sixteen shards')
             roles = {role: list(topo.roles.values()).count(role) for role in ('io', 'ex', 'fused')}
-            equal(roles, dict(io=6, ex=2, fused=0) if args.mode == '2s' else
-                  dict(io=0, ex=0, fused=8), 'thread roles')
+            equal(roles, dict(io=0, ex=0, fused=8), 'thread roles')
             print('GEOMETRY ' + json.dumps(wanted), flush=True)
         else:
             equal(info(self.admin, 'server')['redis_version'], '7.4.10', 'oracle version')
@@ -129,22 +128,31 @@ class Peer:
         key = f'trackfix:ordered:{protocol}:{mode}'.encode()
         reader = self.connect()
         listener = reader if protocol == 3 else self.connect()
-        priming = self.connect()
+        # An invalidation goes to the workers whose connections read the key. The second one of
+        # them, on the reader's worker, brings the older notification there.
+        # A new connection goes to a worker with few of them, so the others stay until it is found.
+        others = []
+        for _ in range(400):
+            priming = self.connect()
+            if not self.target or priming.cmd('DEBUG', 'IO-THREAD') == reader.cmd('DEBUG', 'IO-THREAD'):
+                break
+            others.append(priming)
+        else:
+            raise AssertionError("no second connection on the reader's worker")
+        for other in others:
+            other.close()
         try:
             # Arm the writer's own notification branch before the scheduled SET.
             # A cross-owner TRACKING acknowledgement alone does not establish
             # that the writer's cached configuration has refreshed. The unmatched
-            # BCAST prefix supplies no extra frame and keeps collection armed
-            # while the filter-priming subscription is removed below.
+            # BCAST prefix supplies no extra frame.
             equal(self.writer.cmd('CLIENT', 'TRACKING', 'ON', 'BCAST', 'PREFIX',
                                   'trackfix-never:'), b'OK', 'writer observation armed')
             equal(self.writer.cmd('SET', key, 'before'), b'OK', 'initial value')
-            # Seed the existing monotonic membership filter, then remove its
-            # subscription. The actual tracker has never read this key yet.
+            # The actual tracker has never read this key yet.
             priming.cmd('HELLO', 3)
-            equal(priming.cmd('CLIENT', 'TRACKING', 'ON'), b'OK', 'filter tracker on')
-            equal(priming.cmd('GET', key), b'before', 'filter primed')
-            equal(priming.cmd('CLIENT', 'TRACKING', 'OFF'), b'OK', 'filter tracker off')
+            equal(priming.cmd('CLIENT', 'TRACKING', 'ON'), b'OK', 'second tracker on')
+            equal(priming.cmd('GET', key), b'before', 'second tracker read the key')
             if protocol == 3:
                 reader.cmd('HELLO', 3)
                 redirect = []
@@ -205,12 +213,6 @@ class Peer:
             equal(reader.cmd('CLIENT', 'TRACKING', 'ON', *redirect,
                              *([] if mode == 'default' else [mode])), b'OK', 'tracking on')
             equal(self.writer.cmd('SET', key, 'before'), b'OK', 'initial value')
-            if self.target and mode != 'BCAST':
-                receipt = Path(self.args.schedule_dir) / (key.decode() + '.primed')
-                end = time.monotonic() + 5
-                while not receipt.exists():
-                    assert time.monotonic() < end, 'initial notification never reached the reader owner'
-                    time.sleep(.002)
             equal(drain(listener, 1 if mode == 'BCAST' else 0, 'initial write'),
                   [invalidation(key, protocol)] if mode == 'BCAST' else [], 'initial frame')
             # OPTIN needs a CACHING command before each read; queue the pair in
@@ -281,7 +283,7 @@ def main():
     parser.add_argument('host')
     parser.add_argument('port', type=int)
     parser.add_argument('--oracle', nargs=2, required=True)
-    parser.add_argument('--mode', choices=['1s', '2s'], required=True)
+    parser.add_argument('--mode', choices=['1s'], required=True)
     parser.add_argument('--engine', choices=['epoll', 'uring'], required=True)
     parser.add_argument('--atomic', type=int, required=True)
     parser.add_argument('--read-local', type=int, required=True)

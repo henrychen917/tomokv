@@ -2,10 +2,18 @@
 #include "src/core/reorder_held.h"
 #include "src/net/conn.h"
 #include <cstdio>
-namespace tomo { void multi_session_destroy(MultiSession* s) { if (s) std::abort(); } }
+#include "held_order_check.h"
+namespace tomo {
+void multi_session_destroy(MultiSession* s) {
+    if (s) std::abort();
+}
+}
 namespace {
 void require(bool yes, const char* what) {
-    if (!yes) { std::fprintf(stderr, "FAIL held storage: %s\n", what); std::exit(1); }
+    if (!yes) {
+        std::fprintf(stderr, "FAIL held storage: %s\n", what);
+        std::exit(1);
+    }
 }
 }
 int main() {
@@ -16,15 +24,27 @@ int main() {
                       Client(-1), Client(-1), Client(-1), Client(-1)};
     require(held->capacity == kHeldCap && !held->grown_queue, "initial storage is embedded");
     // Queue entries retain borrowed tasks; do not execute or recycle these fixtures.
+    unsigned grows = 0;
     for (unsigned i = 0; i < 512; ++i) {
-        if (i == 128) for (unsigned j = 0; j < 64; ++j) {
-            auto e = held->take(0); require(e.task.op_id == j, "initial FIFO");
+        if (i == 128)
+            for (unsigned j = 0; j < 64; ++j) {
+                auto e = held->take(0);
+                require(e.task.op_id == j, "initial FIFO");
+            }
+        const auto cap = held->capacity;
+        const bool full = held->size == cap;
+        require(held->make_room() && held->capacity == (full ? 2 * cap : cap),
+                "double only when full");
+        if (full) {
+            ++grows;
+            check_held_order(*held, clients, i > 128 ? 64 : 0, i, 1, require);
         }
-        require(held->make_room(), "growth succeeds");
         held->push(Task{&clients[i % 8], i, -1, nullptr}, i + 1);
     }
-    require(held->capacity == 512 && held->counts[HeldGrows] == 1, "only a full hold grows");
-    for (auto& client : clients) require(held->contains(&client), "membership survives wrapped growth");
+    require(held->capacity == 512 && held->counts[HeldGrows] == grows && grows > 0,
+            "only a full hold grows");
+    for (auto& client : clients)
+        require(held->contains(&client), "membership survives wrapped growth");
     for (unsigned i = 64; i < 512; ++i) {
         auto e = held->take(0);
         require(e.task.op_id == i && e.since == i + 1, "growth unwraps FIFO with timestamps");

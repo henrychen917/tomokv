@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Network-IO product around the unchanged, fingerprinted ABBA instrument.
 
-The historical headline file is a frozen 181-cell inventory, not a 32-cell
-inventory. Its h01-h32 p32 product gains 32 epoll twins in a second gate pass.
+The historical headline file is a frozen 92-cell inventory, not a 32-cell
+inventory. Its h01-h16 p32 product gains 16 epoll twins in a second gate pass.
 No instrument module imports this coordinator: it only supplies cell DATA to
 the original executable. Runtime source hashes still bind that data separately.
 
---dry-run prints all 64 cells and their actual current-grammar argv, without
+--dry-run prints all 32 cells and their actual current-grammar argv, without
 starting a server, generator, capability probe, or quiet monitor. --smoke is an
 explicit, two-boot diagnostic on server 112-119 / load 120-127, never a verdict.
 """
@@ -30,10 +30,8 @@ from gate_quiet import QuietMonitor, QuietViolation
 ROOT = Path(__file__).resolve().parents[1]
 HEADLINE = ROOT / "tests/headline_cells.txt"
 EPOLL = ROOT / "tests/netio_cells.txt"
-IDS = tuple(f"h{i:02}" for i in range(1, 33))
-# Re-frozen for 1.1: exact h01-h32 lines, including LF; ov=0 and split rl=ro=0.
-# Historical IDs remain; retired split feature arms repeat the supported zero posture.
-FROZEN_SHA256 = "3d8e21826f9160b678c6b74a64439e17181291af7012296c4053d51ba7133985"
+IDS = tuple(f"h{i:02}" for i in range(1, 17))
+FROZEN_SHA256 = "c9cca34647e966dc9d1637dc4d5aaa2606f157b8a71e4257966bb666edc830cd"
 
 
 def data_lines(path):
@@ -52,12 +50,12 @@ def check_matrix():
     originals, additions = data_lines(HEADLINE), data_lines(EPOLL)
     frozen = b"".join(originals[ident] for ident in IDS)
     if hashlib.sha256(frozen).hexdigest() != FROZEN_SHA256:
-        raise ValueError("frozen h01-h32 cell bytes changed")
+        raise ValueError("frozen h01-h16 cell bytes changed")
     expected = {ident + "-epoll": originals[ident].replace(b" |", b"-epoll |", 1).rstrip(b"\n")
                 + b" | srv=--net-io epoll\n" for ident in IDS}
     if additions != expected or list(additions) != list(expected):
-        raise ValueError("epoll product differs from the exact ordered h01-h32 twins")
-    return dict(uring=32, epoll=32, product=64, headline=len(originals),
+        raise ValueError("epoll product differs from the exact ordered h01-h16 twins")
+    return dict(uring=16, epoll=16, product=32, headline=len(originals),
                 gate_full=len(originals) + len(additions), frozen_sha256=FROZEN_SHA256)
 
 
@@ -84,11 +82,7 @@ def server_argv(runner, cell, arm, folder):
                "--port", str(runner.args.port), "--bind", "127.0.0.1", "--atomic", str(cell.atomic),
                "--enable-debug-command", "yes", "--save", "", "--appendonly", "no", "--dir", str(folder)]
     ex = 0
-    if cell.mode == "2s":
-        ratio = abba.measured_ratio("abba", len(runner.server_cpus))
-        ex = int(ratio.split(":")[1])
-        command += ["--ratio", ratio, "--flip-auto", "0"]
-    command += ["--shards", str(min(8 * (ex if cell.mode == "2s" else len(runner.server_cpus)), 256))]
+    command += ["--shards", str(min(8 * (len(runner.server_cpus)), 256))]
     for name, value in knobs(cell).items():
         command += [f"--{name}", str(value)]
     return (command + abba.database_arguments(cell, arm, runner.database_support.get(arm, True))
@@ -113,8 +107,7 @@ def dry_run(args):
     ssmt, lsmt = abba.cpus(args.server_smt), abba.cpus(args.load_smt)
     abba.check_placement(server, load, ssmt, lsmt)
     args.port, _ = abba.select_port(args.ports, args.port)
-    placement = dict(server_physical=server, server_smt=ssmt, load_physical=load, load_smt=lsmt,
-                     split_ratio=abba.measured_ratio("abba", len(server + ssmt)))
+    placement = dict(server_physical=server, server_smt=ssmt, load_physical=load, load_smt=lsmt)
     cells = [cell for cell in abba.read_cells(HEADLINE, placement=placement) if cell.id in IDS]
     cells += abba.read_cells(EPOLL, placement=placement)
     out = (args.output or ROOT / "build/gateprod-dry-run").resolve()
@@ -274,8 +267,6 @@ def smoke(args):
                 return super().populate(cell, arm, conn, folder)
 
         runner = SmokeRunner(args, out, {"A": args.candidate, "B": args.candidate}, children)
-        # The authorized eight-core smoke uses fused h01; split ABBA has only a
-        # reviewed 32-core ratio. Do not invent an eight-core measurement ratio.
         cells = [next(cell for cell in abba.read_cells(path) if cell.id == ident)
                  for path, ident in ((HEADLINE, "h01"), (EPOLL, "h01-epoll"))]
         for cell in cells:
@@ -320,18 +311,12 @@ def self_test():
         def test_frozen_bytes_and_full_product(self):
             from itertools import product
             from gate_measurements import apply_floor
-            self.assertEqual(check_matrix()["product"], 64)
+            self.assertEqual(check_matrix()["product"], 32)
             original = [c for c in abba.read_cells(HEADLINE, measurements={"load_floors": {}}) if c.id in IDS]
             epoll = abba.read_cells(EPOLL, measurements={"load_floors": {}})
             from collections import Counter
-            # src/core/config.h:1918-1925 rejects split read-local=1 or reorder=1
-            # before boot. Fused retains both axes; no historical ID is removed.
             fused = product(("1s",), (0, 1), (0,), (0, 1), ("GET", "SET"), ("uring", "epoll"))
-            split = product(("2s",), (0,), (0,), (0,), ("GET", "SET"), ("uring", "epoll"))
-            # Preserve repeated observations too: two per fused shape, eight per
-            # split shape, in each transport (64 cells, 20 distinct shapes).
             expected = Counter({shape: 2 for shape in fused})
-            expected.update({shape: 8 for shape in split})
             self.assertEqual(Counter((c.mode, c.read_local, c.overlap, c.reorder, c.op,
                                       "epoll" if c.server_flags else "uring") for c in original + epoll),
                              expected)
@@ -379,7 +364,7 @@ def self_test():
                 # but never move this serverless test onto their example CPUs.
                 with mock.patch("gateplan.permitted_cpus", side_effect=set):
                     plan = dry_run(args)
-                self.assertEqual(len(plan["cells"]), 64)
+                self.assertEqual(len(plan["cells"]), 32)
                 children = mock.Mock()
                 children.start.side_effect = RuntimeError("intercepted before boot")
                 runner = abba.Runner(args, Path(directory), {"A": Path("<reference-binary>"), "B": args.candidate}, children)
@@ -417,14 +402,14 @@ def self_test():
                     check_matrix()
 
         def test_selection_and_null_are_transport_specific(self):
-            args = epoll_arguments(["--only", "h01,h17", "--output", "build/result", "--subset", "full"])
+            args = epoll_arguments(["--only", "h01,h15", "--output", "build/result", "--subset", "full"])
             parsed = parse_abba(args)
-            self.assertEqual(parsed.only, "h01-epoll,h17-epoll")
+            self.assertEqual(parsed.only, "h01-epoll,h15-epoll")
             self.assertEqual(parsed.cells, EPOLL)
             self.assertEqual(parsed.output, Path("build/result-epoll"))
             self.assertIsNone(epoll_arguments(["--only", "m01"]))
             self.assertIsNone(epoll_arguments(["--cells", "tests/mkprobe_cells.txt"]))
-            self.assertEqual(len(abba.selected_cells(abba.read_cells(EPOLL), "smoke")), 8)
+            self.assertEqual(len(abba.selected_cells(abba.read_cells(EPOLL), "smoke")), 4)
 
         def test_real_coordinator_dispatches_both_passes_and_cannot_hide_epoll_failure(self):
             for statuses, expected in (((0, 0), 0), ((0, 3), 3), ((3, 0), 3), ((0, 1), 1), ((1, 0), 1)):

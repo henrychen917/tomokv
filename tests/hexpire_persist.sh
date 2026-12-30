@@ -7,7 +7,7 @@ set -u
 BIN="${1:-./build/tomokv}"
 PORT="${2:-7250}"
 CPUS="${3:-}"
-CLI="${CLI:-/tmp/claude-1000/redis74/src/redis-cli}"
+CLI="${CLI:-/opt/redis74/src/redis-cli}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d /tmp/hexpire-persist.XXXXXX)"
 PID=""

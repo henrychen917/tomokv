@@ -11,22 +11,27 @@
 
 namespace tomo {
 
-// Every cross-thread counter read goes through this. The owners write these fields with plain
-// stores (single-writer law). NOT race-free in C++: an atomic load of a plainly written field is
-// still a data race (TSan reports it; flipfix CT4.3 leaves the hot writers to an owner decision).
-// x86 MOVs keep each read a value the owner wrote; diagnostic only, never a publication contract.
-static inline uint64_t rd(const uint64_t& f) { return __atomic_load_n(&f, __ATOMIC_RELAXED); }
+// The wall-time sinks use the raw binding API. All other loop and
+// placement counters publish directly from their single owner.
+static inline uint64_t rd(const OwnerCounter& f) { return f.load(); }
+static inline uint64_t rd(const uint64_t& f) { return owner_load(f); }
 static inline uint64_t clamp_age(uint64_t value) { return std::min(value, kLbAgeSaneMaxUs); }
 static inline double clamp_age(double value) {
     return std::min(value, static_cast<double>(kLbAgeSaneMaxUs));
 }
-LbSnapshot lbsignals_capture(Server& srv) {
+static LbSnapshot capture(Server& srv, bool watch) {
     LbSnapshot snap;
     snap.stamp_ns = now_ns();
-    snap.fused_mode = srv.thread_mode() == ThreadMode::Fused;
     const uint32_t nt = srv.nthreads();
     snap.threads.reserve(nt);
     for (uint32_t tid = 0; tid < nt; tid++) {
+        if (watch) {
+            if (auto* a = srv.fused_drain_budget(tid).load_account()) {
+                pull::Snapshot snapshot;
+                if (a->take(snapshot)) snap.accounts.emplace_back(tid, std::move(snapshot));
+                a->request();
+            }
+        }
         ThreadCtx& t = srv.thread(tid);
         const Role role = t.role();
         if (role == Role::Idle) continue;
@@ -67,9 +72,7 @@ LbSnapshot lbsignals_capture(Server& srv) {
         r.spins = rd(s.spins);
         // In fused mode both capabilities are true and the one physical loop owns both bodies of
         // work. Never manufacture separate io/ex service costs from that combined counter set.
-        LbRoleRollup& roll = serves_clients && owns_shards ? snap.fused
-                             : role == Role::Ifid          ? snap.io
-                                                           : snap.ex;
+        LbRoleRollup& roll = snap.fused;
         roll.threads++;
         roll.ops += r.ops;
         roll.busy_ns += r.busy_ns;
@@ -117,8 +120,9 @@ LbSnapshot lbsignals_capture(Server& srv) {
         // Thread domains are boot-latched. Derive the current owner's domain from the same atomic
         // owner row instead of racing the shard owner's mutable residency gauge.
         r.owner_domain = r.owner_tid < nt ? srv.thread(r.owner_tid).domain() : kNoDomain;
-        r.ops = rd(st.ops);
+        // The acquire of the subset precedes the load of its superset.
         r.foreign_ops = rd(st.foreign_ops);
+        r.ops = rd(st.ops);
         r.migrations = rd(st.migrations);
         r.size = sh.published_size();
         r.obj_bytes = sh.published_obj_bytes();
@@ -126,6 +130,8 @@ LbSnapshot lbsignals_capture(Server& srv) {
     }
     return snap;
 }
+
+LbSnapshot lbsignals_capture(Server& srv) { return capture(srv, true); }
 
 static void appendf_lb(std::string& out, const char* fmt, ...) {
     char buf[512];
@@ -140,22 +146,59 @@ static void appendf_lb(std::string& out, const char* fmt, ...) {
 
 static void format_rollup(std::string& out, const char* name, const LbRoleRollup& r) {
     appendf_lb(out,
-               "rollup %s %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+               "rollup %s %u %" PRIu64
+               " %s %s %s"
                " %.6f %.1f %.3f %" PRIu64 " %" PRIu64 " %.3f %" PRIu64 " %" PRIu64
                " %.3f"
                " masked_lane_high_water %u masked_lane_full_events %" PRIu64
                " masked_arena_occupancy_at_lane_full %.6f\n",
-               name, r.threads, r.ops, r.busy_ns, r.idle_ns, r.cpu_ns, r.busy_frac(), r.ns_per_op(),
-               r.avg_depth(), r.full_events, r.queue_delay_samples, r.queue_delay_ewma_us(),
-               r.oldest_age_min_us, r.oldest_age_max_us, r.oldest_age_ewma_us(),
-               r.masked_lane_high_water, r.masked_lane_full_events,
+               name, r.threads, r.ops, count_string(r.busy_ns).c_str(),
+               count_string(r.idle_ns).c_str(), count_string(r.cpu_ns).c_str(), r.busy_frac(),
+               r.ns_per_op(), r.avg_depth(), r.full_events, r.queue_delay_samples,
+               r.queue_delay_ewma_us(), r.oldest_age_min_us, r.oldest_age_max_us,
+               r.oldest_age_ewma_us(), r.masked_lane_high_water, r.masked_lane_full_events,
                r.masked_arena_occupancy_at_lane_full());
+}
+
+// Each row is a completed physical-worker boundary. Absence means no completed
+// request yet. Do not join rows of different generations into a watch.
+static void format_account(std::string& out, uint32_t tid, const pull::Snapshot& s) {
+    appendf_lb(out,
+               "account %u stamp_ns=%" PRIu64 " valid=%u generation=%" PRIu64 " route=%" PRIu64
+               " busy_ns=%" PRIu64 " idle_ns=%" PRIu64 " park_ns=%" PRIu64 " owner_ns=%" PRIu64
+               " io_ns=%" PRIu64 " control_ns=%" PRIu64 " idle=%u longest_ns=%" PRIu64
+               " previous_longest_ns=%" PRIu64 " passes=%" PRIu64 "\n",
+               tid, s.stamp, unsigned(s.valid), s.generation, s.route, s.busy(), s.idle_ns,
+               s.park_ns, s.owner_ns, s.io_ns, s.control_ns, unsigned(s.idle), s.longest,
+               s.previous_longest, s.passes);
+    appendf_lb(out,
+               "owner_service %u exact_ns=%" PRIu64 " mixed_ns=%" PRIu64 " sampled_ns=%" PRIu64
+               " unknown_ns=%" PRIu64 " starts=%" PRIu64 " tickets=%" PRIu64 " censored=%" PRIu64
+               " partial=%u clocks=%" PRIu64 " turn_clocks=%" PRIu64 " service_clocks=%" PRIu64
+               " publications=%" PRIu64 "\n",
+               tid, s.owner_exact, s.owner_mixed, s.owner_sample, s.unknown(), s.starts,
+               s.owner_tickets, s.censored, s.owner_missing, s.member_clocks, s.owner_clocks,
+               s.service_clocks, s.publications);
+    // Preserve the DEBUG LBSIGNALS wire format for older readers.
+    appendf_lb(out, "io_service %u sampled_ns=0 visits=0 tickets=0 censored=0 partial=0 clocks=0\n",
+               tid);
+    appendf_lb(out,
+               "handoff %u parse_paused_ns=%" PRIu64 " plans=%" PRIu64 " moves=%" PRIu64
+               " pause_ns=%" PRIu64 " pause_ns_max=%" PRIu64 " refusals=%" PRIu64
+               " refusal_ns=%" PRIu64 " refusal_ns_max=%" PRIu64 "\n",
+               tid, s.parse_paused_ns, s.plans, s.moves, s.pause_ns, s.pause_ns_max, s.refusals,
+               s.refusal_ns, s.refusal_ns_max);
+    for (size_t sid = 0; sid < s.shards.size(); ++sid) {
+        const auto& row = s.shards[sid];
+        appendf_lb(out, "shard_service %u %zu %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", tid, sid,
+                   row.exact, row.sample, row.hits);
+    }
 }
 
 void lbsignals_format(const LbSnapshot& snap, std::string& out) {
     appendf_lb(out, "lbver 1 stamp_ns %" PRIu64 "\n", snap.stamp_ns);
     for (const auto& r : snap.threads) {
-        const char* role = snap.fused_mode ? "fused" : r.role == Role::Ifid ? "io" : "ex";
+        const char* role = "fused";
         appendf_lb(out,
                    "thread %u %s %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
@@ -170,16 +213,12 @@ void lbsignals_format(const LbSnapshot& snap, std::string& out) {
                    r.masked_arena_occupancy_at_lane_full());
         appendf_lb(out, " accept_inflight=%u\n", r.accept_inflight);
     }
+    for (const auto& [tid, times] : snap.accounts) format_account(out, tid, times);
     for (const auto& r : snap.shards)
         appendf_lb(out, "shard %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %" PRIu64 "\n",
                    r.sid, r.owner_tid, r.owner_domain, r.ops, r.foreign_ops, r.migrations, r.size,
                    r.obj_bytes);
-    if (snap.fused_mode) {
-        format_rollup(out, "fused", snap.fused);
-    } else {
-        format_rollup(out, "io", snap.io);
-        format_rollup(out, "ex", snap.ex);
-    }
+    { format_rollup(out, "fused", snap.fused); }
     uint64_t sh_ops = 0, sh_foreign = 0;
     for (const auto& r : snap.shards) {
         sh_ops += r.ops;
@@ -187,31 +226,24 @@ void lbsignals_format(const LbSnapshot& snap, std::string& out) {
     }
     const double foreign_frac =
         sh_ops ? static_cast<double>(sh_foreign) / static_cast<double>(sh_ops) : 0.0;
-    if (snap.fused_mode) {
+    {
         appendf_lb(out,
                    "derived thread_mode 1s fused_threads %u client_threads %u "
                    "owner_threads %u foreign_frac %.6f\n",
                    snap.fused.threads, snap.client_threads, snap.owner_threads, foreign_frac);
         return;
     }
-    appendf_lb(out, "derived foreign_frac %.6f thread_mode 2s client_threads %u owner_threads %u\n",
-               foreign_frac, snap.client_threads, snap.owner_threads);
 }
 
 void lbsignals_info_section(Server& srv, std::string& out) {
-    const LbSnapshot snap = lbsignals_capture(srv);
-    uint64_t sh_ops = 0, sh_foreign = 0;
-    for (const auto& r : snap.shards) {
-        sh_ops += r.ops;
-        sh_foreign += r.foreign_ops;
-    }
-    const double foreign_frac =
-        sh_ops ? static_cast<double>(sh_foreign) / static_cast<double>(sh_ops) : 0.0;
-    if (snap.fused_mode) {
+    const LbSnapshot snap = capture(srv, false);
+    {
         double occupancy_min = 0, occupancy_max = 0;
         bool occupancy_first = true;
         for (const LbThreadRow& row : snap.threads) {
-            const double occupancy = srv.lb_thread_occupancy(row.tid);
+            const double booked =
+                static_cast<double>(row.busy_ns) + static_cast<double>(row.idle_ns);
+            const double occupancy = booked > 0 ? static_cast<double>(row.busy_ns) / booked : 0.0;
             if (occupancy_first)
                 occupancy_min = occupancy_max = occupancy;
             else {
@@ -222,15 +254,14 @@ void lbsignals_info_section(Server& srv, std::string& out) {
         }
         appendf_lb(out,
                    "# LB\r\n"
-                   "lb_thread_mode:1s\r\n"
                    "lb_fused_threads:%u\r\nlb_client_threads:%u\r\nlb_owner_threads:%u\r\n"
                    "lb_fused_busy_frac:%.4f\r\nlb_fused_ns_per_op:%.1f\r\n"
                    "lb_fused_avg_depth:%.3f\r\nlb_fused_full_events:%" PRIu64
                    "\r\n"
-                   "lb_total_threads:%u\r\nlb_foreign_op_frac:%.4f\r\n",
+                   "lb_total_threads:%u\r\n",
                    snap.fused.threads, snap.client_threads, snap.owner_threads,
                    snap.fused.busy_frac(), snap.fused.ns_per_op(), snap.fused.avg_depth(),
-                   snap.fused.full_events, snap.fused.threads, foreign_frac);
+                   snap.fused.full_events, snap.fused.threads);
         appendf_lb(out,
                    "lb_fused_masked_lane_high_water:%u\r\n"
                    "lb_fused_masked_lane_full_events:%" PRIu64
@@ -254,93 +285,7 @@ void lbsignals_info_section(Server& srv, std::string& out) {
                    snap.fused.oldest_age_max_us, snap.fused.oldest_age_ewma_us());
         appendf_lb(out, "lb_fused_occupancy_min:%.4f\r\nlb_fused_occupancy_max:%.4f\r\n",
                    occupancy_min, occupancy_max);
-    } else {
-        const uint32_t total = snap.io.threads + snap.ex.threads;
-        double io_occ_min = 0, io_occ_max = 0, ex_occ_min = 0, ex_occ_max = 0;
-        bool io_occ_first = true, ex_occ_first = true;
-        for (const LbThreadRow& row : snap.threads) {
-            const double occupancy = srv.lb_thread_occupancy(row.tid);
-            double& lo = row.role == Role::Ifid ? io_occ_min : ex_occ_min;
-            double& hi = row.role == Role::Ifid ? io_occ_max : ex_occ_max;
-            bool& first = row.role == Role::Ifid ? io_occ_first : ex_occ_first;
-            if (first)
-                lo = hi = occupancy;
-            else {
-                lo = std::min(lo, occupancy);
-                hi = std::max(hi, occupancy);
-            }
-            first = false;
-        }
-        appendf_lb(out,
-                   "# LB\r\n"
-                   "lb_io_threads:%u\r\nlb_ex_threads:%u\r\n"
-                   "lb_io_busy_frac:%.4f\r\nlb_ex_busy_frac:%.4f\r\n"
-                   "lb_io_ns_per_op:%.1f\r\nlb_ex_ns_per_op:%.1f\r\n"
-                   "lb_io_avg_depth:%.3f\r\nlb_ex_avg_depth:%.3f\r\n"
-                   "lb_io_full_events:%" PRIu64 "\r\nlb_ex_full_events:%" PRIu64
-                   "\r\n"
-                   "lb_total_threads:%u\r\n"
-                   "lb_foreign_op_frac:%.4f\r\n",
-                   snap.io.threads, snap.ex.threads, snap.io.busy_frac(), snap.ex.busy_frac(),
-                   snap.io.ns_per_op(), snap.ex.ns_per_op(), snap.io.avg_depth(),
-                   snap.ex.avg_depth(), snap.io.full_events, snap.ex.full_events, total,
-                   foreign_frac);
-        appendf_lb(out,
-                   "lb_io_masked_lane_high_water:%u\r\n"
-                   "lb_ex_masked_lane_high_water:%u\r\n"
-                   "lb_io_masked_lane_full_events:%" PRIu64
-                   "\r\n"
-                   "lb_ex_masked_lane_full_events:%" PRIu64
-                   "\r\n"
-                   "lb_io_masked_arena_occupancy_at_lane_full:%.6f\r\n"
-                   "lb_ex_masked_arena_occupancy_at_lane_full:%.6f\r\n",
-                   snap.io.masked_lane_high_water, snap.ex.masked_lane_high_water,
-                   snap.io.masked_lane_full_events, snap.ex.masked_lane_full_events,
-                   snap.io.masked_arena_occupancy_at_lane_full(),
-                   snap.ex.masked_arena_occupancy_at_lane_full());
-        appendf_lb(
-            out,
-            "lb_io_queue_delay_samples:%" PRIu64
-            "\r\n"
-            "lb_ex_queue_delay_samples:%" PRIu64
-            "\r\n"
-            "lb_io_queue_delay_ewma_us:%.3f\r\nlb_ex_queue_delay_ewma_us:%.3f\r\n"
-            "lb_io_oldest_age_samples:%" PRIu64
-            "\r\n"
-            "lb_ex_oldest_age_samples:%" PRIu64
-            "\r\n"
-            "lb_io_oldest_age_min_us:%" PRIu64
-            "\r\n"
-            "lb_io_oldest_age_max_us:%" PRIu64
-            "\r\n"
-            "lb_io_oldest_age_ewma_us:%.3f\r\n"
-            "lb_ex_oldest_age_min_us:%" PRIu64
-            "\r\n"
-            "lb_ex_oldest_age_max_us:%" PRIu64
-            "\r\n"
-            "lb_ex_oldest_age_ewma_us:%.3f\r\n",
-            snap.io.queue_delay_samples, snap.ex.queue_delay_samples, snap.io.queue_delay_ewma_us(),
-            snap.ex.queue_delay_ewma_us(), snap.io.oldest_age_samples, snap.ex.oldest_age_samples,
-            snap.io.oldest_age_min_us, snap.io.oldest_age_max_us, snap.io.oldest_age_ewma_us(),
-            snap.ex.oldest_age_min_us, snap.ex.oldest_age_max_us, snap.ex.oldest_age_ewma_us());
-        appendf_lb(out,
-                   "lb_io_occupancy_min:%.4f\r\nlb_io_occupancy_max:%.4f\r\n"
-                   "lb_ex_occupancy_min:%.4f\r\nlb_ex_occupancy_max:%.4f\r\n",
-                   io_occ_min, io_occ_max, ex_occ_min, ex_occ_max);
     }
-#if TOMO_SPLIT_BUILD  // FLIP plan spreads (tomokv-split)
-    appendf_lb(out,
-               "lb_flip_bucket_weight_spread_before:%.3f\r\n"
-               "lb_flip_bucket_weight_spread_after:%.3f\r\n"
-               "lb_flip_client_weight_spread_before:%.3f\r\n"
-               "lb_flip_client_weight_spread_after:%.3f\r\n"
-               "lb_flip_bucket_bytes_spread_before:%" PRIu64
-               "\r\n"
-               "lb_flip_bucket_bytes_spread_after:%" PRIu64 "\r\n",
-               srv.flip_bucket_weight_spread_before(), srv.flip_bucket_weight_spread_after(),
-               srv.flip_client_weight_spread_before(), srv.flip_client_weight_spread_after(),
-               srv.flip_bucket_bytes_spread_before(), srv.flip_bucket_bytes_spread_after());
-#endif
     appendf_lb(out,
                "tomokv_keylb_enabled:%u\r\n"
                "tomokv_clientlb_enabled:%u\r\n"
@@ -353,48 +298,52 @@ void lbsignals_info_section(Server& srv, std::string& out) {
                "\r\n"
                "tomokv_keylb_bucket_cross_domain_moves:%" PRIu64
                "\r\n"
-               "tomokv_clientlb_cross_domain_moves:%" PRIu64
-               "\r\n"
-               "tomokv_keylb_no_candidate:%" PRIu64 "\r\n",
+               "tomokv_clientlb_cross_domain_moves:%" PRIu64 "\r\n",
                srv.key_lb_signals_enabled() ? 1u : 0u, srv.client_lb_signals_enabled() ? 1u : 0u,
-               static_cast<unsigned>(srv.lb_stage()), srv.lb_ticks(), srv.lb_bucket_moves(),
-               srv.lb_client_moves(), srv.lb_bucket_cross_domain_moves(),
-               srv.lb_client_cross_domain_moves(), srv.lb_no_candidate());
+               static_cast<unsigned>(srv.lb_stage()), srv.lb_count(&pull::Counts::probes),
+               srv.lb_bucket_moves(), srv.lb_client_moves(), srv.lb_bucket_cross_domain_moves(),
+               srv.lb_client_cross_domain_moves());
+    // One rule moves shards and connections (pull.h). A comparison of a worker with a peer is begun
+    // (levelling_offers), and ends unsure (an interval disagreed, or no unit could help), unpaid (the gather
+    // agreed, but the wait saved never reached twice the price) or with a unit that paid (bucket_gathers).
+    const uint64_t unsure = srv.lb_count(&pull::Counts::unsure);
+    const uint64_t unpaid = srv.lb_count(&pull::Counts::unpaid);
     appendf_lb(out,
-               "tomokv_keylb_hysteresis_refused:%" PRIu64
+               "tomokv_keylb_levelling_offers:%" PRIu64
                "\r\n"
-               "tomokv_keylb_cooldown_refused:%" PRIu64
+               "tomokv_keylb_bucket_gathers:%" PRIu64
                "\r\n"
-               "tomokv_keylb_transition_refused:%" PRIu64
+               "tomokv_keylb_no_candidate:%" PRIu64
                "\r\n"
-               "tomokv_keylb_capacity_refused:%" PRIu64
+               "tomokv_clientlb_refused:%" PRIu64 "\r\n",
+               srv.lb_count(&pull::Counts::levels), srv.lb_count(&pull::Counts::candidates),
+               unsure + unpaid, srv.lb_client_refused());
+    // Why shards moved, and why not: the taker was at work (its passes were the shorter ones) or had no pass at
+    // all; a move was undone before it had paid for itself; what the last price was made of.
+    appendf_lb(out,
+               "tomokv_keylb_unsure:%" PRIu64
                "\r\n"
-               "tomokv_clientlb_refused:%" PRIu64
+               "tomokv_keylb_unpaid:%" PRIu64
                "\r\n"
-               "tomokv_keylb_hot_bucket_refused:%" PRIu64 "\r\n",
-               srv.lb_hysteresis_refused(), srv.lb_cooldown_refused(), srv.lb_transition_refused(),
-               srv.lb_capacity_refused(), srv.lb_client_refused(), srv.lb_hot_bucket_refused());
+               "tomokv_keylb_moves_to_busy:%" PRIu64
+               "\r\n"
+               "tomokv_keylb_moves_to_idle:%" PRIu64
+               "\r\n"
+               "tomokv_keylb_moves_given_up:%" PRIu64
+               "\r\n"
+               "tomokv_keylb_moves_undone:%" PRIu64
+               "\r\n"
+               "tomokv_clientlb_decided:%" PRIu64
+               "\r\n"
+               "tomokv_clientlb_not_begun:%" PRIu64
+               "\r\n"
+               "tomokv_clientlb_connections:%" PRIu64 "\r\n",
+               unsure, unpaid, srv.lb_count(&pull::Counts::to_busy),
+               srv.lb_count(&pull::Counts::to_idle), srv.lb_count(&pull::Counts::refusals),
+               srv.lb_count(&pull::Counts::useless), srv.lb_count(&pull::Counts::notices),
+               srv.lb_count(&pull::Counts::empty), srv.lb_count(&pull::Counts::clients));
     srv.lb_stall_info(out);
-    srv.lb_key_damping_info(out);
-    appendf_lb(out, "tomokv_keylb_bucket_gathers:%" PRIu64 "\r\n", srv.lb_bucket_gathers());
-    appendf_lb(out,
-               "tomokv_keylb_bucket_weight_spread_current:%.3f\r\n"
-               "tomokv_keylb_bucket_weight_spread_before:%.3f\r\n"
-               "tomokv_keylb_bucket_weight_spread_after:%.3f\r\n"
-               "tomokv_clientlb_weight_spread_current:%.3f\r\n"
-               "tomokv_clientlb_weight_spread_before:%.3f\r\n"
-               "tomokv_clientlb_weight_spread_after:%.3f\r\n",
-               srv.lb_bucket_weight_spread_current(), srv.lb_bucket_weight_spread_before(),
-               srv.lb_bucket_weight_spread_after(), srv.lb_client_weight_spread_current(),
-               srv.lb_client_weight_spread_before(), srv.lb_client_weight_spread_after());
-    appendf_lb(out,
-               "tomokv_keylb_bucket_bytes_spread_current:%" PRIu64
-               "\r\n"
-               "tomokv_keylb_bucket_bytes_spread_before:%" PRIu64
-               "\r\n"
-               "tomokv_keylb_bucket_bytes_spread_after:%" PRIu64 "\r\n\r\n",
-               srv.lb_bucket_bytes_spread_current(), srv.lb_bucket_bytes_spread_before(),
-               srv.lb_bucket_bytes_spread_after());
+    out += "\r\n";
 }
 
 }  // namespace tomo

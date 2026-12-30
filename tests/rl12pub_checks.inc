@@ -14,9 +14,9 @@ if (variant.starts_with("pub-")) {
     };
     auto settle = [&](Client& c) {
         for (unsigned pass = 0; pass < 128; ++pass) {
-            if (c.rpos() < c.rlen()) parse(c);
+            if (c.has_input()) parse(c);
             lane(); owners(); mail(); retire(c);
-            if (c.rpos() == c.rlen() && c.rob().quiesced()) return;
+            if (!c.has_input() && c.rob().quiesced()) return;
         }
         require(false, "publication fixture bounded completion");
     };
@@ -40,12 +40,12 @@ if (variant.starts_with("pub-")) {
         f.io.script_busy_client_ = &writer;
         input(reader, shutdown ? wire({"SHUTDOWN", "NOSAVE"}) : wire({function ? "FUNCTION" : "SCRIPT", "KILL"}));
         if (ordinary) parse(reader); else f.io.script_busy_parse_entry(&reader);
-        if (reader.rob().dispatch_id() != first + 2 || reader.rpos() != reader.rlen())
+        if (reader.rob().dispatch_id() != first + 2 || reader.has_input())
             std::fprintf(stderr, "busy fixture: id=%llu first=%llu cursor=%u/%u eligible=%d barrier=%d backpressure=%d blocked=%d requested=%d strict=%d\n",
                 (unsigned long long)reader.rob().dispatch_id(), (unsigned long long)first,
                 reader.rpos(), reader.rlen(), f.io.script_busy_eligible(&reader), reader.scatter_barrier(),
                 reader.parse_backpressure(), reader.blocked(), f.server.script_requested(f.io_id), f.io.strict_order_);
-        require(reader.rob().dispatch_id() == first + 2 && reader.rpos() == reader.rlen(),
+        require(reader.rob().dispatch_id() == first + 2 && !reader.has_input(),
                 "busy escape executes behind the unfinishable prefix");
         require(shutdown ? f.server.shutting_down().load() : f.server.script_requested(f.io_id),
                 "busy escape applies its cross-client effect");
@@ -69,6 +69,7 @@ if (variant.starts_with("pub-")) {
         if (variant.ends_with("-strict") && !shutdown) {
             for (auto& client : clients) client->set_recv_armed(true);
             PassRequests traversal_budget;
+            traversal_budget.allowance = kRobWindow;
             PassRequests* saved_budget = pass_requests_local; pass_requests_local = &traversal_budget;
             if constexpr (Fused) {
                 if (r7) f.io.template r7_visit_active_rotating<false, false, Fused>();
@@ -128,7 +129,7 @@ if (variant.starts_with("pub-")) {
                           wire({"SPUBLISH", c, "three"}) + wire({"PUBLISH", a, "four"}) +
                           wire({"SET", x, "changed"}));
             parse(reader);
-            require(reader.rob().dispatch_id() == first + 4 && reader.rpos() < reader.rlen(),
+            require(reader.rob().dispatch_id() == first + 4 && reader.has_input(),
                     "consecutive publications reach different homes in one parse pass");
             require(f.io.pubsub_local_.at(reader.id()).pending == 4 &&
                         reader.barrier_held_by(BarrierOwner::Publish),
@@ -163,6 +164,7 @@ if (variant.starts_with("pub-")) {
             // wake. No WB retirement, new input, or quiescence backstop runs.
             for (auto& client : clients) client->set_recv_armed(true);
             PassRequests traversal_budget;
+            traversal_budget.allowance = kRobWindow;
             PassRequests* saved_budget = pass_requests_local;
             pass_requests_local = &traversal_budget;
             if constexpr (Fused) {
@@ -171,7 +173,7 @@ if (variant.starts_with("pub-")) {
             } else f.io.template visit_active_rotating<false, false, Fused>();
             pass_requests_local = saved_budget;
             for (auto& client : clients) client->set_recv_armed(false);
-            require(reader.rob().dispatch_id() == first + 5 && reader.rpos() == reader.rlen(),
+            require(reader.rob().dispatch_id() == first + 5 && !reader.has_input(),
                     "same-pass retry admits SET without reply retirement or an extra IO pass");
         }
         settle(reader);

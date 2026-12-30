@@ -1,14 +1,14 @@
 # Redis compatibility
 
-TomoKV v1.2.1 targets Redis 7.4 command semantics on a single node and supports
+TomoKV v1.3 targets Redis 7.4.10 command semantics on a single node and supports
 RESP2 and RESP3, including `HELLO 3`. Use Redis client libraries or `redis-cli`
 to connect. A supported command name does not imply support for every Redis
 subcommand, option, encoding, or operational feature.
 
 ## Supported surface
 
-The release registers 245 top-level names, including aliases, standalone error
-handlers, and TomoKV's `FLIP`. `COMMAND`, `COMMAND INFO`, and `COMMAND DOCS`
+The release registers 244 top-level names, including aliases and standalone
+error handlers. `COMMAND`, `COMMAND INFO`, and `COMMAND DOCS`
 expose the registry and metadata.
 
 | Family | Examples and facilities |
@@ -31,8 +31,8 @@ key migration are outside the single-node scope.
   have no registry entries.
 - `REPLICAOF` and `SLAVEOF` reject replication. `ASKING`, `READONLY`, and
   `READWRITE` return the cluster-disabled error.
-- `WAIT` cannot obtain replica acknowledgements. `WAITAOF` with a positive
-  local-fsync count is unimplemented.
+- `WAIT` cannot obtain replica acknowledgements. `WAITAOF` counts the local
+  sync only and is refused with `appendfsync no`.
 
 Logical databases **are** supported. `databases` defaults to `16` and accepts
 `1` through `256`; `SELECT`, `MOVE`, `COPY ... DB`, and `SWAPDB` preserve database
@@ -51,7 +51,7 @@ every client in the order sent, makes multi-key reads observe one instant and
 acknowledges a write only after every client can see it; pipelined reads of
 different keys stay unordered. See the README's differences from Redis, the
 [1.2 ordering measurements](RELEASE-1.2.md), the
-[1.2.1 limitations](RELEASE-1.2.1.md#known-limitations) and the
+[1.3 limitations](RELEASE-1.3.md#known-limitations) and the
 [session-order reference](configuration.md#session-ordering), including delayed
 RESP3 pushes, snapshot visibility, PUBLISH costs and sampled DBSIZE/INFO counts
 (`DBSIZE NOW` is exact).
@@ -69,7 +69,7 @@ Scripts use `busy-reply-threshold` (alias `lua-time-limit`) to become eligible
 for BUSY replies; the former VM-instruction limit is removed. Explicit kills
 remain subject to write safety. Cross-shard scripts claim declared keys and
 use bounded private state; resource limits or crossing writes can still prevent
-completion. The [release notes](RELEASE-1.1.md) record remaining BUSY, notification,
+completion. The [release notes](RELEASE-1.3.md) record remaining BUSY, notification,
 and durability differences. See
 [ordering and atomicity](ARCHITECTURE.md#ordering-and-atomicity) and
 [configuration](configuration.md#threads-placement-and-execution) for details
@@ -83,7 +83,7 @@ value codec for supported encodings; this does not provide whole-file
 interchange. Native recovery preserves logical database mappings.
 
 Eviction accounting, compact representations, and some diagnostic fields differ
-from Redis. `maxmemory` divides a data budget among shards and is not a process
+from Redis. `maxmemory` sets a single data budget and is not a process
 RSS cap. INFO values and their accounting boundaries are documented in the
 [INFO reference](info.md).
 
@@ -99,7 +99,7 @@ names, values, defaults, and mutability.
 
 `CONFIG REWRITE` requires a startup configuration file. It quotes values and
 preserves original directives outside the runtime table, but it does not
-export CLI-only placement overrides such as `--ratio`. Encoding aliases share
+export CLI-only placement overrides such as `--place`. Encoding aliases share
 their canonical setting. Several count and byte thresholds use 32-bit bounds;
 acceptance of a Redis spelling does not imply Redis's full numeric range.
 

@@ -14,10 +14,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--artifacts', type=Path, required=True)
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     args = p.parse_args()
     args.binary, args.artifacts = args.binary.resolve(), args.artifacts.resolve()
     args.artifacts.mkdir(parents=True, exist_ok=False)
@@ -57,7 +56,11 @@ def main():
                            expired_before=before['expired_keys'], expired_after=after['expired_keys'])
             finally:
                 assert c.cmd('DEBUG', 'ATOMIC-COMMIT-HOLD', 0) == b'OK'
-            assert group.read() == b'OK'
+            # What a RENAME moves has to be alive when it is decided (docs/CORRECTNESS.md, rule 5).
+            try:
+                assert group.read() == b'OK' and not armed, 'a source that has ended was moved'
+            except RuntimeError as error:
+                assert 'no such key' in str(error), error
             if armed:
                 break
         else:

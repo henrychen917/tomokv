@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Workload and histogram boundaries for the ABBA regression cells.
 
-Multi-key cells issue eight independent generated keys, as in tests/matrix.sh.
+Multi-key cells issue eight independent generated keys, as in the workload matrix.
 The historical REORDER cells mix ordinary one-owner BITCOUNT and GET tasks.
 The retired knob is identified explicitly; old reference binaries retain their witnesses.
 """
@@ -84,7 +84,7 @@ def sample_long_cost(conn):
     # command -- can never collect one. Quiesce the lane for the sample and restore it after: the
     # handler cost of a command does not depend on which thread dispatched it, and the scored run
     # that follows is unaffected. (The observability gap itself is a server finding, not a test
-    # problem; it is in PLAN-SERIAL.md for the read-local lane.)
+    # problem.)
     armed = conn.must("CONFIG", "GET", "read-local")[1] not in (b"0", "0")
     try:
         conn.must("CONFIG", "SET", "slowlog-log-slower-than", "0")
@@ -157,7 +157,7 @@ def require_workload_witness(cell, before, after, mode_before, mode_after, legac
         if retired_reorder(mode_before) and retired_reorder(mode_after):
             evidence["reorder_witness"] = "retired, no-op"
             return evidence
-        if not cell.reorder and all(mode.get("reorder_retired") == "0" and
+        if not cell.reorder and all(mode.get("reorder_retired") in (None, "0") and
                                    mode.get("reorder") == "0" for mode in (mode_before, mode_after)):
             if any(name.startswith("reorder_") and name != "reorder_retired"
                    for mode in (mode_before, mode_after) for name in mode):
@@ -191,7 +191,10 @@ def require_workload_witness(cell, before, after, mode_before, mode_after, legac
             control = read_local_control or {}
             if (cell.mode != "1s" or cell.read_local != 1 or
                     any(mode.get("reorder") != "1" or mode.get("read_local") != "1" or
-                        mode.get("reorder_shadow") != "1" for mode in (mode_before, mode_after)) or
+                        mode.get("reorder_shadow") not in (None, "1") or
+                        ("reorder_shadow" not in mode and
+                         not {"reorder_held_admissions", "reorder_held_peak"} <= mode.keys())
+                        for mode in (mode_before, mode_after)) or
                     control.get("verdict") != "PASS" or control.get("mode") != cell.mode or
                     control.get("read_local") != 1 or control.get("controls") != [0, 1] or
                     control.get("on_counter_delta", 0) <= 0 or

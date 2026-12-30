@@ -1,0 +1,19 @@
+# BGSAVE beside SINTERCARD of large sets and DELs that refuse each other: the worker that waited for its cut did not go on with the
+# long reads that had paused on it, and the save waited for exactly those. No client of that worker got a reply any more.
+# modes: default epoll reorder
+# tries: 400
+place 0:0 1:0
+hook ATOMIC-COMMIT-DELAY 32
+hook TXN-PLACE-DEFER 370
+wide 6000
+side +3000 bgsave
+c1 +47 DEL k1 k0 ; DEL k1 k0 ; DEL k1 k0 ; SINTERCARD 2 k1 k0
+c1 +0 SINTERCARD 2 k1 k0 ; DEL k0 k1
+c1 +0/3 DEL k0 k1
+c2 +0 SADD k0 c ; DEL k1 k0 ; SADD k0 b ; DEL k1 k0 ; SADD k1 b c ; DEL k1 k0 ; SINTERCARD 2 k1 k0
+c3 +0 DEL k0 k1
+c3 +0/2 SADD k0 b ; DEL k1 k0 ; SADD k1 b ; SADD k1 d ; SADD k0 b ; SINTERCARD 2 k0 k1
+c4 +178 SINTERCARD 2 k0 k1
+c4 +0 SADD k1 c ; SADD k1 c b
+c4 +0 SADD k1 a ; SADD k0 a b ; SADD k0 b ; SINTERCARD 2 k0 k1
+end

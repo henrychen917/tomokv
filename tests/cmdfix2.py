@@ -25,7 +25,7 @@ def stored(p, key):
 
 
 def geo(p):
-    # G-T2 / codex T9-T10, including every legacy verb and STORE variant.
+    # G-T2 / T9-T10, including every legacy verb and STORE variant.
     p.cmd('GEOADD', 'g', -5.2, 78, 'centre', 149.88, 84.78, 'far', -10, 79, 'near')
     for origin in (['FROMLONLAT', -5.2, 78], ['FROMMEMBER', 'centre']):
         p.cmd('GEOSEARCH', 'g', *origin, 'BYRADIUS', 2000, 'km', 'ASC', 'WITHDIST')
@@ -242,13 +242,12 @@ def main():
     parser.add_argument('--oracle', required=True)
     parser.add_argument('--cores', required=True)
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--case', choices=['geo', 'scores', 'hll', 'lcs', 'channels', 'xsetid'], required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     results = []
     for engine in ('uring', 'epoll'):
-        for mode, local in (('1s', 0), ('1s', 1), ('2s', 0)):
+        for mode, local in (('1s', 0), ('1s', 1)):
             for atomic in (0, 1):
                 for databases in (1, 16):
                     name = f'{engine}-{mode}-rl{local}-a{atomic}-db{databases}'
@@ -257,10 +256,7 @@ def main():
                     try:
                         with boot(args.oracle, args.port + 1, args.cores, directory / 'oracle', oracle=True) as r:
                             flags = ['--shards', '16', '--thread-mode', mode, '--read-local', str(local),
-                                     '--databases', str(databases), '--atomic', str(atomic), '--net-io', engine,
-                                     '--flip-auto', '0', '--client-lb', '0', '--key-lb', '0']
-                            if mode == '2s':
-                                flags += ['--ratio', args.ratio]
+                                     '--databases', str(databases), '--atomic', str(atomic), '--net-io', engine, '--client-lb', '0', '--key-lb', '0']
                             with boot(args.binary, args.port, args.cores, directory / 'target', flags) as t:
                                 with (directory / 'replies.jsonl').open('w') as receipt:
                                     pair = Pair(r, t, receipt)

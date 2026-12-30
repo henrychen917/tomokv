@@ -59,8 +59,7 @@ import traceback
 from _lib import Conn, RespError, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
-LEGS = [('2s', 0, 1, 0), ('2s', 1, 1, 0), ('2s', 0, 16, 0), ('2s', 1, 16, 0),
-        ('1s', 0, 1, 0), ('1s', 1, 1, 0), ('1s', 0, 16, 1), ('1s', 1, 16, 1)]
+LEGS = [('1s', 0, 1, 0), ('1s', 1, 1, 0), ('1s', 0, 16, 1), ('1s', 1, 16, 1)]
 PLACEMENTS = ('same-shard', 'same-owner', 'cross-owner')
 
 
@@ -78,7 +77,7 @@ def require(condition, message):
 class Server:
     """One owned lifetime on the lane's cores. stop() requires a clean exit, never a kill."""
 
-    def __init__(self, a, label, oracle, mode='2s', atomic=0, databases=16, read_local=0):
+    def __init__(self, a, label, oracle, mode='1s', atomic=0, databases=16, read_local=0):
         self.a, self.label, self.oracle = a, label, oracle
         self.read_local = read_local
         self.port = a.port + int(oracle)
@@ -92,10 +91,9 @@ class Server:
         else:
             argv += ['--shards', '16', '--databases', str(databases), '--net-io', a.engine,
                      '--atomic', str(atomic), '--read-local', str(read_local), '--key-lb', '0',
-                     '--client-lb', '0', '--flip-auto', '0']
-            argv += ['--ratio', a.ratio] if mode == '2s' else ['--thread-mode', 'fused']
-        from splitroute import route
-        self.argv = route(['taskset', '-c', a.cores] + argv)
+                     '--client-lb', '0']
+            argv += ['--thread-mode', 'fused']
+        self.argv = ['taskset', '-c', a.cores] + argv
         self.binary = Path(self.argv[3])
         self.proc = None
 
@@ -844,7 +842,6 @@ def main():
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--engine', choices=('uring', 'epoll'), required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--case', choices=('oom', 'watch', 'crash', 'hash', 'placement'), required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--iterations', type=int, default=200)

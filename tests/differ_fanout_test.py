@@ -87,7 +87,7 @@ class DifferentialFanout(unittest.TestCase):
 # this variable armed would register their empty atexit reporter and overwrite that evidence.
 coverage_path=os.environ.pop('GATE_DIFFER_COVERAGE',None)
 sys.path.insert(0, os.environ['REAL_TESTS'])
-from mode_equivalence import CELLS, command_stream
+from fused_equivalence import CELLS, command_stream
 args=sys.argv[1:]; plan=json.load(open(os.environ['FIXTURE_PLAN']))
 with open(os.environ['CALLS'],'a') as f: f.write(json.dumps(args)+'\\n')
 if args[0]=='tests/differ.py':
@@ -110,7 +110,7 @@ elif args[0]=='tests/_differ_history.py':
         pathlib.Path(args[args.index('--output')+1]).write_text(json.dumps(plan['manifest']))
         print(' '.join(map(str,plan['manifest']['seeds'])))
     elif args[1] not in ('record','summary'): raise AssertionError(args)
-elif args[0]=='tests/mode_equivalence.py':
+elif args[0]=='tests/fused_equivalence.py':
     seed=int(args[args.index('--seed')+1]); folder=pathlib.Path(args[args.index('--output')+1]); folder.mkdir()
     count=len(command_stream(seed))
     folder.joinpath('stream.json').write_text(json.dumps({'seed':seed,'cells':CELLS,'operation_count':count}))
@@ -146,7 +146,7 @@ cleanup(){ :; }
 quiet_stop(){ :; }
 '''
         env = dict(os.environ, GATE_DIFFER_PART=part, GATE_DIFFER_PLAN=str(plan),
-                   GATE_DIFFER_OUT=str(out), GATE_DIFFER_GEOMETRY='armed-fused' if part.startswith('armed') else 'split',
+                   GATE_DIFFER_OUT=str(out), GATE_DIFFER_GEOMETRY='armed-fused' if part.startswith('armed') else 'owner',
                    GATE_DIFFER_ORACLE_BIN='/bin/true', GATE_DIFFER_REDIS_CLI=str(cli),
                    REAL_PYTHON=sys.executable, FIXTURE_DRIVER=str(driver), FIXTURE_PLAN=str(plan),
                    REAL_TESTS=str(ROOT / 'tests'), CALLS=str(directory / 'calls.jsonl'),
@@ -202,8 +202,8 @@ quiet_stop(){ :; }
     def test_actual_equivalence_loop_runs_every_frozen_failure_stream(self):
         directory, out, completed = self.run_part('equivalence')
         fanout.finish(self.plan, 'equivalence', out, **completed)
-        # Two frozen seeds across the ten supported execution/knob cells.
-        self.assertEqual(fanout.check_equivalence(self.plan, out), 2 * 10)
+        # Two frozen seeds across the eight fused read-local, reorder and atomic cells.
+        self.assertEqual(fanout.check_equivalence(self.plan, out), 2 * 8)
         self.assertFalse((directory / 'boots').exists(), 'equivalence part booted an unused oracle')
         rows = json.loads((out / 'mode-equivalence-20/results.json').read_text())
         (out / 'mode-equivalence-20/results.json').write_text(json.dumps(rows[:-1]))
@@ -211,28 +211,28 @@ quiet_stop(){ :; }
             fanout.check_equivalence(self.plan, out)
 
     def test_actual_failed_leg_stays_red_and_later_legs_still_run(self):
-        _directory, out, completed = self.run_part('split-1', 'multi')
-        self.assertEqual(len(fanout.read_journal(out)), len(fanout.expected_legs(self.plan, 'split-1')))
+        _directory, out, completed = self.run_part('owner-1', 'multi')
+        self.assertEqual(len(fanout.read_journal(out)), len(fanout.expected_legs(self.plan, 'owner-1')))
         self.assertGreater(completed['failures'], 0)
         with self.assertRaisesRegex(ValueError, 'failed leg'):
-            fanout.finish(self.plan, 'split-1', out, **completed)
+            fanout.finish(self.plan, 'owner-1', out, **completed)
         self.assertFalse((out / 'complete.json').exists())
 
     def test_deleted_repeated_reordered_unreached_and_unwitnessed_legs_fail(self):
-        _directory, out, completed = self.run_part('split-1')
+        _directory, out, completed = self.run_part('owner-1')
         path = out / 'legs.tsv'; original = path.read_text(); rows = original.splitlines()
         for poison in (rows[:-1], rows + rows[-1:], [*rows[1:2], rows[0], *rows[2:]]):
             path.write_text('\n'.join(poison) + '\n')
             with self.assertRaisesRegex(ValueError, 'executed legs'):
-                fanout.check_matrix(self.plan, 'split-1', out)
+                fanout.check_matrix(self.plan, 'owner-1', out)
         path.write_text(original)
         witness = out / 'string-a1-s7.txt.coverage.json'
         witness.write_text(json.dumps({'schema':1, 'commands':{}}))
         with self.assertRaisesRegex(ValueError, 'comparison witness'):
-            fanout.check_matrix(self.plan, 'split-1', out)
+            fanout.check_matrix(self.plan, 'owner-1', out)
         witness.write_text(json.dumps({'schema':1, 'commands':{'GET':1}}))
         with self.assertRaisesRegex(ValueError, 'missing comparison or armed-lane'):
-            fanout.finish(self.plan, 'split-1', out, failures=0, passed=completed['passed']-1)
+            fanout.finish(self.plan, 'owner-1', out, failures=0, passed=completed['passed']-1)
 
     def test_outer_fold_requires_every_successful_clean_child_and_uses_wall_span(self):
         jobs = self.directory / 'jobs'; jobs.mkdir()
@@ -244,11 +244,11 @@ quiet_stop(){ :; }
             (job / 'done').write_text('0\t1\t0\n')
             (job / 'ledger').write_text(f'ok\t10\tprivate {part}\n')
             (job / 'family.tsv').write_text(f'differ-{part}\t{index}\t{100+index}\t{110+index}\n')
-        # split0/1 and equivalence overlap: use [100,114], not the sum of their30s durations.
-        self.assertEqual(fanout.fold(self.plan, 'split', self.directory)['seconds'], 14)
+        # owner0/1 and equivalence overlap: use [100,114], not the sum of their30s durations.
+        self.assertEqual(fanout.fold(self.plan, 'owner', self.directory)['seconds'], 14)
         self.assertEqual(fanout.fold(self.plan, 'armed', self.directory)['seconds'], 11)
         for part in fanout.PARTS:
-            group = 'armed' if part.startswith('armed') else 'split'
+            group = 'armed' if part.startswith('armed') else 'owner'
             job = jobs / ('differ-' + part)
             done = job / 'done'; original = done.read_text()
             for poison in ('', '17\t1\t0\n', '0\t0\t0\n', '0\t1\t1\n'):
@@ -283,7 +283,7 @@ class FailedFoldTiming(unittest.TestCase):
             (job / 'ledger').write_text(f'FAIL\t10\tprivate {part}\n')
             (job / 'family.tsv').write_text(f'differ-{part}\t{index}\t{100+index}\t{110+index}\n')
 
-    def publish(self, group='split', **overrides):
+    def publish(self, group='owner', **overrides):
         argv = ['differ_fanout.py', 'fold', '--plan', str(self.directory / 'plan.json'),
                 '--group', group, '--run-directory', str(self.directory),
                 '--row-plan', str(self.directory / 'timeouts.json'),
@@ -300,7 +300,7 @@ class FailedFoldTiming(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_completed_failure_keeps_each_public_duration_and_history(self):
-        for group, seconds in (('split', 14), ('armed', 11)):
+        for group, seconds in (('owner', 14), ('armed', 11)):
             with self.subTest(group=group):
                 with self.assertRaisesRegex(ValueError, 'worker completion'):
                     fanout.fold(self.plan, group, self.directory)
@@ -322,11 +322,11 @@ class FailedFoldTiming(unittest.TestCase):
         self.assertEqual(self.observations()[0]['verdict'], 'FAIL')
 
     def test_missing_or_malformed_completion_timing_cannot_manufacture_a_row(self):
-        job = self.directory / 'jobs/differ-split-0'
+        job = self.directory / 'jobs/differ-owner-0'
         for filename, poison in (('done', ''), ('done', '0\t0\t1\n0\t0\t1\n'),
                                  ('family.tsv', ''), ('family.tsv', 'differ-armed-0\t0\t100\t110\n'),
-                                 ('family.tsv', 'differ-split-0\t0\tNaN\t110\n'),
-                                 ('family.tsv', 'differ-split-0\t0\t110\t100\n')):
+                                 ('family.tsv', 'differ-owner-0\t0\tNaN\t110\n'),
+                                 ('family.tsv', 'differ-owner-0\t0\t110\t100\n')):
             path = job / filename; original = path.read_text()
             with self.subTest(filename=filename, poison=poison):
                 path.write_text(poison)
@@ -351,7 +351,7 @@ class FailedFoldTiming(unittest.TestCase):
                     return_value=dict(schema=1, seconds=seconds, complete=True)):
                 rc, output, _errors = self.publish()
                 verdict, duration, label = output.strip().split('\t')
-                self.assertEqual((rc, verdict, label), (124 if expected == 'FAIL' else 0, expected, fanout.LABELS['split']))
+                self.assertEqual((rc, verdict, label), (124 if expected == 'FAIL' else 0, expected, fanout.LABELS['owner']))
                 self.assertEqual(float(duration), self.observations()[-1]['seconds'])
                 self.assertEqual(self.observations()[-1]['timed_out'], expected == 'FAIL')
 
@@ -374,7 +374,7 @@ class FailedFoldTiming(unittest.TestCase):
             done = self.directory / 'jobs' / ('differ-' + part) / 'done'
             original = done.read_text()
             done.write_text('124\t0\t1\n')
-            group = 'armed' if part.startswith('armed') else 'split'
+            group = 'armed' if part.startswith('armed') else 'owner'
             with self.subTest(part=part):
                 rc, output, errors = self.publish(group)
                 self.assertEqual(rc, 124)
@@ -386,7 +386,7 @@ class FailedFoldTiming(unittest.TestCase):
 
     def test_real_failure_is_not_relabelled_when_span_exceeds_matrix_budget(self):
         write_json(self.directory / 'timeouts.json', dict(schema=1,
-            defaults=dict(fallback_seconds=900), rows={fanout.LABELS['split']: dict(
+            defaults=dict(fallback_seconds=900), rows={fanout.LABELS['owner']: dict(
                 timeout_seconds=1, median_seconds=None, basis='fixture')}))
         rc, output, errors = self.publish()
         self.assertEqual(rc, 1)
@@ -398,7 +398,7 @@ class FailedFoldTiming(unittest.TestCase):
     def test_real_collector_accepts_only_exact_failed_rows_after_helper_error(self):
         gate = (ROOT / 'tests/gate.sh').read_text()
         collector = gate[gate.index('collect_differ_group(){'):gate.index('\ncollect_job(){')]
-        label = fanout.LABELS['split']
+        label = fanout.LABELS['owner']
         cases = [(1, f'FAIL\t14.000000\t{label}\n', True),
                  (124, f'FAIL\t14.000000\t{label}\n', True),
                  (0, f'ok\t14.000000\t{label}\n', True),
@@ -417,7 +417,7 @@ say(){ printf '%s %s\n' "$1" "$2"; }
 '''
         for rc, output, accepted in cases:
             with self.subTest(rc=rc, output=output):
-                result = subprocess.run(['bash', '-c', stub + collector + '\ncollect_differ_group split\n'],
+                result = subprocess.run(['bash', '-c', stub + collector + '\ncollect_differ_group owner\n'],
                     cwd=ROOT, env=dict(os.environ, RUN_DIR=str(self.directory), EXPECTED_LABEL=label,
                                       FOLD_RC=str(rc), FOLD_OUTPUT=output), capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Format only the reviewed manifest with the pinned formatter; preserve C/C++ tokens."""
 import argparse
-from bisect import bisect_left
+from bisect import bisect_right
 from importlib.metadata import version
 from pathlib import Path
 import re
@@ -19,8 +19,10 @@ def literals(text):
 
 def anchors(text):
     """Keep every tool comment at the same boundary in the full token sequence."""
+    # Token ends are exclusive. A comment touching the previous token
+    # follows it just as one separated by a space does.
     ends = [t.end for t in cpp.lex(text)]
-    return tuple((re.sub(r'\s+', ' ', m[0]).strip(), bisect_left(ends, m.start()))
+    return tuple((re.sub(r'\s+', ' ', m[0]).strip(), bisect_right(ends, m.start()))
                  for m in cpp.LEXER.finditer(text)
                  if m.lastgroup == 'comment' and 'TOMO_TOOL_' in m[0])
 

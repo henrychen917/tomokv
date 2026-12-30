@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""One observer orders keyevents and EXEC-enrolled invalidations around a wake."""
+"""One observer orders keyevents and EXEC-enrolled invalidations around a wake.
+
+A script or EXEC pushes to a list on which a client is blocked. Redis is the oracle for the reply, for the events and
+their order, and for which invalidations and slowlog entries there are. The pop is a command of another connection. It
+changes the same key after the push, so its events come after all those of the script (docs/design/keyspace-events.md). A key is
+invalidated before the first event of its change; the slowlog entry of the pop has no fixed place."""
 import argparse
 import contextlib
 import copy
@@ -74,14 +79,23 @@ def probe(a, c, shape, kind):
         slow=[row[3][0].upper().decode() for row in reversed(rows) if row[3][0].upper() in wanted]
         return dict(shape=shape,kind=kind,sequence=sequence,slowlog=slow,reply=clean(reply))
 
+def promised(row,expected):
+    got=[tuple(x) for x in row['sequence']]
+    def events(of):return [tuple(x) for x in of['sequence'] if x[0]!='invalidate']
+    children=[x for x in row['slowlog'] if x!='BLPOP']
+    return dict(reply=row['reply']==expected['reply'],same=sorted(row['sequence'])==sorted(expected['sequence']),
+                order=events(row)==events(expected),
+                told=all(got.index(('invalidate',k))<min(i for i,x in enumerate(got) if x[0]!='invalidate' and x[1]==k) for k in (0,1)),
+                logged=sorted(row['slowlog'])==sorted(expected['slowlog']) and children==[x for x in expected['slowlog'] if x!='BLPOP'])
+
 def main():
     p=argparse.ArgumentParser()
     for name in ('binary','oracle','output'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--port',type=int,required=True);p.add_argument('--cores',required=True)
-    p.add_argument('--ratio',default='6:2');p.add_argument('--single',action='store_true')
+    p.add_argument('--single',action='store_true')
     a=p.parse_args();os.environ['LC_ALL']='C';a.output.mkdir(parents=True,exist_ok=True)
-    legs=[(True,'oracle','normal',16,1)]+[(False,m,e,d,t) for m in ('1s','2s') for e in ('uring','epoll') for d in (1,16) for t in (0,1)]
-    if a.single: legs=[legs[0],(False,'2s','epoll',16,1)]
+    legs=[(True,'oracle','normal',16,1)]+[(False,m,e,d,t) for m in ('1s',) for e in ('uring','epoll') for d in (1,16) for t in (0,1)]
+    if a.single: legs=[legs[0],(False,'1s','epoll',16,1)]
     refs={};results=[];failures=[]
     for oracle,mode,engine,db,atomic in legs:
         leg=copy.copy(a);leg.oracle=oracle;leg.mode=mode;leg.engine=engine
@@ -97,7 +111,7 @@ def main():
                         row=probe(leg,c,shape,kind);row['leg']=leg.output.name
                         if oracle:refs[shape,kind]=row
                         expected=refs[shape,kind]
-                        row['matches']={k:row[k]==expected[k] for k in ('sequence','slowlog','reply')}
+                        row['matches']=promised(row,expected)
                         results.append(row);emit('order',**row)
                         if not all(row['matches'].values()):failures.append(row)
         except Exception as error:

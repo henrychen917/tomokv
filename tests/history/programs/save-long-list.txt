@@ -1,0 +1,10 @@
+# A one-shard script had passed the write gate of a save before the cut, waited behind RENAME, and went past the gate after it: it
+# lengthened a list whose picture was being made, and the save and the RENAME never ended.
+# modes: default strict
+# tries: 2000
+place 0:0 1:0
+scale 24000
+side +100 bgsave
+start RPUSH k0 11
+c1 +0 RENAME k0 k1 ; RENAME k1 k0 ; RENAME k0 k1 ; RENAME k1 k0
+c2 +0 EVAL @push 1 k0 24 ; EVAL @push 1 k0 24 ; EVAL @push 1 k0 24

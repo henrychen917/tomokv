@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Reorder boot contract and source-mutant controls.
 
-build/check are serverless. boot explicitly starts servers and is for mainline.
+build/check are serverless. boot explicitly starts servers and is for maintainer.
 The same acceptance, diagnostic and effective-value assertions cover both paths.
 """
+import source_tokens as cpp
 import argparse
 import json
 import os
@@ -62,7 +63,7 @@ def mutants(source):
 
 def cases():
     result = [('default', [], 0), ('split capability', ['--split-capability'], 0)]
-    for mode in ('1s', '2s', 'fused', 'split'):
+    for mode in ('1s', 'fused', 'split'):
         for value in ('-1', '2', '-2', 'on', 'off', 'auto', '1x', ''):
             result.append((f'reject {value} {mode}', ['--thread-mode', mode, '--reorder', value], None))
         result.append((f'missing {mode}', ['--thread-mode', mode, '--reorder'], None))
@@ -87,7 +88,7 @@ def invoke(binary, args):
 
 def build():
     assert set(os.sched_getaffinity(0)) <= set(range(112, 128)), 'pin builds to 112-127'
-    source = (ROOT / 'src/core/config.h').read_text()
+    source = str(cpp.read((ROOT / 'src/core/config.h')))
     manifest = []
     for name, (header, failure) in {'post': (source, None), **mutants(source)}.items():
         directory = OUT / name
@@ -162,7 +163,7 @@ def artifacts(args):
         'build/tomokv-reordertrim-pad-b: $(DB0_OBJ) $(OBJ) build/reordertrim-pad-b.o\n'
         '\t$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(OBJ) build/reordertrim-pad-b.o '
         '-o $@ $(JELIBS) $(LDLIBS) -lm\n')
-    source = (ROOT / 'src/core/reorder.cc').read_text()
+    source = str(cpp.read((ROOT / 'src/core/reorder.cc')))
     (directory / 'reordertrim-sweep-fifo.cc').write_text(replace(source,
         'n += r7_drain_tasks<BatchOps, IofusedPrivateQueue>(true);',
         'n += drain_tasks<BatchOps, IofusedPrivateQueue>(true);'))
@@ -190,34 +191,32 @@ def boot(args):
     # Check refusals with a live-process deadline; a mutant that boots must fail.
     # The private temp directory and port=0 avoid loading a user snapshot/listener.
     for databases in (1, 16):
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             for value in ('-1', '2'):
                 directory = args.output / f'refuse-db{databases}-{mode}-{value}'
                 directory.mkdir(parents=True, exist_ok=False)
                 command = ['taskset', '-c', args.cores, str(binary), '--port', '0', '--dir', str(directory),
                            '--save', '', '--appendonly', 'no', '--databases', str(databases),
                            '--shards', '16', '--thread-mode', mode, '--reorder', value]
-                if mode == '2s': command += ['--ratio', '6:2']
                 result = subprocess.run(command, text=True, capture_output=True, timeout=10)
                 check_result(f'reject {value} {mode}', result, None)
                 (directory / 'result.json').write_text(json.dumps(vars(result), indent=2) + '\n')
     for databases in (1, 16):
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             for value in (0, 1):
-                for local in ((0, 1) if mode == '1s' else (0,)):
+                for local in ((0, 1)):
                     if mode == '2s' and value: continue
                     label = f'db{databases}-{mode}-r{value}-rl{local}'
                     flags = ['--databases', databases, '--shards', 16, '--thread-mode', mode,
                              '--reorder', value, '--read-local', local,
                              '--atomic', 1, '--key-lb', 0, '--client-lb', 0]
-                    if mode == '2s': flags += ['--ratio', '6:2']
                     with server(binary, args.cores, args.port, args.output / label, flags) as (conn, _):
                         row = info(conn, 'SERVER')
                         assert row['thread_mode'] == mode and row['shards'] == '16', row
-                        effective = value if mode == '1s' else 0
+                        effective = value
                         check_result(label, subprocess.CompletedProcess([], 0, row['reorder'] + '\n', ''),
                                      effective)
-                        assert row['reorder_retired'] == ('0' if mode == '1s' else '1'), row
+                        assert 'reorder_retired' not in row and 'reorder_shadow' not in row, row
                         assert row.get('schedule_stats_threads') == ('8' if effective else None), row
                         assert not any(key.startswith('reorder_auto') for key in row), row
                         assert conn.must('SET', 'reordertrim', 'value') == b'OK'

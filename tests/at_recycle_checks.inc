@@ -27,7 +27,7 @@ void recycle_assert_owner_binding(FlatStore& store, const ReadLocalRetireSink& e
             "owner assertion: every sink binding names destination at the ownership edge");
 }
 struct RecycleSnapshot {
-    uint64_t mallocs = 0, frees = 0;
+    uint64_t mallocs = 0, frees = 0, hits = 0;
     size_t bytes = 0;
     std::array<uint32_t, KvBlockCache::kClasses> nodes{};
     std::vector<void*> pointers;
@@ -45,12 +45,17 @@ RecycleSnapshot recycle_snapshot(Fixture& f, unsigned owner) {
                 require(++result.nodes[cls] <= KvBlockCache::kMaxNodesPerClass,
                         "class walk respects structural node bound");
                 require(kv_block_class(b->allocation) == cls, "cached block has exact class");
-                require(std::find(result.pointers.begin(), result.pointers.end(), b) ==
+                require(result.nodes[cls] <= cache.class_nodes[cls],
+                        "walk does not exceed occupancy");
+                // A direct descriptor and the block it names have distinct addresses.
+                auto* memory = cache.address(b, cache.class_nodes[cls] - result.nodes[cls] + 1);
+                require(std::find(result.pointers.begin(), result.pointers.end(), memory) ==
                             result.pointers.end(),
                         "cache pointer is resident exactly once");
-                result.pointers.push_back(b);
+                result.pointers.push_back(memory);
                 walked_bytes += b->allocation;
             }
+            result.hits += cache.class_takes[cls];
             require(result.nodes[cls] == cache.class_nodes[cls], "class occupancy census");
         }
         const size_t cached_bytes = cache.bytes.load(std::memory_order_relaxed);
@@ -80,8 +85,12 @@ void recycle_census(FlatStore& store) {
     });
     require(store.object_bytes() == bytes && store.size() == keys,
             "logical object bytes agree with independent live-object census");
-    require(store.accounted_bytes() == bytes + keys * FlatStore::kSlotOverheadPerKey,
-            "logical accounting excludes retired and cache bytes");
+    // These string-only shards still own a boot-time view directory.
+    const auto* views = store.hash_view_cache_stats();
+    const size_t directory =
+        views ? FlatStore::hash_view_directory_bytes(views->view_directory().mask + 1) : 0;
+    require(store.accounted_bytes() == bytes + keys * FlatStore::kSlotOverheadPerKey + directory,
+            "live objects, slots and empty view directory exclude retired and cache bytes");
 }
 KvObj* recycle_write(FlatStore& store, const std::string& key, const std::string& value,
                      bool integer = false) {
@@ -100,10 +109,12 @@ void recycle_wave(bool fused) {
             Fixture f(fused, true);
             auto key = f.key(f.sid_a, "wave-");
             const std::string value(16, 'w');
-            size_t capacity = 0;
+            size_t capacity = 0, payload = 0;
             f.on(f.sid_a, [&] {
                 auto& store = f.server.shard(f.sid_a).store();
-                capacity = kvobj_capacity(recycle_write(store, key, value, integer));
+                auto* live = recycle_write(store, key, value, integer);
+                capacity = sallocx(live, 0);
+                if (live->encoding() == Enc::Extern) payload = sallocx(live->external_ptr(), 0);
             });
             require(recycle_snapshot(f, f.source).bytes == 0, "fresh cache is empty");
             for (unsigned wave = 0; wave < 3; ++wave) {
@@ -114,10 +125,14 @@ void recycle_wave(bool fused) {
                     require(f.queues[f.source].size() == width, "whole W-object wave engaged");
                 });
                 auto after = recycle_snapshot(f, f.source);
+                const unsigned blocks = width * (1u + unsigned(payload != 0));
+                require(after.hits - before.hits == (wave ? blocks : 0) &&
+                            after.mallocs - before.mallocs == (wave ? 0 : blocks),
+                        "each header and payload has exactly one source");
                 if (wave) {
                     require(
                         after.mallocs == before.mallocs &&
-                            before.bytes - after.bytes == width * capacity,
+                            before.bytes - after.bytes == width * (capacity + payload),
                         "completed W-object wave supplies all next W allocations without mallocx");
                 }
                 f.on(f.sid_a, [&] {
@@ -128,22 +143,28 @@ void recycle_wave(bool fused) {
                 const auto ready = recycle_snapshot(f, f.source);
 #ifdef TOMO_AT_RECYCLE_WITNESS_ENABLED
                 require(
-                    after.witness.takes - before.witness.takes == width &&
-                        after.witness.hits - before.witness.hits == (wave ? width : 0) &&
-                        after.witness.fresh - before.witness.fresh == (wave ? 0 : width) &&
-                        ready.witness.admitted - after.witness.admitted == width,
+                    after.witness.takes - before.witness.takes == blocks &&
+                        after.witness.hits - before.witness.hits == (wave ? blocks : 0) &&
+                        after.witness.fresh - before.witness.fresh == (wave ? 0 : blocks) &&
+                        ready.witness.admitted - after.witness.admitted == blocks,
                     "instrumented attempts/hits/fresh allocations/admissions agree with wave census");
 #endif
-                require(ready.nodes[kv_block_class(capacity)] == width &&
-                            ready.bytes == width * capacity,
+                std::array<uint32_t, KvBlockCache::kClasses> expected{};
+                expected[kv_block_class(capacity)] += width;
+                if (payload) expected[kv_block_class(payload)] += width;
+                require(ready.nodes == expected && ready.bytes == width * (capacity + payload),
                         "completed W-object wave is fully cached despite one live object");
                 std::printf(
                     "RECYCLE wave mode=%s kind=%s W=%u warm=%u takes=%u hits=%u misses=%u "
                     "mallocx=%llu sdallocx=%llu cache_bytes=%zu live_bytes=%zu\n",
-                    fused ? "1s" : "2s", integer ? "int" : "raw", width, wave != 0, width,
-                    wave ? width : 0, wave ? 0 : width,
+                    fused ? "1s" : "2s",
+                    integer   ? "int"
+                    : payload ? "extern"
+                              : "raw",
+                    width, wave != 0, blocks, wave ? blocks : 0, wave ? 0 : blocks,
                     (unsigned long long)(after.mallocs - before.mallocs),
-                    (unsigned long long)(ready.frees - before.frees), ready.bytes, capacity);
+                    (unsigned long long)(ready.frees - before.frees), ready.bytes,
+                    capacity + payload);
             }
         }
     }
@@ -212,6 +233,19 @@ void recycle_full_ring(bool fused) {
         const uint64_t epoch = f.server.read_local_epoch();
         std::atomic<bool> completed{false};
         std::thread writer([&] {
+            f.on(f.sid_a, [&] {
+                auto& q = f.queues[f.source];
+                auto& store = f.server.shard(f.sid_a).store();
+                // Ordinary writes can grow the ring. Exhaust growth credit
+                // and check both sides of unlink: preflight must refuse,
+                // an already detached obligation must wait for grace.
+                q.set_credit(q.pending_bytes());
+                require(!q.reserve_one() && q.size() == q.capacity(), "full-ring growth denied");
+                auto* extra = kvobj_new_int(slice(key), 7);
+                require(extra, "detached overflow obligation");
+                q.defer(&store, extra, kvobj_capacity(extra), &FlatStoreRegressionTest::reclaim);
+                q.set_credit(SIZE_MAX);
+            });
             f.set(f.sid_a, key, fresh);
             completed.store(true);
         });
@@ -276,8 +310,9 @@ void recycle_bounds(bool fused) {
             auto& store = f.server.shard(f.sid_a).store();
             const std::string val(n, 'z');
             for (unsigned i = 0; i < count; ++i) {
-                auto* o = kvobj_new_string(slice(block_key), slice(val));
-                require(o, "bound fixture allocation");
+                auto* o = kvobj_new_string(slice(block_key), slice(val), -1, false, true);
+                require(o && kvobj_capacity(o) == n && good_size(o->vlen) == n,
+                        "header and payload hit the same class");
                 f.queues[f.source].defer(&store, o, kvobj_capacity(o),
                                          &FlatStoreRegressionTest::reclaim);
             }
@@ -288,27 +323,39 @@ void recycle_bounds(bool fused) {
         f.on(f.sid_a, [&] { f.queues[f.source].sink()->block_cache->release_all(); });
         require(recycle_snapshot(f, f.source).bytes == 0, "bound fixture explicit release");
     };
-    feed("s", 1, KvBlockCache::kMaxNodesPerClass);
+    // Two blocks per retirement reach the structural node cap within
+    // one grace window. Take and refill one pair to keep the class active
+    // while probing the cap, independently of the idle-expiry mechanism.
+    constexpr unsigned pairs = KvBlockCache::kMaxNodesPerClass / 2;
+    const size_t small = good_size(kvobj_alloc_size(1, 0, false, Enc::Extern));
+    feed("s", small, pairs);
+    f.on(f.sid_a, [&] {
+        auto* cache = f.queues[f.source].sink()->block_cache;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto* block = cache->take(small);
+            require(block, "refresh full class");
+            free_sized(block, small);
+        }
+    });
+    feed("s", small, 1);
     auto full = recycle_snapshot(f, f.source);
     require(full.pointers.size() == KvBlockCache::kMaxNodesPerClass, "class cap engaged exactly");
-    feed("s", 1, kRobWindow);
+    feed("s", small, kRobWindow / 2);
     auto excess = recycle_snapshot(f, f.source);
     require(excess.bytes == full.bytes && excess.frees - full.frees == kRobWindow,
             "W class-bound refusals take the baseline sized-free path");
     release();
-    // Two distinct 512/1024-byte classes together exactly fill the structural byte budget.
-    const std::string medium(450, 'm'), large(900, 'l');
-    const size_t c1 = good_size(kvobj_alloc_size(slice(medium).identity(), 1, false, Enc::Raw));
-    const size_t c2 = good_size(kvobj_alloc_size(slice(large).identity(), 1, false, Enc::Raw));
-    require(c1 == 512 && c2 == 1024, "heterogeneous bound fixtures use distinct exact classes");
-    const unsigned half1 = KvBlockCache::kMaxBytes / 2 / c1;
-    const unsigned half2 = KvBlockCache::kMaxBytes / 2 / c2;
-    feed(medium, 1, half1);
-    feed(large, 1, half2);
+    // Reach the byte cap before either class ages out or fills.
+    const std::string medium(900, 'm'), large(1900, 'l');
+    const size_t c1 = good_size(kvobj_alloc_size(slice(medium).identity(), 0, false, Enc::Extern));
+    const size_t c2 = good_size(kvobj_alloc_size(slice(large).identity(), 0, false, Enc::Extern));
+    require(c1 != c2, "heterogeneous bound fixtures use distinct exact classes");
+    feed(medium, c1, KvBlockCache::kMaxBytes / 4 / c1);
+    feed(large, c2, KvBlockCache::kMaxBytes / 4 / c2);
     full = recycle_snapshot(f, f.source);
     require(full.bytes == KvBlockCache::kMaxBytes,
             "total byte cap engaged with heterogeneous classes");
-    feed(medium, 1, kRobWindow);
+    feed(medium, c1, kRobWindow / 2);
     excess = recycle_snapshot(f, f.source);
     require(excess.bytes == full.bytes && excess.frees - full.frees == kRobWindow,
             "W byte-bound refusals take the baseline sized-free path");
@@ -328,8 +375,7 @@ void recycle_shapes(bool fused) {
     auto a = f.key(f.sid_a, "shape-a-");
     const auto sid2 = f.server.thread(f.source).shards()[1]->id();
     auto b = f.key(sid2, "shape-b-");
-    for (size_t length : std::array<size_t, 9>{0, 1, 15, 16, 17, kEmbedThreshold - 1,
-                                               kEmbedThreshold, kEmbedThreshold + 1, 4096}) {
+    for (size_t length : std::array<size_t, 9>{0, 1, 15, 16, 17, 191, 192, 193, 4096}) {
         for (const auto& sk : {std::pair{f.sid_a, a}, std::pair{sid2, b}}) {
             f.on(sk.first, [&] {
                 recycle_write(f.server.shard(sk.first).store(), sk.second,
@@ -389,8 +435,7 @@ void recycle_shapes(bool fused) {
             payload = header->external_ptr();
             header_bytes = kvobj_capacity(header);
             payload_bytes = good_size(header->vlen);
-            if (!owns_payload)
-                header->flags &= static_cast<uint8_t>(~KvObjFlags::OwnsExtern);
+            if (!owns_payload) header->flags &= static_cast<uint8_t>(~KvObjFlags::OwnsExtern);
             f.queues[f.source].defer(&store, header, header_bytes,
                                      &FlatStoreRegressionTest::reclaim);
             require(f.queues[f.source].drain_ready() == 1, "detached Extern grace engaged");
@@ -406,7 +451,7 @@ void recycle_shapes(bool fused) {
                     std::find(cached.pointers.begin(), cached.pointers.end(), header) !=
                         cached.pointers.end() &&
                     (std::find(cached.pointers.begin(), cached.pointers.end(), payload) !=
-                         cached.pointers.end()) == owns_payload,
+                     cached.pointers.end()) == owns_payload,
                 "Extern callback retains exactly the header and only an owned payload");
         f.on(f.sid_a, [&] {
             if (!owns_payload) {
@@ -431,7 +476,9 @@ void recycle_shapes(bool fused) {
         recycle_alloc.watched_freed = false;
         f.queues[f.source].defer(&store, o, kvobj_capacity(o), &FlatStoreRegressionTest::reclaim);
         require(f.queues[f.source].drain_ready() == 1, "collection grace engaged");
-        require(recycle_alloc.watched_freed, "collection rejected to baseline destruction");
+        require(!recycle_alloc.watched_freed && store.reclaim_due() == 1 && store.reclaim_step() &&
+                    !store.reclaim_due() && recycle_alloc.watched_freed,
+                "graced empty collection freed by the next owner action");
         recycle_alloc.watched = nullptr;
         recycle_census(store);
     });
@@ -466,7 +513,8 @@ void recycle_release(bool fused) {
         Fixture f(fused, true);
         auto key = f.key(f.sid_a, "release-");
         f.set(f.sid_a, key, "first");
-        f.set(f.sid_a, key, "other");
+        auto* resident = f.set(f.sid_a, key, "other");
+        const unsigned allocations = 1 + unsigned(resident->encoding() == Enc::Extern);
         f.drain();
         const auto before = recycle_snapshot(f, f.source);
         require(before.bytes != 0, "release test must start with cached blocks");
@@ -486,10 +534,13 @@ void recycle_release(bool fused) {
                 require(f.queues[f.source].size() == 1 && f.queues[f.source].drain_shutdown() == 1,
                         "shutdown drains pending retirements and the occupied cache");
             } else {
-                const std::string large(kEmbedThreshold, 'z');
+                const std::string large(192, 'z');
                 if (action == "oom") {
-                    fail_size = good_size(
-                        kvobj_alloc_size(slice(key).identity(), large.size(), false, Enc::Raw));
+                    // Refuse the value allocation for the selected representation.
+                    fail_size = string_embeds(large.size())
+                                    ? good_size(kvobj_alloc_size(slice(key).identity(),
+                                                                 large.size(), false, Enc::Raw))
+                                    : good_size(large.size());
                     fail_occurrence = 1;
                     allocation_failed = false;
                     auto* fresh = store.make_set_string(slice(key), slice(large));
@@ -510,18 +561,14 @@ void recycle_release(bool fused) {
                             "failed insertion frees its unpublished replacement");
                     recycle_alloc.watched = nullptr;
                     store.configure_maxmemory(false, 0, MaxmemoryPolicy::NoEviction, 1);
-                    // Disabling maxmemory retires its ObjectIdleClock. Its charge survives
-                    // until grace; the live-object-only census belongs after that callback.
-                    require(f.queues[f.source].size() == 1 &&
-                                f.queues[f.source].drain_ready() == 1,
-                            "disabled idle clock remains charged until its grace callback");
+                    require(f.queues[f.source].empty(), "disabled score has no retirement");
                 }
             }
             recycle_census(store);
         });
         const auto after = recycle_snapshot(f, f.source);
         if (action == "empty") {
-            require(after.bytes == before.bytes && after.frees == before.frees + 1,
+            require(after.bytes == before.bytes && after.frees == before.frees + allocations,
                     "empty shard refuses new puts without trimming existing cache");
         } else {
             require(after.bytes == 0 && after.frees > before.frees,

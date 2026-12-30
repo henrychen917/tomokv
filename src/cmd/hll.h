@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../base/slice.h"
 
@@ -41,19 +42,23 @@ int add(std::string& image, Slice element);
 // Count one validated image. `corrupt` is set only for an invalid sparse opcode stream.
 uint64_t count(Slice image, bool& corrupt);
 
-// Coordinator operations use one raw byte per register. Missing keys are skipped by the caller.
-bool merge_registers(Slice image, std::array<uint8_t, kRegisters>& maximum);
+// Merge the destination first. For sparse sources, remember which register maxima
+// rose above it. A dense source makes the change set unnecessary.
+struct SparseChanges {
+    static constexpr unsigned bits = sizeof(uint64_t) * 8;
+    std::array<uint64_t, kRegisters / bits> words{};
+};
+bool merge_registers(Slice image, std::array<uint8_t, kRegisters>& maximum,
+                     SparseChanges* changes = nullptr);
 uint64_t count_registers(const std::array<uint8_t, kRegisters>& registers);
 
 // Redis PFSELFTEST's register isolation, representation and six-sigma checks.
 // Empty means success; failures contain the complete Redis error text.
 std::string selftest();
 
-// Shape PFMERGE exactly like Redis: begin with the destination's current image (or a fresh sparse
-// image), force dense if any input was dense, otherwise update registers in ascending order through
-// the sparse mutation algorithm. The caller must already have merged and validated every input.
-bool merge_result(Slice destination, bool destination_present,
-                  const std::array<uint8_t, kRegisters>& maximum, bool any_dense,
-                  std::string& result);
+// Consume the gathered destination (empty if missing) after validating and
+// merging all inputs. Never modifies a store object.
+bool merge_result(std::vector<uint8_t>& destination, const std::array<uint8_t, kRegisters>& maximum,
+                  bool any_dense, const SparseChanges& changes);
 
 }  // namespace tomo::hll

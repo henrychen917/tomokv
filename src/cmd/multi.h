@@ -14,9 +14,8 @@
 #include <vector>
 #include <memory>
 
-// onewave11 candidate (a): a mutating multi-shard EXEC again counts the arrival of every
-// participant before it places any claim, in both thread modes (execonewave r3 had removed the
-// barrier in fused mode only). TOMO_EXECONEWAVE_FUSED_ONEWAVE rebuilds the 1.1 fused placement.
+// A mutating multi-shard EXEC keeps the arrival barrier unless its first dispatch
+// proves the prefix complete. The 1.1 control omits it unconditionally.
 #if !defined(TOMO_EXECONEWAVE_FUSED_ONEWAVE) && !defined(TOMO_EXECONEWAVE_RESTORE_ARRIVAL)
 #define TOMO_EXECONEWAVE_RESTORE_ARRIVAL 1
 #endif
@@ -31,6 +30,7 @@ inline constexpr bool kExecFusedOnewave = true;
 #endif
 
 class Client;
+struct CommandSpec;
 class IoLoop;
 class Op;
 #if TOMO_STRICT_BUILD
@@ -50,6 +50,8 @@ struct MultiTrackingView {
     bool ordered_io;
 };
 MultiTrackingView multi_tracking_view(const MultiExecState&);
+// This finished SWAPDB, or EXEC around one, exchanged two different databases.
+bool multi_swapped_databases(const Op&);
 void multi_tracking_children(MultiExecState&, void*,
                              void (*)(void*, Op&, bool prebuilt, bool io_local, bool acl,
                                       bool& io_effect_done, uint32_t order));
@@ -57,19 +59,58 @@ struct MultiSession;
 size_t multi_recycled_bytes(const MultiSession*);
 struct Task;
 struct MultiOwnerRetryNode;
+// The third owner list is split at shard boundaries. A new blind record concerns every
+// fragment in that shard and none of the others. Only the owner touches these links.
+struct TxnRetryQueues;
+struct TxnRetryLine {
+    TxnRetryLine *prev = nullptr, *next = nullptr;
+    MultiOwnerRetryNode *head = nullptr, *tail = nullptr;
+    TxnRetryQueues* lane = nullptr;
+    int32_t shard = -1;
+};
+struct alignas(64) TxnLineEvents {
+    std::atomic<uint64_t> cancellations{0};
+    uint64_t seen = 0;  // owner only
+};
 MultiOwnerRetryNode& multi_owner_retry_node(const Task& task);
+bool multi_line_wait(const Task&);
 bool multi_exec_wait_ready(const Task&, uint32_t owner, bool event = false);
+bool multi_waits_for_step(const MultiOwnerRetryNode&);
 void multi_exec_poll_dispatch_wait(const Task&, uint32_t owner);
 struct AofOwnerContext;
 struct AtomicEntry;
 struct AtomicScriptIntent;
 struct ScatterState;
 
-inline constexpr uint32_t kTxnIntentsPerShard = 256;
 inline constexpr uint32_t kTxnClaimsPerShard = 256;
 
 enum class TxnClaimMode : uint8_t { Read, Write };
 enum class TxnPhase : uint8_t { Placing, Executing, Wounded };
+// A blind group carries no age, so a steady flow of them could refuse a claim unit forever.
+// From its first refusal until its last claim is placed, a unit lists its keys on the server
+// (Server::txn_key_refused). A multi-key write dispatched on a listed key takes claims like the
+// unit, and its age puts it behind the unit: only groups dispatched before the listing, a finite
+// set, can refuse the unit again. A restart hands the listing to the next attempt; destruction
+// ends it.
+class TxnRefusal {
+public:
+    TxnRefusal() = default;
+    TxnRefusal(const TxnRefusal&) = delete;
+    TxnRefusal& operator=(const TxnRefusal&) = delete;
+    ~TxnRefusal() { drop(); }
+    bool listed() const { return listing_.load(std::memory_order_acquire) != nullptr; }
+    template <typename Keys>
+    void list(Server& server, Keys&& keys);
+    void take(TxnRefusal& previous) {
+        listing_.store(previous.listing_.exchange(nullptr, std::memory_order_acq_rel),
+                       std::memory_order_release);
+    }
+    void drop();
+
+private:
+    struct Listing;
+    std::atomic<Listing*> listing_{nullptr};
+};
 struct TxnClaim {
     // Namespace and immutable key bytes; empty() identifies the whole shard.
     // EXEC borrows its retained generation; independent groups own a fallback.
@@ -116,9 +157,6 @@ struct TxnPlaceBlocker {
     }
 };
 
-inline constexpr uint32_t kTxnRetryBackoffMin = 1;        // one IO pass
-inline constexpr uint64_t kTxnRetryBackoffMax = 1000000;  // ns
-
 enum class TxnCounter : uint8_t {
     Attempts,
     Retries,
@@ -160,18 +198,30 @@ enum class TxnCounter : uint8_t {
     TlsShutdownDrains,
     TlsForcedCloses,
     TlsEmptyDrainGuards,
+    // Multi-key writes that took claims beside a refused unit.
+    GroupClaimedWrites,
+    ExecInPlace,
+    ExecInPlaceRefused,
     Count
 };
 // Cold DEBUG EXEC-POLL classification. Only a shard's current owner records its
 // observations; atomics permit the diagnostic command to read them concurrently.
 // Counters distinguish progress-before-wait from a pure no-progress re-execution.
 enum class ExecPollWait : uint8_t {
-    Arrival, Placement, OlderUnit, Watch, Stage, Decision, Delay, Dependency, Complete, Count
+    Arrival,
+    Placement,
+    OlderUnit,
+    Watch,
+    Stage,
+    Decision,
+    Delay,
+    Dependency,
+    Complete,
+    Count
 };
-inline constexpr const char* exec_poll_wait_names[] = {
-    "arrival", "placement", "older_unit", "watch", "stage", "decision", "delay",
-    "dependency", "complete"
-};
+inline constexpr const char* exec_poll_wait_names[] = {"arrival", "placement",  "older_unit",
+                                                       "watch",   "stage",      "decision",
+                                                       "delay",   "dependency", "complete"};
 struct alignas(64) ExecPollCounters {
     std::atomic<uint64_t> wait_skips{0}, wait_releases{0}, wait_backstops{0};
     std::atomic<bool> enabled{false};  // diagnostic selector is per owner, never a shared hot word
@@ -201,11 +251,17 @@ struct alignas(64) MultiRetryLane {
     std::atomic<MultiRetryNode*> head{nullptr};
     uint32_t age_seq = 0;                             // IO-owned, used only at first admission
     std::atomic<std::atomic<bool>*> signal{nullptr};  // worker TLS; bound before serving
-    uint8_t script_admission = 0;                     // IO only: count | FIFO-present bit
-    std::atomic<uint8_t> script_releases{0};          // last owners publish; IO folds
-    bool cut_waiting = false;                        // IO only: plain-cut FIFO is nonempty
-    std::shared_ptr<ScriptWindow> script_window;      // allocated only for waiters
-    std::shared_ptr<ScriptWindow> cut_window;         // same FIFO pattern, separate admission slots
+    // Tier A retains the measured script ceiling. The high bit belongs
+    // to FIFO membership even when the last live slot has been returned.
+    static constexpr uint8_t script_capacity = 4;
+    static constexpr uint8_t fifo_bit = uint8_t{1} << (std::numeric_limits<uint8_t>::digits - 1);
+    static constexpr uint8_t count_mask = fifo_bit - 1;
+    static_assert(script_capacity <= count_mask);
+    uint8_t script_admission = 0;                 // IO only: count | FIFO-present bit
+    std::atomic<uint8_t> script_releases{0};      // last owners publish; IO folds
+    bool cut_waiting = false;                     // IO only: plain-cut FIFO is nonempty
+    std::shared_ptr<ScriptWindow> script_window;  // allocated only for waiters
+    std::shared_ptr<ScriptWindow> cut_window;     // same FIFO pattern, separate admission slots
 };
 static_assert(sizeof(MultiRetryLane) == 64);
 
@@ -260,13 +316,27 @@ MultiIoAction multi_handle_io(Server& server, Client& client, Op& op, uint32_t o
                               MultiExecState*& dispatch);
 bool multi_pause_writes(const Client& client);
 bool multi_queueing(const Client& client);
+// Whether memory refuses a FUNCTION LOAD or RESTORE sent on its own: the check a queued one gets,
+// or, once their size is known, whether the libraries' `growth` fits. `reader` is the calling worker.
+bool multi_library_oom(Server& server, uint32_t reader, uint64_t growth = 0);
 void multi_mark_queue_error(Client& client);
 // Busy-period transaction handling (script_busy_parse). Done: the reply is published. Pass: not a
 // transaction matter (the caller runs its local handler or answers BUSY). Busy: answer BUSY.
 // allow_busy marks Redis ALLOW_BUSY commands the caller can run locally; busy_reason is the BUSY
 // text an EXEC abort names.
 enum class MultiBusy : uint8_t { Done, Pass, Busy };
-MultiBusy multi_busy_local(Server&, Client&, Op&, uint32_t, bool allow_busy, const char* busy_reason);
+MultiBusy multi_busy_local(IoLoop&, Server&, Client&, Op&, uint32_t, bool allow_busy,
+                           const char* busy_reason);
+// The connection gives up its transaction and its watches, and nobody waits for the owners: the
+// queue is dropped here, the owners take the watches off when they get to it (as after RESET and
+// at close), and from this call on no write counts against the connection. False: no memory to
+// hand the watches over. They are still the connection's; the caller cannot do what it was
+// asked for.
+bool multi_abandon_entry(IoLoop& loop, Client& client);
+// A command was refused before it reached the transaction: a wrong number of arguments, no
+// permission. If it is EXEC, the transaction ends with the refusal, as in Redis
+// (execCommandAbort). The parser calls this before the command carries its row, hence `spec`.
+void multi_exec_refused_entry(IoLoop& loop, Client& client, const CommandSpec* spec);
 
 // The IO loop deliberately contains only predicted-cold calls into these entries.  Keeping the
 // transaction dispatch and lifetime machinery in multi.inc preserves the layout of the ordinary
@@ -281,12 +351,20 @@ void multi_bind_retry_lane(Server& server, uint32_t io);
 void multi_retry_lane_note_pending();
 uint32_t multi_owner_pass_entry(IoLoop& loop);
 uint32_t multi_owner_reap_entry(IoLoop& loop);
+bool multi_upkeep_left(const std::vector<MultiExecState*>& deferred);
+// An attempt in the retry lane is over: all its owners have answered, so none looks at its cut again.
+void multi_release_cut(IoLoop& loop, MultiRetryNode& node);
+void multi_release_idle_reads(IoLoop& loop);
 void multi_close_entry(IoLoop& loop, Client& client);
 void multi_shutdown_entry(IoLoop& loop);
 
 uint32_t multi_dispatch_count(const MultiExecState* state);
 int32_t multi_dispatch_shard(const MultiExecState* state, uint32_t index);
+// Adds the threads that took part in this EXEC.
+void multi_participants(const Server& server, const Op& op, uint64_t owners[2]);
 void multi_dispatch_started(Client& client, MultiExecState* state);
+// The log closed before this EXEC's records were proven to be in it. Retirement says so.
+void multi_mark_unsaved(Op& op);
 void multi_internal_dispatch_started(MultiExecState* state);
 void multi_abandon_unpublished(MultiExecState* state);
 
@@ -298,13 +376,15 @@ bool multi_task_tagged(const Task& task);
 bool multi_task_connection_barrier(const Task& task);
 bool multi_task_markless(const Task& task);
 bool multi_task_continuation(const Task& task);
+// Whether this part has had its first visit on its owner. From then on it can stand in the line of a key.
+bool multi_task_begun(const Task& task);
 bool txn_task_markless(const Task& task);
-// Does `group_epoch` belong to this fragment's OWN logical unit? The transaction's plain per-key
+// Does this record belong to this fragment's OWN logical unit? The transaction's plain per-key
 // installs publish through its own epoch word; every cross-shard command lowered inside the same
 // EXEC keeps its own ScatterState and publishes through that one. A caller asking "is there an
 // undecided record here that is not mine" has to accept both, or a transaction holds against its
 // own child.
-bool multi_task_owns_epoch(const Task& task, const void* group_epoch);
+bool multi_task_owns_record(const Task& task, const AtomicEntry& entry);
 // INFO atomic_exec_order_late: times an EXEC write reached its install with an undecided record
 // from another logical unit of the same connection still on this owner -- the ordering violation
 // the dispatch-time park in ExLoop::execute() exists to make impossible. It is a BUG counter and
@@ -316,16 +396,10 @@ MultiTaskResult multi_execute_task(Server& server, const Task& task, Shard& shar
                                    uint32_t owner_thread_id, uint32_t owner_domain,
                                    AofOwnerContext* aof_context,
                                    const MultiRetryPromoter* promoter = nullptr);
-#if TOMO_SPLIT_BUILD  // split executors (tomokv-split)
-MultiTaskResult multi_execute_task_split(Server& server, const Task& task, Shard& shard,
-                                   uint32_t owner_thread_id, uint32_t owner_domain,
-                                   AofOwnerContext* aof_context,
-                                   const MultiRetryPromoter* promoter = nullptr);
-#endif
 MultiTaskResult multi_execute_task_fused(Server& server, const Task& task, Shard& shard,
-                                   uint32_t owner_thread_id, uint32_t owner_domain,
-                                   AofOwnerContext* aof_context,
-                                   const MultiRetryPromoter* promoter = nullptr);
+                                         uint32_t owner_thread_id, uint32_t owner_domain,
+                                         AofOwnerContext* aof_context,
+                                         const MultiRetryPromoter* promoter = nullptr);
 
 // IO-side retirement owns state destruction.  Pending MVCC records may retain the shared epoch
 // after the EXEC reply, so those states are reaped when their owner-local record refs reach zero.
@@ -343,6 +417,7 @@ bool multi_session_active(const Client& client);
 uint32_t multi_session_queue_size(const Client& client);
 uint32_t multi_session_watch_size(const Client& client);
 uint64_t multi_session_memory(const Client& client);
+uint64_t multi_session_allocation(const Client& client);
 uint64_t multi_session_query_bytes(const Client& client);
 uint32_t multi_last_attempts(const Client& client);
 
@@ -378,7 +453,7 @@ void multi_shutdown_discard(Server& server, WbEngine& wb, Client& client, Op& op
 // younger atomic MSET can then have an undecided record on the shard while one of its own
 // fragments waits on the same owner behind the fallback's parked fragment (an older same-connection
 // task in atomic_deferred_; the deferred poll serves one oldest op per connection): the fallback
-// waits for the MSET's decision, the MSET for the fallback (docs/mkopt/fix). The park is not needed
+// waits for the MSET's decision, the MSET for the fallback. The park is not needed
 // for the fallback: it is read-only (it can clone no withdrawable candidate into an acknowledged
 // write), and no undecided unit of its connection can touch its keys -- every older op on them was
 // Done before the reader dispatched (the precondition) and every younger frame on them is held
@@ -387,7 +462,7 @@ void multi_shutdown_discard(Server& server, WbEngine& wb, Client& client, Op& op
 // connection (has_parked_predecessor) and for claims, as every EXEC fragment does.
 #if TOMO_STRICT_BUILD
 bool multi_task_strict_lean_fallback(const Task& task);
-#define TOMO_STRICT_LEAN_OWN_PARK(task) !multi_task_strict_lean_fallback(task) &&
+#define TOMO_STRICT_LEAN_OWN_PARK(task) !multi_task_strict_lean_fallback(task)&&
 #else
 #define TOMO_STRICT_LEAN_OWN_PARK(task)
 #endif
@@ -398,14 +473,16 @@ bool multi_task_strict_lean_fallback(const Task& task);
 // every atomic MSET writing one of its keys waits for (watch_group_write_ready, all units); a
 // participant left in the slow lane (one rotation entry per pass, behind every other parked
 // transaction fragment of the owner) kept its siblings' claims placed for 0.5-2 s per fallback at
-// the 32-key pipelined cells (docs/mkopt/fix2: timing of arrival -> placement), the MSETs behind
+// the 32-key pipelined cells (timing of arrival -> placement), the MSETs behind
 // them held their undecided records and their connections' later writes, and new fallbacks waited
 // for those records in their arrival scans: a convoy that collapsed throughput to ~1k/s. Placed,
 // joined and deciding participants already use the fast lane. On multi_execute.inc's own line
-// (empty in the default engine), so no line of that shared body moves.
+// (empty in the default engine), so no line of that shared body moves. A read that starts
+// with its claims (strict_claim_first) places the same claims, on every such read.
 #if TOMO_STRICT_BUILD
 #ifndef TOMO_MKOPTFIX2_NC_SLOW_ARRIVAL
-#define TOMO_STRICT_LEAN_ARRIVING(state) || (state).strict_lean_fallback
+#define TOMO_STRICT_LEAN_ARRIVING(state) \
+    || (state).strict_lean_fallback || (state).strict_claim_first
 #else
 #define TOMO_STRICT_LEAN_ARRIVING(state)  // negative-control: the slow lane, as before
 #endif

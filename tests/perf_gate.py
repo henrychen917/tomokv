@@ -26,7 +26,7 @@ from _gate_process import (cpus, cpu_spec, delta, encode, fields, info, install_
 
 
 CELLS = [f'{cmd}-p{pipe}-{mode}-rl{rl}' for cmd, pipe, mode, rl in
-         itertools.product(('GET', 'SET', 'MGET', 'MSET'), (1, 32), ('1s', '2s'), (0, 1))
+         itertools.product(('GET', 'SET', 'MGET', 'MSET'), (1, 32), ('1s',), (0, 1))
          if mode == '1s' or rl == 0]
 SCHEMA = 1
 SATURATION = .98
@@ -68,12 +68,12 @@ def machine(args):
     return dict(kernel=platform.release(), cpu_model=cpu_model,
                 server_cpus=cpu_spec(cpus(args.server_cpus)), load_cpus=cpu_spec(selected),
                 smt_complete=all(len(s) > 1 and set(s) <= selected for s in siblings.values()),
-                memtier_sha256=digest(shutil.which(args.memtier)), ratio=args.ratio,
+                memtier_sha256=digest(shutil.which(args.memtier)),
                 shards=16, keymax=args.keymax, value_bytes=64, multi_keys=4,
                 window_seconds=args.window, warmup_seconds=args.warmup,
                 max_instances=args.max_instances, workers_per_cpu=1,
                 p1_connections=len(selected) * 2, p32_connections=len(selected) * 8,
-                knobs={'atomic': 1, 'flip-auto': 0, 'reorder': 0,
+                knobs={'atomic': 1, 'reorder': 0,
                        'key-lb': 0, 'client-lb': 0})
 
 
@@ -108,7 +108,7 @@ def summarize_window(before, after, cell, keymax):
     require(before['dbsize'] == after['dbsize'] == keymax, 'DBSIZE != keymax across cell')
     b, a = before['info'], after['info']
     for key, expected in (('thread_mode', mode), ('read_local', str(local)), ('atomic', '1'),
-                          ('flip_auto', '0'), ('reorder', '0')):
+                          ('reorder', '0')):
         require(b.get(key) == a.get(key) == expected, f'cell effective {key} mismatch')
     require(number(a, 'keyspace_misses') == number(b, 'keyspace_misses') == 0,
             'read miss path measured: keyspace_misses != 0')
@@ -143,7 +143,7 @@ def summarize_window(before, after, cell, keymax):
                 key = 'hits_total' if command == 'GET' else 'mget_hits_total'
                 prior = thread_readers(b)[tid]
                 require(int(row[key]) > int(prior[key]), f'active reader {tid} had no {command} hits')
-    executing_role = 'fused' if mode == '1s' else 'io' if local and reads else 'ex'
+    executing_role = 'fused'
     busy, executing = {}, []
     for tid, row in after_threads.items():
         prior = before_threads[tid]
@@ -198,8 +198,6 @@ def trial(args, cell, instances, tag):
     knobs = ['--thread-mode', mode, '--shards', '16', '--read-local', str(local)]
     for key, value in machine(args)['knobs'].items():
         knobs += ['--' + key, str(value)]
-    if mode == '2s':
-        knobs += ['--ratio', args.ratio]
     started = time.monotonic()
     binary_sha256 = digest(args.binary)
     with server(args.binary, args.server_cpus, args.port, directory, knobs) as (conn, srv):
@@ -459,7 +457,6 @@ def main():
     p.add_argument('--refs', default='tests/gate_perf_refs.json')
     p.add_argument('--server-cpus', default='8-15')
     p.add_argument('--load-cpus', default='64-127,192-255')
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--port', type=int, default=8621)
     p.add_argument('--keymax', type=int, default=200000)
     p.add_argument('--window', type=float, default=3)

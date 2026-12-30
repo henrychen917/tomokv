@@ -21,9 +21,8 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners");

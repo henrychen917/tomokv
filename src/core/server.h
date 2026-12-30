@@ -13,6 +13,7 @@
 // and destination routes publish after that edge. An IO can still enqueue via an old
 // route; tasks and borrow releases recheck ownership and forward before store access.
 #pragma once
+#include "../base/test_point.h"
 #include "../cmd/debug_sleep.h"
 #include <algorithm>
 #include <atomic>
@@ -20,14 +21,21 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include "cfgfix.h"
+#include "../net/zc_calibrate.h"
+#include "client_budget.h"
 #include "strict_order.h"
 #if TOMO_STRICT_BUILD
 #include "order_watermark.h"
 #endif
 #include "reorder_learn.h"
-#include "ex_weave_gate.h"
 #include "idle_policy.h"
+#include "main_wait.h"
+#include "step_wait.h"
+#include "memory_left.h"
+#include "exec1s.h"
 #include <new>
 #include <sys/resource.h>
 #include <unordered_map>
@@ -35,9 +43,8 @@
 #include "shard.h"
 #include "thread.h"
 #include "reorder_held.h"
-#if TOMO_SPLIT_BUILD
-#include "flipctl.h"
-#endif
+#include "time_share.h"
+#include "handoff.h"
 #include "signalacct.h"
 #include "weighted_lb.h"
 #include "placement.h"
@@ -49,6 +56,7 @@
 #include "../net/conn.h"  // kRobWindow: one source of truth for the window size
 #include "../net/wb.h"
 #include "../cmd/command.h"
+#include "../cmd/set_prebuild.h"
 #include "../cmd/multi.h"
 #include "../cmd/multidb.h"
 #include "../snapshot/snapshot.h"
@@ -59,7 +67,10 @@
 #include <cstdio>
 #endif
 
+#include "shard_read_floors.h"
+
 namespace tomo {
+struct ScatterMemory;
 bool xshard_wb_queued(const Op&, uint64_t owners_lo, uint64_t owners_hi);
 struct alignas(64) WbByteRow {
     std::atomic<uint64_t> reasons[static_cast<unsigned>(wb_rule::Reason::Count)]{};
@@ -73,12 +84,10 @@ struct alignas(64) RlDrainCounters {
 
     // Each row has one physical worker writer. Keep counter traffic on the cold edges.
     [[gnu::cold, gnu::noinline]] void note_key_admit() {
-        key_admits.store(key_admits.load(std::memory_order_relaxed) + 1,
-                         std::memory_order_relaxed);
+        key_admits.store(key_admits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
     [[gnu::cold, gnu::noinline]] void note_key_kept(uint32_t n) {
-        key_kept.store(key_kept.load(std::memory_order_relaxed) + n,
-                       std::memory_order_relaxed);
+        key_kept.store(key_kept.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
     }
     [[gnu::cold, gnu::noinline]] void note_key_drain_admit() {
         key_drain_admits.store(key_drain_admits.load(std::memory_order_relaxed) + 1,
@@ -87,47 +96,15 @@ struct alignas(64) RlDrainCounters {
 };
 static_assert(sizeof(RlDrainCounters) == 128);
 
-// Value-only observation assembled by a connection owner and copied into the
-// Server's mutex-protected signal fold; it borrows no Client pointer.
-struct LbClientObservation {
-    uint64_t id = 0;
-    uint64_t dispatched_ops = 0;
-    uint32_t pipeline_depth = 0;
-};
-
-// Per-connection history owned by Server::lb_clients_ under lb_signal_mu_. Its stable
-// id key lets history follow IO moves; these fields do not publish independently.
-struct LbClientSignal {
-    uint64_t last_ops = 0;
-    double weight = 0;
-    uint64_t last_move_ms = 0;
-    uint32_t owner = UINT32_MAX;
-};
-
-enum class FlipStage : uint8_t {
+enum class BoundaryStage : uint8_t {
     Idle = 0,
-#if !TOMO_SINGLE_DATABASE
     DatabaseIoDrain,
     DatabaseExDrain,
     DatabaseRun,
-#endif
-    Planning,
-    IoDrain,
-    IoPrepare,
-    ExDrain,
-    ClientPrepare,
-    ClientCommit,
-    ClientInstall,
-    RoleReady,
-    ShardCommit,
-    ExInstall,
-    Rollback,
-#if TOMO_SINGLE_DATABASE
-    // Single-database role-stage numeric values are fixed; database-only states follow them.
-    DatabaseIoDrain,
-    DatabaseExDrain,
-    DatabaseRun,
-#endif
+    // Only with blocked clients: their registrations follow the new map (cmd/blocking.h).
+    DatabaseMove,
+    DatabasePlace,
+    DatabaseServe,
 };
 
 enum class LbStage : uint8_t {
@@ -136,7 +113,8 @@ enum class LbStage : uint8_t {
     ClientDrain,
     ClientMoving,
     IoDrain,
-    PlanReady,  // immutable monitor result; dispatch remains open until IO consumes it
+    PlanReady,  // a move is being written down; dispatch remains open
+    Handoff,    // one shard between two running workers; core/handoff.h holds the state
 };
 
 // Value-only move plan: physical shard id plus source/destination worker ids.
@@ -158,34 +136,18 @@ struct LbClientMove {
     double weight = 0;
 };
 
-#if TOMO_SPLIT_BUILD
-struct FlipReport {
-    uint32_t live_io = 0;
-    uint32_t live_ex = 0;
-    uint32_t target_io = 0;
-    uint32_t target_ex = 0;
-    uint32_t smt_mode = 0;
-    uint32_t unit_threads = 1;
-    uint32_t bucket_min = 0;
-    uint32_t bucket_max = 0;
-    uint32_t client_min = 0;
-    uint32_t client_max = 0;
-    uint64_t last_transfers = 0;
-    bool moving = false;
-};
-#endif
-
 struct ScriptTimeState {
-    // One reader cell and one failure counter per worker; slot 128 is the cold
+    // One reader cell and one failure counter per worker. The last slot is the cold
     // registration/serverless context. No command-path process-wide counter.
-    std::atomic<int64_t> limits[129]{};
+    static constexpr unsigned slots = kMaxThreads + 1;
+    std::atomic<int64_t> limits[slots]{};
     // 16-ns aligned monotonic start | live(1), written(2), kill(4), function body(8)
-    std::atomic<uint64_t> active[129]{};
-    std::atomic<uint64_t> busy_passes[129]{};
-    std::atomic<uint64_t> busy_replies[129]{};
-    std::atomic<uint64_t> kills[129]{};
-    std::atomic<uint64_t> refused[129]{};
-    std::atomic<uint64_t> shutdown_unwinds[129]{};
+    std::atomic<uint64_t> active[slots]{};
+    std::atomic<uint64_t> busy_passes[slots]{};
+    std::atomic<uint64_t> busy_replies[slots]{};
+    std::atomic<uint64_t> kills[slots]{};
+    std::atomic<uint64_t> refused[slots]{};
+    std::atomic<uint64_t> shutdown_unwinds[slots]{};
     // FUNCTION STATS running_script: the command of a long FCALL/FCALL_RO, copied by its owner
     // at its first count hook. Cold on both sides; `start` ties the copy to the activation word.
     struct RunningCommand {
@@ -193,8 +155,8 @@ struct ScriptTimeState {
         uint64_t start = 0;
         std::vector<std::string> argv;
     };
-    RunningCommand running[129];
-    // H1 candidate: activations past busy-reply-threshold, process-wide. Low 32 bits count EVAL
+    RunningCommand running[slots];
+    // Activations past busy-reply-threshold, process-wide. Low 32 bits count EVAL
     // bodies, high 32 bits function bodies. Written only when an activation crosses the threshold
     // and when that activation ends; every IO parse pass reads it (zero while no script is busy).
     alignas(64) std::atomic<uint64_t> busy_global{0};
@@ -205,11 +167,26 @@ struct ScriptTimeState {
 // Any is the kind-blind form kept for serverless fixtures.
 enum class ScriptKillKind : uint8_t { Any, Eval, Function };
 
+#include "local_access.inc"
+
 // Optional epoch state owned by Server only while read-local is boot-enabled. Workers
 // use seq_cst loads/increments to order retirement stamps and rotation publications.
 // The state is never resized after boot; allocation failure makes init return false.
 struct ReadLocalServerState {
-    std::atomic<uint64_t> epoch{1};
+    std::atomic<LocalAccessLog*> logs[kMaxThreads]{};
+    std::atomic<bool> started{false};
+    ~ReadLocalServerState() {
+        for (auto& log : logs) delete log.load(std::memory_order_relaxed);
+    }
+    // Owners write it when they retire, readers look at it when they open a window.
+    alignas(64) std::atomic<uint64_t> epoch{1};
+    // Per reader, the owners that wait for it to leave. It looks when it closes a window, so
+    // each reader's words share a line with nobody else's.
+    struct alignas(64) Waiters {
+        std::atomic<uint64_t> owner[NotifyMask::kWords]{};
+    } waiters[kMaxThreads];
+    // What an owner sleeps on when it has to wait in the middle of a command.
+    std::atomic<uint32_t> bells[kMaxThreads]{};
 };
 
 // Slots are indexed by the thread id the caller passes, normally its own. Updates use
@@ -225,8 +202,13 @@ struct alignas(64) AtomicApplySlot {
 static_assert(sizeof(AtomicApplySlot) == 64);
 static_assert(alignof(AtomicApplySlot) == 64);
 
-struct FlipListenerState;
-bool fliplisten_reserve(/* TOMO_TOOL_BIND Server */ Server&, std::string&);
+struct BlockingKey;
+void blocking_notes_left(BlockingKey* notes) __attribute__((weak));  // blocking.inc
+struct ListenerState;
+bool listener_reserve(/* TOMO_TOOL_BIND Server */ Server&, std::string&);
+
+// The worker whose thread calls this, or null (cmd/blocking.inc).
+const ThreadCtx* blocking_bound_executor();
 
 // Owns shards, physical worker contexts and shared managers for one server lifetime.
 // Boot prepares topology and initializes storage before workers use it. Afterwards,
@@ -242,9 +224,10 @@ bool fliplisten_reserve(/* TOMO_TOOL_BIND Server */ Server&, std::string&);
 class Server {
     friend struct FusedDrainTest;
     friend class IoLoop;
-    friend struct FlipListenerState;
-    friend bool fliplisten_reserve(Server&, std::string&);
-    friend bool cfgfix_rebind(Server&, uint32_t, uint16_t, const std::string&, std::string&, int);
+    friend struct ListenerState;
+    friend bool listener_reserve(Server&, std::string&);
+    friend bool cfgfix_rebind(Server&, uint32_t, uint16_t, const std::string&, std::string&, int,
+                              std::optional<AppendFsyncPolicy>, bool cut);
     friend struct CoreConcurrencyTest;
     friend struct AtomicSurvivorsTest;
     friend struct LbPlannerTest;
@@ -260,7 +243,8 @@ public:
     // epochs. A parked guard must hold no Client pointer until resume opens a fresh scope.
     class ClientWorkScope {
     public:
-        ClientWorkScope(Server& server, uint32_t tid) : epoch_(server.client_work_[tid].epoch) {
+        [[gnu::always_inline]] ClientWorkScope(Server& server, uint32_t tid)
+            : epoch_(server.client_work_[tid].epoch) {
             const uint64_t before = epoch_.load(std::memory_order_relaxed);
             outer_ = !(before & 1);
             if (outer_) {
@@ -268,7 +252,7 @@ public:
                 epoch_.store(before + 1, std::memory_order_release);
             }
         }
-        ~ClientWorkScope() {
+        [[gnu::always_inline]] ~ClientWorkScope() {
             if (outer_) epoch_.store(end_, std::memory_order_release);
         }
         // A parked thread holds no Client pointer. A loop whose outermost scope spans its
@@ -312,7 +296,8 @@ public:
     uint64_t close_fence_wait_max_us() const {
         uint64_t longest = 0;
         for (uint32_t tid = 0; tid < nthreads(); ++tid)
-            longest = std::max(longest, client_work_[tid].close_wait_max_us.load(std::memory_order_relaxed));
+            longest = std::max(longest,
+                               client_work_[tid].close_wait_max_us.load(std::memory_order_relaxed));
         return longest;
     }
     // Wrap each physical IO/owner pass, including idle callbacks, in a map-reader region.
@@ -363,14 +348,59 @@ public:
     static constexpr uint64_t kAtomicEnabledBit = uint64_t{1} << 63;
 
     Server() = default;
+    // The hash-view ceiling is split among the shards: it bounds an optional cache per shard.
+    // `maxmemory` is not split: it is one budget from which stores hold leases (memory_budget()).
+    static constexpr uint64_t memory_share(uint64_t total, uint32_t count, uint32_t id) {
+        return total / count + (id < total % count);
+    }
+    uint64_t view_share(uint32_t id) const { return memory_share(view_ceiling_, nshards(), id); }
+    MemoryBudget& memory_budget() { return memory_budget_; }
+    // The budget needs a turn of every owner: to give back headroom, or to evict. The count comes first,
+    // then the look at who sleeps. Returns 1 if `from` had answered all asks before this one.
+    uint64_t ask_for_memory(uint32_t from, uint64_t seen) {
+        const uint64_t before = memory_asks_.fetch_add(1, std::memory_order_seq_cst);
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            if (tid != from) interrupt_parked(tid);
+        return before == seen;
+    }
+    uint64_t memory_asks() const { return memory_asks_.load(std::memory_order_seq_cst); }
+    const MemoryBudget& memory_budget() const { return memory_budget_; }
+    uint64_t view_ceiling() const { return view_ceiling_; }
+    uint64_t physical_memory() const { return physical_memory_; }
+    static uint64_t detect_physical_memory();
+    static uint64_t detect_cpu_cache(uint32_t workers);
+    struct PressureTotals {
+        uint64_t ceiling = 0, headroom = 0, debt = 0;
+        uint64_t directory = 0, physical = 0, live = 0, reserved = 0, shed = 0, refused = 0;
+        uint64_t limit = 0;
+        uint64_t cached = 0, retained = 0, objects = 0, keys = 0;
+        uint64_t extra() const { return physical + cached + retained; }
+    };
+    PressureTotals pressure_totals() const;
+    // What all stores use and what of it the policy may evict, from the figures they published
+    // (memory_look in store/memory_budget.h). `self`: the worker that asks.
+    MemoryLook memory_look(uint32_t self, bool trusting) const;
     DatabaseMap& databases() { return databases_; }
     const DatabaseMap& databases() const { return databases_; }
     bool database_boundary_begin(Client& client, uint32_t owner, uint64_t op_id);
     void database_boundary_end(Client& client, uint64_t op_id);
     bool database_boundary_active() const {
-        if constexpr (kSingleDatabase) return false;
-        const auto stage = flip_stage();
-        return stage >= FlipStage::DatabaseIoDrain && stage <= FlipStage::DatabaseRun;
+        const auto stage = boundary_stage();
+        return stage >= BoundaryStage::DatabaseIoDrain && stage <= BoundaryStage::DatabaseServe;
+    }
+    // A boundary serves no parked waiter before its last step, which looks at all of them. An owner
+    // that has to pass one by keeps its shard marked, because an abandoned boundary has no last
+    // step. One load, so that an owner cannot see the end of a boundary as part of it.
+    // DEBUG RELOAD and LOADAOF are such boundaries with one database, too.
+    bool database_waiters_held() const {
+        const auto stage = boundary_stage();
+        return stage >= BoundaryStage::DatabaseIoDrain && stage < BoundaryStage::DatabaseServe;
+    }
+    // DEBUG RELOAD/LOADAOF inside its own boundary, asked on the IO that opened it: every other
+    // connection is paused, every owner has drained and no shard can move. Its SAVE runs here.
+    bool reload_boundary(uint32_t io) const {
+        return boundary_stage() == BoundaryStage::DatabaseRun && loading() &&
+               databases_.boundary_owner.load() == io;
     }
     friend struct NetcmdRegression;
     Server(const Server&) = delete;
@@ -381,46 +411,19 @@ public:
     // unstarted Server and exclusive cfg access; no worker publication occurs.
     // False reports discovery/placement failures and can leave partial boot state;
     // allocation exceptions from dependencies are not caught here.
-    bool prepare_boot(Config& cfg) {
+    bool prepare_boot(Config& cfg, const hw::CpuMap& cpus = {hw::affinity(), {}, {}},
+                      double quota = 0) {
         const char* domains = std::getenv("TOMOKV_L3_DOMAINS");
         if (domains && *domains) {
-            if (!topo_.declare(domains)) {
+            if (!topo_.declare(domains, cpus)) {
                 std::fprintf(stderr, "fatal: TOMOKV_L3_DOMAINS '%s' invalid\n", domains);
                 return false;
             }
-        } else if (!topo_.discover()) {
+        } else if (!topo_.discover(cpus)) {
             std::fprintf(stderr, "fatal: could not discover any allowed cpu\n");
             return false;
         }
-        if (!topo_.discover_thread_siblings()) {
-            std::fprintf(stderr, "fatal: could not read Linux thread_siblings_list topology\n");
-            return false;
-        }
-        smt_mode_ = topo_.allowed_sibling_pairs() != 0;
-        bool placed = false;
-        if (!thread_mode_split(cfg.thread_mode)) {
-            placed = placement_.build_fused(topo_, cfg.place);
-        } else {
-            // Default split divides allowed CPUs evenly between IO and EX; IO receives
-            // the odd remainder. SMT mode assigns complete sibling pairs.
-            uint32_t di = cfg.even_ifid, de = cfg.even_ex;
-            if (!cfg.place && !(di | de)) {
-                uint32_t n = 0;
-                for (uint32_t d = 0; d < topo_.ndomains(); d++)
-                    n += static_cast<uint32_t>(topo_.cpus_in(d).size());
-                if (smt_mode_) {
-                    n = 2 * topo_.allowed_sibling_pairs();
-                    de = (n / 4) * 2;
-                } else
-                    de = n / 2;
-                di = n - de;
-            }
-            placed = cfg.place ? placement_.build_explicit(topo_, cfg.place)
-                               : placement_.build_even(topo_, di, de, smt_mode_ != 0);
-        }
-        if (!placed) return false;
-        if (!placement_.configure_smt_units(topo_, smt_mode_ != 0)) return false;
-        if (!placement_.reserve_runtime_roles(placement_.total_threads())) return false;
+        if (!placement_.build_fused(topo_, cfg.place, quota)) return false;
         if (placement_.ifid_threads().empty() || placement_.ex_threads().empty()) {
             std::fprintf(stderr, "placement needs at least one ifid and one ex thread\n");
             return false;
@@ -437,16 +440,22 @@ public:
     // Returns false for validation or checked allocation failures, with partial state
     // retained in Server. Some make_unique/vector/manager allocations can throw; there
     // is no general rollback or retry contract. Do not start workers after failure.
-    bool init(const Config& cfg, const AofReplayPlan* aof_replay = nullptr) {
+    bool init(const Config& cfg, const AofReplayPlan* aof_replay = nullptr,
+              const AofManifestData* discovered = nullptr) {
         // Phase 1: validate prepared geometry and seed live configuration/admission state.
         if (placement_.total_threads() == 0) {
             std::fprintf(stderr, "server init requires prepare_boot before persistence recovery\n");
             return false;
         }
         cfg_ = cfg;
+        physical_memory_ = detect_physical_memory();
+        view_ceiling_ =
+            cfg.maxmemory ? std::min(physical_memory_, cfg.maxmemory) : physical_memory_;
+        init_scatter_memory();
         if (cfg.strict_order)
-            strict_order_counters_ = std::make_unique<StrictOrderCounters[]>(placement_.total_threads());
-        if (cfg.wb_policy == 2) {
+            strict_order_counters_ =
+                std::make_unique<StrictOrderCounters[]>(placement_.total_threads());
+        {
             wblat_threads_ = std::make_unique<wblat::Thread[]>(kMaxThreads);
             for (unsigned i = 0; i < kMaxThreads; ++i) {
                 wblat_threads_[i].threads = wblat_threads_.get();
@@ -455,11 +464,11 @@ public:
             }
         }
         script_time_state_ = std::make_unique<ScriptTimeState>();
-        set_script_time_limit(std::strtoll(cfg_process_value(cfg,
-            cfg_process_find(Slice("busy-reply-threshold"))), nullptr, 10));
+        set_script_time_limit(std::strtoll(
+            cfg_process_value(cfg, cfg_process_find(Slice("busy-reply-threshold"))), nullptr, 10));
         shutdown_timeout_seconds_.store(cfg_shutdown_timeout(cfg), std::memory_order_relaxed);
         cfg_.reorder = reorder_available() ? cfg_.reorder : 0;
-        if (cfg.shards == 0 || cfg.shards > 256) {
+        if (cfg.shards == 0 || cfg.shards > kMaxShards) {
             std::fprintf(stderr, "shards must be between 1 and 256\n");
             return false;
         }
@@ -471,6 +480,11 @@ public:
         // is initialized before workers and does not add fields to shard/MVCC objects.
         atomic_tripwire_configure(cfg.enable_debug_command != DebugCommandMode::No);
         live_maxmemory_.store(cfg.maxmemory, std::memory_order_relaxed);
+        memory_budget_.limit.store(cfg.maxmemory, std::memory_order_relaxed);
+        memory_budget_.holders = cfg.shards;
+        client_budget.configure(cfg.maxmemory,
+                                client_budget_setting(cfg_process_value(
+                                    cfg, cfg_process_find(Slice("maxmemory-clients")))));
         live_maxmemory_policy_.store(static_cast<uint8_t>(cfg.maxmemory_policy),
                                      std::memory_order_relaxed);
         live_maxmemory_samples_.store(cfg.maxmemory_samples, std::memory_order_relaxed);
@@ -480,7 +494,7 @@ public:
         client_hz_.dynamic.store(cfg.dynamic_hz != 0, std::memory_order_relaxed);
         live_tcp_keepalive_.store(cfg.tcp_keepalive, std::memory_order_relaxed);
         store_client_output_buffer_limits(cfg.client_output_buffer_limits);
-        refresh_client_cron_armed();
+        refresh_client_output_limits();
         security_flags_.store(!cfg_requirepass(cfg).empty() ? kSecurityAuth : 0,
                               std::memory_order_relaxed);
         protected_mode_.store(cfg.protected_mode != 0, std::memory_order_relaxed);
@@ -494,13 +508,6 @@ public:
                                               std::memory_order_relaxed);
         save_clauses_ = cfg.save;
         atomic_activity_.store(cfg.atomic ? kAtomicEnabledBit : 0, std::memory_order_relaxed);
-        // Credit capacity derives from resolved shards: 16 per shard, capped at 1024.
-        atomic_credits_.init(std::min<uint32_t>(16u * cfg.shards, 1024u));
-        script_stage_bytes_ =
-            cfg.maxmemory ? std::max<uint64_t>(4ull * 1024 * 1024,
-                                               std::min<uint64_t>(cfg.maxmemory / cfg.shards / 16,
-                                                                  64ull * 1024 * 1024))
-                          : 4ull * 1024 * 1024;
         live_config_version_.store(2, std::memory_order_release);  // even versions are stable
         unix_owner_tid_ =
             cfg.unixsocket && *cfg.unixsocket ? placement_.ifid_threads().front() : UINT32_MAX;
@@ -509,23 +516,19 @@ public:
         // Shard maps are resolved exactly once at boot; parsing never leaks onto a request path.
         if (!placement_.assign_shard_homes(cfg.shards, cfg.shard_home)) return false;
 
+        // Before anything builds a string: what is loaded gets the layout of this boot.
+        g_embed_max.bytes.store(cfg.embed_max, std::memory_order_relaxed);
+
         // Phase 2: allocate physical shards and their immutable bucket ranges.
+        const uint32_t loan_min =
+            cfg.zc_min < 0 ? zc::boot.effective : static_cast<uint32_t>(cfg.zc_min);
         shards_.resize(cfg.shards);
         for (uint32_t i = 0; i < cfg.shards; i++) {
             const uint32_t b0 = Router::uniform_begin(i, cfg.shards);
             const uint32_t b1 = Router::uniform_begin(i + 1, cfg.shards);
             shards_[i] = std::make_unique<Shard>();
-            shards_[i]->init(this, static_cast<int32_t>(i), b0, b1, cfg.zc_min,
+            shards_[i]->init(this, static_cast<int32_t>(i), b0, b1, loan_min,
                              cfg.encodings.type_limits(), cfg.stream_limits);
-            shards_[i]->store().set_embed_budget(cfg.embed_budget);
-            // Recovery inserts before the first owner pass applies maxmemory: the configured
-            // limit must already choose the string layout (FlatStore::string_should_embed).
-            shards_[i]->store().set_embed_memory_limit(
-                cfg.maxmemory ? std::max<uint64_t>(1, cfg.maxmemory / cfg.shards) : 0);
-            if (key_lb_signals_enabled() && !shards_[i]->enable_lb_signals()) {
-                std::fprintf(stderr, "fatal: could not allocate weighted-placement signals\n");
-                return false;
-            }
             shards_[i]->bind_atomic_state(
                 [](void* ctx) { return static_cast<Server*>(ctx)->atomic_commit(); }, this,
                 &atomic_activity_, &script_intent_owners_);
@@ -537,13 +540,24 @@ public:
         // remasked at quiesced role changes; client/release/transfer arrays keep uniform
         // per-thread lanes, so conversion does not rewire the mesh.
         const uint32_t nthreads = placement_.total_threads();
-        if (thread_mode() == ThreadMode::Fused)
-            fused_drain_budgets_ = std::make_unique<FusedDrainBudget[]>(nthreads);
+        fused_drain_budgets_ = std::make_unique<FusedDrainBudget[]>(nthreads);
+        if (lb_controller_enabled()) {
+            try {
+                for (uint32_t tid = 0; tid < nthreads; ++tid) {
+                    // No connection is sampled: a connection's part of its worker's time is its exact command
+                    // count times the worker's time per parsed command (pull.h).
+                    fused_drain_budgets_[tid].account = std::make_unique<pull::Account>(cfg.shards);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "fatal: load account setup failed: %s\n", e.what());
+                return false;
+            }
+        }
 #if TOMO_STRICT_BUILD
         ord_configure(nthreads);
 #endif
-        if (cfg.accept_balance) {
-            accept_inflight_.reset(new (std::nothrow) std::atomic<uint32_t>[nthreads]{});
+        {
+            accept_inflight_.reset(new (std::nothrow) std::atomic<uint32_t>[nthreads] {});
             if (!accept_inflight_) {
                 std::fprintf(stderr, "fatal: could not allocate accept reservations\n");
                 return false;
@@ -555,12 +569,6 @@ public:
                 return false;
             }
         }
-#if TOMO_SPLIT_BUILD
-        if (!flipctl_.init(cfg.thread_mode == ThreadMode::Split && cfg.flip_auto != 0, nthreads)) {
-            std::fprintf(stderr, "fatal: could not allocate flip controller state\n");
-            return false;
-        }
-#endif
         threads_.resize(nthreads);
         // One consumer per physical worker, plus the serialized ownership-transfer coordinator.
         live_config_mailboxes_.reset(new (std::nothrow) LiveConfigMailbox[nthreads + 1]);
@@ -568,21 +576,15 @@ public:
             std::fprintf(stderr, "fatal: could not allocate live configuration mailboxes\n");
             return false;
         }
+        live_config_committed_.clients.zc_min = loan_min;
         live_config_committed_ = capture_live_config(2);
         for (uint32_t i = 0; i <= nthreads; i++)
             live_config_mailboxes_[i].init(live_config_committed_);
         for (uint32_t i = 0; i < nthreads; i++) {
             threads_[i] = std::make_unique<ThreadCtx>();
-            // Only the enabled flip controller arms its fingerprint writer. With
-            // flip-auto off or in 1s it performs no fingerprint stores; the enabled
-            // sampler uses the policy supplied by flip_fingerprint_window.
-#if TOMO_SPLIT_BUILD
-            threads_[i]->init(i, placement_.role_of(i), nthreads, 0,
-                              flip_fingerprint_window(flipctl_.enabled()));
-#else
-            threads_[i]->init(i, placement_.role_of(i), nthreads, 0);
-#endif
-            threads_[i]->init_command_counts(command_registry_size());
+            // sampler uses the policy supplied by boundary_fingerprint_window.
+            threads_[i]->init(i, placement_.role_of(i), nthreads, 0, loan_min != 0);
+            threads_[i]->init_command_counts(command_ordinal_extent());
         }
         if (read_local_enabled()) {
             read_local_state_.reset(new (std::nothrow) ReadLocalServerState);
@@ -596,26 +598,41 @@ public:
                     return false;
                 }
             }
+            // How much the views of small hashes may hold. A view saves a trip to the owner; what
+            // it costs is a second copy in memory. As long as the views fit into the processor
+            // caches, a reader finds them there and the trip is saved. Views beyond that would be
+            // fetched from RAM, as the hash itself is, for twice the memory. So the shards share
+            // out the size of the caches. A machine that names none has no such place: no views,
+            // and hash reads go to the owner.
+            const uint64_t cpu_cache = detect_cpu_cache(nthreads);
             for (const auto& shard : shards_) {
                 if (!shard->store().prepare_read_local()) {
                     std::fprintf(stderr, "fatal: could not allocate read-local store state\n");
                     return false;
                 }
-                if (!shard->store().prepare_read_local_hash_views(kHashViewAutoSlots)) {
-                    std::fprintf(stderr, "fatal: could not allocate hash read views\n");
-                    return false;
-                }
+                // The directory is optional. A missing one takes the ordinary
+                // owner path. Decide before allocation and reader publication.
+                const uint64_t share = view_share(shard->id());
+                const auto used = shard->store().accounted_bytes();
+                const auto directory = FlatStore::hash_view_directory_bytes(kHashViewFirstSlots);
+                const uint64_t limit = memory_share(cpu_cache, nshards(), shard->id());
+                if (used < share && directory <= share - used && directory < limit)
+                    (void)shard->store().prepare_read_local_hash_views(kHashViewFirstSlots, share,
+                                                                       limit);
             }
         }
+        // The cost table serves FIFO and reorder alike. Held queues remain opt-in.
+        reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(nthreads, cfg_.reorder != 0);
+        if (wblat_threads_)
+            for (unsigned i = 0; i < nthreads; ++i)
+                wblat_threads_[i].hints = &reorder_learn_storage_->workers[i].hints;
         if (cfg_.reorder) {
 #ifdef TOMO_R7_WITNESS
             if (cfg_.reorder) TOMO_R7_ALLOC();
 #endif
-            reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(nthreads);
-            for (unsigned i = 0; i < command_registry_size(); ++i)
-                if (const auto* spec = command_registry_at(i)) reorder_learn_storage_->register_command(*spec);
             held_owners_.reset(new (std::nothrow) r7::HeldOwner[nthreads]);
             if (!held_owners_) return false;
+            time_share_ = std::make_unique<TimeShare>(nthreads);
             mode_schedule_stats_.reset(new (std::nothrow) ModeScheduleStats[nthreads]);
             if (!mode_schedule_stats_) {
                 std::fprintf(stderr, "fatal: could not allocate schedule witnesses\n");
@@ -624,29 +641,19 @@ public:
         }
         if (lb_controller_enabled()) {
             lb_policy_ = std::make_unique<LbAutotune>();
-            lb_plan_ = std::make_unique<LbPlan>();
-            lb_policy_->last_fold_ns = now_ns();
-            lb_policy_->bucket_fold_ns = lb_policy_->last_fold_ns;
-        }
-        if (key_lb_signals_enabled()) {
-            try {
-                lb_bucket_last_samples_.assign(kNumBuckets, 0);
-                lb_bucket_weight_.assign(kNumBuckets, 0.0);
-                lb_shard_last_move_ms_.assign(cfg.shards, 0);
-                lb_policy_->shards.resize(cfg.shards);
-                lb_key_damping_init();
-            } catch (const std::bad_alloc&) {
-                std::fprintf(stderr, "fatal: could not allocate weighted key-placement windows\n");
-                return false;
-            }
+            if (client_lb_signals_enabled()) lb_plan_ = std::make_unique<LbPlan>();
         }
         if (lb_controller_enabled()) {
             try {
-                lb_thread_last_busy_.assign(nthreads, 0);
-                lb_thread_last_idle_.assign(nthreads, 0);
-                lb_thread_occupancy_.assign(nthreads, 0.0);
+                bind_core_kinds();
+                lb_policy_->pulls = std::make_unique<pull::Controller>(
+                    nthreads, cfg.shards, client_lb_signals_enabled(), key_lb_signals_enabled());
+                for (unsigned id = 0; id < nthreads; ++id) {
+                    auto* a = fused_drain_budgets_[id].load_account();
+                    a->observe(this, id, pull_pass);
+                }
             } catch (const std::bad_alloc&) {
-                std::fprintf(stderr, "fatal: could not allocate shared LB windows\n");
+                std::fprintf(stderr, "fatal: could not allocate shard watches\n");
                 return false;
             }
         }
@@ -657,14 +664,15 @@ public:
 #endif
         for (uint32_t i = 0; i < nthreads; i++)
             atomic_snapshot_completions_[i].store(0, std::memory_order_relaxed);
-#if TOMO_SPLIT_BUILD
-        flip_target_io_.store(static_cast<uint32_t>(placement_.ifid_threads().size()),
-                              std::memory_order_relaxed);
-        flip_target_ex_.store(static_cast<uint32_t>(placement_.ex_threads().size()),
-                              std::memory_order_relaxed);
-#endif
 
         // Phase 4: bind initial owners/routes, then snapshot and AOF state.
+        // Any worker can come to own every shard: a handoff never allocates.
+        handoff_.reset(new (std::nothrow) shard_seal::Board);
+        if (!handoff_) {
+            std::fprintf(stderr, "fatal: could not allocate the shard handoff record\n");
+            return false;
+        }
+        for (const auto& thread : threads_) thread->shards().reserve(cfg.shards);
         // Default locality is flat round-robin across executor ids, with no node range.
         for (uint32_t sid = 0; sid < cfg.shards; sid++) {
             const uint32_t tid = placement_.shard_home(sid);
@@ -675,9 +683,16 @@ public:
             // thread resolution even when adjacent tids live in different L3 domains.
             shards_[sid]->note_migration(placement_.domain_of_thread(tid));
         }
+        if (!init_dispatch()) return false;
+        // A test on a large machine asks what a small one would do.
+        if (cfg.enable_debug_command != DebugCommandMode::No)
+            if (const char* room = std::getenv("TOMO_STORAGE_ROOM"))
+                storage::pretend_room(std::strtoull(room, nullptr, 10));
         snapshot_.init(nthreads, cfg.shards, static_cast<uint32_t>(placement_.ex_threads().size()),
                        cfg.dir, cfg.dbfilename, persistence_engine(cfg));
-        aof_.init(*this, cfg, nthreads, cfg.shards, placement_.ifid_threads().back(), aof_replay);
+        aof_.init(*this, cfg, nthreads, cfg.shards, placement_.ifid_threads().back(), aof_replay,
+                  false, discovered);
+        if (aof_.failed()) return false;
         for (uint32_t sid = 0; sid < cfg.shards; sid++) {
             const uint32_t sequence = aof_replay && aof_replay->next_sequence.size() == cfg.shards
                                           ? aof_replay->next_sequence[sid]
@@ -696,8 +711,116 @@ public:
     }
     const Config& cfg() const { return cfg_; }
     // Per-worker configuration cells: CONFIG writes, hooks only read their own cell.
+    // A pass pins one immutable descriptor. A worker can pin at most one
+    // version, so even with every worker stopped there is room for the
+    // published descriptor and one further publication. A nested parser
+    // shares the physical worker's pass. Parked work retains only values.
+    struct DispatchControls {
+        LiveConfigSnapshot live;
+        uint64_t pause_end;
+        int64_t script_limit;
+        uint32_t armed;
+        uint32_t zc_min;
+        uint8_t security, pause_mode;
+        bool atomic;
+    };
+    struct DispatchPublication {
+        struct alignas(64) Reader {
+            // 0 idle, 1 acquiring, otherwise the even generation held.
+            std::atomic<uint64_t> generation{0};
+            const DispatchControls* held = nullptr;  // physical IO only
+        };
+        Reader readers[kMaxThreads];
+        DispatchControls slots[kMaxThreads + 2]{};
+        std::atomic<const DispatchControls*> current{nullptr};
+
+        // Serialized writer. The SC current swap and acquisition announcement
+        // ensure a reader of a prior slot is either observed here or has left.
+        // Only wait over the pointer load, never for the parser or a command.
+        void publish(const DispatchControls& next, uint32_t workers) {
+            const auto* live = current.load(std::memory_order_relaxed);
+            uint64_t held[kMaxThreads];
+            uint32_t count = 0;
+            for (uint32_t i = 0; i < workers; ++i) {
+                uint64_t v;
+                do {
+                    v = readers[i].generation.load(std::memory_order_seq_cst);
+                } while (v == 1);
+                if (v) held[count++] = v;
+            }
+            for (auto& slot : slots) {
+                if (&slot == live ||
+                    std::find(held, held + count, slot.live.version) != held + count)
+                    continue;
+                slot = next;
+                current.store(&slot, std::memory_order_seq_cst);
+                return;
+            }
+            std::abort();
+        }
+    };
+    // Held over one visit, or over a whole walk of visits: taking hold is a locked store, which
+    // waits for every store before it.
+    class DispatchPass {
+        DispatchPublication& publication_;
+        DispatchPublication::Reader& reader_;
+        bool outer_;
+        // The announcement comes before the pointer is read, so either the writer sees it or this
+        // reads the writer's pointer. The version may follow later: the writer waits while it is 1.
+        void hold() {
+            reader_.generation.store(1, std::memory_order_seq_cst);
+            reader_.held = publication_.current.load(std::memory_order_seq_cst);
+            reader_.generation.store(reader_.held->live.version, std::memory_order_release);
+        }
+
+    public:
+        DispatchPass(Server& server, uint32_t io)
+            : publication_(*server.dispatch_),
+              reader_(publication_.readers[io]),
+              outer_(!reader_.held) {
+            if (outer_) hold();
+        }
+        // Between two visits of a walk: exchange controls that have been replaced meanwhile.
+        [[gnu::always_inline]] void renew() {
+            if (outer_ && !current()) [[unlikely]]
+                hold();
+        }
+        ~DispatchPass() {
+            if (!outer_) return;
+            reader_.held = nullptr;
+            reader_.generation.store(0, std::memory_order_release);
+        }
+        DispatchPass(const DispatchPass&) = delete;
+        DispatchPass& operator=(const DispatchPass&) = delete;
+        const DispatchControls& controls() const { return *reader_.held; }
+        [[gnu::always_inline]] bool current() const {
+            return reader_.held == publication_.current.load(std::memory_order_acquire);
+        }
+    };
+    bool dispatch_current(uint32_t io) const {
+        if (!dispatch_) return true;
+        const auto* held = dispatch_->readers[io].held;
+        return !held || held == dispatch_->current.load(std::memory_order_acquire);
+    }
+    bool dispatch_drained(uint64_t version) const {
+        if (!dispatch_) return true;
+        for (uint32_t io = 0; io < nthreads(); ++io) {
+            auto active = dispatch_->readers[io].generation.load(std::memory_order_seq_cst);
+            if (active && active < version) return false;
+        }
+        return true;
+    }
+    void publish_zc_min(uint32_t minimum) {
+        const auto version = begin_live_config_update();
+        end_live_config_update(version, &minimum);
+    }
+    void invalidate_dispatch() {
+        if (dispatch_) end_live_config_update(begin_live_config_update());
+    }
     void set_script_time_limit(int64_t ms) {
+        const uint64_t version = dispatch_ ? begin_live_config_update() : 0;
         for (auto& cell : script_time_state_->limits) cell.store(ms, std::memory_order_relaxed);
+        if (version) end_live_config_update(version);
     }
     int64_t script_time_limit(uint32_t tid) const {
         return script_time_state_->limits[tid < 128 ? tid : 128].load(std::memory_order_relaxed);
@@ -720,7 +843,7 @@ public:
     }
     // Cold, owner-only: the long function activation's command for FUNCTION STATS.
     void script_publish_running(uint32_t tid, uint64_t start, std::vector<std::string>&& argv) {
-        auto& slot = script_time_state_->running[tid < 128 ? tid : 128];
+        auto& slot = script_time_state_->running[tid < kMaxThreads ? tid : kMaxThreads];
         std::lock_guard lock(slot.mu);
         slot.start = start & ~uint64_t(15);
         slot.argv = std::move(argv);
@@ -730,11 +853,12 @@ public:
     int script_running_command(std::vector<std::string>& argv, uint64_t& duration_ms) const {
         const auto now = now_ns();
         int found = 0;
-        for (uint32_t tid = 0; tid < 129; ++tid) {
+        for (uint32_t tid = 0; tid < ScriptTimeState::slots; ++tid) {
             const auto state = script_time_state_->active[tid].load(std::memory_order_acquire);
             const auto start = state & ~uint64_t(15);
             const auto limit = script_time_limit(tid);
-            if (!(state & 1) || limit <= 0 || now < start || (now - start) / 1000000 < uint64_t(limit))
+            if (!(state & 1) || limit <= 0 || now < start ||
+                (now - start) / 1000000 < uint64_t(limit))
                 continue;
             if (!(state & 8)) return 1;
             if (found) continue;
@@ -756,7 +880,8 @@ public:
         auto state = cell.load(std::memory_order_acquire);
         while (!(state & 4)) {
             if (state & 2) return true;
-            if (cell.compare_exchange_weak(state, state | 2, std::memory_order_acq_rel)) return true;
+            if (cell.compare_exchange_weak(state, state | 2, std::memory_order_acq_rel))
+                return true;
         }
         return false;
     }
@@ -770,15 +895,15 @@ public:
             count += bool(cell.load(std::memory_order_acquire) & 1);
         return count;
     }
-    uint32_t script_busy_count(uint32_t worker = 129) const {
+    uint32_t script_busy_count(uint32_t worker = ScriptTimeState::slots) const {
         uint32_t count = 0;
         const auto now = now_ns();
-        for (uint32_t tid = 0; tid < 129; ++tid) {
-            if (worker < 129 && worker != tid) continue;
+        for (uint32_t tid = 0; tid < ScriptTimeState::slots; ++tid) {
+            if (worker < ScriptTimeState::slots && worker != tid) continue;
             const auto state = script_time_state_->active[tid].load(std::memory_order_acquire);
             const auto limit = script_time_limit(tid);
             count += (state & 1) && limit > 0 && now >= (state & ~uint64_t(15)) &&
-                (now - (state & ~uint64_t(15))) / 1000000 >= uint64_t(limit);
+                     (now - (state & ~uint64_t(15))) / 1000000 >= uint64_t(limit);
         }
         return count;
     }
@@ -788,7 +913,7 @@ public:
     int script_kill(ScriptKillKind kind = ScriptKillKind::Any) {
         bool accepted = false, written = false, other = false;
         const uint64_t now = now_ns();
-        for (uint32_t tid = 0; tid < 129; ++tid) {
+        for (uint32_t tid = 0; tid < ScriptTimeState::slots; ++tid) {
             const auto limit = script_time_limit(tid);
             auto& cell = script_time_state_->active[tid];
             auto state = cell.load(std::memory_order_acquire);
@@ -804,7 +929,10 @@ public:
                     script_time_state_->refused[tid].fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
-                if (state & 4) { accepted = true; break; }
+                if (state & 4) {
+                    accepted = true;
+                    break;
+                }
                 if (cell.compare_exchange_weak(state, state | 4, std::memory_order_acq_rel)) {
                     accepted = true;
                     break;
@@ -845,15 +973,17 @@ public:
     }
     uint64_t script_kills() const {
         uint64_t count = 0;
-        for (const auto& cell : script_time_state_->kills) count += cell.load(std::memory_order_relaxed);
+        for (const auto& cell : script_time_state_->kills)
+            count += cell.load(std::memory_order_relaxed);
         return count;
     }
     uint64_t script_kill_refused_written() const {
         uint64_t count = 0;
-        for (const auto& cell : script_time_state_->refused) count += cell.load(std::memory_order_relaxed);
+        for (const auto& cell : script_time_state_->refused)
+            count += cell.load(std::memory_order_relaxed);
         return count;
     }
-    // Boot-owned; absent entirely when --reorder 0 selects ordinary role bodies.
+    // Every physical owner trains, including the FIFO path.
     r7::ReorderLearn* reorder_learning() const { return reorder_learn_storage_.get(); }
     std::string reorder_learning_debug(bool table) const {
         auto* p = reorder_learn_storage_.get();
@@ -861,29 +991,29 @@ public:
     }
 
     // A compile-time constant in the default build (fused is its only mode), so every
-    // split-mode branch on it folds away; tomokv-split reads the boot setting.
-    ThreadMode thread_mode() const { return kSplitBuild ? cfg_.thread_mode : ThreadMode::Fused; }
+    ThreadMode thread_mode() const { return ThreadMode::Fused; }
     WbByteRow& wb_byte_row(uint32_t tid) { return wb_byte_rows_[tid]; }
     void wb_byte_stats(std::string& body) const {
-        const char* names[] = {"complete", "half", "units", "large", "single", "deferred", "other", "held"};
+        const char* names[] = {"complete", "half",     "units", "large",
+                               "single",   "deferred", "other", "held"};
         for (unsigned i = 0; i < static_cast<unsigned>(wb_rule::Reason::Count); ++i) {
             uint64_t sum = 0;
             for (uint32_t t = 0; t < nthreads(); ++t)
                 sum += wb_byte_rows_[t].reasons[i].load(std::memory_order_relaxed);
-            body += std::string(i == static_cast<unsigned>(wb_rule::Reason::Deferred)
-                                    ? "wb_visits_" : "wb_served_") +
-                    names[i] + ":" + std::to_string(sum) + "\r\n";
+            body +=
+                std::string(i == static_cast<unsigned>(wb_rule::Reason::Deferred) ? "wb_visits_"
+                                                                                  : "wb_served_") +
+                names[i] + ":" + std::to_string(sum) + "\r\n";
         }
     }
     void wb_policy_info(std::string& body) const {
-        wb_rule::info(body, cfg_.wb_policy, cfg_.wb_small_pipe, cfg_.wb_complete_visits,
-                      cfg_.wb_complete_wait_us);
+        body += "# Writeback\r\n";
         wblat::info(body, wblat_threads_.get(), nthreads());
     }
-    wblat::Thread* wb_group_thread(unsigned tid) { return wblat_threads_ ? &wblat_threads_[tid] : nullptr; }
-    const char* thread_mode_name() const {
-        return thread_mode() == ThreadMode::Fused ? "1s" : "2s";
+    wblat::Thread* wb_group_thread(unsigned tid) {
+        return wblat_threads_ ? &wblat_threads_[tid] : nullptr;
     }
+    const char* thread_mode_name() const { return "1s"; }
 
     bool key_lb_signals_enabled() const { return cfg_.key_lb != 0; }
     bool client_lb_signals_enabled() const { return cfg_.client_lb != 0; }
@@ -891,191 +1021,70 @@ public:
         return key_lb_signals_enabled() || client_lb_signals_enabled();
     }
 
-    uint32_t lb_sample_rate() const {
-        return lb_policy_ ? lb_policy_->sample_rate.load(std::memory_order_relaxed) : 0;
+    pull::Controller* shard_pulls() const { return lb_policy_ ? lb_policy_->pulls.get() : nullptr; }
+    struct PullHost {
+        Server& srv;
+        uint32_t observer;  // the worker that asks
+        PullHost(Server& server, uint32_t worker) : srv(server), observer(worker) {}
+        uint64_t clock() const { return now_ns(); }
+        uint64_t topology() const { return srv.boundary_epoch(); }
+        uint64_t route(unsigned id) const {
+            return srv.fused_drain_budget(id).load_account()->route();
+        }
+        unsigned owner(unsigned sid) const { return srv.worker_of_shard(sid); }
+        // It sleeps, or is about to: what it has not published is nothing.
+        bool parked(unsigned id) const { return srv.thread(id).parked(); }
+        // The commands of a shard so far, as the shard counts them. Its owner asks.
+        uint64_t begun(unsigned sid) const { return srv.shard(sid).stats().ops; }
+        // The commands a worker has read from its connections so far. It asks for itself.
+        uint64_t parsed(unsigned id) const {
+            const auto* pass = pass_request_states[id].get();
+            return pass ? pass->requests.load(std::memory_order_relaxed) : 0;
+        }
+        uint64_t connections(unsigned id) const { return srv.thread(id).client_count(); }
+        // Workers of one kind take the same time for the same command, but for swings.
+        unsigned kind(unsigned id) const { return srv.core_kinds_[id]; }
+        void wake(unsigned id) const { srv.handoff_wake(id); }
+        void control(unsigned id, uint64_t elapsed) const {
+            srv.fused_drain_budget(id).load_account()->control(elapsed);
+        }
+        bool install(const pull::Proposal&);
+        void census(unsigned, std::vector<pull::Census>&);
+        bool at_home(unsigned, const pull::Connections::Item&) const;
+        static bool homed(const pull::Connections::Item&);
+        unsigned roaming(unsigned id) const { return srv.thread(id).clients_roaming(); }
+        bool install_clients(const pull::Proposal&, const pull::Connections&);
+    };
+    // Two workers are of one kind if their cores are built alike and have as many workers on them (second hardware
+    // threads share a core). A worker that is not pinned has no core of its own, and then all are alike.
+    void bind_core_kinds() {
+        core_kinds_.assign(nthreads(), 0);
+        if (!cfg_.pin_threads) return;
+        std::vector<std::pair<uint32_t, uint32_t>> seen;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid) {
+            const int cpu = placement_.cpu_of_thread(tid);
+            const auto& core = topo_.thread_siblings(cpu);
+            uint32_t together = 0;
+            for (uint32_t peer = 0; peer < nthreads(); ++peer)
+                together +=
+                    std::binary_search(core.begin(), core.end(), placement_.cpu_of_thread(peer));
+            const std::pair what{topo_.kind_of(cpu), together};
+            const auto at = std::find(seen.begin(), seen.end(), what);
+            core_kinds_[tid] = uint8_t(at - seen.begin());
+            if (at == seen.end()) seen.push_back(what);
+        }
     }
+    static void pull_pass(void*, unsigned, const pull::Snapshot&);
+    void pull_idle(unsigned id, const pull::Snapshot& s);
     static constexpr uint32_t lb_tick_ms() { return LbAutotune::kTickMs; }
-    void lb_key_damping_init();
-    void lb_key_damping_info(std::string& out) const;
 
-    bool smt_units_enabled() const { return smt_mode_; }
-
-#if TOMO_SPLIT_BUILD
-    bool flipctl_available() const { return cfg_.thread_mode == ThreadMode::Split; }
-    bool flipctl_enabled() const { return flipctl_.enabled(); }
-    uint32_t flipctl_tick_ms() const { return LbAutotune::kTickMs; }
-    bool flipctl_tick(uint64_t now_ms) { return flipctl_.tick(*this, now_ms); }
-    uint32_t flipctl_signal_sample_rate() const { return flipctl_.signal_sample_rate(); }
-    uint32_t effective_age_sample_rate() const { return flipctl_signal_sample_rate(); }
-    void flipctl_force_trigger() { flipctl_.request_forced_trigger(); }
-    uint32_t flipctl_wait_ms() const { return flipctl_.wait_ms(flipctl_tick_ms()); }
-    bool flipctl_debug_seek(uint32_t target_io, bool force, std::string& error) {
-        return flipctl_.debug_seek(target_io, force, error);
-    }
-    void flipctl_debug_cost(double commands_per_client) {
-        flipctl_.debug_cost(commands_per_client);
-    }
-    FlipctlReport flipctl_report() const { return flipctl_.report(); }
-    std::string flipctl_debug_dump() const {
-        if (flipctl_available()) return flipctl_.debug_dump();
-        return "state=unavailable\nphase=fused\navailable=0\n"
-               "thread_mode=1s\nreason=threads_are_fused\n"
-               "fused_threads=" +
-               std::to_string(nthreads()) +
-               "\nclient_threads=" + std::to_string(client_serving_thread_count()) +
-               "\nowner_threads=" + std::to_string(shard_owner_count()) + "\n";
-    }
-#else
-    // No FLIP controller: enqueue-age sampling is never armed.
-    static constexpr uint32_t effective_age_sample_rate() { return 0; }
-#endif
-
-    // Client observations are gathered by the connection owner once per second. ROB dispatch
-    // deltas are the operation-rate signal; live in-flight depth is a floor so a deep connection
-    // that is temporarily backpressured does not look idle. The state is keyed by connection id,
-    // hence survives an IO ownership move without turning that move into a signal discontinuity.
-    void lb_publish_client_observations(uint32_t owner,
-                                        const std::vector<LbClientObservation>& observations) {
-        if (!client_lb_signals_enabled() || owner >= nthreads()) return;
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        double total = 0;
-        for (const LbClientObservation& observation : observations) {
-            LbClientSignal& signal = lb_clients_[observation.id];
-            const uint64_t delta = observation.dispatched_ops - signal.last_ops;
-            signal.last_ops = observation.dispatched_ops;
-            const double sample = std::max<double>(delta, observation.pipeline_depth);
-            signal.weight =
-                signal.owner == UINT32_MAX ? sample : 0.25 * sample + 0.75 * signal.weight;
-            signal.owner = owner;
-            total += signal.weight;
-        }
-        lb_client_owner_weight_[owner].store(static_cast<uint64_t>(total * 1024.0 + 0.5),
-                                             std::memory_order_release);
-    }
-    // Connection teardown removes client history under lb_signal_mu_. Keep this
-    // noinline so the cold mutex/erase body does not consume notification callers'
-    // inline budgets or alter unrelated atomic-scatter code layout.
-    [[gnu::noinline]] void lb_forget_client(uint64_t id) {
-        if (!client_lb_signals_enabled()) return;
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        lb_clients_.erase(id);
-    }
-    double lb_client_weight(uint64_t id) const {
-        if (!client_lb_signals_enabled()) return 0.0;
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        const auto found = lb_clients_.find(id);
-        return found == lb_clients_.end() ? 0.0 : found->second.weight;
-    }
-
-    // The admission fold reads shard counter publications and loop counters.
-    // It does not walk stores/buckets, allocate, expire keys or add request-path writers.
-    void lb_fold_signals(uint64_t now = now_ns()) {
-        if (!lb_controller_enabled()) return;
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        if (key_lb_signals_enabled()) {
-            uint64_t visits = 0;
-            const double elapsed = now > lb_policy_->last_fold_ns
-                                       ? double(now - lb_policy_->last_fold_ns)
-                                       : LbAutotune::kTickMs * 1000000.0;
-            const double scale = LbAutotune::kTickMs * 1000000.0 / elapsed;
-            const uint32_t ticks =
-                std::min(lb_policy_->window_ticks + 1, LbAutotune::kDecisionTicks);
-            for (uint32_t sid = 0; sid < nshards(); sid++) {
-                const Shard& physical = shard(static_cast<int32_t>(sid));
-                auto& window = lb_policy_->shards[sid];
-                const uint64_t current = __atomic_load_n(&physical.stats().ops, __ATOMIC_RELAXED);
-                const uint64_t delta = current - window.last_ops;
-                window.last_ops = current;
-                visits += delta;
-                window.ticks[lb_policy_->window_slot] = double(delta) * scale;
-                window.weight = 0;
-                for (double count : window.ticks) window.weight += count / ticks;
-            }
-            lb_policy_->window_ticks = ticks;
-            lb_policy_->window_slot = (lb_policy_->window_slot + 1) % LbAutotune::kDecisionTicks;
-            // Shard execution counts proxy key visits. Multi-key and retried fragments
-            // can alter the achieved sample count; each sampled visit carries its latched
-            // rate. Count live eligible owners, including empty destinations, so FLIP
-            // does not leave the sample budget tied to boot geometry.
-            uint32_t owners = 0;
-            for (uint32_t tid = 0; tid < nthreads(); tid++) owners += owns_shards(tid);
-            lb_policy_->observe_visits(visits, now, owners);
-        }
-        // Occupancy is booked busy / (busy + idle), smoothed below. IO covers its
-        // whole loop tenure; EX counts productive/empty passes. FLIP selection and INFO
-        // use this fold. cpu_ns is excluded: scheduled spinning need not be useful work.
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            const LoopSignals& signal = thread(tid).sig();
-            const uint64_t busy = __atomic_load_n(&signal.busy_ns, __ATOMIC_RELAXED);
-            const uint64_t idle = __atomic_load_n(&signal.idle_ns, __ATOMIC_RELAXED);
-            const uint64_t db = busy - lb_thread_last_busy_[tid];
-            const uint64_t di = idle - lb_thread_last_idle_[tid];
-            lb_thread_last_busy_[tid] = busy;
-            lb_thread_last_idle_[tid] = idle;
-            const double occupancy =
-                db + di ? static_cast<double>(db) / static_cast<double>(db + di) : 0.0;
-            lb_thread_occupancy_[tid] = lb_occupancy_primed_
-                                            ? 0.25 * occupancy + 0.75 * lb_thread_occupancy_[tid]
-                                            : occupancy;
-        }
-        lb_occupancy_primed_ = true;
-    }
-
-    uint64_t lb_bucket_gathers() const {
-        return lb_policy_ ? lb_policy_->bucket_gathers.load(std::memory_order_relaxed) : 0;
-    }
-    // Only admitted key/FLIP plans gather detailed evidence. One lock and one bucket pass
-    // combine fold, shard weight/bytes, and the indivisible hot-bucket check. A skipped beat
-    // does not turn accumulated samples into a one-second rate or extend EWMA retention.
-    bool lb_gather_key_evidence(std::vector<WeightedLbItem>& items, uint64_t now_ms,
-                                uint64_t cooldown_ms) {
-        if (!key_lb_signals_enabled()) return false;
-        items.reserve(nshards());
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        lb_policy_->bucket_gathers.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t now = now_ms * 1000000;
-        const double elapsed = now > lb_policy_->bucket_fold_ns
-                                   ? double(now - lb_policy_->bucket_fold_ns)
-                                   : LbAutotune::kTickMs * 1000000.0;
-        const double scale = LbAutotune::kTickMs * 1000000.0 / elapsed;
-        const double retain =
-            lb_bucket_primed_ ? std::pow(0.75, elapsed / (LbAutotune::kTickMs * 1000000.0)) : 0;
-        double total = 0, hottest = 0;
-        for (uint32_t sid = 0; sid < nshards(); sid++) {
-            const Shard& physical = shard(static_cast<int32_t>(sid));
-            double weight = 0;
-            uint64_t bytes = 0;
-            for (uint32_t bucket = physical.bucket_begin(); bucket < physical.bucket_end();
-                 bucket++) {
-                const uint32_t current = physical.lb_bucket_samples(bucket);
-                const uint32_t delta = current - lb_bucket_last_samples_[bucket];
-                lb_bucket_last_samples_[bucket] = current;
-                double& sample = lb_bucket_weight_[bucket];
-                sample = (1 - retain) * double(delta) * scale + retain * sample;
-                weight += sample;
-                hottest = std::max(hottest, sample);
-                bytes += physical.lb_bucket_bytes(bucket);
-            }
-            total += weight;
-            const uint64_t moved = lb_shard_last_move_ms_[sid];
-            items.push_back({sid, worker_of_shard(static_cast<int32_t>(sid)), weight,
-                             moved && now_ms - moved < cooldown_ms, static_cast<double>(bytes)});
-        }
-        lb_bucket_primed_ = true;
-        lb_policy_->bucket_fold_ns = now;
-        return total > 0 && hottest * 2.0 > total;
-    }
-    double lb_thread_occupancy(uint32_t tid) const {
-        if (tid >= lb_thread_occupancy_.size()) return 0.0;
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        return lb_thread_occupancy_[tid];
-    }
     const Topology& topo() const { return topo_; }
     Placement& placement() { return placement_; }
     Router& router() { return router_; }
     Shard& shard(int32_t i) { return *shards_[i]; }
     const Shard& shard(int32_t i) const { return *shards_[i]; }
     ThreadCtx& thread(uint32_t i) { return *threads_[i]; }
+    const std::shared_ptr<ScatterMemory[]>& scatter_memory() const { return scatter_memory_; }
     uint32_t nthreads() const { return static_cast<uint32_t>(threads_.size()); }
     uint32_t nshards() const { return static_cast<uint32_t>(shards_.size()); }
     SnapshotManager& snapshot() { return snapshot_; }
@@ -1084,15 +1093,10 @@ public:
     const AofManager& aof() const { return aof_; }
     const ThreadCtx& thread(uint32_t i) const { return *threads_[i]; }
 
-    // Role is the split-mode loop state and deliberately remains Ifid/Ex. Capabilities are the
     // mode-independent truth used by cold control/reporting surfaces: a fused thread serves
     // clients AND owns shards even though its operational loop role is encoded as Ifid.
-    bool serves_clients(Role role) const {
-        return role != Role::Idle && (thread_mode() == ThreadMode::Fused || role == Role::Ifid);
-    }
-    bool owns_shards(Role role) const {
-        return role != Role::Idle && (thread_mode() == ThreadMode::Fused || role == Role::Ex);
-    }
+    bool serves_clients(Role role) const { return role != Role::Idle; }
+    bool owns_shards(Role role) const { return role != Role::Idle; }
     bool serves_clients(uint32_t tid) const {
         return tid < nthreads() && serves_clients(thread(tid).role());
     }
@@ -1121,6 +1125,27 @@ public:
 
     r7::HeldOwner* held_owner(uint32_t tid) { return held_owners_ ? &held_owners_[tid] : nullptr; }
     const r7::HeldOwner* held_owners() const { return held_owners_.get(); }
+    // Null without --reorder 1: long work and the others have equal turns.
+    TimeShare* time_share() { return time_share_.get(); }
+    const TimeShare* time_share() const { return time_share_.get(); }
+    // Phase `seen` is over (TimeShare): the first owner that notices adds up what all did.
+    [[gnu::cold, gnu::noinline]] void time_share_turn(const TimeShare::Owner& by, uint64_t now) {
+        auto& share = *time_share_;
+        if (!share.try_lock()) return;
+        if (share.phase.load(std::memory_order_relaxed) == by.phase) {
+            TimeShare::Totals all;
+            for (uint32_t tid = 0; tid < nthreads(); ++tid) {
+                const auto& owner = share.owner(tid);
+                // `ops` has every command twice: where it was read and where it ran.
+                all.others += thread(tid).sig().ops.load() - 2 * owner.longs.load(std::memory_order_relaxed);
+                all.medium += owner.medium.load(std::memory_order_relaxed);
+                all.long_ns += owner.long_ns.load(std::memory_order_relaxed);
+                all.both_ns += owner.both_ns.load(std::memory_order_relaxed);
+            }
+            share.turn(now, all, by.waited);
+        }
+        share.unlock();
+    }
 
     ModeScheduleStats& mode_schedule_stats(uint32_t tid) { return mode_schedule_stats_[tid]; }
     const ModeScheduleStats* mode_schedule_stats() const { return mode_schedule_stats_.get(); }
@@ -1130,6 +1155,55 @@ public:
         return cfg.read_local != 0;
     }
     bool read_local_enabled() const { return read_local_enabled(cfg_); }
+    // Server methods. A producer installs its own log at most once. Boot with
+    // the lane disabled allocates nothing. Ordinary unaccounted GETs need no log.
+    LocalAccessLog* local_access_log(uint32_t reader, size_t limit) {
+        auto& state = *read_local_state_;
+        auto& cell = state.logs[reader];
+        if (auto* log = cell.load(std::memory_order_relaxed)) return log;
+        if (limit < sizeof(LocalAccessLog)) return nullptr;
+        auto* log = new (std::nothrow) LocalAccessLog;
+        if (log) {
+            cell.store(log, std::memory_order_seq_cst);
+            state.started.store(true, std::memory_order_seq_cst);
+        }
+        return log;
+    }
+    uint64_t local_access_generation() const {
+        return live_config_version_.load(std::memory_order_acquire);
+    }
+    bool local_access_pending(uint32_t owner) const {
+        if (!read_local_state_ || !read_local_state_->started.load(std::memory_order_seq_cst))
+            return false;
+        for (uint32_t i = 0; i < nthreads(); ++i) {
+            const auto* log = read_local_state_->logs[i].load(std::memory_order_seq_cst);
+            if (log && log->pending(owner)) return true;
+        }
+        return false;
+    }
+    // No cached empty bit once publication is possible. The producer
+    // commits before Done and before leaving QSBR. Drain again after grace,
+    // before the allocator can reuse an object or view address.
+    [[gnu::always_inline]] uint32_t drain_local_access(uint32_t owner) {
+        if (!read_local_state_ || !read_local_state_->started.load(std::memory_order_seq_cst))
+            return 0;
+        return drain_started_local_access(owner);
+    }
+    [[gnu::noinline]] uint32_t drain_started_local_access(uint32_t owner) {
+        uint32_t done = 0;
+        const auto readers = nthreads();
+        for (uint32_t i = 0; i < readers; ++i) {
+            auto* log = read_local_state_->logs[i].load(std::memory_order_seq_cst);
+            if (!log) continue;
+            done += log->consume(owner, [&](const LocalAccessLog::Record& r) {
+                if (worker_of_shard(r.shard) != owner) std::abort();
+                shard(r.shard).store().apply_local_access(r.hash, r.key(), r.identity, r.policy,
+                                                          r.instant);
+            });
+        }
+        return done;
+    }
+    const std::atomic<uint64_t>& read_local_epoch_word() const { return read_local_state_->epoch; }
     uint64_t read_local_epoch() const {
         if (!read_local_state_) std::abort();
         return read_local_state_->epoch.load(std::memory_order_seq_cst);
@@ -1171,6 +1245,53 @@ public:
         return floor;
     }
 
+    // Subscribe only on the way to sleep. If the blocking reader has
+    // already crossed the stamp, the SC recheck cancels the sleep.
+    bool await_grace(uint32_t owner, uint32_t reader, uint64_t stamp) {
+        auto& word = read_local_state_->waiters[reader].owner[owner / 64];
+        const auto bit = uint64_t{1} << (owner % 64);
+        word.fetch_or(bit, std::memory_order_seq_cst);
+        const auto publication = thread(reader).read_local_publication();
+        if (!ThreadCtx::read_local_publication_parked(publication) &&
+            ThreadCtx::read_local_publication_tick(publication) <= stamp)
+            return true;
+        word.fetch_and(~bit, std::memory_order_seq_cst);
+        return false;
+    }
+    // An owner that cannot go on before `reader` has crossed the stamp. Only for the command that
+    // has unlinked and has no room left, and for a write at the memory limit whose room waits for
+    // this reader; everything else subscribes and goes to sleep as usual.
+    void wait_grace(uint32_t owner, uint32_t reader, uint64_t stamp) {
+        auto& bell = read_local_state_->bells[owner];
+        for (;;) {
+            const uint32_t heard = bell.load(std::memory_order_seq_cst);
+            if (!await_grace(owner, reader, stamp)) return;
+            bell.wait(heard, std::memory_order_seq_cst);
+        }
+    }
+    // The reader's look after every window it closes. Its seq_cst close and the waiter's seq_cst
+    // subscription are the two halves of a Dekker pair: the waiter sees the window closed, or this
+    // sees the waiter.
+    [[gnu::always_inline]] void wake_grace_waiters(uint32_t reader) {
+        uint64_t any = 0;
+        for (const auto& word : read_local_state_->waiters[reader].owner)
+            any |= word.load(std::memory_order_seq_cst);
+        if (__builtin_expect(any != 0, false)) wake_grace_waiters_now(reader);
+    }
+    [[gnu::cold, gnu::noinline]] void wake_grace_waiters_now(uint32_t reader) {
+        for (unsigned i = 0; i < NotifyMask::kWords; ++i) {
+            auto bits =
+                read_local_state_->waiters[reader].owner[i].exchange(0, std::memory_order_seq_cst);
+            while (bits) {
+                const uint32_t owner = i * 64 + std::countr_zero(bits);
+                bits &= bits - 1;
+                read_local_state_->bells[owner].fetch_add(1, std::memory_order_seq_cst);
+                read_local_state_->bells[owner].notify_all();
+                interrupt_parked(owner);
+            }
+        }
+    }
+
     uint32_t role_count(Role role, bool ready = false) const {
         uint32_t count = 0;
         for (const auto& thread : threads_)
@@ -1178,44 +1299,9 @@ public:
         return count;
     }
 
-#if TOMO_SPLIT_BUILD
-    FlipReport flip_report() const {
-        FlipReport report;
-        report.live_io = role_count(Role::Ifid, true);
-        report.live_ex = role_count(Role::Ex, true);
-        report.target_io = flip_target_io_.load(std::memory_order_acquire);
-        report.target_ex = flip_target_ex_.load(std::memory_order_acquire);
-        report.smt_mode = smt_mode_;
-        report.unit_threads = smt_mode_ ? 2u : 1u;
-        uint32_t buckets[kMaxThreads] = {};
-        for (uint32_t sid = 0; sid < nshards(); sid++) {
-            const uint32_t owner = worker_of_shard(static_cast<int32_t>(sid));
-            if (owner < nthreads()) buckets[owner]++;
-        }
-        report.bucket_min = UINT32_MAX;
-        report.client_min = UINT32_MAX;
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            if (thread(tid).ready_role() == Role::Ex) {
-                report.bucket_min = std::min(report.bucket_min, buckets[tid]);
-                report.bucket_max = std::max(report.bucket_max, buckets[tid]);
-            }
-            if (thread(tid).ready_role() == Role::Ifid) {
-                const uint32_t clients = thread(tid).client_count();
-                report.client_min = std::min(report.client_min, clients);
-                report.client_max = std::max(report.client_max, clients);
-            }
-        }
-        if (report.bucket_min == UINT32_MAX) report.bucket_min = 0;
-        if (report.client_min == UINT32_MAX) report.client_min = 0;
-        report.last_transfers = flip_last_transfers_.load(std::memory_order_relaxed);
-        report.moving = flip_stage_.load(std::memory_order_acquire) != FlipStage::Idle;
-        return report;
-    }
-#endif
-
-    FlipStage flip_stage() const { return flip_stage_.load(std::memory_order_acquire); }
-    uint64_t flip_epoch() const { return flip_epoch_.load(std::memory_order_acquire); }
-    bool flip_dispatch_paused() const { return flip_stage() != FlipStage::Idle; }
+    BoundaryStage boundary_stage() const { return boundary_stage_.load(std::memory_order_acquire); }
+    uint64_t boundary_epoch() const { return boundary_epoch_.load(std::memory_order_acquire); }
+    bool boundary_dispatch_paused() const { return boundary_stage() != BoundaryStage::Idle; }
     LbStage lb_stage() const { return lb_stage_.load(std::memory_order_acquire); }
     uint64_t lb_epoch() const { return lb_epoch_.load(std::memory_order_acquire); }
     bool lb_dispatch_paused() const {
@@ -1223,11 +1309,10 @@ public:
         return stage == LbStage::IoDrain || stage == LbStage::ExDrain;
     }
     bool placement_transition_active() const {
-        return flip_dispatch_paused() || lb_stage() != LbStage::Idle;
+        return boundary_dispatch_paused() || lb_stage() != LbStage::Idle;
     }
     uint32_t lb_coordinator() const { return lb_coordinator_.load(std::memory_order_relaxed); }
     // The io thread that owns the unix listener (UINT32_MAX without --unixsocket). Latched once
-    // in init(); both boot paths and the FLIP candidate filter read this one value.
     uint32_t unix_owner_tid() const { return unix_owner_tid_; }
     // Cold read guard borrowing lb_plan_ while LB is enabled. A seq_cst reader count
     // and stage check protect a ClientDrain record across cancellation/republication.
@@ -1253,12 +1338,16 @@ public:
     };
     LbClientRead lb_client_read() { return LbClientRead(*this); }
     // Caller holds LbClientRead after acquiring ClientDrain. The published record stays
-    // immutable until the read scope ends, even if FLIP/timeout withdraws the drain.
-    LbClientMove lb_client_move() const { return lb_client_move_; }
-    // One maximum deep-service allowance for BOTH shard drains. A whole
-    // non-preemptible LPOS can outlast it, so any IO may end the attempt.
+    LbClientMove lb_client_move() const {
+        auto move = lb_client_move_;
+        if (const auto id = lb_plan_->current.load(std::memory_order_acquire)) move.id = id;
+        return move;
+    }
+    // Any IO may end an attempt that takes longer. A drain of the whole server for a shard has the
+    // deadline of every move, with and without held reads (shards move by handoff: core/handoff.h).
     uint64_t lb_move_timeout_ns(bool client) const {
-        return !client && held_owners_ ? 4 * kLongYieldQuantumNs : LbAutotune::kMoveTimeoutNs;
+        if (client && lb_plan_) return lb_plan_->allowance.load(std::memory_order_relaxed);
+        return LbAutotune::kMoveTimeoutNs;
     }
     uint64_t lb_deadline_ns() const { return lb_deadline_ns_.load(std::memory_order_acquire); }
     struct LbObservation {
@@ -1324,7 +1413,11 @@ public:
         return true;
     }
     void lb_start_shard_drain() { lb_stage_.store(LbStage::IoDrain, std::memory_order_release); }
-    uint64_t lb_ticks() const { return lb_ticks_.load(std::memory_order_relaxed); }
+    // What the balancer did so far, all workers together (tomokv_keylb_* in INFO).
+    uint64_t lb_count(std::atomic<uint64_t> pull::Counts::*what) const {
+        const auto* pulls = shard_pulls();
+        return pulls ? pulls->total(what) : 0;
+    }
     uint64_t lb_bucket_moves() const { return lb_bucket_moves_.load(std::memory_order_relaxed); }
     uint64_t lb_client_moves() const { return lb_client_moves_.load(std::memory_order_relaxed); }
     uint64_t lb_bucket_cross_domain_moves() const {
@@ -1332,13 +1425,6 @@ public:
     }
     uint64_t lb_client_cross_domain_moves() const {
         return lb_client_cross_domain_moves_.load(std::memory_order_relaxed);
-    }
-    uint64_t lb_no_candidate() const { return lb_no_candidate_.load(std::memory_order_relaxed); }
-    uint64_t lb_hysteresis_refused() const {
-        return lb_hysteresis_refused_.load(std::memory_order_relaxed);
-    }
-    uint64_t lb_cooldown_refused() const {
-        return lb_cooldown_refused_.load(std::memory_order_relaxed);
     }
     uint64_t lb_transition_refused() const {
         return lb_transition_refused_.load(std::memory_order_relaxed);
@@ -1349,995 +1435,106 @@ public:
     uint64_t lb_client_refused() const {
         return lb_client_refused_.load(std::memory_order_relaxed);
     }
-    uint64_t lb_hot_bucket_refused() const {
-        return lb_hot_bucket_refused_.load(std::memory_order_relaxed);
-    }
-    double lb_bucket_weight_spread_current() const {
-        return lb_bucket_weight_spread_current_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double lb_bucket_weight_spread_before() const {
-        return lb_bucket_weight_spread_before_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double lb_bucket_weight_spread_after() const {
-        return lb_bucket_weight_spread_after_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double lb_client_weight_spread_current() const {
-        return lb_client_weight_spread_current_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double lb_client_weight_spread_before() const {
-        return lb_client_weight_spread_before_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double lb_client_weight_spread_after() const {
-        return lb_client_weight_spread_after_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    uint64_t lb_bucket_bytes_spread_current() const {
-        return lb_bucket_bytes_spread_current_.load(std::memory_order_relaxed);
-    }
-    uint64_t lb_bucket_bytes_spread_before() const {
-        return lb_bucket_bytes_spread_before_.load(std::memory_order_relaxed);
-    }
-    uint64_t lb_bucket_bytes_spread_after() const {
-        return lb_bucket_bytes_spread_after_.load(std::memory_order_relaxed);
-    }
-    // Serializes only the two publication edges which begin a snapshot or a FLIP. The long-running
     // operations never hold this mutex: after either publishes Preparing/Planning, the other's
     // atomic state check is sufficient to refuse it.
     std::mutex& shape_transition_mutex() { return shape_transition_mu_; }
-#if TOMO_SPLIT_BUILD  // FLIP maneuver counters (tomokv-split)
-    uint32_t flip_coordinator() const { return flip_coordinator_; }
-    uint32_t flip_target_io() const { return flip_target_io_.load(std::memory_order_acquire); }
-    uint32_t flip_target_ex() const { return flip_target_ex_.load(std::memory_order_acquire); }
-    uint64_t flip_completed() const { return flip_completed_.load(std::memory_order_relaxed); }
-    uint64_t flip_refused() const { return flip_refused_.load(std::memory_order_relaxed); }
-    uint64_t flip_last_transfers() const {
-        return flip_last_transfers_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_clients_transferred() const {
-        return flip_clients_transferred_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_skipped_class(unsigned kind) const {
-        return flip_skipped_class_[kind].load(std::memory_order_relaxed);
-    }
-    uint64_t flip_refused_class(unsigned kind) const {
-        return flip_refused_class_[kind].load(std::memory_order_relaxed);
-    }
-    void flip_note_immovable_refusal(unsigned kind, const char* reason);
-    bool flip_blocked_dispatch_allowed(uint32_t tid) const;
-    uint64_t flip_late_output() const { return flip_late_output_.load(std::memory_order_relaxed); }
-    uint64_t flip_output_transferred() const {
-        return flip_output_transferred_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_session_clients_transferred() const {
-        return flip_session_clients_transferred_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_refused_s2() const { return flip_refused_s2_.load(std::memory_order_relaxed); }
-    uint64_t flip_refused_close() const {
-        return flip_refused_close_.load(std::memory_order_relaxed);
-    }
-    void flip_note_session_transferred() {
-        flip_session_clients_transferred_.fetch_add(1, std::memory_order_relaxed);
-    }
-    // One reason/counter per refused episode. A close racing ClientCommit either
-    // wins this lock and requests rollback, or holds its pin until completion.
-    // Cleanup must not publish into executor lanes that have already acknowledged.
-    void flip_note_session_refusal(bool s2) {
-        std::lock_guard<std::mutex> lock(flip_error_mu_);
-        const auto stage = flip_stage();
-        if (stage < FlipStage::IoDrain || stage >= FlipStage::ClientCommit) return;
-        bool expected = false;
-        if (!flip_failed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
-            return;
-        flip_error_ = s2 ? "ERR FLIP refused: prepared but unpublished MULTI/WATCH state"
-                         : "ERR FLIP refused: a pinned connection closed";
-        (s2 ? flip_refused_s2_ : flip_refused_close_).fetch_add(1, std::memory_order_relaxed);
-    }
-    double flip_bucket_weight_spread_before() const {
-        return flip_bucket_weight_spread_before_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double flip_bucket_weight_spread_after() const {
-        return flip_bucket_weight_spread_after_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double flip_client_weight_spread_before() const {
-        return flip_client_weight_spread_before_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    double flip_client_weight_spread_after() const {
-        return flip_client_weight_spread_after_.load(std::memory_order_relaxed) / 1024.0;
-    }
-    uint64_t flip_bucket_bytes_spread_before() const {
-        return flip_bucket_bytes_spread_before_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_bucket_bytes_spread_after() const {
-        return flip_bucket_bytes_spread_after_.load(std::memory_order_relaxed);
-    }
-    void flip_note_client_transferred(uint64_t id, uint32_t destination) {
-        flip_clients_transferred_.fetch_add(1, std::memory_order_relaxed);
-        if (flip_stage() != FlipStage::Idle)
-            flip_active_transfers_.fetch_add(1, std::memory_order_relaxed);
-        if (client_lb_signals_enabled()) {
-            std::lock_guard<std::mutex> lock(lb_signal_mu_);
-            const auto found = lb_clients_.find(id);
-            if (found != lb_clients_.end()) found->second.owner = destination;
-        }
-    }
-    void flip_note_refused() { flip_refused_.fetch_add(1, std::memory_order_relaxed); }
-    uint64_t flip_conservation_checks() const {
-        return flip_conservation_checks_.load(std::memory_order_relaxed);
-    }
-    uint64_t flip_conservation_violations() const {
-        return flip_conservation_violations_.load(std::memory_order_relaxed);
-    }
-#endif
     void set_loading(bool loading) { loading_.store(loading ? 1u : 0u, std::memory_order_release); }
-    bool loading_begin() {
+    bool loading_begin(bool at_boundary = false) {
         // Runtime DEBUG loads and placement transitions use the same short admission edge as
         // snapshots. This makes "refuse while loading" exact even when two IO owners parse the
-        // commands concurrently.
+        // commands concurrently. Loaders exclude each other: two images must never interleave.
+        // A dispatched loader holds a database boundary, the one transition it may run in.
         std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
-        if (placement_transition_active()) return false;
-        loading_.fetch_add(1, std::memory_order_acq_rel);
-        return true;
+        if (!at_boundary) (void)handoff_withdraw();
+        if (at_boundary ? boundary_stage() != BoundaryStage::DatabaseRun
+                        : placement_transition_active())
+            return false;
+        uint32_t idle = 0;
+        return loading_.compare_exchange_strong(idle, 1, std::memory_order_acq_rel);
     }
     void loading_end() {
         if (loading_.fetch_sub(1, std::memory_order_acq_rel) == 0) std::abort();
     }
     bool loading() const { return loading_.load(std::memory_order_acquire) != 0; }
 
-#if TOMO_SPLIT_BUILD  // FLIP plan accessors (tomokv-split)
-    bool flip_is_candidate(uint32_t tid) const {
-        return tid < nthreads() && flip_convert_[tid] != Role::Idle;
-    }
-    Role flip_candidate_target(uint32_t tid) const {
-        return tid < nthreads() ? flip_convert_[tid] : Role::Idle;
-    }
-    Role flip_final_role(uint32_t tid) const {
-        if (tid >= nthreads()) return Role::Idle;
-        return flip_convert_[tid] == Role::Idle ? thread(tid).role() : flip_convert_[tid];
-    }
-    uint32_t flip_incoming_clients(uint32_t tid) const {
-        return tid < nthreads() ? flip_incoming_clients_[tid].load(std::memory_order_acquire) : 0;
-    }
-    uint32_t flip_client_destination(uint32_t source, uint32_t ordinal) const {
-        if (source >= nthreads() || ordinal >= flip_client_destinations_[source].size())
-            return UINT32_MAX;
-        return flip_client_destinations_[source][ordinal];
-    }
-    // Only the source IO reads its own row, at ClientPrepare. Every planned Client* stays allocated
-    // until then: the source holds each close before it leaves ThreadCtx::clients from its IoDrain
-    // acknowledgement on (IoLoop::flip_close_pin_), so no planned connection can be reaped.
-    Client* flip_client_at(uint32_t source, uint32_t ordinal) const {
-        if (source >= nthreads() || ordinal >= flip_client_plan_[source].size()) return nullptr;
-        return flip_client_plan_[source][ordinal];
-    }
-    uint32_t flip_client_quota(uint32_t tid) const {
-        return tid < nthreads() ? flip_client_quota_[tid].load(std::memory_order_acquire) : 0;
-    }
-    // A planned connection that was already closing at its source's ClientPrepare never moves.
-    // Its destination expects one connection fewer; a surviving source keeps it (pinned until the
-    // FLIP retires), while a converting source finishes its close before ClientInstall.
-    void flip_drop_planned_client(uint32_t source, uint32_t destination, bool source_keeps) {
-        if (source >= nthreads() || destination >= nthreads()) std::abort();
-        if (flip_client_quota_[destination].fetch_sub(1, std::memory_order_relaxed) == 0)
-            std::abort();
-        if (source_keeps) flip_client_quota_[source].fetch_add(1, std::memory_order_relaxed);
-        flip_dropped_client_transfers_.fetch_add(1, std::memory_order_relaxed);
-    }
-    // The source's own row is private to it from ClientPrepare on; a forgotten entry is never
-    // dereferenced again, so a dropped connection may finish closing and be reaped.
-    void flip_forget_planned_client(uint32_t source, uint32_t ordinal) {
-        if (source >= nthreads() || ordinal >= flip_client_plan_[source].size()) std::abort();
-        flip_client_plan_[source][ordinal] = nullptr;
-    }
-#endif
     // Signal-safe read of a pending SIGTERM/SIGINT stop that the save cron has not yet served.
     bool signal_shutdown_pending() const {
         return live_save_armed_.load(std::memory_order_acquire) & kSignalShutdown;
     }
-#if TOMO_SPLIT_BUILD  // FLIP planning (tomokv-split)
-    uint32_t flip_shard_destination(uint32_t sid) const {
-        return sid < nshards() ? flip_shard_destination_[sid] : UINT32_MAX;
-    }
-    void flip_note_bucket_transferred() {
-        if (flip_stage() == FlipStage::Idle) std::abort();
-        flip_active_transfers_.fetch_add(1, std::memory_order_relaxed);
-    }
-    // Called after acquiring every IoDrain ack: no acceptor can create another
-    // reservation, but a handoff posted after its target's ack may still be landing.
-    // Acquire each landing release before the coordinator reads private client vectors.
-    // The disabled knob has no array and needs neither a scan nor an allocation.
-    bool flip_accept_handoffs_drained() const {
-        if (!accept_inflight_) return true;
-        uint64_t pending = 0;
-        for (uint32_t tid : placement_.ifid_threads()) pending += accept_inflight(tid);
-        return pending == 0;
-    }
 
-    // The FLIP coordinator builds client assignments after acquiring every IoDrain ack
-    // and observing zero outstanding accept reservations. IO client vectors then remain
-    // frozen and close-pinned until plan publication;
-    // coordinator_client is borrowed and, if present, stays on its source. This writes
-    // Server plan vectors/quotas for a later release stage, without moving clients.
-    // Returns false with error on conservation, capacity, partition or allocation failure;
-    // partial plan state remains for refusal/rollback. Impossible assignment ids abort.
-    bool flip_build_client_plan(Client* coordinator_client, std::string& error) {
-        if (!flip_surviving_io_count_) {
-            error = "ERR FLIP would leave no connection owner";
-            return false;
-        }
-
-        uint64_t total64 = 0;
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            if (thread(tid).role() != Role::Ifid) continue;
-            total64 += thread(tid).client_count();
-        }
-        if (total64 > UINT32_MAX || total64 != live_clients()) {
-            error = "ERR FLIP connection ownership count is not conserved";
-            return false;
-        }
-        const uint32_t total = static_cast<uint32_t>(total64);
-        // Every IO releases its IoDrain ack after its own accepts, closes, pending
-        // handoffs and ordered LB/UNIX moves settle. With accept balancing, another
-        // IO may have posted to an already-acked target. The coordinator acquires all
-        // acks and waits for those reservations to land before reading these vectors.
-        // flip_close_pin_ holds closes before remove_client and new accepted fds are
-        // retained. The next vector write follows this plan's IoPrepare publication.
-        flip_dropped_client_transfers_.store(0, std::memory_order_relaxed);
-        try {
-            for (uint32_t tid = 0; tid < nthreads(); tid++) {
-                flip_client_destinations_[tid].clear();
-                flip_client_plan_[tid].clear();
-                flip_client_quota_[tid].store(0, std::memory_order_relaxed);
-                flip_incoming_clients_[tid].store(0, std::memory_order_relaxed);
-                flip_source_clients_[tid].store(0, std::memory_order_relaxed);
-            }
-            std::vector<uint32_t> targets(flip_surviving_io_,
-                                          flip_surviving_io_ + flip_surviving_io_count_);
-            std::vector<WeightedLbItem> items;
-            std::vector<Client*> clients;
-            items.reserve(total);
-            clients.reserve(total);
-            const bool weighted_client = client_lb_signals_enabled();
-            bool coordinator_seen = coordinator_client == nullptr;
-            for (uint32_t owner = 0; owner < nthreads(); owner++) {
-                if (thread(owner).role() != Role::Ifid) continue;
-                for (Client* client : thread(owner).clients()) {
-                    const bool pinned = coordinator_client && client == coordinator_client;
-                    coordinator_seen |= pinned;
-                    items.push_back({client->id(), owner,
-                                     weighted_client ? lb_client_weight(client->id()) : 0.0,
-                                     pinned});
-                    clients.push_back(client);
-                }
-            }
-            if (items.size() != total || !coordinator_seen) {
-                error = "ERR FLIP coordinator connection left the ownership set";
-                return false;
-            }
-            std::vector<WeightedLbAssignment> assignments;
-            if (!weighted_lb_partition(items, targets, assignments) ||
-                assignments.size() != items.size()) {
-                error = "ERR FLIP cannot satisfy weighted client and coordinator constraints";
-                return false;
-            }
-
-            uint32_t lanes[kMaxThreads][kMaxThreads] = {};
-            double before[kMaxThreads] = {};
-            double after[kMaxThreads] = {};
-            uint32_t planned = 0;
-            for (uint32_t i = 0; i < assignments.size(); i++) {
-                const WeightedLbAssignment& assignment = assignments[i];
-                if (assignment.id != clients[i]->id() || assignment.source >= nthreads() ||
-                    assignment.destination >= nthreads())
-                    std::abort();
-                before[assignment.source] += assignment.weight;
-                after[assignment.destination] += assignment.weight;
-                flip_client_quota_[assignment.destination].fetch_add(1, std::memory_order_relaxed);
-                if (assignment.source == assignment.destination) continue;
-                flip_client_plan_[assignment.source].push_back(clients[i]);
-                flip_client_destinations_[assignment.source].push_back(assignment.destination);
-                lanes[assignment.source][assignment.destination]++;
-                flip_incoming_clients_[assignment.destination].fetch_add(1,
-                                                                         std::memory_order_relaxed);
-                planned++;
-            }
-            const uint32_t low = total / flip_surviving_io_count_;
-            const uint32_t high = low + (total % flip_surviving_io_count_ != 0);
-            double before_min = 0, before_max = 0, after_min = 0, after_max = 0;
-            bool before_first = true, after_first = true;
-            for (uint32_t tid = 0; tid < nthreads(); tid++) {
-                if (thread(tid).role() == Role::Ifid) {
-                    if (before_first)
-                        before_min = before_max = before[tid];
-                    else {
-                        before_min = std::min(before_min, before[tid]);
-                        before_max = std::max(before_max, before[tid]);
-                    }
-                    before_first = false;
-                }
-            }
-            for (uint32_t target : targets) {
-                const uint32_t quota = flip_client_quota_[target].load(std::memory_order_relaxed);
-                if (quota < low || quota > high) {
-                    error = "ERR FLIP weighted client plan violates count balance";
-                    return false;
-                }
-                if (after_first)
-                    after_min = after_max = after[target];
-                else {
-                    after_min = std::min(after_min, after[target]);
-                    after_max = std::max(after_max, after[target]);
-                }
-                after_first = false;
-            }
-            flip_client_weight_spread_before_.store(
-                static_cast<uint64_t>((before_max - before_min) * 1024.0 + 0.5),
-                std::memory_order_relaxed);
-            flip_client_weight_spread_after_.store(
-                static_cast<uint64_t>((after_max - after_min) * 1024.0 + 0.5),
-                std::memory_order_relaxed);
-            for (uint32_t source = 0; source < nthreads(); source++) {
-                if (flip_client_plan_[source].size() != flip_client_destinations_[source].size())
-                    std::abort();
-                for (uint32_t destination : targets) {
-                    if (lanes[source][destination] >
-                        thread(destination).client_transfer_free_slots(source)) {
-                        error = "ERR FLIP connection-transfer inbox capacity is insufficient";
-                        return false;
-                    }
-                }
-                flip_source_clients_[source].store(
-                    static_cast<uint32_t>(flip_client_plan_[source].size()),
-                    std::memory_order_relaxed);
-            }
-            flip_planned_client_transfers_ = planned;
-            return true;
-        } catch (const std::bad_alloc&) {
-            error = "ERR FLIP could not allocate client balance plan";
-            return false;
-        }
-    }
-    uint32_t flip_source_clients(uint32_t source) const {
-        return source < nthreads() ? flip_source_clients_[source].load(std::memory_order_acquire)
-                                   : 0;
-    }
-    // The FLIP coordinator plans whole-shard moves while ownership is quiesced and
-    // flip_convert_ names the proposed roles. Requires an intact one-owner partition
-    // and cleared quotas from flip_begin. Writes destinations/quotas and reserves
-    // worker vector capacity before any ownership edge; a later stage publishes them.
-    // False plus error refuses invalid ownership, partition/capacity or allocation
-    // failures, leaving partial plan data. Impossible assignment ids abort.
-    bool flip_reserve_shard_plan(std::string& error) {
-        if (!flip_shard_ownership_conserved()) {
-            error = "ERR FLIP shard ownership is not a complete one-owner partition";
-            return false;
-        }
-        try {
-            std::vector<uint32_t> executors;
-            for (uint32_t tid = 0; tid < nthreads(); tid++)
-                if (flip_final_role(tid) == Role::Ex) executors.push_back(tid);
-            if (executors.empty()) {
-                error = "ERR FLIP would leave no bucket owner";
-                return false;
-            }
-            std::vector<WeightedLbItem> items;
-            items.reserve(nshards());
-            const bool weighted_key = key_lb_signals_enabled();
-            if (weighted_key) {
-                lb_gather_key_evidence(items, now_ns() / 1000000, 0);
-            } else {
-                for (uint32_t sid = 0; sid < nshards(); sid++)
-                    items.push_back(
-                        {sid, worker_of_shard(static_cast<int32_t>(sid)), 0.0, false, 0.0});
-            }
-            for (const auto& item : items) {
-                if (item.owner >= nthreads()) {
-                    error = "ERR FLIP shard ownership names an invalid thread";
-                    return false;
-                }
-            }
-            std::sort(executors.begin(), executors.end());
-            std::vector<WeightedLbAssignment> assignments;
-            if (!weighted_lb_partition(items, executors, assignments) ||
-                assignments.size() != items.size()) {
-                error = "ERR FLIP cannot satisfy weighted bucket and count constraints";
-                return false;
-            }
-
-            uint32_t incoming[kMaxThreads] = {};
-            double before_weight[kMaxThreads] = {};
-            double after_weight[kMaxThreads] = {};
-            double before_bytes[kMaxThreads] = {};
-            double after_bytes[kMaxThreads] = {};
-            for (uint32_t sid = 0; sid < nshards(); sid++)
-                flip_shard_destination_[sid] = UINT32_MAX;
-            uint32_t moves = 0;
-            for (const WeightedLbAssignment& assignment : assignments) {
-                if (assignment.id >= nshards() || assignment.destination >= nthreads())
-                    std::abort();
-                const uint32_t sid = static_cast<uint32_t>(assignment.id);
-                flip_shard_destination_[sid] = assignment.destination;
-                flip_bucket_quota_[assignment.destination]++;
-                before_weight[assignment.source] += assignment.weight;
-                after_weight[assignment.destination] += assignment.weight;
-                before_bytes[assignment.source] += assignment.secondary;
-                after_bytes[assignment.destination] += assignment.secondary;
-                if (assignment.source != assignment.destination) {
-                    incoming[assignment.destination]++;
-                    moves++;
-                }
-            }
-            const uint32_t low = nshards() / static_cast<uint32_t>(executors.size());
-            const uint32_t high = low + (nshards() % executors.size() != 0);
-            double bw_min = 0, bw_max = 0, aw_min = 0, aw_max = 0;
-            double bb_min = 0, bb_max = 0, ab_min = 0, ab_max = 0;
-            bool before_first = true, after_first = true;
-            for (uint32_t tid = 0; tid < nthreads(); tid++) {
-                if (thread(tid).role() != Role::Ex) continue;
-                if (before_first) {
-                    bw_min = bw_max = before_weight[tid];
-                    bb_min = bb_max = before_bytes[tid];
-                } else {
-                    bw_min = std::min(bw_min, before_weight[tid]);
-                    bw_max = std::max(bw_max, before_weight[tid]);
-                    bb_min = std::min(bb_min, before_bytes[tid]);
-                    bb_max = std::max(bb_max, before_bytes[tid]);
-                }
-                before_first = false;
-            }
-            for (uint32_t tid : executors) {
-                if (flip_bucket_quota_[tid] < low || flip_bucket_quota_[tid] > high) {
-                    error = "ERR FLIP weighted bucket plan violates count balance";
-                    return false;
-                }
-                if (after_first) {
-                    aw_min = aw_max = after_weight[tid];
-                    ab_min = ab_max = after_bytes[tid];
-                } else {
-                    aw_min = std::min(aw_min, after_weight[tid]);
-                    aw_max = std::max(aw_max, after_weight[tid]);
-                    ab_min = std::min(ab_min, after_bytes[tid]);
-                    ab_max = std::max(ab_max, after_bytes[tid]);
-                }
-                after_first = false;
-                if (!reserve_shard_capacity(tid, incoming[tid])) {
-                    error = "ERR FLIP could not reserve executor shard ownership";
-                    return false;
-                }
-            }
-            flip_bucket_weight_spread_before_.store(
-                static_cast<uint64_t>((bw_max - bw_min) * 1024.0 + 0.5), std::memory_order_relaxed);
-            flip_bucket_weight_spread_after_.store(
-                static_cast<uint64_t>((aw_max - aw_min) * 1024.0 + 0.5), std::memory_order_relaxed);
-            flip_bucket_bytes_spread_before_.store(static_cast<uint64_t>(bb_max - bb_min + 0.5),
-                                                   std::memory_order_relaxed);
-            flip_bucket_bytes_spread_after_.store(static_cast<uint64_t>(ab_max - ab_min + 0.5),
-                                                  std::memory_order_relaxed);
-            flip_planned_shard_transfers_ = moves;
-            return true;
-        } catch (const std::bad_alloc&) {
-            error = "ERR FLIP could not allocate bucket balance plan";
-            return false;
-        }
-    }
-
-#endif
-    // The monitor alone gathers and searches. The IO tail only installs a finished result.
-    bool lb_controller_tick(uint32_t coordinator, uint64_t now_ms);
-    bool lb_consume_plan(uint32_t coordinator);
+    // Called only by the idle destination after a paid, matched offer.
+    bool lb_controller_tick(uint32_t observer, const pull::Proposal&, const pull::Connections&);
+    void lb_withdraw_for_capture();  // under shape_transition_mutex()
     // DEBUG-only admission from the destination IO thread; ordinary LB uses its controller.
+#ifdef TOMO_TEST_CLIENT_MOVE
     bool lb_debug_move_client(uint64_t id, uint32_t destination, std::string& error);
+#endif
     void monitor_controllers();
+    void wake_for_clock();
+    // On a beat of a worker's cron: the main thread samples for INFO as long as somebody works.
+    void ring_main() { main_wait_.ring(); }
 
-    // Offline kind-A behavior-control targets; production does not call these bodies.
-    // tools/lbplanner_pad.py verifies each retarget and all other executable bytes.
-    bool lb_controller_tick_pad(uint32_t coordinator, uint64_t now_ms);
-    void monitor_controllers_pad();
-    bool /* TOMO_TOOL_BIND lb_cron_writer_pad */ lb_cron_writer_pad(uint32_t tid) const {
-        if (!lb_controller_enabled() || flip_dispatch_paused()) return false;
-        for (uint32_t candidate = 0; candidate < nthreads(); candidate++)
-            if (thread(candidate).role() == Role::Ifid) return candidate == tid;
-        return false;
-    }
-    bool /* TOMO_TOOL_BIND lb_should_pause_pad */ lb_should_pause_pad(uint32_t owner,
-                                                                      uint64_t id) const {
-        const LbStage stage = lb_stage();
-        return stage == LbStage::IoDrain || stage == LbStage::ExDrain ||
-               (stage == LbStage::ClientDrain && lb_client_move_.source == owner &&
-                lb_client_move_.id == id);
-    }
-    LbClientMove /* TOMO_TOOL_BIND lb_client_move_pad */ lb_client_move_pad() const {
-        return lb_client_move_;
-    }
-
-    bool lb_commit_shard_plan(uint64_t now_ms) {
-        std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
-        if (lb_stage() != LbStage::ExDrain || !lb_all_ex_acked()) return false;
-        uint32_t incoming[kMaxThreads] = {};
-        for (const LbShardMove& move : lb_shard_moves_) incoming[move.destination]++;
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            if (!incoming[tid]) continue;
-            if (!reserve_shard_capacity(tid, incoming[tid])) {
-                lb_capacity_refused_.fetch_add(1, std::memory_order_relaxed);
-                lb_stage_.store(LbStage::Idle, std::memory_order_release);
-                lb_deadline_ns_.store(0, std::memory_order_release);
-                return false;
-            }
-        }
-        for (const LbShardMove& move : lb_shard_moves_) {
-            if (!transfer_shard_quiesced(static_cast<int32_t>(move.sid), move.source,
-                                         move.destination))
-                std::abort();
-            {
-                std::lock_guard<std::mutex> lock(lb_signal_mu_);
-                lb_shard_last_move_ms_[move.sid] = now_ms;
-            }
-            lb_bucket_moves_.fetch_add(1, std::memory_order_relaxed);
-            if (placement_.domain_of_thread(move.source) !=
-                placement_.domain_of_thread(move.destination))
-                lb_bucket_cross_domain_moves_.fetch_add(1, std::memory_order_relaxed);
-        }
-        lb_note_transfer(static_cast<uint32_t>(lb_shard_moves_.size()));
-        lb_stage_.store(LbStage::Idle, std::memory_order_release);
-        lb_deadline_ns_.store(0, std::memory_order_release);
-        return true;
-    }
-
-    void lb_note_transfer(uint32_t count) {
-        const uint64_t deadline = lb_deadline_ns();
-        if (!lb_policy_ || !deadline) return;
-        const uint64_t started = deadline - lb_move_timeout_ns(lb_stage() == LbStage::ClientMoving);
-        const uint64_t finished = now_ns();
-        if (finished >= started) lb_policy_->note_transfer(finished - started, count);
-    }
-
-    bool lb_client_move_started(uint64_t id, uint64_t now_ms) {
-        std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
-        if (lb_client_move_.id != id) return false;
-        LbStage expected = LbStage::ClientDrain;
-        if (!lb_stage_.compare_exchange_strong(expected, LbStage::ClientMoving,
-                                               std::memory_order_acq_rel))
-            return false;
-        {
-            std::lock_guard<std::mutex> lock(lb_signal_mu_);
-            const auto found = lb_clients_.find(id);
-            if (found != lb_clients_.end()) found->second.last_move_ms = now_ms;
-        }
-        lb_client_inflight_id_.store(id, std::memory_order_release);
-        return true;
-    }
-    void lb_refuse_client_request() {
-        std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
-        if (lb_stage() != LbStage::ClientDrain) return;
-        lb_client_refused_.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        const auto found = lb_clients_.find(lb_client_move_.id);
-        if (found != lb_clients_.end()) found->second.last_move_ms = now_ns() / 1000000ull;
-        lb_stage_.store(LbStage::Idle, std::memory_order_release);
-        lb_deadline_ns_.store(0, std::memory_order_release);
-    }
-    void lb_client_move_committed(uint64_t id, uint32_t source, uint32_t destination) {
-        uint64_t expected = id;
-        if (!lb_client_inflight_id_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel))
-            return;
-        lb_client_moves_.fetch_add(1, std::memory_order_relaxed);
-        if (placement_.domain_of_thread(source) != placement_.domain_of_thread(destination))
-            lb_client_cross_domain_moves_.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(lb_signal_mu_);
-        const auto found = lb_clients_.find(id);
-        if (found != lb_clients_.end()) found->second.owner = destination;
-        lb_note_transfer(1);
-        lb_stage_.store(LbStage::Idle, std::memory_order_release);
-        lb_deadline_ns_.store(0, std::memory_order_release);
-    }
-    void lb_client_move_cancelled(uint64_t id) {
-        uint64_t expected = id;
-        if (lb_client_inflight_id_.compare_exchange_strong(expected, 0,
-                                                           std::memory_order_acq_rel)) {
-            lb_client_refused_.fetch_add(1, std::memory_order_relaxed);
-            lb_stage_.store(LbStage::Idle, std::memory_order_release);
-            lb_deadline_ns_.store(0, std::memory_order_release);
-        }
-    }
-    bool lb_timed_out() const {
-        const uint64_t deadline = lb_deadline_ns();
-        return deadline && now_ns() >= deadline;
-    }
+#include "client_transfer.inc"
     // Only IO control tails and (in debug builds) the already-taken parse hold call these.
-    bool lb_drain_pass_expired(uint32_t tid, LbStage stage);
     bool lb_refuse_stalled(uint64_t epoch, LbStallReason reason);
     void lb_debug_park(uint32_t tid, uint64_t bytes);
     void lb_stall_info(std::string& out) const;
     void lb_stage_timed_out();
-#if TOMO_SPLIT_BUILD  // FLIP admission (tomokv-split)
-    bool flip_timed_out() const {
-        return flip_deadline_ns_.load(std::memory_order_acquire) != 0 &&
-               now_ns() >= flip_deadline_ns_.load(std::memory_order_acquire);
-    }
-    // Admit a split-mode role change. The FLIP command calls on its IO coordinator;
-    // the automatic controller calls on the monitor thread and names an IO coordinator.
-    // The coordinator's request-side reservation hook therefore runs on the caller's thread.
-    // Serializes with other shape transitions; coordinator must remain IO and target counts must conserve
-    // threads/SMT pairs. Publishes Planning, then an epoch-tagged IoDrain plan with release
-    // ordering; it does not move clients or shards. Supersedes uncommitted LB plans.
-    // Returns false with error on refusal, retaining the requested target for reporting
-    // after admission. A same-shape request completes immediately. Allocation exceptions
-    // are not generally caught; the stage machine handles subsequent drains/timeouts.
-    bool flip_begin(uint32_t target_io, uint32_t target_ex, uint32_t coordinator,
-                    std::string& error, uint64_t observed_completed = UINT64_MAX) {
-        // Phase 1: serialize admission and refuse incompatible runtime state.
-        if (cfg_.thread_mode == ThreadMode::Fused) {
-            error = "ERR FLIP is unavailable with --thread-mode 1s: threads are fused";
-            return false;
-        }
-        std::lock_guard<std::mutex> transition_lock(shape_transition_mu_);
-        if (cfgfix_control_busy(*this)) {
-            error = "ERR FLIP is not allowed during a listener reconfiguration";
-            return false;
-        }
-        // The automatic controller's evidence belongs to this completion epoch.
-        // Check under admission's lock so a manual completion between its sample
-        // and this call cannot be silently acknowledged as part of the new move.
-        if (observed_completed != UINT64_MAX && flip_completed() != observed_completed) {
-            error = "ERR FLIP controller evidence was superseded by a completed FLIP";
-            return false;
-        }
-        const LbStage live_lb_stage = lb_stage();
-        if (live_lb_stage == LbStage::IoDrain || live_lb_stage == LbStage::ExDrain ||
-            live_lb_stage == LbStage::ClientDrain || live_lb_stage == LbStage::PlanReady) {
-            // An explicit shape change wins over an uncommitted cron candidate. No ownership edge
-            // exists in either stage, so withdrawing it is exact. A ClientMoving request has
-            // already crossed its reversible preflight; FLIP admits it and IoDrain waits for that
-            // in-flight transfer to settle before it counts or moves any connection.
-            lb_transition_refused_.fetch_add(1, std::memory_order_relaxed);
-            lb_stage_.store(LbStage::Idle, std::memory_order_release);
-            lb_deadline_ns_.store(0, std::memory_order_release);
-        }
-        if (coordinator < nthreads() && thread(coordinator).role() == Role::Ifid &&
-            flip_stage() == FlipStage::Idle && !thread(coordinator).reserve_listener_handover()) {
-            error = "ERR FLIP could not reserve listener and descriptor state";
-            return false;
-        }
-        FlipStage expected = FlipStage::Idle;
-        if (!flip_stage_.compare_exchange_strong(expected, FlipStage::Planning,
-                                                 std::memory_order_acq_rel)) {
-            error = "ERR a FLIP is already in progress";
-            flip_refused_.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        // Publish target intent before validation so a refused request remains visible
-        // as live != target in the report.
-        flip_target_io_.store(target_io, std::memory_order_release);
-        flip_target_ex_.store(target_ex, std::memory_order_release);
-        auto refuse = [&](const std::string& message) {
-            error = message;
-            flip_refused_.fetch_add(1, std::memory_order_relaxed);
-            flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-            return false;
-        };
-        if (!target_io || !target_ex)
-            return refuse("ERR FLIP requires at least one io and one ex thread");
-        if (static_cast<uint64_t>(target_io) + static_cast<uint64_t>(target_ex) != nthreads())
-            return refuse("ERR FLIP io + ex must equal the existing total thread count");
-        if (smt_mode_ && ((target_io & 1u) || (target_ex & 1u)))
-            return refuse(flip_smt_pairing_error(target_io));
-        if (coordinator >= nthreads() || thread(coordinator).role() != Role::Ifid)
-            return refuse("ERR FLIP coordinator is not a live io thread");
-        if (loading()) return refuse("ERR FLIP is not allowed while loading");
-        if (snapshot_.in_progress()) return refuse("ERR FLIP is not allowed during a snapshot");
-        if (role_count(Role::Ifid) + role_count(Role::Ex) != nthreads())
-            return refuse("ERR FLIP thread conservation is already violated");
-        flip_conservation_check();
-        if (lb_controller_enabled()) lb_fold_signals();
+    void lb_abandon_drain(LbStage stage, uint64_t now);
 
-        // Phase 2: reset the plan and complete a same-shape request without migration.
-        const uint32_t live_io = role_count(Role::Ifid);
-        for (uint32_t tid = 0; tid < kMaxThreads; tid++) {
-            flip_convert_[tid] = Role::Idle;
-            flip_client_plan_[tid].clear();
-            flip_client_destinations_[tid].clear();
-            flip_client_quota_[tid] = 0;
-            flip_bucket_quota_[tid] = 0;
-            flip_incoming_clients_[tid].store(0, std::memory_order_relaxed);
-            flip_source_clients_[tid].store(0, std::memory_order_relaxed);
-            // Release: a control pass that reads this cleared token must then see the Planning
-            // CAS above (flip_stage_owed). A plain store on x86; the order is the C++ contract.
-            flip_ack_[tid].store(0, std::memory_order_release);
-        }
-        for (uint32_t sid = 0; sid < 256; sid++) flip_shard_destination_[sid] = UINT32_MAX;
-        flip_planned_client_transfers_ = 0;
-        flip_planned_shard_transfers_ = 0;
-        flip_active_transfers_.store(0, std::memory_order_relaxed);
-        const uint32_t conversions =
-            live_io > target_io ? live_io - target_io : target_io - live_io;
-        if (conversions == 0) {
-            // A same-split request completes without rebalancing; weighted moves belong
-            // to LB with hysteresis/cooldown. The stage machine checks quotas, RoleReady
-            // acks and completion balance that a no-op does not establish. Complete here
-            // so the caller can acknowledge Idle without running an empty migration plan.
-            flip_last_transfers_.store(0, std::memory_order_relaxed);
-            flip_completed_.fetch_add(1, std::memory_order_relaxed);
-            flip_target_io_.store(target_io, std::memory_order_release);
-            flip_target_ex_.store(target_ex, std::memory_order_release);
-            flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-            return true;
-        }
-        // Phase 3: rank eligible workers/SMT pairs and distribute conversions across domains.
-        struct RoleUnit {
-            uint32_t first = UINT32_MAX;
-            uint32_t second = UINT32_MAX;
-            double occupancy = 0;
-        };
-        RoleUnit units[kMaxThreads];
-        uint32_t unit_count = 0;
-        uint32_t selected = 0;
-        if (target_io < live_io) {
-            // The AOF writer and its SMT sibling cannot convert IO-to-EX: only IO
-            // services AofIo CQEs during normal operation. Physical-worker shutdown
-            // drains it after owners stop posting. The UNIX-listener owner also stays IO
-            // because it cannot leave that role without transferring its listener.
-            const uint32_t aof_writer = aof_.writer_tid();
-            for (uint32_t tid : placement_.ifid_threads()) {
-                if (!smt_mode_) {
-                    if (tid == coordinator || tid == aof_writer || tid == unix_owner_tid_) continue;
-                    units[unit_count++] = {tid, UINT32_MAX, lb_thread_occupancy(tid)};
-                    continue;
-                }
-                const uint32_t peer = placement_.smt_peer(tid);
-                if (peer >= nthreads() || tid < peer) continue;
-                if (tid == coordinator || peer == coordinator || tid == aof_writer ||
-                    peer == aof_writer || tid == unix_owner_tid_ || peer == unix_owner_tid_)
-                    continue;
-                units[unit_count++] = {
-                    tid, peer, (lb_thread_occupancy(tid) + lb_thread_occupancy(peer)) * 0.5};
-            }
-        } else {
-            for (uint32_t tid : placement_.ex_threads()) {
-                if (!smt_mode_) {
-                    units[unit_count++] = {tid, UINT32_MAX, lb_thread_occupancy(tid)};
-                    continue;
-                }
-                const uint32_t peer = placement_.smt_peer(tid);
-                if (peer >= nthreads() || tid < peer) continue;
-                units[unit_count++] = {
-                    tid, peer, (lb_thread_occupancy(tid) + lb_thread_occupancy(peer)) * 0.5};
-            }
-        }
-        std::sort(units, units + unit_count, [](const RoleUnit& a, const RoleUnit& b) {
-            if (a.occupancy != b.occupancy) return a.occupancy < b.occupancy;
-            return a.first > b.first;  // Zero/equal occupancy breaks ties by descending thread id.
-        });
-        // Distribute conversions across L3 domains: choose the domain with the fewest
-        // selected units, breaking ties by remaining candidates. Occupancy ranks units
-        // within that domain. This prevents cold/equal signals and reverse-id ties from
-        // concentrating all conversions in the highest-numbered domain.
-        const Role target_role = target_io < live_io ? Role::Ex : Role::Ifid;
-        uint32_t unit_domain[kMaxThreads];
-        uint32_t domain_taken[kMaxThreads] = {};
-        uint32_t domain_left[kMaxThreads] = {};
-        bool unit_used[kMaxThreads] = {};
-        uint32_t max_domain = 0;
-        for (uint32_t i = 0; i < unit_count; i++) {
-            unit_domain[i] = placement_.domain_of_thread(units[i].first);
-            if (unit_domain[i] >= kMaxThreads) unit_domain[i] = 0;
-            domain_left[unit_domain[i]]++;
-            max_domain = std::max(max_domain, unit_domain[i]);
-        }
-        while (selected < conversions) {
-            uint32_t pick_domain = UINT32_MAX;
-            for (uint32_t d = 0; d <= max_domain; d++) {
-                if (!domain_left[d]) continue;
-                if (pick_domain == UINT32_MAX || domain_taken[d] < domain_taken[pick_domain] ||
-                    (domain_taken[d] == domain_taken[pick_domain] &&
-                     domain_left[d] > domain_left[pick_domain]))
-                    pick_domain = d;
-            }
-            if (pick_domain == UINT32_MAX) break;  // no candidates anywhere: caught below
-            for (uint32_t i = 0; i < unit_count; i++) {
-                if (unit_used[i] || unit_domain[i] != pick_domain) continue;
-                unit_used[i] = true;
-                domain_taken[pick_domain]++;
-                domain_left[pick_domain]--;
-                flip_convert_[units[i].first] = target_role;
-                selected++;
-                if (units[i].second != UINT32_MAX) {
-                    flip_convert_[units[i].second] = target_role;
-                    selected++;
-                }
-                break;
-            }
-        }
-        if (selected != conversions)
-            return refuse(
-                "ERR FLIP cannot select enough movable threads (coordinator/AOF/UNIX owner pinned)");
-        if (!flip_candidate_pairs_conserved())
-            return refuse("ERR FLIP candidate plan would split an SMT sibling pair");
-
-        flip_surviving_io_count_ = 0;
-        for (uint32_t tid = 0; tid < nthreads(); tid++)
-            if (flip_final_role(tid) == Role::Ifid)
-                flip_surviving_io_[flip_surviving_io_count_++] = tid;
-        if (!flip_surviving_io_count_) return refuse("ERR FLIP would leave no connection owner");
-
-        // Phase 4: publish coordinator, epoch, deadline and the IO drain stage.
-        flip_coordinator_ = coordinator;
-        flip_target_io_.store(target_io, std::memory_order_release);
-        flip_target_ex_.store(target_ex, std::memory_order_release);
-        flip_failed_.store(false, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lock(flip_error_mu_);
-            flip_error_.clear();
-        }
-        flip_epoch_.fetch_add(1, std::memory_order_acq_rel);
-        flip_deadline_ns_.store(now_ns() + 5ull * 1000 * 1000 * 1000, std::memory_order_release);
-        flip_stage_.store(FlipStage::IoDrain, std::memory_order_release);
-        return true;
+    void boundary_set_stage(BoundaryStage stage) {
+        if (stage == BoundaryStage::Idle) std::abort();
+        boundary_stage_.store(stage, std::memory_order_release);
     }
-
-#endif
-    void flip_set_stage(FlipStage stage) {
-        if (stage == FlipStage::Idle) std::abort();
-        flip_stage_.store(stage, std::memory_order_release);
+    void boundary_ack(uint32_t tid, BoundaryStage stage) {
+        const uint64_t token = (boundary_epoch() << 8) | static_cast<uint8_t>(stage);
+        boundary_ack_[tid].store(token, std::memory_order_release);
     }
-    void flip_ack(uint32_t tid, FlipStage stage) {
-        const uint64_t token = (flip_epoch() << 8) | static_cast<uint8_t>(stage);
-        flip_ack_[tid].store(token, std::memory_order_release);
+    bool boundary_acked(uint32_t tid, BoundaryStage stage) const {
+        const uint64_t token = (boundary_epoch() << 8) | static_cast<uint8_t>(stage);
+        return boundary_ack_[tid].load(std::memory_order_acquire) == token;
     }
-    bool flip_acked(uint32_t tid, FlipStage stage) const {
-        const uint64_t token = (flip_epoch() << 8) | static_cast<uint8_t>(stage);
-        return flip_ack_[tid].load(std::memory_order_acquire) == token;
-    }
-    // A control pass can be delayed after sampling a stage while that FLIP completes
     // and another begins. Testing only that stage against the new epoch could replay
     // ExInstall outside quiescence while IO refills the remasked lanes. A stage is owed
     // only if it is still live in a consistent epoch and this worker has not acked it.
-    // Read the token first: flip_begin clears it with release after publishing Planning,
+    // Read the token first: boundary_begin clears it with release after publishing Planning,
     // so observing the clear forces the later stage load to see Planning or later.
     // Reading the token after validation would lose that ordering.
     // Planning precedes the epoch increment and later stages follow it; a database
     // boundary increments from Idle. Matching epoch loads around the stage load pin it
     // to one epoch. An owed stage cannot advance without this worker's ack; failure can
     // only enter Rollback of that epoch, so the caller's eventual ack still names it.
-    __attribute__((noinline)) bool flip_stage_owed(uint32_t tid, FlipStage stage) const {
-        uint64_t token = flip_ack_[tid].load(std::memory_order_acquire);
-        const uint64_t epoch = flip_epoch();
-        const bool live = flip_stage() == stage && flip_epoch() == epoch;
+    __attribute__((noinline)) bool boundary_stage_owed(uint32_t tid, BoundaryStage stage) const {
+        uint64_t token = boundary_ack_[tid].load(std::memory_order_acquire);
+        const uint64_t epoch = boundary_epoch();
+        const bool live = boundary_stage() == stage && boundary_epoch() == epoch;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
-        if (test_flip_owed_validated_) test_flip_owed_validated_(tid, stage);
+        if (test_boundary_owed_validated_) test_boundary_owed_validated_(tid, stage);
         // Planted regression for the serverless negative control: a token read after validation.
-        if (test_flip_owed_late_token_) token = flip_ack_[tid].load(std::memory_order_acquire);
+        if (test_boundary_owed_late_token_)
+            token = boundary_ack_[tid].load(std::memory_order_acquire);
 #endif
         if (__builtin_expect(live, true))
             return token != ((epoch << 8) | static_cast<uint8_t>(stage));
         // Count a stale sample whose current epoch does not contain that stage token.
-        if (token != ((flip_epoch() << 8) | static_cast<uint8_t>(stage)))
-            flip_stale_stage_refusals_.fetch_add(1, std::memory_order_relaxed);
+        if (token != ((boundary_epoch() << 8) | static_cast<uint8_t>(stage)))
+            boundary_stale_stage_refusals_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 #ifdef TOMO_CORE_CONCURRENCY_TEST
-    // Test callback inside flip_stage_owed after epoch/stage validation.
-    inline static void (*test_flip_owed_validated_)(uint32_t, FlipStage) = nullptr;
-    inline static bool test_flip_owed_late_token_ = false;
+    // Test callback inside boundary_stage_owed after epoch/stage validation.
+    inline static void (*test_boundary_owed_validated_)(uint32_t, BoundaryStage) = nullptr;
+    inline static bool test_boundary_owed_late_token_ = false;
 #endif
-    uint64_t flip_stale_stage_refusals() const {
-        return flip_stale_stage_refusals_.load(std::memory_order_relaxed);
+    uint64_t boundary_stale_stage_refusals() const {
+        return boundary_stale_stage_refusals_.load(std::memory_order_relaxed);
     }
-#if TOMO_SPLIT_BUILD  // FLIP stage-hold diagnostic (tomokv-split)
-    // DEBUG FLIP-STAGE-HOLD delays an executor that samples an already-acked ExInstall
-    // before its owed check, until another FLIP is admitted or the bound expires.
-    // This makes stale-stage validation deterministic on both engines. Read only in
-    // a matching non-Idle control branch; zero disables the hold.
-    void set_debug_flip_stage_hold(uint16_t microseconds) {
-        debug_flip_stage_hold_us_.store(microseconds, std::memory_order_relaxed);
-    }
-    uint16_t debug_flip_stage_hold_us() const {
-        return debug_flip_stage_hold_us_.load(std::memory_order_relaxed);
-    }
-#endif
-    bool flip_all_role_acked(Role role, FlipStage stage) const {
+    bool boundary_all_acked(BoundaryStage stage) const {
         for (uint32_t tid = 0; tid < nthreads(); tid++)
-            if (thread(tid).role() == role && !flip_acked(tid, stage)) return false;
+            if (!boundary_acked(tid, stage)) return false;
         return true;
-    }
-#if TOMO_SPLIT_BUILD  // FLIP failure, roles and completion (tomokv-split)
-    void flip_note_failure(const std::string& error) {
-        bool expected = false;
-        if (!flip_failed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
-            return;
-        std::lock_guard<std::mutex> lock(flip_error_mu_);
-        flip_error_ = error;
-    }
-    bool flip_failed(std::string& error) const {
-        if (!flip_failed_.load(std::memory_order_acquire)) return false;
-        std::lock_guard<std::mutex> lock(flip_error_mu_);
-        error = flip_error_;
-        return true;
-    }
-    void flip_conservation_check(bool ready = false) {
-        flip_conservation_checks_.fetch_add(1, std::memory_order_relaxed);
-        if (role_count(Role::Ifid, ready) + role_count(Role::Ex, ready) == nthreads() &&
-            flip_live_pairs_conserved(ready))
-            return;
-        flip_conservation_violations_.fetch_add(1, std::memory_order_relaxed);
-        std::abort();
-    }
-    void flip_change_role(uint32_t tid, Role role) {
-        flip_conservation_check();
-        auto change = [&](uint32_t id) {
-            placement_.set_runtime_role(id, role);
-            thread(id).set_role(role);
-        };
-        if (!smt_mode_) {
-            change(tid);
-        } else {
-            const uint32_t peer = placement_.smt_peer(tid);
-            if (peer >= nthreads() || flip_candidate_target(peer) != role) std::abort();
-            change(tid);
-            change(peer);
-        }
-        flip_conservation_check();
-    }
-    void flip_refuse_active() {
-        flip_refused_.fetch_add(1, std::memory_order_relaxed);
-        // Retain the requested target. The no-argument report then exposes live != target after a
-        // refusal instead of erasing the only witness that the requested shape was not reached.
-        flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-        flip_deadline_ns_.store(0, std::memory_order_release);
-    }
-    void flip_complete_active() {
-        flip_validate_active();
-        flip_finish_active();
-    }
-    void flip_validate_active() {
-        flip_conservation_check();
-        flip_conservation_check(true);
-        if (!flip_shard_ownership_conserved()) std::abort();
-        if (role_count(Role::Ifid, true) != flip_target_io() ||
-            role_count(Role::Ex, true) != flip_target_ex()) {
-            flip_conservation_violations_.fetch_add(1, std::memory_order_relaxed);
-            std::abort();
-        }
-        uint32_t buckets[kMaxThreads] = {};
-        for (uint32_t sid = 0; sid < nshards(); sid++) {
-            const uint32_t owner = worker_of_shard(static_cast<int32_t>(sid));
-            if (owner >= nthreads()) std::abort();
-            buckets[owner]++;
-        }
-        uint32_t bucket_min = UINT32_MAX, bucket_max = 0;
-        uint32_t client_min = UINT32_MAX, client_max = 0;
-        // Every IO holds its closes from its IoDrain acknowledgement until this FLIP retires, so
-        // counts are exact here; only planned connections that were already closing at
-        // ClientPrepare moved a quota unit (destination -1, surviving source +1).
-        const uint32_t dropped = flip_dropped_client_transfers_.load(std::memory_order_relaxed);
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            if (thread(tid).role() == Role::Ex) {
-                if (buckets[tid] != flip_bucket_quota_[tid]) std::abort();
-                bucket_min = std::min(bucket_min, buckets[tid]);
-                bucket_max = std::max(bucket_max, buckets[tid]);
-            } else if (thread(tid).role() == Role::Ifid) {
-                const uint32_t clients = thread(tid).client_count();
-                if (clients != flip_client_quota_[tid].load(std::memory_order_relaxed))
-                    std::abort();
-                client_min = std::min(client_min, clients);
-                client_max = std::max(client_max, clients);
-            }
-        }
-        if (bucket_min == UINT32_MAX || client_min == UINT32_MAX || bucket_max - bucket_min > 1 ||
-            client_max - client_min > 1 + 2 * static_cast<uint64_t>(dropped))
-            std::abort();
-        const uint64_t transfers = flip_active_transfers_.load(std::memory_order_relaxed);
-        if (transfers + dropped !=
-            static_cast<uint64_t>(flip_planned_shard_transfers_) + flip_planned_client_transfers_)
-            std::abort();
-    }
-    void flip_finish_active() {
-        flip_last_transfers_.store(flip_active_transfers_.load(std::memory_order_relaxed),
-                                   std::memory_order_relaxed);
-        flip_completed_.fetch_add(1, std::memory_order_relaxed);
-        flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-        flip_deadline_ns_.store(0, std::memory_order_release);
     }
 
-private:
-#endif
 #if TOMO_SINGLE_DATABASE
     // Single-database identity object: no mutable mapping allocation/publication and
     // no per-Server field. The configured multi-database runtime owns its mutable map.
@@ -2345,72 +1542,7 @@ private:
 #else
     DatabaseMap databases_;
 #endif
-#if TOMO_SPLIT_BUILD  // FLIP conservation checks (tomokv-split)
-    std::string flip_smt_pairing_error(uint32_t requested_io) const {
-        std::string nearest;
-        auto add = [&](uint32_t io) {
-            if (io < 2 || io + 2 > nthreads()) return;
-            if (!nearest.empty()) nearest += " and ";
-            nearest += std::to_string(io) + ":" + std::to_string(nthreads() - io);
-        };
-        add(requested_io & ~1u);
-        add((requested_io & ~1u) + 2);
-        return "ERR FLIP SMT sibling pairs require even io/ex counts; nearest achievable splits are " +
-               nearest;
-    }
 
-    bool flip_live_pairs_conserved(bool ready) const {
-        if (!smt_mode_) return true;
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            const uint32_t peer = placement_.smt_peer(tid);
-            if (peer >= nthreads()) return false;
-            const Role role = ready ? thread(tid).ready_role() : thread(tid).role();
-            const Role peer_role = ready ? thread(peer).ready_role() : thread(peer).role();
-            if (role != peer_role) return false;
-        }
-        return true;
-    }
-
-    bool flip_candidate_pairs_conserved() const {
-        if (!smt_mode_) return true;
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            const uint32_t peer = placement_.smt_peer(tid);
-            if (peer >= nthreads()) return false;
-            const Role role =
-                flip_convert_[tid] == Role::Idle ? thread(tid).role() : flip_convert_[tid];
-            const Role peer_role =
-                flip_convert_[peer] == Role::Idle ? thread(peer).role() : flip_convert_[peer];
-            if (role != peer_role) return false;
-        }
-        return true;
-    }
-
-    bool flip_shard_ownership_conserved() const {
-        if (nshards() > 256 || router_.transfer_phase() != Router::TransferPhase::Idle)
-            return false;
-        uint8_t seen[256] = {};
-        for (uint32_t tid = 0; tid < nthreads(); tid++) {
-            const auto& owned = thread(tid).shards();
-            if (thread(tid).role() != Role::Ex && !owned.empty()) return false;
-            for (Shard* shard : owned) {
-                if (!shard || shard->id() < 0 || static_cast<uint32_t>(shard->id()) >= nshards() ||
-                    shard != shards_[static_cast<uint32_t>(shard->id())].get() ||
-                    seen[static_cast<uint32_t>(shard->id())]++ ||
-                    worker_of_shard(shard->id()) != tid)
-                    return false;
-                for (uint32_t bucket = shard->bucket_begin(); bucket < shard->bucket_end();
-                     bucket++)
-                    if (router_.shard_of_bucket(bucket) != shard->id() ||
-                        router_.owner_of_bucket(bucket) != tid)
-                        return false;
-            }
-        }
-        for (uint32_t sid = 0; sid < nshards(); sid++)
-            if (seen[sid] != 1) return false;
-        return true;
-    }
-
-#endif
 public:
     enum class ShutdownSave : uint8_t { Configured, Save, NoSave };
     SnapshotManager::StartResult shutdown(ShutdownSave save, ThreadCtx* writer, Ring* ring,
@@ -2440,14 +1572,19 @@ public:
         shutdown_timeout_seconds_.store(seconds, std::memory_order_relaxed);
     }
     uint64_t shutdown_save_deadline(uint64_t now) const {
-        return cfg_shutdown_deadline(now, shutdown_timeout_seconds_.load(std::memory_order_relaxed));
+        return cfg_shutdown_deadline(now,
+                                     shutdown_timeout_seconds_.load(std::memory_order_relaxed));
     }
+    // The same deadline for main while it waits for the stopping workers; zero is unlimited.
+    uint64_t stop_deadline() const;
     std::atomic<uint64_t> shutdown_unlimited_saves{0};
-    // Separate post-stop supervisor grace, retained for stalled worker detection.
+    // Ten silent seconds fail a wait for the owners of a save. A wait for the device is only
+    // reported after them (ShutdownStall, StopSupervisor).
     static constexpr uint64_t kShutdownSaveWaitNs = 10'000'000'000ull;
     // Signal-safe request. The elected IO owns allocation and IO, woken by the signal doorbell.
     // Keeping request and policy in the same byte prevents CONFIG SET save from losing a stop.
     bool request_signal_shutdown(bool interrupt = false);
+    void request_saving_shutdown(uint8_t flags);
     static constexpr uint8_t kSaveConfigured = 1, kSignalShutdown = 2;
     static constexpr uint8_t kScheduledBgsave = 64, kOfflineRewrite = 128;
     void schedule_bgsave();
@@ -2485,6 +1622,8 @@ public:
         }
         if (!was_armed && !clauses.empty())
             save_change_baseline_.store(save_change_total(), std::memory_order_relaxed);
+        save_changed_.store(
+            true, std::memory_order_seq_cst);  // the update below wakes the elected worker
         const uint64_t version = begin_live_config_update();
         if (clauses.empty())
             live_save_armed_.fetch_and(uint8_t(~kSaveConfigured), std::memory_order_relaxed);
@@ -2502,31 +1641,52 @@ public:
         live_client_query_buffer_limit_.store(value, std::memory_order_relaxed);
         end_live_config_update(version);
     }
-    uint32_t save_cron_pass(ThreadCtx& writer, Ring& ring) {
+    // When the elected worker has to look at the save schedule again. `soon`: in a second, because a save
+    // runs, a request waits, or a start was refused. Otherwise when the wall clock makes the next clause
+    // true that has its changes already. A clause that waits for changes needs no time: whoever makes
+    // some rings (save_changed).
+    struct SaveLook {
+        bool soon = false;
+        int64_t at_s = INT64_MAX;
+    };
+    uint32_t save_cron_pass(ThreadCtx& writer, Ring& ring, SaveLook* look = nullptr) {
+        SaveLook unasked;
+        SaveLook& next = look ? *look : unasked;
+        next = {};
         if (!save_cron_writer(writer.id())) return 0;
+        next.soon = true;
         if (live_save_armed_.load(std::memory_order_acquire) & kSignalShutdown)
             return shutdown_from_cron(writer, ring);
         if (live_save_armed_.load(std::memory_order_relaxed) & (kScheduledBgsave | kOfflineRewrite))
             return persistence_command_cron(writer, ring);
         if (snapshot_.in_progress()) return 0;
         save_cron_checks_.fetch_add(1, std::memory_order_relaxed);
+        save_changed_.exchange(false,
+                               std::memory_order_seq_cst);  // before the count, see save_changed
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         const uint64_t changes = save_changes_since_last_save();
         const std::time_t now_time = std::time(nullptr);
         const uint64_t now_s = now_time > 0 ? static_cast<uint64_t>(now_time) : 0;
         const int64_t last_signed = snapshot_.last_save_time();
         const uint64_t last_s = last_signed > 0 ? static_cast<uint64_t>(last_signed) : 0;
         bool eligible = false;
+        next.soon = false;
         {
             std::lock_guard<std::mutex> lock(save_mu_);
             for (const SaveClause& clause : save_clauses_) {
-                if (changes >= clause.changes && now_s >= last_s &&
-                    now_s - last_s > clause.seconds) {
+                if (changes < clause.changes) continue;
+                if (now_s >= last_s && now_s - last_s > clause.seconds) {
                     eligible = true;
                     break;
                 }
+                next.at_s = std::min<int64_t>(
+                    next.at_s,
+                    std::min<uint64_t>(
+                        INT64_MAX, rounds::add(last_s, rounds::add(clause.seconds, uint64_t{1}))));
             }
         }
         if (!eligible) return 0;
+        next = {true};
         std::string error;
         const SnapshotManager::StartResult result =
             snapshot_.start(*this, writer, ring, false, error);
@@ -2534,6 +1694,22 @@ public:
         scheduled_save_triggers_.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
+    // A worker made changes since its last beat. One message a second at most goes to the elected worker:
+    // the word stays up until that one looks, and he sleeps until his next look is allowed.
+    void save_changed(ThreadCtx& from, Ring& my_ring) {
+        if (!save_schedule_armed()) return;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (save_changed_.load(std::memory_order_relaxed) ||
+            save_changed_.exchange(true, std::memory_order_seq_cst))
+            return;
+        thread(save_cron_tid_.load(std::memory_order_relaxed)).tell(from, my_ring);
+    }
+    bool save_look_wanted() const {
+        const uint8_t armed = live_save_armed_.load(std::memory_order_seq_cst);
+        return ((armed & kSaveConfigured) && save_changed_.load(std::memory_order_seq_cst)) ||
+               (armed & (kScheduledBgsave | kOfflineRewrite));
+    }
+    void elect_save_cron(uint32_t tid) { save_cron_tid_.store(tid, std::memory_order_relaxed); }
 
     // Exactly one indexed acquire load on dispatch.  The normal optimized build has no bounds
     // branch; an unoptimized assertion build retains the diagnostic check.
@@ -2545,10 +1721,13 @@ public:
     }
     void set_worker_of_shard(int32_t shard_id, uint32_t thread_id) {
         if (shard_id < 0 || static_cast<uint32_t>(shard_id) >= shards_.size()) std::abort();
+        const uint64_t version = dispatch_ ? begin_live_config_update() : 0;
         Shard& sh = *shards_[static_cast<uint32_t>(shard_id)];
         router_.set_initial_owner(sh.bucket_begin(), sh.bucket_end(), thread_id);
         shard_owner_[shard_id].store(thread_id, std::memory_order_release);
+        if (reorder_learn_storage_) reorder_learn_storage_->moved();
         if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
+        if (version) end_live_config_update(version);
     }
 
     // Rebind the borrowed retire sink inside the quiesced ownership critical section.
@@ -2563,6 +1742,12 @@ public:
     // can lose links, double-link a block or overwrite a list pointer with a KvObj header,
     // causing put's self-link assertion or a later invalid dereference in take.
     // Disabled stores need no sink; an armed destination without a bound sink aborts.
+    void invalidate_load_watch(uint32_t source, uint32_t destination) {
+        if (!fused_drain_budgets_) return;
+        for (const auto id : {source, destination})
+            if (auto* a = fused_drain_budgets_[id].load_account()) a->transferred();
+    }
+
     void adopt_read_local_retire_sink(Shard& shard, uint32_t destination) {
 #ifdef TOMO_RL_CACHE_NO_EAGER_ADOPT
         // Negative control rlcache-nofix omits eager sink adoption. Tests must detect
@@ -2588,7 +1773,7 @@ public:
         // Only check at Idle: the sink and owner are separate stores inside one
         // quiesced critical section. An acknowledged executor can observe the interval
         // between them, but a mismatch after the migration stage is an invariant failure.
-        if (lb_stage() != LbStage::Idle || flip_stage() != FlipStage::Idle) return;
+        if (lb_stage() != LbStage::Idle || boundary_stage() != BoundaryStage::Idle) return;
         for (uint32_t sid = 0; sid < nshards(); sid++) {
             const Shard& shard = *shards_[sid];
             if (!shard.store().read_local_enabled()) continue;
@@ -2617,13 +1802,14 @@ public:
     // capacity before Preparing, rebinds owner state, commits Router ownership, then
     // release-publishes shard routes. False rejects invalid ranges/ownership, a busy
     // router or allocation failure before ownership changes. Missing required owner
-    // bindings abort; optional idle-clock allocation failure warns and transfer continues.
+    // bindings abort. The eviction score travels in each object header.
     bool transfer_bucket_range_quiesced(uint32_t begin, uint32_t end, uint32_t source,
                                         uint32_t destination) {
         if (begin >= end || end > kNumBuckets || source >= threads_.size() ||
             destination >= threads_.size() || source == destination)
             return false;
-        if (!live_executor(source) || !live_executor(destination)) return false;
+        if (!live_executor(source) || !live_executor(destination) || local_access_pending(source))
+            return false;
 
         // FlatStore is the lock-free physical ownership unit. Accept a range of one or more whole
         // stores, never a partial store which would give two threads access to the same table.
@@ -2670,10 +1856,13 @@ public:
                                   }),
                    from.end());
         for (Shard* shard : moving) adopt_shard_owner_state(*shard, destination);
+        aof_.note_owner_change();
         router_.commit_transfer();
         for (Shard* shard : moving)
             shard_owner_[shard->id()].store(destination, std::memory_order_release);
+        invalidate_load_watch(source, destination);
         router_.finish_transfer();
+        if (reorder_learn_storage_) reorder_learn_storage_->moved();
         if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
         for (Shard* shard : moving) shard->note_migration(placement_.domain_of_thread(destination));
         return true;
@@ -2683,14 +1872,8 @@ public:
         if (shard_id < 0 || static_cast<uint32_t>(shard_id) >= shards_.size()) return false;
         Shard& shard = *shards_[static_cast<uint32_t>(shard_id)];
         if (source >= threads_.size() || destination >= threads_.size() || source == destination ||
-            !live_executor(source) ||
-#if TOMO_SPLIT_BUILD
-            (!live_executor(destination) &&
-             !(flip_stage() != FlipStage::Idle && flip_final_role(destination) == Role::Ex)) ||
-#else
-            !live_executor(destination) ||  // no FLIP-prepared executor exists
-#endif
-            worker_of_shard(shard_id) != source)
+            !live_executor(source) || !live_executor(destination) ||
+            worker_of_shard(shard_id) != source || local_access_pending(source))
             return false;
         auto& from = threads_[source]->shards();
         auto& to = threads_[destination]->shards();
@@ -2704,9 +1887,12 @@ public:
         *found = from.back();
         from.pop_back();
         adopt_shard_owner_state(shard, destination);
+        aof_.note_owner_change();
         router_.commit_transfer();  // THE single bucket ownership edge
         shard_owner_[shard_id].store(destination, std::memory_order_release);
+        invalidate_load_watch(source, destination);
         router_.finish_transfer();
+        if (reorder_learn_storage_) reorder_learn_storage_->moved();
         if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
         shard.note_migration(placement_.domain_of_thread(destination));
         return true;
@@ -2727,7 +1913,6 @@ public:
     }
 
     void adopt_shard_owner_state(Shard& shard, uint32_t destination) {
-        adopt_read_local_retire_sink(shard, destination);
         // Pending atomic records stop sharing the source executor's per-owner record counter:
         // their new owner's cleanup must never write it (FlatStore::atomic_rehome_owner_refs).
         shard.store().atomic_rehome_owner_refs();
@@ -2737,14 +1922,20 @@ public:
         // Transfers are serialized by the shape transition, but IO-side tracking/ACL publication
         // may continue while executors are quiesced. The coordinator has its OWN mailbox: neither
         // the writer's mutable committed copy nor the destination's consumer slot is safe here.
-        const LiveConfigSnapshot config =
-            live_config_mailboxes_[nthreads()].read(live_config_version_).live;
-        if (!shard.configure_maxmemory(config.maxmemory != 0, config.maxmemory / nshards(),
-                                       config.policy, config.samples))
-            std::fprintf(stderr,
-                         "WARNING: maxmemory idle clock allocation failed for shard %d; "
-                         "OBJECT IDLETIME reports 0 for its keys\n",
-                         shard.id());
+        bind_shard_owner_state(shard, destination,
+                               live_config_mailboxes_[nthreads()].read(live_config_version_));
+    }
+
+    // The half that belongs to the new owner. A handoff runs it on that owner, with the latest
+    // committed configuration of its own mailbox: a later publication finds the shard in its list.
+    void bind_shard_owner_state(Shard& shard, uint32_t destination,
+                                const LiveConfigValues current) {
+        const LiveConfigSnapshot& config = current.live;
+        adopt_read_local_retire_sink(shard, destination);
+        shard.set_zc_min(current.clients.zc_min);
+        // The lease travels with the shard: a store that is under the budget already keeps it.
+        shard.configure_maxmemory(config.maxmemory != 0, memory_budget_, config.policy,
+                                  config.samples);
         shard.set_notify_mask(config.notify_events |
                               (config.tracking_armed ? NOTIFY_TRACKING : 0u) |
                               (config.save_armed ? NOTIFY_SAVE : 0u));
@@ -2753,11 +1944,270 @@ public:
         shard.bind_notify_pending(pending);
         *pending = true;  // service any output carried with the shard on the first owner pass
     }
+    // ---- one shard between two running workers (core/handoff.h) ----
+    shard_seal::Word handoff_word() const {
+        return shard_seal::Word(handoff_word_.load(std::memory_order_acquire));
+    }
+    shard_seal::Board& handoff_board() { return *handoff_; }
+    const shard_seal::Board& handoff_board() const { return *handoff_; }
 
+    // A worker's own latch, read by the code that starts, posts or maintains. While no handoff is
+    // open each costs one load of the line that every pass already reads for the database stage.
+    // Once the epoch has ended the route is published, so a latch not yet put down binds nobody.
+    bool handoff_sealed(uint32_t tid) const {
+        return __builtin_expect(handoff_word().live(), false) && handoff_->desks[tid].latched >= 0;
+    }
+    // A parked command may not become an operation again on an IO that has stopped dispatch. It
+    // keeps its request and its turn, and its IO asks again on every pass.
+    bool resume_paused(uint32_t tid) const {
+        if (__builtin_expect(handoff_sealed(tid), false)) {
+            shard_seal::Stats::note(handoff_->stats.starts_held);
+            handoff_held_wait();
+            return true;
+        }
+        return lb_dispatch_paused();
+    }
+    // A frame or a start that was refused waits for this worker's next pass: about as long as its last one.
+    void handoff_held_wait() const {
+        if (pull::local)
+            shard_seal::Stats::note(handoff_->stats.held_ns,
+                                    std::max<uint64_t>(1, pull::local->data().last_pass));
+    }
+    int32_t handoff_held(uint32_t tid) const {
+        return __builtin_expect(handoff_word().live(), false) ? handoff_->desks[tid].held : -1;
+    }
+    const Shard* handoff_frozen(uint32_t tid) const {
+        return __builtin_expect(handoff_word().live(), false) ? handoff_->desks[tid].frozen
+                                                              : nullptr;
+    }
+    // Past the claim nobody can withdraw it. It ends by itself, without waiting for anyone.
+    bool handoff_claimed() const {
+        const auto stage = handoff_word().stage();
+        return stage == shard_seal::Stage::Surrender || stage == shard_seal::Stage::Adopt;
+    }
+
+    // The word is published before these look for a sleeper. A worker declares that it sleeps
+    // before it looks at the word (arm_blocked), so one of the two always sees the other. The
+    // doorbell needs no submission slot and cannot be refused.
+    void handoff_wake(uint32_t tid) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        interrupt_parked(tid);
+    }
+    void handoff_wake_all() {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (uint32_t tid = 0; tid < nthreads(); ++tid) interrupt_parked(tid);
+    }
+
+    // What a move has made others wait so far, in ns.
+    uint64_t pull_held() const { return handoff_->stats.held_ns.load(std::memory_order_relaxed); }
+
+    // DEBUG HANDOFF and paid pulls share the same refusal and publication edge.
+    [[gnu::cold, gnu::noinline]] bool handoff_install(uint64_t sid, uint64_t to, std::string& error,
+                                                      const pull::Proposal* paid = nullptr) {
+        auto refuse = [&](const char* why) {
+            shard_seal::Stats::note(handoff_->stats.refused);
+            if (!paid) error = why;
+            return false;
+        };
+        if (sid >= nshards()) return refuse("ERR DEBUG HANDOFF: no such shard");
+        if (!live_executor(static_cast<uint32_t>(std::min<uint64_t>(to, UINT32_MAX))))
+            return refuse("ERR DEBUG HANDOFF: no such worker");
+        {
+            std::unique_lock lock(shape_transition_mu_, std::defer_lock);
+            if (paid) {
+                PullHost host{*this, paid->from};
+                if (!lock.try_lock() || !shard_pulls()->current(*paid, host))
+                    return refuse("stale pull");
+            } else
+                lock.lock();
+            if (placement_transition_active() || cfgfix_control_busy(*this) ||
+                snapshot_.in_progress() || loading() || aof_.holding_replies() ||
+                signal_shutdown_pending() || shutting_down().load(std::memory_order_relaxed))
+                return refuse("ERR DEBUG HANDOFF: another transition is in progress");
+            if (aof_.failed())
+                return refuse("ERR DEBUG HANDOFF: the append only file is closed after an error");
+            const uint32_t from = worker_of_shard(static_cast<int32_t>(sid));
+            if (from == to) return refuse("ERR DEBUG HANDOFF: the worker already owns the shard");
+            const auto last = handoff_word();
+            if (last.epoch() == shard_seal::Word::kLastEpoch)
+                return refuse("ERR DEBUG HANDOFF: no epoch is left");
+            // From here every other transition refuses or withdraws this one.
+            lb_stage_.store(LbStage::Handoff, std::memory_order_seq_cst);
+            lb_epoch_.fetch_add(1, std::memory_order_acq_rel);
+            const shard_seal::Word round(last.epoch() + 1, static_cast<uint32_t>(sid), from,
+                                         static_cast<uint32_t>(to), shard_seal::Stage::Round);
+            if (paid) shard_pulls()->begin(*paid, round.epoch(), pull_held());
+            handoff_->open(round, now_ns());
+            shard_seal::Stats::note(handoff_->stats.installed);
+            handoff_word_.store(round.bits(), std::memory_order_seq_cst);
+        }
+        handoff_wake_all();
+        return true;
+    }
+
+    // Everyone but the giver, once per round and once per seal.
+    void handoff_answer(uint32_t tid, shard_seal::Word word, uint64_t now) {
+        if (handoff_->arrive(tid, word, now, nthreads()) == shard_seal::Board::Arrival::Last)
+            handoff_wake(word.from());
+    }
+
+    // The giver, when everyone has answered the round and its own log and readers have as well.
+    bool handoff_seal(shard_seal::Word round, uint64_t giver_ns, uint64_t now) {
+        handoff_->allow(handoff_->measure(giver_ns, round, nthreads()));
+        if (!handoff_->turn(round, nthreads())) return false;
+        handoff_->round_expired(0);  // everybody answered this one
+        handoff_->sealed(now);
+        if (!shard_seal::step(handoff_word_, round, shard_seal::Stage::Seal)) return false;
+        handoff_wake_all();
+        return true;
+    }
+
+    // Ends an unclaimed epoch. Any thread may try, and one of them, or the giver's claim, wins.
+    bool handoff_lift(shard_seal::Word seen, shard_seal::Lift why, uint64_t now) {
+        if (!seen.open() || !shard_seal::step(handoff_word_, seen, shard_seal::Stage::Idle))
+            return false;
+        auto& stats = handoff_->stats;
+        shard_seal::Stats::note(stats.lifted[static_cast<size_t>(why)]);
+        const uint64_t sealed = seen.stage() == shard_seal::Stage::Seal
+                                    ? handoff_->sealed_ns.load(std::memory_order_relaxed)
+                                    : 0;
+        if (sealed) {
+            const uint64_t lasted = now > sealed ? now - sealed : 0;
+            shard_seal::Stats::peak(stats.latch_max_ns, lasted);
+            if (why == shard_seal::Lift::Deadline) handoff_->expired(lasted);
+        } else if (why == shard_seal::Lift::Deadline) {
+            const uint64_t began = handoff_->began_ns.load(std::memory_order_relaxed);
+            handoff_->round_expired(now > began ? now - began : 0);
+        }
+        if (auto* pulls = shard_pulls(); pulls && pulls->paid(seen.epoch())) {
+            const auto began = handoff_->began_ns.load(std::memory_order_relaxed);
+            if (why == shard_seal::Lift::Deadline)
+                lb_policy_->stall.shard_timeouts.fetch_add(1, std::memory_order_relaxed);
+            if (pull::local && now >= began) pull::local->refusal(now, now - began, now);
+            // A round holds nobody up: only what was sealed is billed.
+            pulls->finish(seen.epoch(), false, now, pull_held(), sealed);
+        }
+        // Nobody else writes this stage while it reads Handoff, and nothing can start before it.
+        lb_stage_.store(LbStage::Idle, std::memory_order_release);
+        handoff_wake_all();
+        return true;
+    }
+
+    // A transition that needs the workers, under shape_transition_mu_. False: the shard is
+    // claimed. Try again without the lock; the two owners need nothing from the caller.
+    bool handoff_withdraw() {
+        for (;;) {
+            const auto word = handoff_word();
+            if (!word.live()) return lb_stage() != LbStage::Handoff;
+            if (!word.open()) return false;
+            if (handoff_lift(word, shard_seal::Lift::Withdrawn, now_ns())) return true;
+        }
+    }
+
+    // THE claim, on the giver, between two owner passes, with nothing left of the shard in its
+    // queues. Whatever can fail comes before the exchange. After it nothing waits, allocates or
+    // takes a lock.
+    bool handoff_surrender(shard_seal::Word seal, uint64_t now) {
+        const uint32_t sid = seal.shard(), from = seal.from(), to = seal.to();
+        Shard& shard = *shards_[sid];
+        auto& mine = threads_[from]->shards();
+        const auto found = std::find(mine.begin(), mine.end(), &shard);
+        if (found == mine.end() || worker_of_shard(static_cast<int32_t>(sid)) != from ||
+            !owner_notify_pending_[to] ||
+            (shard.store().read_local_enabled() &&
+             !threads_[to]->read_local_retire_sink_or_null()) ||
+            !router_.begin_transfer(shard.bucket_begin(), shard.bucket_end(), from, to)) {
+            handoff_lift(seal, shard_seal::Lift::Room, now);
+            return false;
+        }
+        if (!shard_seal::step(handoff_word_, seal, shard_seal::Stage::Surrender)) {
+            router_.cancel_transfer();
+            return false;
+        }
+        handoff_->claimed_ns.store(now, std::memory_order_relaxed);
+        shard.store().atomic_rehome_owner_refs();  // writes this worker's record counter
+        *found = mine.back();
+        mine.pop_back();
+        aof_.note_owner_change();
+        router_.commit_transfer();
+        shard_owner_[sid].store(to, std::memory_order_release);
+        lb_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        if (fused_drain_budgets_)
+            if (auto* account = fused_drain_budgets_[from].load_account()) account->transferred();
+        router_.finish_transfer();
+        if (reorder_learn_storage_) reorder_learn_storage_->moved();
+        if (wblat_threads_) wblat_threads_[0].routes.value.fetch_add(1, std::memory_order_release);
+        if (!shard_seal::step(handoff_word_, seal.at(shard_seal::Stage::Surrender),
+                              shard_seal::Stage::Adopt))
+            std::abort();
+        handoff_wake(to);
+        return true;
+    }
+
+    // The taker, at its control tail. The shard arrives whole and runs nothing before Idle.
+    void handoff_adopt(shard_seal::Word word) {
+        const uint32_t tid = word.to();
+        Shard& shard = *shards_[word.shard()];
+        auto& mine = threads_[tid]->shards();
+        if (mine.size() == mine.capacity()) std::abort();  // boot reserved room for every shard
+        bind_shard_owner_state(shard, tid, live_config_mailboxes_[tid].read(live_config_version_));
+        mine.push_back(&shard);
+        // Whoever made a key ready since the giver's last look rang the giver or this worker.
+        // The mark itself is on the shard; look again now that both have changed.
+        if (shard.has_blocking_waiters()) shard.set_blocking_dirty();
+        if (fused_drain_budgets_)
+            if (auto* account = fused_drain_budgets_[tid].load_account()) account->transferred();
+        shard.note_migration(placement_.domain_of_thread(tid));
+        const uint64_t now = now_ns();
+        auto& stats = handoff_->stats;
+        const uint64_t latched = now - handoff_->sealed_ns.load(std::memory_order_relaxed);
+        const uint64_t claimed = now - handoff_->claimed_ns.load(std::memory_order_relaxed);
+        stats.latch_ns.store(latched, std::memory_order_relaxed);
+        stats.claim_ns.store(claimed, std::memory_order_relaxed);
+        shard_seal::Stats::peak(stats.latch_max_ns, latched);
+        shard_seal::Stats::peak(stats.claim_max_ns, claimed);
+        shard_seal::Stats::note(stats.moved);
+        handoff_->completed(now);
+        if (!shard_seal::step(handoff_word_, word, shard_seal::Stage::Idle)) std::abort();
+        if (auto* pulls = shard_pulls()) {
+            if (pulls->paid(word.epoch())) {
+                lb_bucket_moves_.fetch_add(1, std::memory_order_relaxed);
+                if (placement_.domain_of_thread(word.from()) != placement_.domain_of_thread(tid))
+                    lb_bucket_cross_domain_moves_.fetch_add(1, std::memory_order_relaxed);
+                const auto began = handoff_->began_ns.load(std::memory_order_relaxed);
+                if (pull::local && now >= began) pull::local->transfer(now - began, 1);
+                pulls->finish(word.epoch(), true, now, pull_held(),
+                              handoff_->sealed_ns.load(std::memory_order_relaxed));
+            }
+        }
+        lb_stage_.store(LbStage::Idle, std::memory_order_release);
+        handoff_wake_all();
+    }
+
+    // Two waits of the giver end on another worker. That worker has answered this very seal, so
+    // it reads at least this word afterwards, and the fence orders its progress before the look
+    // for a sleeper. The giver declares its sleep before it looks at the progress.
+    void handoff_log_taken(uint32_t producer) {
+        const auto word = handoff_word();
+        if (__builtin_expect(word.open() && word.from() == producer, false))
+            handoff_progress(producer, handoff_->stats.log_wakes);
+    }
+    void handoff_reader_left() {
+        const auto word = handoff_word();
+        if (__builtin_expect(word.open(), false) &&
+            handoff_->reader_wait.load(std::memory_order_seq_cst))
+            handoff_progress(word.from(), handoff_->stats.reader_wakes);
+    }
+    [[gnu::cold, gnu::noinline]] void handoff_progress(uint32_t giver,
+                                                       std::atomic<uint64_t>& wakes) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!thread(giver).parked()) return;
+        shard_seal::Stats::note(wakes);
+        interrupt_parked(giver);
+    }
     bool live_executor(uint32_t tid) const {
         if (tid >= nthreads()) return false;
-        return thread_mode() == ThreadMode::Fused ? placement_.is_executor(tid)
-                                                     : thread(tid).role() == Role::Ex;
+        return placement_.is_executor(tid);
     }
     uint32_t executor_slot(uint32_t thread_id) const {
         // Atomic-group arrays use stable physical thread IDs, including across role changes.
@@ -2768,14 +2218,20 @@ public:
     std::atomic<bool>& shutting_down() { return shutting_down_; }
 
     uint32_t maxclients() const { return live_maxclients_.load(std::memory_order_relaxed); }
-    [[gnu::cold, gnu::noinline]] bool validate_maxclients(uint32_t value,
-                                                          std::string& error) const {
-        const uint64_t capacity = open_file_client_capacity(value);
+    bool validate_maxclients(uint32_t value, std::string& error) const {
+        return validate_maxclients(value, error, cfg_.port);
+    }
+    [[gnu::cold, gnu::noinline]] bool validate_maxclients(uint32_t value, std::string& error,
+                                                          uint16_t candidate_port) const {
+        const uint64_t capacity = open_file_client_capacity(value, candidate_port);
         if (value <= capacity) return true;
         error =
             "The operating system is not able to handle the specified number of clients, try with " +
             std::to_string(capacity);
         return false;
+    }
+    uint64_t descriptors_for(uint32_t clients) const {
+        return clients + reserved_file_descriptors();
     }
     void set_maxclients(uint32_t value) {
         live_maxclients_.store(value, std::memory_order_relaxed);
@@ -2807,8 +2263,18 @@ public:
     }
     // A refused admission returns its reservation. Cold: only refusal paths reach it.
     [[gnu::cold, gnu::noinline]] void client_reserve_cancel() { client_released(); }
+    int effective_tcp_backlog() const { return effective_tcp_backlog_; }
+    void accept_wait(uint32_t tid) { accept_waiters_.publish(tid); }
     void client_released() {
-        if (live_clients_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(live_clients_, 1, "live connections");
+        if (__builtin_expect(accept_waiters_.any(), false)) {
+            for (unsigned word = 0; word < NotifyMask::kWords; ++word)
+                for (auto bits = accept_waiters_.take(word); bits; bits &= bits - 1) {
+                    unsigned tid = word * 64 + __builtin_ctzll(bits);
+                    idle_stats(tid).descriptor_return.store(true, std::memory_order_seq_cst);
+                    interrupt_parked(tid);
+                }
+        }
     }
     void note_rejected_conn() { rejected_conns_.fetch_add(1, std::memory_order_relaxed); }
     uint64_t rejected_conns() const { return rejected_conns_.load(std::memory_order_relaxed); }
@@ -2831,11 +2297,16 @@ public:
     }
     uint64_t s1a_count(unsigned kind) const {
         uint64_t sum = 0;
-        for (const auto& counts : s1a_counts_) sum += counts.values[kind].load(std::memory_order_relaxed);
+        for (const auto& counts : s1a_counts_)
+            sum += counts.values[kind].load(std::memory_order_relaxed);
         return sum;
     }
     void debug_sleep_poll(uint32_t tid) {
         if (__builtin_expect(debug_sleep_.pending(), false)) debug_sleep_.park(tid);
+    }
+    // For whoever waits inside a command, on either side of its worker.
+    void debug_sleep_poll() {
+        if (const unsigned tid = DebugSleepWorker::here(); tid < kMaxThreads) debug_sleep_poll(tid);
     }
     uint64_t debug_sleep_start(uint64_t us, uint32_t tid) {
         if (signal_shutdown_pending() || shutting_down().load(std::memory_order_relaxed)) return 0;
@@ -2845,13 +2316,7 @@ public:
             // after start resets the old interrupt latch, closing the signal/start race.
             if (signal_shutdown_pending() || shutting_down().load(std::memory_order_relaxed))
                 debug_sleep_.interrupt();
-            if (Ring* source = thread(tid).ring()) {
-                for (uint32_t other = 0; other < nthreads(); ++other)
-                    if (other != tid)
-                        if (Ring* target = thread(other).ring())
-                            source->msg_to(*target, ur_tag(UrKind::Wake, nullptr));
-                source->submit_and_reap();
-            }
+            wake_peers_from(tid, true);
         }
         return ticket;
     }
@@ -2864,19 +2329,23 @@ public:
         Ring* source = tid < nthreads() ? thread(tid).ring() : nullptr;
         if (!source) return;
         for (uint32_t other = 0; other < nthreads(); ++other)
-            if (other != tid)
-                if (Ring* target = thread(other).ring())
-                    source->msg_to(*target, ur_tag(UrKind::Wake, nullptr));
+            thread(other).knock(thread(tid), *source);
         if (submit) source->submit();
     }
-    uint32_t client_hz() const {
-        return client_hz_.effective(live_clients_.load(std::memory_order_relaxed));
+    // Beats per second for whoever visits that many clients: an IO worker, its own.
+    uint32_t client_hz(uint64_t clients) const { return client_hz_.effective(clients); }
+    // INFO `hz`: what Redis, with one thread for all clients, shows for as many.
+    uint32_t client_hz() const { return client_hz(live_clients_.load(std::memory_order_relaxed)); }
+    void set_hz(uint32_t hz) {
+        auto version = begin_live_config_update();
+        client_hz_.configured.store(hz, std::memory_order_relaxed);
+        end_live_config_update(version);
     }
-    void set_hz(uint32_t hz) { client_hz_.configured.store(hz, std::memory_order_relaxed); }
     void set_dynamic_hz(bool dynamic) {
+        auto version = begin_live_config_update();
         client_hz_.dynamic.store(dynamic, std::memory_order_relaxed);
+        end_live_config_update(version);
     }
-    bool client_cron_armed() const { return client_cron_armed_.load(std::memory_order_relaxed); }
     const std::atomic<uint8_t>* client_obuf_armed_ptr() const { return &client_obuf_armed_; }
     bool client_obuf_armed() const { return client_obuf_armed_.load(std::memory_order_relaxed); }
     bool client_obuf_class_armed(bool subscriber) const {
@@ -2885,7 +2354,7 @@ public:
     void set_timeout(uint32_t value) {
         const uint64_t version = begin_live_config_update();
         live_timeout_.store(value, std::memory_order_relaxed);
-        refresh_client_cron_armed();
+        refresh_client_output_limits();
         end_live_config_update(version);
     }
 
@@ -2895,7 +2364,7 @@ public:
     void set_client_output_buffer_limits(const ClientOutputBufferLimits& limits) {
         const uint64_t version = begin_live_config_update();
         store_client_output_buffer_limits(limits);
-        refresh_client_cron_armed();
+        refresh_client_output_limits();
         end_live_config_update(version);
     }
     // CLIENT/MONITOR/TRACKING features share one armed word, cached once per IO batch
@@ -2907,16 +2376,25 @@ public:
     static constexpr uint32_t kClimonReply = 1u << 3;     // >=1 CLIENT REPLY OFF/SKIP client
 
     uint32_t climon_armed() const {
-        return /* TOMO_TOOL_BIND climon_armed_ */ climon_armed_.load(std::memory_order_relaxed);
+        return /* TOMO_TOOL_BIND climon_armed_ */ climon_armed_.load(std::memory_order_acquire);
     }
 
     void climon_monitor_added() {
+        const uint64_t version = begin_live_config_update();
         climon_monitors_.fetch_add(1, std::memory_order_relaxed);
         refresh_climon_armed();
+        end_live_config_update(version);
     }
     void climon_monitor_removed() {
-        if (climon_monitors_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        const uint64_t version = begin_live_config_update();
+        climon_removed(climon_monitors_, "MONITOR connections");
         refresh_climon_armed();
+        end_live_config_update(version);
+    }
+    // These counts switch observation on for all. One that was too low may already have switched
+    // it off for a client that relies on it: after an error it stays on.
+    static void climon_removed(std::atomic<uint64_t>& count, const char* name) {
+        if (!tomokv_accounting::take_off(count, 1, name)) count.store(1, std::memory_order_relaxed);
     }
     uint64_t climon_monitors() const { return climon_monitors_.load(std::memory_order_relaxed); }
 
@@ -2924,13 +2402,14 @@ public:
     // executors already poll (one version compare per pass when nothing changed).
     void climon_tracking_added() {
         const uint64_t version = begin_live_config_update();
-        climon_tracking_.fetch_add(1, std::memory_order_relaxed);
+        if (!climon_tracking_.fetch_add(1, std::memory_order_relaxed))
+            tracking_since_.store(version + 1, std::memory_order_release);
         refresh_climon_armed();
         end_live_config_update(version);
     }
     void climon_tracking_removed() {
         const uint64_t version = begin_live_config_update();
-        if (climon_tracking_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        climon_removed(climon_tracking_, "tracking connections");
         refresh_climon_armed();
         end_live_config_update(version);
     }
@@ -2939,41 +2418,55 @@ public:
     }
 
     void climon_reply_added() {
+        const uint64_t version = begin_live_config_update();
         climon_reply_.fetch_add(1, std::memory_order_relaxed);
         refresh_climon_armed();
+        end_live_config_update(version);
     }
     void climon_reply_removed() {
-        if (climon_reply_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        const uint64_t version = begin_live_config_update();
+        climon_removed(climon_reply_, "CLIENT REPLY connections");
         refresh_climon_armed();
+        end_live_config_update(version);
     }
 
     // CLIENT PAUSE: one global deadline, checked per batch by every io owner.
     static constexpr uint8_t kPauseAll = 0;
     static constexpr uint8_t kPauseWrite = 1;
-    void climon_set_pause(uint64_t end_ms, uint8_t mode) {
+    // PAUSE shares the cold control writer with tracking and the live mailboxes.
+    // Only an expired pause or UNPAUSE may weaken ALL. Publish the mode before
+    // extending the deadline, which is also the expiry subsystem's clock.
+    void climon_set_pause(uint64_t end_ms, uint8_t mode, uint64_t now_ms = now_ns() / 1000000ull) {
+        const uint64_t version = begin_live_config_update();
+        const auto previous = climon_pause_end_ms_.load(std::memory_order_relaxed);
+        if (previous > now_ms && climon_pause_mode_.load(std::memory_order_relaxed) == kPauseAll)
+            mode = kPauseAll;
         climon_pause_mode_.store(mode, std::memory_order_relaxed);
-        uint64_t previous = climon_pause_end_ms_.load(std::memory_order_relaxed);
-        while (previous < end_ms && !climon_pause_end_ms_.compare_exchange_weak(
-                                        previous, end_ms, std::memory_order_relaxed)) {
-        }
+        climon_pause_end_ms_.store(std::max(previous, end_ms), std::memory_order_release);
         refresh_climon_armed();
+        end_live_config_update(version);
     }
     void climon_clear_pause() {
-        climon_pause_end_ms_.store(0, std::memory_order_relaxed);
+        const uint64_t version = begin_live_config_update();
+        climon_pause_end_ms_.store(0, std::memory_order_release);
         refresh_climon_armed();
+        end_live_config_update(version);
     }
     uint64_t climon_pause_end_ms() const {
-        return climon_pause_end_ms_.load(std::memory_order_relaxed);
+        return climon_pause_end_ms_.load(std::memory_order_acquire);
     }
     const std::atomic<uint64_t>* climon_pause_clock() const { return &climon_pause_end_ms_; }
     uint8_t climon_pause_mode() const { return climon_pause_mode_.load(std::memory_order_relaxed); }
-    // Called by an io owner that observed the deadline pass; disarming is idempotent and racy-safe
-    // because every consumer also compares the deadline against its own clock.
     void climon_expire_pause(uint64_t now_ms) {
-        uint64_t end = climon_pause_end_ms_.load(std::memory_order_relaxed);
-        if (!end || now_ms < end) return;
-        if (climon_pause_end_ms_.compare_exchange_strong(end, 0, std::memory_order_relaxed))
+        const uint64_t observed = climon_pause_end_ms();
+        if (!observed || now_ms < observed) return;
+        const uint64_t version = begin_live_config_update();
+        const uint64_t current = climon_pause_end_ms_.load(std::memory_order_relaxed);
+        if (current && current <= now_ms) {
+            climon_pause_end_ms_.store(0, std::memory_order_release);
             refresh_climon_armed();
+        }
+        end_live_config_update(version);
     }
 
     // Which io threads own at least one MONITOR client, and which own at least one tracking
@@ -3036,7 +2529,9 @@ public:
     // Proof-of-mechanism counter for CLIENT NO-TOUCH: operations that reached an executor with
     // the suppression bit set while maxmemory was enabled. Incremented only inside the
     // maxmemory-enabled arm, so it costs nothing in the default configuration.
-    void climon_note_no_touch() { climon_no_touch_ops_.fetch_add(1, std::memory_order_relaxed); }
+    void climon_note_no_touch(uint32_t keys = 1) {
+        climon_no_touch_ops_.fetch_add(keys, std::memory_order_relaxed);
+    }
     uint64_t climon_no_touch_ops() const {
         return climon_no_touch_ops_.load(std::memory_order_relaxed);
     }
@@ -3077,6 +2572,26 @@ public:
     void blocking_waiter_added() { blocking_waiters_.fetch_add(1, std::memory_order_relaxed); }
     void blocking_waiter_removed() { blocking_waiters_.fetch_sub(1, std::memory_order_relaxed); }
     uint64_t blocking_waiters() const { return blocking_waiters_.load(std::memory_order_relaxed); }
+    // Another thread made something ready for the blocked clients of a shard (Shard::
+    // signal_blocking_ready). It raises the count, and the shard's owner alone writes what it saw.
+    struct BlockingSignal {
+        std::atomic<uint32_t> raised{0};
+        uint32_t seen = 0;
+        // Owner-published INFO gauges. The registry and its FIFO are private.
+        std::atomic<uint64_t> keys{0}, on_nokey{0};
+        // Waits of this shard's keys that have changed (blocking_note), the newest first.
+        std::atomic<BlockingKey*> notes{nullptr};
+        // A key here can have something for a client that waits at it and has not been asked yet. The owner
+        // says so before anybody can see that something, and takes it back when all have been asked. Whoever serves a
+        // client at a later one of its keys looks here first (blocking_first_of_all, docs/design/blocking-commands.md).
+        std::atomic<bool> owes{false};
+        ~BlockingSignal() {
+            if (BlockingKey* left = notes.load(std::memory_order_relaxed))
+                blocking_notes_left(left);
+        }
+    };
+    const BlockingSignal& blocking_signal(int32_t shard) const { return blocking_signals_[shard]; }
+    BlockingSignal& blocking_signal(int32_t shard) { return blocking_signals_[shard]; }
 
     // The disabled AUTH fast path is one acquire load plus one predicted-not-taken branch in the
     // IO parser. Password bytes remain in the cold CONFIG table; only AUTH and live CONFIG changes
@@ -3086,6 +2601,8 @@ public:
     uint8_t security_flags() const { return security_flags_.load(std::memory_order_acquire); }
     bool requirepass_enabled() const { return (security_flags() & kSecurityAuth) != 0; }
     bool acl_active() const { return (security_flags() & kSecurityAcl) != 0; }
+    static void acl_retain_event(const void*);
+    static void acl_release_event(const void*);
     void set_auth_config(bool required) {
         const uint64_t write_version = begin_live_config_update();
         uint8_t flags = security_flags_.load(std::memory_order_relaxed);
@@ -3094,22 +2611,50 @@ public:
         security_flags_.store(flags, std::memory_order_relaxed);
         end_live_config_update(write_version);
     }
-    void set_acl_active(bool active) {
+    // Only the ACL registry changes policy. The last broadcast's false
+    // observation can predate a later SETUSER, so recompute under the same
+    // writer as the registry and publish both security flags together.
+    void publish_acl_flags_locked(bool auth) {
+        const bool active = acl_active_desired_.load(std::memory_order_relaxed) ||
+                            acl_kill_broadcasts_.load(std::memory_order_acquire);
+        security_flags_.store((auth ? kSecurityAuth : 0) | (active ? kSecurityAcl : 0),
+                              std::memory_order_release);
+    }
+    void set_acl_policy(bool auth, bool active) {
+        const uint64_t version = begin_live_config_update();
         acl_active_desired_.store(active, std::memory_order_release);
-        if (!active && acl_kill_broadcasts_.load(std::memory_order_acquire) != 0) return;
-        const uint64_t write_version = begin_live_config_update();
-        uint8_t flags = security_flags_.load(std::memory_order_relaxed);
-        flags = active ? static_cast<uint8_t>(flags | kSecurityAcl)
-                       : static_cast<uint8_t>(flags & ~kSecurityAcl);
-        security_flags_.store(flags, std::memory_order_relaxed);
-        end_live_config_update(write_version);
+        publish_acl_flags_locked(auth);
+        end_live_config_update(version);
+    }
+    void set_acl_active(bool arm) {
+        const uint64_t version = begin_live_config_update();
+        if (arm) acl_active_desired_.store(true, std::memory_order_release);
+        publish_acl_flags_locked(requirepass_enabled());
+        end_live_config_update(version);
     }
     void acl_kill_broadcast_started(uint32_t targets) {
-        acl_kill_broadcasts_.fetch_add(targets, std::memory_order_acq_rel);
+        const auto version = begin_live_config_update();
+        acl_kill_broadcasts_.fetch_add(targets, std::memory_order_relaxed);
+        publish_acl_flags_locked(requirepass_enabled());
+        end_live_config_update(version);
     }
     void acl_kill_broadcast_finished() {
-        if (acl_kill_broadcasts_.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-        if (!acl_active_desired_.load(std::memory_order_acquire)) set_acl_active(false);
+        const auto version = begin_live_config_update();
+        if (!acl_kill_broadcasts_.fetch_sub(1, std::memory_order_relaxed)) std::abort();
+        publish_acl_flags_locked(requirepass_enabled());
+        end_live_config_update(version);
+    }
+    // Asked after the provisional count (atomic_apply_open). That count, this load, the freeze and
+    // its scan of the counts are all sequentially consistent: either the freeze is seen here, or its
+    // scan sees the count. Nothing is written to the line that every dispatch reads.
+    bool apply_open_allowed() const {
+        return !(snapshot_atomic_barrier_.load(std::memory_order_seq_cst) & 1);
+    }
+    uint64_t dispatch_version() const {
+        return live_config_version_.load(std::memory_order_acquire);
+    }
+    uint32_t configured_notify_events() const {
+        return live_notify_events_.load(std::memory_order_acquire);
     }
     bool protected_mode() const { return protected_mode_.load(std::memory_order_acquire); }
     void set_protected_mode(bool enabled) {
@@ -3144,102 +2689,151 @@ public:
     bool atomic_enabled() const { return atomic_mode_state() & kAtomicEnabledBit; }
     bool atomic_work_active() const { return (atomic_mode_state() & ~kAtomicEnabledBit) != 0; }
     void set_atomic_enabled(bool enabled) {
+        const uint64_t version = begin_live_config_update();
         if (enabled) {
             atomic_activity_.fetch_or(kAtomicEnabledBit, std::memory_order_release);
         } else {
             atomic_activity_.fetch_and(~kAtomicEnabledBit, std::memory_order_release);
         }
+        end_live_config_update(version);
     }
     bool atomic_tracking_active() const { return atomic_mode_state() != 0; }
-    bool atomic_can_admit(uint32_t /*owner_io*/, bool force = false) const {
-        // seq_cst, like AtomicAdmissionCredits::can_admit(): atomic_credit_wait_arm() re-checks
-        // through this predicate after publishing its waiter bit (same mov on x86-64).
-        if (snapshot_atomic_barrier_.load(std::memory_order_seq_cst)) return false;
+    // Room for one more batch in this worker's window (atomic_admission.h).
+    bool atomic_window_room(uint32_t io, std::memory_order order = std::memory_order_relaxed) const {
+        const auto& local = thread(io).atomic_admission_state();
+        if (!local.keys) return true;
+        const uint64_t limit = window_climb_.limit.load(order) + thread(io).window_patience().extra;
+        if (local.keys < limit) return true;
+        const auto running = standing_[io].running(local.keys, order);
+        return !running || running < limit;
+    }
+    // The bit may also belong to io + 64. Leave it for a barrier or limit change. Only
+    // this IO got room, and only the first fragment to give it back needs to tell it.
+    void atomic_return_room(uint32_t io, uint64_t receipt, atomic_window::ReturnedRoom& mark,
+                            uint32_t caller) {
+        if (!mark.give(standing_[io], receipt) || io == caller) return;
+        if (atomic_credit_waiters_.load(std::memory_order_seq_cst) & (uint64_t{1} << (io & 63))) {
+            auto& self = thread(caller);
+            if (auto* mine = self.ring()) thread(io).tell(self, *mine);
+        }
+    }
+    void atomic_reclaim_room(uint32_t io, uint64_t receipt, atomic_window::ReturnedRoom& mark) {
+        mark.reclaim(standing_[io], receipt);
+    }
+    atomic_window::Climb& window_climb() { return window_climb_; }
+    const atomic_window::Climb& window_climb() const { return window_climb_; }
+    // A turn with one limit is over (Climb): the first worker that comes along adds up what all did.
+    [[gnu::cold, gnu::noinline]] void window_turn(uint64_t now, uint32_t io) {
+        uint64_t took = 0;  // the quickest: a group that hangs says nothing about the others
+        for (uint32_t tid = 0; tid < nthreads(); ++tid)
+            if (const uint64_t ns =
+                    thread(tid).window_patience().took_ns.load(std::memory_order_relaxed))
+                took = took ? std::min(took, ns) : ns;
+        if (!took || !window_climb_.try_lock()) return;
+        atomic_window::Totals all;
+        for (uint32_t tid = 0; tid < nthreads(); ++tid) thread(tid).add_window_totals(all);
+        const auto before = window_climb_.limit.load(std::memory_order_relaxed);
+        window_climb_.turn(now, all, took, nthreads());
+        const bool raised = window_climb_.limit.load(std::memory_order_relaxed) > before;
+        window_climb_.unlock();
+        if (raised) atomic_credit_doorbell(io);
+    }
+    // No fresh visit goes ahead of a frame waiting for room. Only reads can use the
+    // room while groups are barred, so a line of barred groups gives way to a read.
+    bool atomic_window_open(uint32_t io, bool read = false) const {
+        const auto& local = thread(io).atomic_admission_state();
+        if (local.visit == atomic_window::Visit::Open) return true;
+        if (!atomic_window_room(io)) return false;
+        return local.turn || !local.queued ||
+               (read && !local.queued.reads && group_barred(io));
+    }
+    // A new group has to wait: for a save's cut, for a strict reader or a FLUSH, or for the log while it holds an
+    // owner (AofManager::bars_groups; there `enter` is one that goes).
+    bool group_barred(uint32_t io, bool enter = false) const {
+        // seq_cst: atomic_credit_wait_arm() re-checks the barrier after publishing its waiter bit.
+        return snapshot_atomic_barrier_.load(std::memory_order_seq_cst) ||
+               aof_.bars_groups(io, thread(io).sig().iterations, enter);
+    }
+    bool atomic_can_admit(uint32_t io, bool force = false) const {
+        if (group_barred(io)) return false;
         if (!force && !(atomic_mode_state() & kAtomicEnabledBit)) return true;
-        return atomic_credits_.can_admit();
+        return atomic_window_open(io);
     }
-    bool atomic_try_admit(uint32_t owner_io, uint64_t& admission_token, bool force = false) {
+    // The same for a turn of the line.
+    bool atomic_can_admit_turn(uint32_t io) const {
+        return !group_barred(io) && atomic_window_room(io);
+    }
+    // For an actual line every receipt needs room, even with atomic off. A frame held
+    // outside the line (script_window_resume) may only need to recheck its own precondition.
+    bool atomic_line_ready(uint32_t io) const {
+        const auto& line = thread(io).atomic_admission_state().queued;
+        if (line)
+            return (line.reads || !group_barred(io)) && atomic_window_room(io, std::memory_order_seq_cst);
+        return !group_barred(io) &&
+               (!atomic_enabled() || atomic_window_room(io, std::memory_order_seq_cst));
+    }
+    bool window_waits_for_room(uint32_t io) const {
+        const auto& line = thread(io).atomic_admission_state().queued;
+        return line.reads || (line.groups && !group_barred(io));
+    }
+    bool atomic_try_admit(uint32_t owner_io, uint64_t& admission_token, size_t keys,
+                          bool force = false, bool read = false) {
         admission_token = 0;
-        if (snapshot_atomic_barrier_.load(std::memory_order_acquire)) return false;
-        if (!force && !(atomic_mode_state() & kAtomicEnabledBit)) return false;
-        const auto attempt = atomic_credits_.try_admit();
-        if (attempt != AtomicAdmissionCredits::Attempt::Admitted) {
-            if (attempt == AtomicAdmissionCredits::Attempt::Full)
-                atomic_window_stalls_.fetch_add(1, std::memory_order_relaxed);
+        ThreadCtx& io = thread(owner_io);
+        AtomicAdmissionState& local = io.atomic_admission_state();
+        if (!read) {
+            if (snapshot_atomic_barrier_.load(std::memory_order_acquire)) return false;
+            if (!force && !atomic_enabled()) return false;
+            if (aof_.bars_groups(owner_io, io.sig().iterations, true)) return false;
+        }
+        if (!atomic_window_open(owner_io, read)) {
+            local.window_stalls.store(local.window_stalls.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
             return false;
         }
-        AtomicAdmissionState& local = thread(owner_io).atomic_admission_state();
-        const bool first = local.active++ == 0;
-        if (first) atomic_activity_.fetch_add(1, std::memory_order_release);
-        if (snapshot_atomic_barrier_.load(std::memory_order_acquire) ||
-            (!force && !(atomic_mode_state() & kAtomicEnabledBit))) {
-            local.active--;
-            if (first) atomic_activity_.fetch_sub(1, std::memory_order_release);
-            atomic_credits_.retire();
-            return false;
+        if (read) {
+            auto& reads = local.reads;
+            reads.store(reads.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        } else {
+            // A later barrier is found when the group opens its records (atomic_apply_open).
+            const uint32_t active = local.active.load(std::memory_order_relaxed);
+            local.active.store(active + 1, std::memory_order_release);
+            if (!active) atomic_activity_.fetch_add(1, std::memory_order_release);
+            if (!force && !atomic_enabled()) {
+                local.active.store(active, std::memory_order_release);
+                if (!active) atomic_activity_.fetch_sub(1, std::memory_order_release);
+                return false;
+            }
+            io.note_atomic_group();
         }
-        thread(owner_io).note_atomic_group();
-        // EXEC/scatter receipts carry admission_generation with fixed representation/layout.
-        // Credit accounting does not depend on that receipt value.
-        admission_token = 1;
+        const auto count = static_cast<uint32_t>(std::clamp<size_t>(keys, 1, UINT32_MAX / 4));
+        local.keys += count;
+        admission_token = count | (read ? atomic_window::Patience::read : 0);
+        if (auto& patience = io.window_patience(); !patience.opened_ns)
+            admission_token = patience.start(admission_token, now_ns());
+        io.note_window_entry(count, local.visit != atomic_window::Visit::Open);
+        if (local.visit == atomic_window::Visit::Fresh) local.visit = atomic_window::Visit::Open;
         return true;
     }
-    // BUGS9: the default (and switch-off strict) engine's full-window waiver, STRICT7STARVE's rule
-    // for the lean engine: a frame of a connection that holds no admitted group (the caller tests
-    // Client::has_atomic_group_io) is not refused by a full window. Admission to a full window was
-    // unordered: the credits a retirement freed went to the fresh frames parsed first, on this IO
-    // or another, and a connection whose whole pipeline waited unparsed with nothing in flight was
-    // refused for up to 10 s (docs/fix/bugs9). Buffered default-engine MSETs can first wait
-    // for normal credits until their FIFO deadline (capacity_wait.inc). Every admission path
-    // that serves a connection applies the waiver (scatter groups and scripts, resumed blocking
-    // moves, EXEC, FLUSH), so none of them is starved by a
-    // window the others hold above its limit. Overshoot: one credit per connection without a
-    // group, and at most the limit in total (admit_over_bounded); the snapshot barrier and atomic
-    // mode refuse exactly as atomic_try_admit does.
-    // INT10A: this is the ONE waiver of every engine. The lean strict engine's own copy
-    // (STRICT7STARVE: an unbounded admit_over, reached only where an origin client was passed, so a
-    // resumed blocking move or a FLUSH of the lean engine had no waiver -- the blockwake f8 shape)
-    // is gone; the lean engine keeps only its telemetry (StrictOrderEvent::LeanWindowOver) and its
-    // negative-control build (TOMO_STRICT7STARVE_NC_UNFAIR: no waiver on any path).
-    bool atomic_window_full_only(bool force = false) const {
-        return !snapshot_atomic_barrier_.load(std::memory_order_seq_cst) &&
-               (force || (atomic_mode_state() & kAtomicEnabledBit));
-    }
-    bool atomic_over_room() const { return atomic_credits_.over_room(); }
-    [[gnu::cold, gnu::noinline]] bool atomic_admit_over(uint32_t owner_io, uint64_t& admission_token,
-                                                       bool force = false) {
-        admission_token = 0;
-#if TOMO_STRICT_BUILD && defined(TOMO_STRICT7STARVE_NC_UNFAIR)
-        (void)owner_io; (void)force;
-        return false;  // negative-control: the unfixed window (refused until a credit is free)
-#else
-        bool over = false;
-        if (!atomic_window_full_only(force) || !atomic_credits_.admit_over_bounded(over))
-            return false;
-        AtomicAdmissionState& local = thread(owner_io).atomic_admission_state();
-        const bool first = local.active++ == 0;
-        if (first) atomic_activity_.fetch_add(1, std::memory_order_release);
-        if (snapshot_atomic_barrier_.load(std::memory_order_acquire) ||
-            (!force && !(atomic_mode_state() & kAtomicEnabledBit))) {
-            local.active--;
-            if (first) atomic_activity_.fetch_sub(1, std::memory_order_release);
-            atomic_credits_.retire();
-            return false;
-        }
-        thread(owner_io).note_atomic_group();
-        if (over)  // above the limit (a lost CAS race can also land here, within the limit)
-            local.window_over.store(local.window_over.load(std::memory_order_relaxed) + 1,
-                                    std::memory_order_relaxed);
-#if TOMO_STRICT_BUILD
-        strict_order_note(*this, owner_io, StrictOrderEvent::LeanWindowOver);
-#endif
-        admission_token = 1;
+    // The window is full and frames wait in its line. True: nothing has come back for so long that one
+    // more batch may open (atomic_admission.h, W4). A barrier is no matter of the window.
+    [[gnu::cold, gnu::noinline]] bool atomic_window_patience(uint32_t io) {
+        const auto& local = thread(io).atomic_admission_state();
+        auto& patience = thread(io).window_patience();
+        if (!window_waits_for_room(io) || !patience.over(now_ns())) return false;
+        const uint64_t limit = window_climb_.limit.load(std::memory_order_relaxed);
+        const auto running = standing_[io].running(local.keys);
+        patience.extra = running + 1 - std::min(running + 1, limit);
+        thread(io).note_window_hung();
         return true;
-#endif
+    }
+    // Refused by the window alone: no barrier, and atomic work is on.
+    bool atomic_window_full_only(uint32_t io, bool force = false) const {
+        return !group_barred(io) && (force || (atomic_mode_state() & kAtomicEnabledBit));
     }
     void set_snapshot_atomic_barrier(bool enabled) {
         if (enabled)
-            snapshot_atomic_barrier_.fetch_or(1, std::memory_order_acq_rel);
+            snapshot_atomic_barrier_.fetch_or(1, std::memory_order_seq_cst);
         else
             snapshot_atomic_barrier_.fetch_and(uint8_t{0xfe}, std::memory_order_seq_cst);
     }
@@ -3251,96 +2845,99 @@ public:
     // DBSIZE, KEYS, RANDOMKEY, SCAN; attempt >= kReadCollectAttempts) places its whole-shard read
     // claim on an owner only once no other unit's undecided atomic group is linked there
     // (txn_blind_scan). Under continuous multi-key writes one always was: the claims never placed,
-    // and the unit's registered cut kept every owner's version list growing (docs/strict/info11).
+    // and the unit's registered cut kept every owner's version list growing.
     // While such a reader waits for its claims, bits 1..7 of snapshot_atomic_barrier_ count it
     // (bit 0 stays the snapshot's): every admission refuses a NEW atomic group exactly as the
-    // snapshot barrier does (atomic_try_admit, atomic_can_admit, atomic_window_full_only,
-    // atomic_admit_over test the whole byte; txn_retry_held tests bit 0 only), the admitted groups
+    // snapshot barrier does (atomic_try_admit and group_barred test the whole byte; txn_retry_held
+    // tests bit 0 only), the admitted groups
     // decide, and the claims place. The reader lowers its count when its last claim is placed, or
-    // when it is destroyed first, and rings every IO parked behind the barrier when it can.
+    // when it is destroyed first, and rings every IO parked behind the barrier.
     bool census_barrier_raise() {
         uint8_t value = snapshot_atomic_barrier_.load(std::memory_order_relaxed);
         do {
             if ((value >> 1) == 127) return false;  // saturated: this reader waits without a count
-        } while (!snapshot_atomic_barrier_.compare_exchange_weak(value, static_cast<uint8_t>(value + 2),
-                                                                 std::memory_order_seq_cst,
-                                                                 std::memory_order_relaxed));
+        } while (!snapshot_atomic_barrier_.compare_exchange_weak(
+            value, static_cast<uint8_t>(value + 2), std::memory_order_seq_cst,
+            std::memory_order_relaxed));
         return true;
     }
-    // Ring only from self_tid's own thread (its ring); a refused IO also re-checks on any credit
-    // retirement's doorbell and on its park timeout.
-    void census_barrier_lower(uint32_t self_tid, bool ring) {
+    // Rings every IO the barrier refused, always: the state that held the count can end on any
+    // worker, so the worker is taken from the thread and not from the caller. A thread that is no
+    // worker ends such a state only after the workers have stopped.
+    void census_barrier_lower() {
         snapshot_atomic_barrier_.fetch_sub(2, std::memory_order_seq_cst);
-        if (ring) atomic_ring_credit_waiters(self_tid, nullptr, true);
+        if (const ThreadCtx* self = blocking_bound_executor())
+            atomic_ring_credit_waiters(self->id());
     }
-    void atomic_retire_group(uint32_t owner_io, uint64_t admission_token) {
+    // TxnRefusal (multi.h): the keys of claim units that a blind group has refused and that
+    // have not placed yet, counted per routing bucket. Bucket kNumBuckets stands for every key: a
+    // whole-shard claim. The dispatch of a multi-key write reads the unit count, and the buckets
+    // of its keys only while that count is not zero.
+    bool txn_units_refused() const {
+        return txn_refused_units_.load(std::memory_order_acquire) != 0;
+    }
+    bool txn_key_refused(uint64_t hash) const {
+        return txn_refused_keys_[bucket_of(hash)].load(std::memory_order_relaxed) != 0 ||
+               txn_refused_keys_[kNumBuckets].load(std::memory_order_relaxed) != 0;
+    }
+    // One refused unit joins (by = 1) or leaves (by = -1).
+    void txn_count_refused(const std::vector<uint16_t>& buckets, int by) {
+        for (const uint16_t bucket : buckets)
+            txn_refused_keys_[bucket].fetch_add(static_cast<uint16_t>(by),
+                                                std::memory_order_relaxed);
+        txn_refused_units_.fetch_add(static_cast<uint32_t>(by), std::memory_order_release);
+    }
+    // `ran`: its owners had it. Else it was given up before.
+    void atomic_retire_group(uint32_t owner_io, uint64_t admission_token, bool ran = true) {
         AtomicAdmissionState& local = thread(owner_io).atomic_admission_state();
-        if (admission_token != 1 || !local.active) std::abort();
-        local.active--;
-        atomic_credits_.retire();
-        if (!local.active) atomic_activity_.fetch_sub(1, std::memory_order_release);
+        const uint32_t keys = atomic_window::keys_of(admission_token);
+        if (!keys || local.keys < keys) std::abort();
+        local.keys -= keys;
+        if (admission_token & atomic_window::Patience::read) {
+            auto& count = local.reads;
+            const uint32_t reads = count.load(std::memory_order_relaxed);
+            if (!reads) std::abort();
+            count.store(reads - 1, std::memory_order_relaxed);
+        } else {
+            const uint32_t active = local.active.load(std::memory_order_relaxed);
+            if (!active) std::abort();
+            local.active.store(active - 1, std::memory_order_release);
+            if (active == 1) atomic_activity_.fetch_sub(1, std::memory_order_release);
+        }
+        auto& patience = thread(owner_io).window_patience();
+        ++patience.back;
+        if (admission_token & atomic_window::Patience::timed) patience.stop(ran, now_ns());
+        // What hung is back.
+        if (__builtin_expect(patience.extra != 0, false) &&
+            standing_[owner_io].running(local.keys) < window_climb_.limit.load(std::memory_order_relaxed))
+            patience.extra = 0;
     }
-    // CREDIT DOORBELL, retirer half: call right after atomic_retire_group() wherever an admitted
-    // group finishes (xshard_destroy, EXEC's release_admission). A frame refused by the window
-    // stays unconsumed on its IO, and that IO may have nothing else that will ever wake it: its
-    // client is waiting for replies and its own groups have retired. This retirement is the event
-    // it waits for. One load of the word beside atomic_credits_ (the line retire() just wrote) and
-    // one predicted-false branch; the ring runs only while an IO is published. The OOM rollbacks
-    // of a just-admitted group do not ring: a waiter that saw the window full also saw at least
-    // fifteen other admitted groups (the window is at least 16), and each of those rings here.
-    void atomic_credit_doorbell(uint32_t owner_io) {
+    // A unit that lowers a barrier without a ring of its own is followed by this, from its IO.
+    void atomic_credit_doorbell(uint32_t owner_io, Ring* mine = nullptr) {
         if (__builtin_expect(atomic_credit_waiters_.load(std::memory_order_seq_cst) != 0, false))
-            atomic_ring_credit_waiters(owner_io);
+            atomic_ring_credit_waiters(owner_io, mine);
     }
-    // CREDIT DOORBELL, waiter half. An IO calls this on its park path, AFTER arm_blocked(), only
-    // when its pre-park sweep left a connection refused by the window. Publish, then re-check:
-    // either the re-check observes a retirement (or barrier clear) that preceded the publication,
-    // or that retirement's seq_cst load of the waiter word observes the bit and rings this IO.
-    // True means room (or no barrier) already exists: the caller must not park. Out of line: it
-    // runs once per park, never per command. There is no disarm: a ringer consumes the bit, and a
-    // bit left by an IO that woke on its own costs the next retirement one claim and at most one
-    // spurious Wake.
+    // After arm_blocked(). Own completions wake this IO, but a higher limit or the end
+    // of a barrier may come from anywhere. Subscribe before the SC recheck of both: either
+    // we see the change, or its ringer sees our bit. A stale bit costs one spurious wake.
     [[gnu::cold, gnu::noinline]] bool atomic_credit_wait_arm(uint32_t io) {
+        if (atomic_line_ready(io)) return true;
         atomic_credit_waiters_.fetch_or(uint64_t{1} << (io & 63), std::memory_order_seq_cst);
-        return atomic_can_admit(io);
+        return atomic_line_ready(io);
     }
-    // Runs on self_tid's own thread (a retiring IO, whose AtomicAdmissionState is owner-written,
-    // or the snapshot writer), so the Wake is prepared on that thread's own ring and leaves with
-    // its next submit. A retirement frees one credit, so it rings one published bit; `all` rings
-    // every one (the snapshot barrier clear releases them all at once). Bit b stands for thread
-    // ids b and b+64, and every parked holder of a claimed bit is woken. The scan starts one past
-    // the bit this thread rang last, so waiters are rung in turn and one that re-publishes quickly
-    // cannot take every wake from another. A claimed bit whose holders are all awake (timeout or
-    // another CQE) needs no wake, since they re-check on their own next pass; it passes on.
+    // Wakes every IO waiting for a barrier or more room. Runs on self_tid's own thread (or the snapshot
+    // writer's), so the wakes are prepared on that thread's own ring and leave with its next submit.
+    // A holder of a claimed bit that is awake needs none: it looks again on its own next pass.
     [[gnu::cold, gnu::noinline]] void atomic_ring_credit_waiters(uint32_t self_tid,
-                                                                 Ring* mine = nullptr,
-                                                                 bool all = false) {
+                                                                 Ring* mine = nullptr) {
         ThreadCtx& self = thread(self_tid);
         if (!mine) mine = self.ring();
         if (!mine) return;
-        uint8_t& cursor = self.atomic_admission_state().credit_ring_cursor;
-        const uint32_t shift = cursor & 63u;
-        const uint64_t raw = atomic_credit_waiters_.load(std::memory_order_seq_cst);
-        uint64_t bits = shift ? (raw >> shift) | (raw << (64u - shift)) : raw;
-        while (bits) {
-            const uint32_t pos = (static_cast<uint32_t>(__builtin_ctzll(bits)) + shift) & 63u;
-            bits &= bits - 1;
-            const uint64_t bit = uint64_t{1} << pos;
-            if (!(atomic_credit_waiters_.fetch_and(~bit, std::memory_order_acq_rel) & bit))
-                continue;  // another ringer consumed it
-            bool rang = false;
-            for (uint32_t io = pos; io < nthreads(); io += 64) {
-                ThreadCtx& waiter = thread(io);
-                if (io == self_tid || !waiter.ring() || !waiter.parked()) continue;
-                // Send one msg_ring Wake (eventfd mail under epoll) using this thread's ring
-                // and count it in wakes_sent.
-                waiter.wake_if_parked(*mine, self.sig());
-                rang = true;
-            }
-            if (!rang) continue;
-            cursor = static_cast<uint8_t>(pos + 1);
-            if (!all) return;
-        }
+        uint64_t bits = atomic_credit_waiters_.exchange(0, std::memory_order_seq_cst);
+        for (; bits; bits &= bits - 1)
+            for (uint32_t io = static_cast<uint32_t>(__builtin_ctzll(bits)); io < nthreads();
+                 io += 64)
+                thread(io).tell(self, *mine);
     }
     // A reader must never see a commit ticket before every decision word it names is
     // published. Owners install versions while epoch is zero (undecided/invisible),
@@ -3352,19 +2949,105 @@ public:
     // epoch, because an unfinished committer would still hold the count up. Readers
     // load the safe watermark once; committers bear the synchronization cost.
     void restore_aof_ticket_floor(uint64_t floor);  // Boot only, before owners run.
+#if !TOMO_STRICT_BUILD
+    // The watermark moves when no commit is open. Commits that overlap can keep one open for as
+    // long as they come. So each committing thread also says, in a line of its own, how many
+    // commits it has open and the lowest ticket they can hold. Whoever needs a ticket decided
+    // can then ask thread by thread. A commit that begins after the ticket was drawn holds a
+    // later one. A thread is therefore waited for at most twice: for the commit it has open, and
+    // for one more that still names a lower bound from before.
+    struct alignas(64) CommitSlot {
+        static constexpr uint32_t kOpenBits = 8;
+        std::atomic<uint64_t> word{0};  // lowest ticket << kOpenBits | open commits
+    };
+    // Slot 0 stays free: to a thread, 0 means that it has none yet (commit_slot).
+    static constexpr uint32_t kCommitSlots = 2 * kMaxThreads;
+
     uint64_t atomic_commit_reserve(uint64_t tickets = 1) {
-#if TOMO_STRICT_BUILD
-        order::assert_draw("commit reserve");
-#endif
         if (!tickets) std::abort();
-#if TOMO_STRICT_BUILD && defined(TOMO_ORDER_COUNT_M)
+        return atomic_commit_draw(commit_slot(), tickets);
+    }
+
+    // Is every ticket up to `ticket` decided, so that a reader can use it as its cut? The
+    // watermark says so soon after the last of them closes. A caller that has come back for the
+    // same ticket passes `again`, and then does not depend on that.
+    bool atomic_commit_decided(uint64_t ticket, bool again) {
+        return atomic_commit_safe_.load(std::memory_order_seq_cst) >= ticket ||
+               (again && atomic_commit_ask(ticket));
+    }
+    // One round of asking. True moves the watermark to `ticket`, for every reader.
+    bool atomic_commit_ask(uint64_t ticket) {
+        // Every thread that drew this ticket or an earlier one had opened its slot before. A
+        // ticket nobody has drawn, like the mark of a cancelled unit, is not decided.
+        if (ticket > commit_seq_.load(std::memory_order_seq_cst)) return false;
+        if (commit_unslotted_.load(std::memory_order_seq_cst)) return false;
+        const uint32_t threads =
+            std::min(commit_threads_.load(std::memory_order_seq_cst), kCommitSlots);
+        for (uint32_t i = 0; i < threads; ++i) {
+            const uint64_t word = commit_slots_[i].word.load(std::memory_order_acquire);
+            const uint64_t open = word & ((uint64_t{1} << CommitSlot::kOpenBits) - 1);
+            if (open && (word >> CommitSlot::kOpenBits) <= ticket) return false;
+        }
+        uint64_t safe = atomic_commit_safe_.load(std::memory_order_relaxed);
+        while (safe < ticket &&
+               !atomic_commit_safe_.compare_exchange_weak(safe, ticket, std::memory_order_release,
+                                                          std::memory_order_relaxed)) {
+        }
+        return true;
+    }
+
+private:
+    CommitSlot* commit_slot() {
+        static constinit thread_local uint32_t mine = 0;
+        if (__builtin_expect(!mine, false))
+            mine = commit_threads_.fetch_add(1, std::memory_order_seq_cst);
+        return mine < kCommitSlots ? &commit_slots_[mine] : nullptr;
+    }
+    uint64_t atomic_commit_draw(CommitSlot* slot, uint64_t tickets) {
+        // Before the draw, whose locked instruction makes it visible first.
+        if (__builtin_expect(slot != nullptr, true))
+            slot->word.store(slot->word.load(std::memory_order_relaxed) + 1,
+                             std::memory_order_release);
+        else
+            commit_unslotted_.fetch_add(1, std::memory_order_seq_cst);
+        atomic_commit_inflight_.fetch_add(1, std::memory_order_seq_cst);
+        return commit_seq_.fetch_add(tickets, std::memory_order_seq_cst) + 1;
+    }
+    // The epochs of the commit are stored. `drawn` was read after that, so the next commit in
+    // this slot holds a later ticket.
+    void commit_close(CommitSlot* slot, uint64_t drawn) {
+        if (__builtin_expect(!slot, false)) {
+            commit_unslotted_.fetch_sub(1, std::memory_order_seq_cst);
+            return;
+        }
+        const uint64_t word = slot->word.load(std::memory_order_relaxed);
+        const bool nested = (word & ((uint64_t{1} << CommitSlot::kOpenBits) - 1)) > 1;
+        slot->word.store(nested ? word - 1 : (drawn + 1) << CommitSlot::kOpenBits,
+                         std::memory_order_release);
+    }
+
+public:
+#else
+    uint64_t atomic_commit_reserve(uint64_t tickets = 1) {
+        order::assert_draw("commit reserve");
+        if (!tickets) std::abort();
+        CommandClock::drew(tickets);
+#ifdef TOMO_ORDER_COUNT_M
         return ord_commit_.reserve(tickets);
 #else
-#if !TOMO_STRICT_BUILD
-        atomic_commit_inflight_.fetch_add(1, std::memory_order_seq_cst);
-#endif
         return commit_seq_.fetch_add(tickets, std::memory_order_seq_cst) + 1;
 #endif
+    }
+    // The strict prefix is contiguous: it passes a ticket when those up to it are published.
+    bool atomic_commit_decided(uint64_t ticket, bool) const { return atomic_snapshot() >= ticket; }
+#endif
+    // Returns with the watermark at `ticket` or above. The ticket has been drawn, by a commit that is over.
+    // What can hold the watermark below it is commits between their draw and their store, which are a few
+    // instructions of other threads and wait for nobody. The caller has no commit open itself.
+    void atomic_commit_reach(uint64_t ticket) {
+        if (__builtin_expect(atomic_snapshot() >= ticket, true)) return;
+        if (ticket > atomic_commit_drawn()) std::abort();
+        while (!atomic_commit_decided(ticket, true)) std::this_thread::yield();
     }
 #ifdef TOMO_PUBLISHFIX_TEST
     inline static void (*test_after_drawn)(Server&) = nullptr;
@@ -3372,15 +3055,21 @@ public:
 #if TOMO_STRICT_BUILD
     void atomic_commit_publish() = delete;
     void atomic_commit_publish(uint64_t first, uint64_t n = 1) {
-        if (ord_commit_.publish(first, n)) strict_iop_.m_advanced(order::current_owner);
+        CommandClock::decided(first + n - 1, n);
+        if (ord_commit_.publish(first, n))
+            strict_iop_.m_advanced(order::current_owner);
         else if (atomic_commit_safe_.load(std::memory_order_relaxed) < first + n - 1)
             atomic_commit_windows_.fetch_add(1, std::memory_order_relaxed);
     }
 #else
-    void atomic_commit_publish() {
+    void atomic_commit_publish() { atomic_commit_publish_from(commit_slot()); }
+
+private:
+    void atomic_commit_publish_from(CommitSlot* slot) {
         // Loaded BEFORE the decrement on purpose: it is the value whose publication the count
         // still proves. Reading it after would let a ticket drawn by a newcomer ride in.
         uint64_t drawn = commit_seq_.load(std::memory_order_seq_cst);
+        commit_close(slot, drawn);
 #ifdef TOMO_PUBLISHFIX_TEST
         if (test_after_drawn) test_after_drawn(*this);
 #endif
@@ -3389,6 +3078,7 @@ public:
             // where it is and every reader's cut stays below that undecided ticket. Counting it is
             // how the regression battery proves the guarded window actually opened.
             atomic_commit_windows_.fetch_add(1, std::memory_order_relaxed);
+            commit_closed();
             return;
         }
         for (;;) {
@@ -3402,22 +3092,67 @@ public:
             // ticket through that read has then stored its epoch. A nonzero count hands
             // publication to that holder, whose last decrement runs this same loop.
             const uint64_t newer = commit_seq_.load(std::memory_order_seq_cst);
-            if (newer <= drawn || atomic_commit_inflight_.load(std::memory_order_seq_cst) != 0)
+            if (newer <= drawn || atomic_commit_inflight_.load(std::memory_order_seq_cst) != 0) {
+                commit_closed();
                 return;
+            }
             drawn = newer;
         }
     }
+    // Every close can be the one that a ticket waited for (await_commit), whether it moved the watermark
+    // or not: who asks commit by commit then finds none that is as old as his ticket.
+    void commit_closed() {
+        fence_beside_rmw();
+        if (__builtin_expect(wait_lines_[CommitLine].any(), false)) ring_line(CommitLine);
+    }
+
+public:
 #endif
+    // A group's decision takes two steps, the draw of its ticket and the store in its decision word, and
+    // for the moment between them nobody can see that it has a ticket. So the thread that decides
+    // says so in a line of its own, odd inside. Whoever draws a ticket after the group's and then finds
+    // that line even has the decision before its eyes: the draws are steps on one word.
+    class Deciding {
+        std::atomic<uint64_t>* line_ = nullptr;
+        void step() {
+            line_->store(line_->load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
+
+    public:
+        // A thread that is no worker decides no group.
+        explicit Deciding(Server& server) {
+            if (const ThreadCtx* self = blocking_bound_executor())
+                line_ = &server.deciding_[self->id()].steps;
+            if (line_) step();
+        }
+        ~Deciding() {
+            if (line_) step();
+        }
+        Deciding(const Deciding&) = delete;
+        Deciding& operator=(const Deciding&) = delete;
+    };
+    // The decisions that hold a ticket below one that this thread has just drawn are stored when this
+    // returns. It waits for a few instructions of another worker, which wait for nobody.
+    void atomic_await_decisions() const {
+        for (uint32_t worker = 0; worker < nthreads(); ++worker) {
+            const auto& steps = deciding_[worker].steps;
+            const uint64_t seen = steps.load(std::memory_order_acquire);
+            while ((seen & 1) && steps.load(std::memory_order_acquire) == seen)
+                std::this_thread::yield();
+        }
+    }
     // Reserve consecutive tickets in one commit bracket. The callback must publish every
     // decision word before atomic_commit_publish advances the safe watermark. DEBUG
     // hop delay stalls before the first store (zero in production), widening this closed
     // window for a single ticket or a batch without adding a per-read retry.
     template <typename StoreTickets>
     uint64_t atomic_commit_batch(uint64_t tickets, StoreTickets&& store_tickets) {
+        std::optional<Deciding> deciding(std::in_place, *this);
         const uint64_t first = atomic_commit_reserve(tickets);
         const uint32_t stall = debug_hop_delay_.load(std::memory_order_relaxed);
         if (__builtin_expect(stall != 0, false)) debug_stall_us(stall);
         store_tickets(first);
+        deciding.reset();
 #if TOMO_STRICT_BUILD
         atomic_commit_publish(first, tickets);
 #else
@@ -3438,16 +3173,21 @@ public:
     uint64_t atomic_commit_group(std::atomic<uint64_t>& epoch) {
         return atomic_commit_group(epoch, [](uint64_t) {});
     }
-    template <typename PublishMembers>
-    uint64_t atomic_commit_group_cas(std::atomic<uint64_t>& epoch,
-                                     PublishMembers&& publish_members) {
+    // One word decides the whole unit. `decided` runs in this thread once it has won, before the ticket is
+    // published. By then other owners may already act on the decision.
+    template <typename Decided>
+    uint64_t atomic_commit_group_cas(std::atomic<uint64_t>& epoch, Decided&& decided) {
+        std::optional<Deciding> deciding(std::in_place, *this);
         const uint64_t ticket = atomic_commit_reserve();
         const uint32_t stall = debug_hop_delay_.load(std::memory_order_relaxed);
-        if (__builtin_expect(stall != 0, false)) debug_stall_us(stall);
+        // The test delay (DEBUG ATOMIC-COMMIT-DELAY) lies half before the decision and half behind it.
+        if (__builtin_expect(stall != 0, false)) debug_stall_us(stall - stall / 2);
         uint64_t undecided = 0;
         const bool won =
             epoch.compare_exchange_strong(undecided, ticket, std::memory_order_acq_rel);
-        if (won) publish_members(ticket);
+        if (__builtin_expect(stall != 0, false)) debug_stall_us(stall / 2);
+        if (won) decided();
+        deciding.reset();
         // A cancelled attempt still reserved a ticket and opened a bracket.
 #if TOMO_STRICT_BUILD
         order::record_current(ticket);
@@ -3461,16 +3201,22 @@ public:
         txn_counters_[owner].values[static_cast<unsigned>(counter)].fetch_add(
             count, std::memory_order_relaxed);
     }
+    // For the counters noted on every unit, from the thread that `owner` names and only
+    // there: one writer needs no locked addition. A counter is noted in one way throughout.
+    void note_txn_own(uint32_t owner, TxnCounter counter, uint64_t count = 1) {
+        auto& value = txn_counters_[owner].values[static_cast<unsigned>(counter)];
+        value.store(value.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
+    }
     void sample_retention(uint32_t owner, TxnCounter counter, uint64_t bytes) {
-        txn_counters_[owner].values[static_cast<unsigned>(counter)].store(bytes, std::memory_order_relaxed);
+        txn_counters_[owner].values[static_cast<unsigned>(counter)].store(
+            bytes, std::memory_order_relaxed);
     }
     uint64_t txn_counter(TxnCounter counter) const {
         uint64_t total = 0;
-        const bool retention_gauge = counter == TxnCounter::RetainedExecBytes ||
-                                     counter == TxnCounter::RetainedReplyBytes;
+        const bool retention_gauge =
+            counter == TxnCounter::RetainedExecBytes || counter == TxnCounter::RetainedReplyBytes;
         for (uint32_t owner = 0; owner < nthreads(); ++owner) {
-            // A split IO->EX flip stops client cron on the former IO owner.
-            // Its last sample must not remain in the process gauge forever.
+            // Only include current client owners in the retention gauge.
             if (retention_gauge && !serves_clients(owner)) continue;
             total += txn_counters_[owner].values[static_cast<unsigned>(counter)].load(
                 std::memory_order_relaxed);
@@ -3488,31 +3234,28 @@ public:
     const ExecPollCounters& exec_poll_counters(uint32_t owner) const {
         return exec_poll_counters_[owner];
     }
+    TxnRetryLine& txn_retry_line(int32_t shard) { return txn_retry_lines_[shard]; }
+    TxnLineEvents& txn_line_events(uint32_t owner) { return txn_line_events_[owner]; }
     MultiRetryLane& multi_retry_lane(uint32_t io) { return multi_retry_lanes_[io]; }
     // Worker tid alone owns its completion-notice retry vector. For a full EX-to-IO
     // channel without a ready-mask slot, keep retire_queued claimed so the Client can
     // be neither released nor migrated, and repost on later owner passes counted as
-    // work. Dropping the claim leaves progress to the IO's periodic serve backstop.
-    // If retry-vector allocation fails, policies 0/1 retain that backstop. Policy
-    // 2 publishes a cold recovery event: dormant clients are not scanned per pass.
+    // work. Allocation failure publishes an explicit recovery event.
     std::vector<Client*>& notify_retries(uint32_t tid) { return notify_retries_[tid]; }
     void defer_completion_notice(uint32_t tid, Client* client) {
         try {
             notify_retries_[tid].push_back(client);
         } catch (const std::bad_alloc&) {
             const auto io = client->ifid_thread();
-            auto* groups = wb_group_thread(io);
-            client->retire_queued().store(
-                false,
-                std::
-                    memory_order_release);
+            auto& groups = wblat_threads_[io];
+            client->retire_queued().exchange(false, std::memory_order_acq_rel);
+            // As in collect_retire_work: a producer refused by the old claim relies on this notice.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             // Do not touch client after dropping its lifetime claim. The IO
             // sidecar belongs to the physical thread and survives migration.
-            if (groups) {
-                groups->routes.missed_notice.store(true, std::memory_order_seq_cst);
-                if (auto* producer = thread(tid).ring())
-                    thread(io).wake_if_parked(*producer, thread(tid).sig());
-            }
+            // Boot allocates one group per physical thread before workers can post.
+            groups.routes.missed_notice.store(true, std::memory_order_seq_cst);
+            if (auto* producer = thread(tid).ring()) thread(io).tell(thread(tid), *producer);
         }
     }
     bool txn_retry_held(const void* = nullptr) const {
@@ -3547,7 +3290,9 @@ public:
 #if TOMO_STRICT_BUILD
     void ord_configure(unsigned nthreads);
     void ord_poll(unsigned owner) { strict_iop_.poll(owner, atomic_commit_safe_); }
-    bool ord_prepare_park(unsigned owner) { return strict_iop_.prepare_park(owner, atomic_commit_safe_); }
+    bool ord_prepare_park(unsigned owner) {
+        return strict_iop_.prepare_park(owner, atomic_commit_safe_);
+    }
     bool strict_m_wait(unsigned owner, uint64_t target) {
         return strict_iop_.m_waiters().arm(owner, target, atomic_commit_safe_);
     }
@@ -3557,10 +3302,24 @@ public:
     uint64_t order_commit_overflows() const { return ord_commit_.overflows.load(); }
 #endif
     uint64_t atomic_snapshot() const { return atomic_commit_safe_.load(std::memory_order_seq_cst); }
-    uint64_t script_crossshard_max_bytes() const { return script_stage_bytes_; }
-    uint64_t script_crossshard_workbench_bytes() const { return 2 * script_stage_bytes_; }
-    uint32_t script_crossshard_conflict_retries() const { return 8; }
-    uint32_t script_crossshard_cut_slots() const { return 4; }
+    // A cross-owner script runs on private copies: staged values, a workbench, its results. All
+    // running scripts share what physical memory leaves beside the dataset and the libraries.
+    uint64_t script_crossshard_max_bytes() const;
+    // Takes room there before a copy is made. The script returns it when it retires.
+    bool script_copy_reserve(uint64_t bytes);
+    void script_copy_release(uint64_t bytes) {
+        script_copy_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+    uint64_t script_copy_bytes() const {
+        return script_copy_bytes_.load(std::memory_order_relaxed);
+    }
+    // One script's workbench is a private keyspace. It may hold what the server's own may: the
+    // live maxmemory, or what the dataset holds already if that is more. `wanted` beyond the
+    // last sample of the dataset measures it anew.
+    uint64_t script_crossshard_workbench_bytes(uint64_t wanted);
+    void note_dataset_bytes(uint64_t bytes) {
+        dataset_bytes_.store(bytes, std::memory_order_relaxed);
+    }
     void note_script_stage_owner(uint64_t bytes) {
         script_stage_owner_tasks_.fetch_add(1, std::memory_order_relaxed);
         script_staged_bytes_total_.fetch_add(bytes, std::memory_order_relaxed);
@@ -3634,7 +3393,106 @@ public:
     uint64_t script_escalated_commits() const { return script_escalated_commits_.load(); }
     void set_debug_script_apply_defer(uint32_t us) { debug_script_apply_defer_.store(us); }
     uint32_t debug_script_apply_defer() const { return debug_script_apply_defer_.load(); }
+    IdleDeadlines& idle_deadlines(uint32_t tid) { return idle_deadlines_[tid]; }
+    void interrupt_parked(uint32_t tid) {
+        auto& worker = thread(tid);
+        if (worker.parked())
+            if (Ring* ring = worker.ring()) ring->interrupt();
+    }
+    bool arm_idle_deadline(uint32_t tid, IdleDeadlines::Source source, uint64_t generation,
+                           uint64_t ns, IdleDeadlines::Service service, void* context) {
+        return idle_deadlines(tid).arm(source, generation, ns, service, context,
+                                       [&] { interrupt_parked(tid); });
+    }
     IdleStats& idle_stats(uint32_t tid) { return idle_stats_[tid]; }
+    // Parked, and not awake under a check of its last sleep, during which it stays marked as parked
+    // (IdleStats::Audit). For whoever acts for a sleeper and not only rings it.
+    bool asleep(uint32_t tid) const {
+        return idle_stats_[tid].audit.load(std::memory_order_seq_cst) == IdleStats::Off &&
+               thread(tid).parked();
+    }
+    // Asked by an owner that keeps old versions (ExLoop::version_room).
+    MemoryLeft& memory_left() { return memory_left_; }
+    // Versions at `worker` have used up the memory that was left for them: new writes over several keys
+    // wait, behind the barrier of a FLUSH if they are groups, until no read point is at or below `until`.
+    // The caller looks at the floors once more after this. Whoever lifts its floor from `until` or below
+    // rings it, so one of the two sees the end. False: no place in the barrier's count, it asks again.
+    // The highest `until` stands for all who wait. It is never taken back: the floors of later reads lie
+    // above it anyway.
+    bool version_room_full(uint32_t worker, uint64_t until) {
+        if (!census_barrier_raise()) return false;
+        version_rooms_[worker >> 6].fetch_or(uint64_t{1} << (worker & 63),
+                                             std::memory_order_seq_cst);
+        name_read_floor(until);
+        version_waits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    void name_read_floor(uint64_t until) {
+        uint64_t named = version_room_until_.load(std::memory_order_seq_cst);
+        while (named < until && !version_room_until_.compare_exchange_weak(
+                                    named, until, std::memory_order_seq_cst)) {
+        }
+    }
+    void version_room_free(uint32_t worker) {
+        version_rooms_[worker >> 6].fetch_and(~(uint64_t{1} << (worker & 63)),
+                                              std::memory_order_seq_cst);
+        census_barrier_lower();
+    }
+    [[gnu::cold, gnu::noinline]] void ring_version_rooms(uint32_t caller) {
+        wait_lines_[FloorLine].take([&](uint32_t owner) { ring_owner(caller, owner); });
+        for (uint32_t word = 0; word < 2; ++word)
+            for (uint64_t left = version_rooms_[word].load(std::memory_order_seq_cst); left;
+                 left &= left - 1)
+                ring_owner(caller, word * 64 + static_cast<uint32_t>(std::countr_zero(left)));
+    }
+    // For a write over several keys of one shard, which is no group.
+    bool version_rooms_full() const {
+        return version_rooms_[0].load(std::memory_order_relaxed) |
+               version_rooms_[1].load(std::memory_order_relaxed);
+    }
+    uint64_t version_waits() const { return version_waits_.load(std::memory_order_relaxed); }
+    StepSleepers& step_sleepers() { return *step_sleepers_; }
+    enum LineOf : uint32_t { CommitLine, FloorLine, Lines };
+    [[gnu::cold, gnu::noinline]] void ring_line(LineOf which) {
+        const ThreadCtx* self =
+            blocking_bound_executor();  // whoever closes a commit or a read is a worker
+        if (self) wait_lines_[which].take([&](uint32_t owner) { ring_owner(self->id(), owner); });
+    }
+    // The task that is looked at has to wait until every ticket up to `ticket` is decided. True: it is by
+    // now. The commit that holds it back rings: strict order rings those who wait for its prefix.
+    bool await_commit(uint64_t ticket) {
+        step_wait_known = true;
+        if (!step_look_last) return false;
+        const uint32_t self = blocking_bound_executor()->id();
+#if TOMO_STRICT_BUILD
+        return !strict_m_wait(self, ticket);
+#else
+        wait_lines_[CommitLine].enter(self);
+        return atomic_commit_decided(ticket, true);
+#endif
+    }
+    // The same until every read point at or below `until` has ended. Whoever lifts its floor past it rings.
+    bool await_read_floor(uint64_t until) {
+        step_wait_known = true;
+        if (!step_look_last) return false;
+        wait_lines_[FloorLine].enter(blocking_bound_executor()->id());
+        name_read_floor(until);
+        return atomic_read_floor() > until;
+    }
+    void ring_owner(uint32_t caller, uint32_t owner) {
+        (void)thread(owner).raise<Door::Owner>(thread(caller));
+    }
+    // `caller` has taken a step of a unit, and `owners` are the workers where a task can wait for it.
+    [[gnu::cold, gnu::noinline]] void ring_step_sleepers(uint32_t caller,
+                                                         const uint64_t (&owners)[2]) {
+        for (uint32_t word = 0; word < 2; ++word)
+            for (uint64_t left =
+                     owners[word] & step_sleepers_->bits[word].load(std::memory_order_relaxed);
+                 left; left &= left - 1) {
+                const uint32_t owner = word * 64 + static_cast<uint32_t>(std::countr_zero(left));
+                if (owner != caller && owner < nthreads()) ring_owner(caller, owner);
+            }
+    }
     void note_unit_history_keys(int owner, uint64_t count) {
         unit_history_keys_[owner].value.fetch_add(count, std::memory_order_relaxed);
     }
@@ -3650,24 +3508,25 @@ public:
             total += (arena ? lane.wave_arenas : lane.wave_inline_runs).load();
         return total;
     }
-    uint64_t script_front_runs() const {
-        uint64_t total = 0;
-        for (const auto& lane : script_claim_first_) total += lane.front_runs.load();
-        return total;
-    }
-    // Each IO owns its hints; each running thread owns its front-run counter writes.
     // INFO only reads the per-thread atomics.
     struct alignas(64) ScriptClaimFirstLane {
-        struct Hint { uint64_t identity = 0; bool wrote = true; bool valid = false; };
+        struct Hint {
+            uint64_t identity = 0;
+            bool wrote = true;
+            bool valid = false;
+        };
         std::array<Hint, 64> hints{};  // fixed storage, accessed only by this IO
-        std::atomic<uint64_t> starts{0}, commits{0}, readonly_uses{0}, front_runs{0};
+        std::atomic<uint64_t> starts{0}, commits{0}, readonly_uses{0};
+        uint64_t reserved{};
         std::atomic<uint64_t> wave_inline_runs{0}, wave_arenas{0};
     };
     ScriptClaimFirstLane& script_claim_first_lane(uint32_t io) { return script_claim_first_[io]; }
     uint64_t script_claim_first_stat(unsigned which) const {
         uint64_t total = 0;
         for (const auto& lane : script_claim_first_)
-            total += (which == 0 ? lane.starts : which == 1 ? lane.commits : lane.readonly_uses)
+            total += (which == 0   ? lane.starts
+                      : which == 1 ? lane.commits
+                                   : lane.readonly_uses)
                          .load(std::memory_order_relaxed);
         return total;
     }
@@ -3688,12 +3547,20 @@ public:
             total += lane.counters[static_cast<unsigned>(counter)].load(std::memory_order_relaxed);
         return total;
     }
-    enum class ScriptOnewaveCounter : unsigned { Place, ArrivalParks, WaitPolls, BlindRestarts, Wounds, Count };
+    enum class ScriptOnewaveCounter : unsigned {
+        Place,
+        ArrivalParks,
+        WaitPolls,
+        BlindRestarts,
+        Wounds,
+        Count
+    };
     struct alignas(64) ScriptOnewaveLane {
         std::atomic<uint64_t> counters[static_cast<unsigned>(ScriptOnewaveCounter::Count)]{};
     };
     void note_script_onewave(uint32_t tid, ScriptOnewaveCounter counter) {
-        script_onewave_[tid].counters[static_cast<unsigned>(counter)].fetch_add(1, std::memory_order_relaxed);
+        script_onewave_[tid].counters[static_cast<unsigned>(counter)].fetch_add(
+            1, std::memory_order_relaxed);
     }
     uint64_t script_onewave_stat(ScriptOnewaveCounter counter) const {
         uint64_t total = 0;
@@ -3714,7 +3581,7 @@ public:
     // Tests require that last path to show reservations affect conflicting writes.
     void note_script_key_armed() { script_keys_armed_.fetch_add(1, std::memory_order_relaxed); }
     void note_script_key_released() {
-        script_keys_released_.fetch_add(1, std::memory_order_relaxed);
+        script_keys_released_.fetch_add(1, std::memory_order_release);
     }
     void note_script_forced_write() {
         script_write_tickets_forced_.fetch_add(1, std::memory_order_relaxed);
@@ -3722,8 +3589,10 @@ public:
     uint64_t script_keys_armed() const { return script_keys_armed_.load(); }
     uint64_t script_keys_released() const { return script_keys_released_.load(); }
     uint64_t script_intents_live() const {
-        const uint64_t armed = script_keys_armed_.load(std::memory_order_acquire);
-        return armed - script_keys_released_.load(std::memory_order_acquire);
+        // Acquire completions first. Every observed release follows its PIN.
+        // PINs during collection may overstate the live count by that interval.
+        const auto released = script_keys_released_.load(std::memory_order_acquire);
+        return script_keys_armed_.load(std::memory_order_acquire) - released;
     }
     uint64_t script_write_tickets_forced() const { return script_write_tickets_forced_.load(); }
     uint64_t script_stage_owner_tasks() const { return script_stage_owner_tasks_.load(); }
@@ -3746,24 +3615,25 @@ public:
     bool script_intents_active() const {
         return script_intent_owners_.load(std::memory_order_acquire) != 0;
     }
-    bool script_try_certification() {
-        bool expected = false;
-        return script_certification_active_.compare_exchange_strong(
-            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed);
-    }
-    void script_finish_certification() {
-        if (!script_certification_active_.exchange(false, std::memory_order_release)) std::abort();
-    }
     // The raw drawn sequence. NOT a read cut: it may already name a group whose epoch word still
     // reads zero. Only the instrumentation compares the two.
     uint64_t atomic_commit_drawn() const { return commit_seq_.load(std::memory_order_seq_cst); }
     void publish_atomic_read_floor(uint32_t thread, uint64_t floor) {
-        atomic_read_floors_[thread].store(floor, std::memory_order_seq_cst);
+        auto& slot = atomic_read_floors_[thread];
+        const uint64_t before = slot.load(std::memory_order_relaxed);
+        slot.store(floor, std::memory_order_seq_cst);
+        // Some wait until all reads up to a point have ended, each for a point of its own (version_room_full,
+        // await_read_floor). `until` is the highest. This step can be the last that one of the others needs,
+        // so every step rings that begins at `until` or below.
+        const uint64_t until = version_room_until_.load(std::memory_order_seq_cst);
+        if (__builtin_expect(before <= until && floor > before, false)) ring_version_rooms(thread);
     }
 #if TOMO_STRICT_BUILD
     // POOL20 (xshard.h): the IO thread's list of pools holding a finite floor, and the value it last
     // stored in its slot. IO thread `thread` only (ScatterArenaPool::publish_snapshot_floor).
-    ScatterArenaPool*& strict_floor_pools(uint32_t thread) { return strict_floor_io_[thread].pools; }
+    ScatterArenaPool*& strict_floor_pools(uint32_t thread) {
+        return strict_floor_io_[thread].pools;
+    }
     uint64_t& strict_floor_slot(uint32_t thread) { return strict_floor_io_[thread].slot; }
 #endif
     void note_atomic_snapshot_complete(uint32_t thread) {
@@ -3772,7 +3642,7 @@ public:
     uint64_t atomic_snapshot_completions(uint32_t thread) const {
         return atomic_snapshot_completions_[thread].load(std::memory_order_acquire);
     }
-    uint64_t atomic_read_floor() const {
+    [[gnu::always_inline]] uint64_t atomic_read_floor() const {
         // Lifetime invariant: promotion frees only versions whose tickets are strictly below this
         // minimum and no newer than its pre-floor commit cutoff. Readers publish the successor of
         // their inclusive cut, so the winner at that cut is eligible to become the sole physical
@@ -3787,12 +3657,38 @@ public:
             floor = std::min(floor, atomic_read_floors_[i].load(std::memory_order_seq_cst));
         return floor;
     }
+    // The worker's cleanup walk alone may reuse a certified bound.
+    // Waits and wakes still take the full atomic_read_floor above.
+    uint64_t owner_cleanup_floor(uint32_t worker, uint64_t cutoff) {
+        return fused_drain_budget(worker).cleanup_floor.sample(
+            cutoff, placement_.ifid_threads(), atomic_read_floors_);
+    }
+    ShardReadFloors& shard_floors() { return shard_floors_; }
+    uint64_t cleanup_floor(uint32_t sid, uint64_t sampled) const {
+        if (sampled == UINT64_MAX || !shard_floors_.allocated()) return sampled;
+        // The caller has already taken its commit cutoff. Re-sampling after
+        // it is safe by the same registration/confirmation handshake.
+        uint64_t floor = UINT64_MAX;
+        for (uint32_t io : placement_.ifid_threads()) {
+            const auto* row = shard_floors_.row(io);
+            const auto value =
+                row && row->active.load() ? row->floor[sid].load() : atomic_read_floors_[io].load();
+            floor = std::min(floor, value);
+        }
+        return floor;
+    }
     uint64_t atomic_groups() const {
         uint64_t groups = 0;
         for (uint32_t io : placement_.ifid_threads()) groups += thread(io).atomic_groups();
         return groups;
     }
-    uint64_t atomic_inflight() const { return atomic_credits_.active(); }
+    // Groups admitted and not yet retired, all workers. Each counts its own.
+    uint64_t atomic_inflight(uint64_t enough = UINT64_MAX) const {
+        uint64_t groups = 0;
+        for (uint32_t tid = 0; tid < nthreads() && groups < enough; ++tid)
+            groups += thread(tid).atomic_admission_state().active.load(std::memory_order_acquire);
+        return groups;
+    }
     // Count groups whose records are only partly installed, the window a snapshot
     // cut must drain. atomic_inflight instead lasts until reply retirement on IO; a
     // blocking SAVE occupies that loop and cannot wait for its own reply retirement.
@@ -3809,14 +3705,14 @@ public:
         for (uint32_t tid = 0; tid < nthreads(); tid++)
             closed += atomic_apply_slots_[tid].closed.load(std::memory_order_acquire);
         for (uint32_t tid = 0; tid < nthreads(); tid++)
-            opened += atomic_apply_slots_[tid].opened.load(std::memory_order_acquire);
+            opened += atomic_apply_slots_[tid].opened.load(std::memory_order_seq_cst);
         if (closed > opened) std::abort();
         return opened - closed;
     }
     void atomic_apply_open(uint32_t tid, std::atomic<bool>& flag) {
         if (tid >= nthreads()) std::abort();
         // Publish the counter before making the close claim available to another thread.
-        atomic_apply_slots_[tid].opened.fetch_add(1, std::memory_order_release);
+        atomic_apply_slots_[tid].opened.fetch_add(1, std::memory_order_seq_cst);
         flag.store(true, std::memory_order_release);
     }
     // Idempotent by construction: whichever of the two ends reaches the group first closes it.
@@ -3833,21 +3729,19 @@ public:
         return atomic_cut_window_refusals_.load(std::memory_order_relaxed);
     }
     uint64_t atomic_window_stalls() const {
-        return atomic_window_stalls_.load(std::memory_order_relaxed);
-    }
-    // BUGS9 INFO witnesses: groups the full-window waiver admitted above the limit
-    // (atomic_admit_over), and connections that joined an IO's capacity FIFO (a frame refused by a
-    // full atomic window or a full owner inbox; IoLoop::capacity_wait_join).
-    uint64_t atomic_window_over() const {
         uint64_t total = 0;
         for (uint32_t tid = 0; tid < nthreads(); ++tid)
-            total += thread(tid).atomic_admission_state().window_over.load(std::memory_order_relaxed);
+            total +=
+                thread(tid).atomic_admission_state().window_stalls.load(std::memory_order_relaxed);
         return total;
     }
+    // Connections that joined an IO's capacity FIFO (a frame refused by a full window or a full
+    // owner inbox; IoLoop::capacity_wait_join).
     uint64_t io_capacity_waits() const {
         uint64_t total = 0;
         for (uint32_t tid = 0; tid < nthreads(); ++tid)
-            total += thread(tid).atomic_admission_state().capacity_waits.load(std::memory_order_relaxed);
+            total +=
+                thread(tid).capacity_waits().load(std::memory_order_relaxed);
         return total;
     }
     // TEST HOOK (DEBUG ATOMIC-DIRECT-DEFER). Number of extra owner passes a cross-shard RENAME's
@@ -3860,12 +3754,10 @@ public:
         return strict_order_counters_ ? &strict_order_counters_[tid] : nullptr;
     }
     RlDrainCounters& rl_drain_counters(uint32_t tid) { return rl_drain_counters_[tid]; }
-    const RlDrainCounters& rl_drain_counters(uint32_t tid) const {
-        return rl_drain_counters_[tid];
-    }
+    const RlDrainCounters& rl_drain_counters(uint32_t tid) const { return rl_drain_counters_[tid]; }
     // TEST HOOK: effective local-read LANE CAPACITY for admission. 0 means
-    // derive, which is kInboxSlots and is what production always runs. A non-zero value only makes
-    // the armed parser stop admitting sooner; the physical ring keeps its kInboxSlots entries and
+    // derive from the physical task lane. A non-zero value only makes
+    // the armed parser stop admitting sooner; the physical ring keeps its original mask and
     // its masking, so this can never overrun anything. It exists because lane oversubscription is
     // otherwise a RATE RACE the gate cannot win -- a test client cannot push 1024 frames into one
     // fused thread faster than that thread drains them, so the anti-vacuity row of the lane battery
@@ -3905,36 +3797,26 @@ public:
         debug_atomic_commit_hold_.store(held, std::memory_order_relaxed);
     }
     struct alignas(64) ExWeaveStats {
-        ExWeaveGate gate; // Written only by this worker; never read by INFO.
-        alignas(64) std::atomic<uint64_t> feedback[7]{};
-        void publish_gate() {
-            const uint64_t v[] = {gate.mode, gate.switches[1], gate.switches[0],
-                                  gate.probes, gate.cost[0], gate.cost[1], gate.outliers};
-            for (unsigned i = 0; i < 7; ++i) feedback[i].store(v[i], std::memory_order_relaxed);
+        std::atomic<uint64_t> counts[11]{};
+        // Keep the INFO order. Physically put keys with the other seven
+        // ordinary counters and write-intent lines beside the unit counters.
+        static constexpr unsigned slot(unsigned index) {
+            constexpr unsigned write_lines = 4, keys = 8;  // positions in INFO STATS
+            return index == keys ? write_lines : index == write_lines ? keys : index;
         }
-        alignas(64) std::atomic<uint64_t> counts[12]{}; // objects, value lines, batches, tag misses, write lines
     };
     ExWeaveStats& ex_weave_stats(uint32_t worker) { return ex_weave_stats_[worker]; }
     uint64_t ex_weave_total(unsigned index) const {
         uint64_t total = 0;
         for (const auto& stat : ex_weave_stats_)
-            total += stat.counts[index].load(std::memory_order_relaxed);
+            total += stat.counts[ExWeaveStats::slot(index)].load(std::memory_order_relaxed);
         return total;
     }
-    FusedDrainBudget& fused_drain_budget(uint32_t worker) {
-        return fused_drain_budgets_[worker];
-    }
-#if TOMO_SPLIT_BUILD  // split executors' capped-drain statistics (tomokv-split)
-    struct alignas(64) SplitDrainStats {
-        // Single owner writes; INFO reads. No atomic RMW on the command path.
-        std::atomic<uint64_t> bounded{0}, max_tasks{0};
-        uint64_t pass_tasks = 0; // Owner-only scratch, never read by INFO.
-    };
-    SplitDrainStats& split_drain_stats(uint32_t worker) { return split_drain_stats_[worker]; }
-#endif
+    FusedDrainBudget& fused_drain_budget(uint32_t worker) { return fused_drain_budgets_[worker]; }
     struct alignas(64) ScanSpreadStats {
-        uint64_t sequence = 0; // Only this IFID producer advances it.
-        std::atomic<uint64_t> walks{0}, spread{0}, split_drains{0};
+        uint64_t sequence = 0;  // Only this IFID producer advances it.
+        std::atomic<uint64_t> walks{0}, spread{0};
+        uint64_t reserved_drain = 0;
         std::atomic<uint64_t> starts[256]{};
     };
     ScanSpreadStats& scan_spread_stats(uint32_t worker) { return scan_spread_stats_[worker]; }
@@ -3942,21 +3824,15 @@ public:
         std::atomic<uint64_t> commands{0}, slices{0}, resumptions{0}, pins{0}, bounded{0};
     };
     LongYieldStats& long_yield_stats(uint32_t worker) { return long_yield_stats_[worker]; }
-    LongYieldStats& long_yield_scan_stats(uint32_t worker) { return long_yield_scan_stats_[worker]; }
+    LongYieldStats& long_yield_scan_stats(uint32_t worker) {
+        return long_yield_scan_stats_[worker];
+    }
     struct alignas(64) LongYieldServiceStats {
         std::atomic<uint64_t> slices{0}, timed{0}, drained{0}, max_ns{0};
         std::atomic<uint64_t> rule_slices[3]{};
     };
-    LongYieldServiceStats& long_yield_service_stats(uint32_t worker) { return long_yield_service_stats_[worker]; }
-    struct alignas(64) ExChainStats {
-        std::atomic<uint64_t> batches{0}, tasks{0};
-    };
-    ExChainStats& ex_chain_stats(uint32_t worker) { return ex_chain_stats_[worker]; }
-    uint64_t ex_chain_total(bool tasks) const {
-        uint64_t total = 0;
-        for (const auto& stat : ex_chain_stats_)
-            total += (tasks ? stat.tasks : stat.batches).load(std::memory_order_relaxed);
-        return total;
+    LongYieldServiceStats& long_yield_service_stats(uint32_t worker) {
+        return long_yield_service_stats_[worker];
     }
     // TEST HOOK (DEBUG ATOMIC-FANOUT-DEFER). Microseconds every fragment of a cross-shard READ
     // except the one on its lead shard is PARKED -- re-queued, not spun -- after the command is
@@ -3967,7 +3843,7 @@ public:
     // inside the window. Zero in production; read once per cross-shard read at prepare time on the
     // already-cold scatter path, never on GET/SET.
     // The fused read-local lane serves a clean MGET without the scatter engine, so it has its own
-    // half of this hook (ExLoopT::debug_fanout_stall_local). That path never loads this atomic --
+    // half of this hook (ExLoop::debug_fanout_stall_local). That path never loads this atomic --
     // it shares a line with the commit sequence -- so arm/disarm publishes through the live-config
     // version and every fused executor latches the value on its next pass, like a CONFIG SET.
     void set_debug_atomic_fanout_defer(uint32_t microseconds) {
@@ -4108,13 +3984,21 @@ public:
         const uint64_t deadline = now_ns() + static_cast<uint64_t>(microseconds) * 1000ull;
         while (now_ns() < deadline) __builtin_ia32_pause();
     }
-    uint32_t atomic_credit_pool() const { return atomic_credits_.pool(); }
-    uint32_t atomic_credit_debt() const { return atomic_credits_.debt(); }
 
-    // A mailbox belongs to a physical worker, across fused/split roles and shard migrations.
+    // A mailbox belongs to a physical worker, across shard migrations.
     // Callers copy the result before their next snapshot call; only the consumer-owned slot is read.
     LiveConfigSnapshot live_config_snapshot(uint32_t reader_tid) const {
         return live_config_mailboxes_[reader_tid].read(live_config_version_).live;
+    }
+    // A fused drain may spend more than its ordinary budget on fast
+    // fragments. Hand control back to the pass before each extra batch
+    // if a coordinator needs service. Never read a config mailbox here.
+    [[gnu::noinline]] bool drain_control_pending(uint64_t version) {
+        return placement_transition_active() || snapshot_.in_progress() ||
+               signal_shutdown_pending() || shutting_down().load(std::memory_order_relaxed) ||
+               debug_sleep_.pending() ||
+               live_config_version_.load(std::memory_order_acquire) != version ||
+               cfgfix_control_busy(*this);
     }
     bool live_config_snapshot_if_changed(uint32_t reader_tid, uint64_t known_version,
                                          LiveConfigSnapshot& snapshot) const {
@@ -4127,6 +4011,7 @@ public:
         live_config_mailboxes_[owner].applied(version);
     }
     bool tracking_config_ready(uint64_t version) const {
+        if (!dispatch_drained(version)) return false;
         // This unfinished IO command itself holds the IO drain. Owners can
         // apply configuration during that drain; waiting for Idle would form
         // a cycle. A later ownership transfer installs the current mask in
@@ -4135,15 +4020,54 @@ public:
             if (live_config_mailboxes_[worker_of_shard(sid)].applied() < version) return false;
         return true;
     }
+    // THE FIRST CLIENT WITH TRACKING. Each owner begins to report at a moment of its own. A write that is under
+    // way then can have changed one key without a report and show itself later. Nobody would hear of it who had
+    // read that key in between, and a cache would stay old. So nobody gets the answer to his ON before those
+    // writes are over. As soon as all owners report, the fence is raised. Each worker then notes the writes of
+    // its connections that are under way, and says when none of them is left. Whatever begins after the fence
+    // is reported. The period has the number of the configuration that began it.
+    uint64_t tracking_since() const { return tracking_since_.load(std::memory_order_acquire); }
+    uint64_t tracking_fence() const { return tracking_fence_.load(std::memory_order_acquire); }
+    void tracking_raise_fence(uint64_t since) {
+        uint64_t old = tracking_fence_.load(std::memory_order_relaxed);
+        while (old < since &&
+               !tracking_fence_.compare_exchange_weak(old, since, std::memory_order_acq_rel)) {
+        }
+    }
+    void tracking_none_left(uint32_t io, uint64_t since) {
+        tracking_none_left_[io].store(since, std::memory_order_release);
+    }
+    // Has this worker still to say so?
+    bool tracking_owes(uint32_t io) const {
+        return tracking_none_left_[io].load(std::memory_order_acquire) <
+               tracking_since_.load(std::memory_order_seq_cst);  // behind the step of which it waits to hear
+    }
+    bool tracking_settled() {
+        const uint64_t since = tracking_since();
+        for (const uint32_t io : placement().ifid_threads())
+            if (tracking_none_left_[io].load(std::memory_order_acquire) < since) return false;
+        return true;
+    }
     void set_maxmemory_config(uint64_t memory, MaxmemoryPolicy policy, uint32_t samples,
                               bool set_memory = true, bool set_policy = true,
-                              bool set_samples = true) {
+                              bool set_samples = true, std::optional<int64_t> clients = {}) {
         const uint64_t write_version = begin_live_config_update();
-        if (set_memory) live_maxmemory_.store(memory, std::memory_order_relaxed);
+        // The budget's limit moves here, once, before any owner applies the publication. A lower
+        // limit can leave the leases above it: that debt is worked off by every owner at its
+        // next turn, and end_live_config_update wakes the sleeping ones for it.
+        if (set_memory) {
+            live_maxmemory_.store(memory, std::memory_order_relaxed);
+            memory_budget_.limit.store(memory, std::memory_order_relaxed);
+        }
+        if (set_memory || clients)
+            client_budget.configure(live_maxmemory_.load(std::memory_order_relaxed), clients);
         if (set_policy)
             live_maxmemory_policy_.store(static_cast<uint8_t>(policy), std::memory_order_relaxed);
         if (set_samples) live_maxmemory_samples_.store(samples, std::memory_order_relaxed);
         end_live_config_update(write_version);
+    }
+    MaxmemoryPolicy maxmemory_policy() const {
+        return static_cast<MaxmemoryPolicy>(live_maxmemory_policy_.load(std::memory_order_relaxed));
     }
     // A gate only: whether maxmemory is configured at all. Readers that need the limit and
     // policy together take the committed mailbox copy (live_config_snapshot).
@@ -4152,7 +4076,7 @@ public:
     }
     void set_notify_events(uint32_t value) {
         const uint64_t write_version = begin_live_config_update();
-        live_notify_events_.store(value, std::memory_order_relaxed);
+        live_notify_events_.store(value, std::memory_order_release);
         end_live_config_update(write_version);
     }
     void set_latency_tracking(bool enabled) {
@@ -4181,10 +4105,51 @@ public:
     bool pubsub_any_shard_subscribers() const {
         return pubsub_shard_channels_.load(std::memory_order_relaxed) != 0;
     }
-    void notify_event_fired() { notify_events_fired_.fetch_add(1, std::memory_order_relaxed); }
-    void notify_event_dropped(uint64_t count = 1) {
-        notify_events_dropped_.fetch_add(count, std::memory_order_relaxed);
+    void notify_event_fired(uint64_t count = 1) {
+        notify_events_fired_.fetch_add(count, std::memory_order_relaxed);
     }
+    void notify_event_dropped(uint64_t count, uint64_t bytes) {
+        notify_events_dropped_.fetch_add(count, std::memory_order_relaxed);
+        notify_events_dropped_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    uint64_t notify_events_dropped_bytes() const {
+        return notify_events_dropped_bytes_.load(std::memory_order_relaxed);
+    }
+    // Whole-cache invalidations sent because single ones did not fit or could not be stored.
+    void tracking_flush_requested() { tracking_flushes_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t tracking_flushes() const { return tracking_flushes_.load(std::memory_order_relaxed); }
+    // Encoded bytes of the publication chains queued on one coordinator IO, its only writer.
+    std::atomic<uint64_t>& notify_backlog(uint32_t io) { return notify_backlog_[io].bytes; }
+    // Of these, what is under way and held back by nobody, as far as it counts (pubsub_notification_counts).
+    std::atomic<uint64_t>& notify_going(uint32_t io) { return notify_backlog_[io].going; }
+    // The line needs just its last unit. A successor takes its own reference before replacing it.
+    // After a pass over the table, charge one new place per surviving key before looking again.
+    // Even if only one hot key is written from then on, stale entries for cold keys go away.
+    struct alignas(64) NotifyLine {
+        std::mutex mutex;
+        std::unordered_map<uint64_t, std::shared_ptr<NotifyPlace>> last;
+        size_t until_clear = 0;
+
+        void clear_ended() {
+            if (until_clear) {
+                --until_clear;
+                return;
+            }
+            std::erase_if(
+                last, [](const auto& entry) { return entry.second->at() == NotifyPlace::kEnded; });
+            until_clear = last.size();
+        }
+    };
+    NotifyLine& notify_line(uint64_t hash) { return notify_lines_[router_.shard_of(hash)]; }
+    NotifyLine& notify_line_of_shard(uint32_t shard) { return notify_lines_[shard]; }
+    PubSubInbox& pubsub_inbox(uint32_t io) { return pubsub_inbox_[io]; }
+    // The byte bound of one logical root and of one IO's queued chains. Zero is none.
+    uint64_t pubsub_hard_limit() const {
+        return live_obuf_pubsub_hard_.load(std::memory_order_relaxed);
+    }
+    // The byte bound of one IO's inbox (PubSubInbox): half of the lowest limit of a subscriber. So one
+    // that takes everything at once stays far below its limits, also if the whole room is its own.
+    uint64_t pubsub_room_limit() const { return live_pubsub_room_.load(std::memory_order_relaxed); }
     uint64_t notify_events_fired() const {
         return notify_events_fired_.load(std::memory_order_relaxed);
     }
@@ -4208,14 +4173,14 @@ public:
     // written by the plain key-command path.
     void pubsub_event_created() { pubsub_inflight_.fetch_add(1, std::memory_order_relaxed); }
     void pubsub_event_retired() {
-        if (pubsub_inflight_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(pubsub_inflight_, 1, "pub/sub events under way");
     }
     // Fanout reporting: blobs is a lifetime gauge that must drain to zero.
     // deliveries / delivery_batches witnesses batching; one event per delivery
     // would yield a ratio of 1. Tests must observe real batching to validate that path.
     void pubsub_blob_created() { pubsub_blobs_.fetch_add(1, std::memory_order_relaxed); }
     void pubsub_blob_retired() {
-        if (pubsub_blobs_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(pubsub_blobs_, 1, "pub/sub messages in memory");
     }
     void pubsub_deliveries_added(uint64_t n) {
         pubsub_deliveries_.fetch_add(n, std::memory_order_relaxed);
@@ -4236,34 +4201,28 @@ public:
     uint64_t pubsub_forwarded_stale() const {
         return pubsub_forwarded_stale_.load(std::memory_order_relaxed);
     }
-    bool pubsub_notification_reserve(uint64_t count, uint64_t limit) {
-        uint64_t current = pubsub_inflight_.load(std::memory_order_relaxed);
-        while (count <= limit && current <= limit - count) {
-            if (pubsub_inflight_.compare_exchange_weak(
-                    current, current + count, std::memory_order_relaxed, std::memory_order_relaxed))
-                return true;
-        }
-        return false;
+    void pubsub_notification_reserve(uint64_t count) {
+        pubsub_inflight_.fetch_add(count, std::memory_order_relaxed);
     }
     void pubsub_notification_retire(uint64_t count) {
-        const uint64_t previous = pubsub_inflight_.fetch_sub(count, std::memory_order_relaxed);
-        if (previous < count) std::abort();
+        (void)tomokv_accounting::take_off(pubsub_inflight_, count,
+                                          "pub/sub notifications under way");
     }
     void pubsub_pending_started() { pubsub_pending_.fetch_add(1, std::memory_order_relaxed); }
     void pubsub_pending_finished() {
-        if (pubsub_pending_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(pubsub_pending_, 1, "pub/sub commands under way");
     }
     void pubsub_home_entry_added() { pubsub_home_entries_.fetch_add(1, std::memory_order_relaxed); }
     void pubsub_home_entry_removed() {
-        if (pubsub_home_entries_.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(pubsub_home_entries_, 1, "pub/sub directory entries");
     }
     void pubsub_active_channel_added(bool shard = false) {
         (shard ? pubsub_shard_channels_ : pubsub_active_channels_)
             .fetch_add(1, std::memory_order_relaxed);
     }
     void pubsub_active_channel_removed(bool shard = false) {
-        auto& value = shard ? pubsub_shard_channels_ : pubsub_active_channels_;
-        if (value.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(shard ? pubsub_shard_channels_ : pubsub_active_channels_,
+                                          1, "pub/sub channels");
     }
     void pubsub_subscription_added(bool pattern, bool shard = false) {
         (shard ? pubsub_shard_subscriptions_
@@ -4273,7 +4232,18 @@ public:
     void pubsub_subscription_removed(bool pattern, bool shard = false) {
         auto& value = shard ? pubsub_shard_subscriptions_
                             : (pattern ? pubsub_pattern_subscriptions_ : pubsub_subscriptions_);
-        if (value.fetch_sub(1, std::memory_order_relaxed) == 0) std::abort();
+        (void)tomokv_accounting::take_off(value, 1, "pub/sub subscriptions");
+    }
+    // What the subscriptions of all connections hold, in bytes. It moves only when somebody
+    // subscribes, unsubscribes or leaves.
+    void pubsub_names_added(uint64_t bytes) {
+        pubsub_name_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    void pubsub_names_removed(uint64_t bytes) {
+        (void)tomokv_accounting::take_off(pubsub_name_bytes_, bytes, "pub/sub name bytes");
+    }
+    uint64_t pubsub_name_bytes() const {
+        return pubsub_name_bytes_.load(std::memory_order_relaxed);
     }
     uint64_t pubsub_inflight() const { return pubsub_inflight_.load(std::memory_order_relaxed); }
     uint64_t pubsub_pending() const { return pubsub_pending_.load(std::memory_order_relaxed); }
@@ -4303,18 +4273,20 @@ private:
     // workers so later role conversion cannot consume client capacity. TLS
     // certificate opens, the signal fd, stdio, AOF/rewrite/manifest and snapshot
     // files fit within the shared 32-fd reserve, including a rejected accept.
-    uint64_t reserved_file_descriptors() const {
+    uint64_t reserved_file_descriptors() const { return reserved_file_descriptors(cfg_.port); }
+    uint64_t reserved_file_descriptors(uint16_t port) const {
         return 32 +
                placement_.total_threads() *
-                   (2ull + (cfg_.net_io == NetIoEngine::Epoll) + !kSingleDatabase +
-                    (cfg_.port != 0) + (cfg_.tls_port != 0)) +
+                   (2ull + (cfg_.net_io == NetIoEngine::Epoll) + !kSingleDatabase + (port != 0) +
+                    (cfg_.tls_port != 0)) +
                (cfg_.unixsocket && *cfg_.unixsocket ? 1 : 0);
     }
 
-    [[gnu::cold, gnu::noinline]] uint64_t open_file_client_capacity(uint32_t requested) const {
+    [[gnu::cold, gnu::noinline]] uint64_t open_file_client_capacity(uint64_t requested,
+                                                                    uint16_t port) const {
         rlimit limit{};
         if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return 0;
-        const uint64_t reserve = reserved_file_descriptors();
+        const uint64_t reserve = reserved_file_descriptors(port);
         const uint64_t wanted = static_cast<uint64_t>(requested) + reserve;
         if (limit.rlim_cur < wanted) {
             rlimit raised = limit;
@@ -4358,12 +4330,13 @@ private:
         return true;
     }
 
-    void check_tcp_backlog_settings() const {
+    void check_tcp_backlog_settings() {
         std::FILE* file = std::fopen("/proc/sys/net/core/somaxconn", "r");
         if (!file) return;
         int somaxconn = 0;
         const bool read = std::fscanf(file, "%d", &somaxconn) == 1;
         std::fclose(file);
+        if (read) effective_tcp_backlog_ = std::min(somaxconn, static_cast<int>(cfg_.tcp_backlog));
         if (read && somaxconn < static_cast<int>(cfg_.tcp_backlog))
             std::fprintf(stderr,
                          "WARNING: The TCP backlog setting of %u cannot be enforced because "
@@ -4378,38 +4351,29 @@ private:
         live_obuf_pubsub_hard_.store(limits.pubsub.hard_bytes, std::memory_order_relaxed);
         live_obuf_pubsub_soft_.store(limits.pubsub.soft_bytes, std::memory_order_relaxed);
         live_obuf_pubsub_seconds_.store(limits.pubsub.soft_seconds, std::memory_order_relaxed);
+        const uint64_t hard = limits.pubsub.hard_bytes, soft = limits.pubsub.soft_bytes;
+        live_pubsub_room_.store((std::min(hard ? hard : soft, soft ? soft : hard) + 1) / 2,
+                                std::memory_order_relaxed);
     }
 
+    // All four inputs change under the live-config writer. A second
+    // snapshot after publishing would be too late for a concurrent IO batch.
     void refresh_climon_armed() {
-        const auto snapshot = [this] {
-            uint32_t armed = 0;
-            if (climon_monitors_.load(std::memory_order_relaxed)) armed |= kClimonMonitor;
-            if (climon_tracking_.load(std::memory_order_relaxed)) armed |= kClimonTracking;
-            if (climon_pause_end_ms_.load(std::memory_order_relaxed)) armed |= kClimonPause;
-            if (climon_reply_.load(std::memory_order_relaxed)) armed |= kClimonReply;
-            return armed;
-        };
-        uint32_t armed = snapshot();
-        for (;;) {
-            // The acquire half observes all mutations preceding earlier refreshes
-            // in the word's modification order. Recheck AFTER publishing so a
-            // delayed remover cannot leave its stale zero after a newer armer.
-            // Only this cold writer retries; per-batch readers retain one load.
-            climon_armed_.exchange(armed, std::memory_order_acq_rel);
-            const uint32_t current = snapshot();
-            if (current == armed) return;
-            armed = current;
-        }
+        uint32_t armed = 0;
+        if (climon_monitors_.load(std::memory_order_relaxed)) armed |= kClimonMonitor;
+        if (climon_tracking_.load(std::memory_order_relaxed)) armed |= kClimonTracking;
+        if (climon_pause_end_ms_.load(std::memory_order_relaxed)) armed |= kClimonPause;
+        if (climon_reply_.load(std::memory_order_relaxed)) armed |= kClimonReply;
+        climon_armed_.store(armed, std::memory_order_release);
     }
 
-    void refresh_client_cron_armed() {
+    void refresh_client_output_limits() {
         const bool normal = live_obuf_normal_hard_.load(std::memory_order_relaxed) != 0 ||
                             live_obuf_normal_soft_.load(std::memory_order_relaxed) != 0;
         const bool pubsub = live_obuf_pubsub_hard_.load(std::memory_order_relaxed) != 0 ||
                             live_obuf_pubsub_soft_.load(std::memory_order_relaxed) != 0;
-        client_obuf_armed_.store(uint8_t(normal) | (uint8_t(pubsub) << 1), std::memory_order_release);
-        // Buffer reclamation is unconditional, even when timeout and output limits are off.
-        client_cron_armed_.store(true, std::memory_order_release);
+        client_obuf_armed_.store(uint8_t(normal) | (uint8_t(pubsub) << 1),
+                                 std::memory_order_release);
     }
 
     // Only boot or the serialized CONFIG writer reads these mutable fields as a group. Readers
@@ -4435,6 +4399,7 @@ private:
         snapshot.debug_fanout_defer_us = debug_atomic_fanout_defer_.load(std::memory_order_relaxed);
         auto& clients = values.clients;
         clients.version = version;
+        clients.zc_min = live_config_committed_.clients.zc_min;
         clients.timeout = live_timeout_.load(std::memory_order_relaxed);
         clients.normal.hard_bytes = live_obuf_normal_hard_.load(std::memory_order_relaxed);
         clients.normal.soft_bytes = live_obuf_normal_soft_.load(std::memory_order_relaxed);
@@ -4457,13 +4422,30 @@ private:
                 return version + 1;
         }
     }
-    void end_live_config_update(uint64_t write_version) {
-        const LiveConfigValues next = capture_live_config(write_version + 1);
+    void publish_dispatch(const LiveConfigSnapshot& live) {
+        dispatch_->publish({live, climon_pause_end_ms(), script_time_limit(0), climon_armed(),
+                            live_config_committed_.clients.zc_min, security_flags(),
+                            climon_pause_mode(), atomic_enabled()},
+                           nthreads());
+    }
+    bool init_dispatch() {
+        dispatch_.reset(new (std::nothrow) DispatchPublication);
+        if (!dispatch_) return false;
+        publish_dispatch(live_config_committed_.live);
+        return true;
+    }
+    void end_live_config_update(uint64_t write_version, const uint32_t* minimum = nullptr) {
+        LiveConfigValues next = capture_live_config(write_version + 1);
+        if (minimum) next.clients.zc_min = *minimum;
         if (live_config_mailboxes_)
             for (uint32_t tid = 0; tid <= nthreads(); tid++)
                 live_config_mailboxes_[tid].publish(live_config_committed_, next);
         live_config_committed_ = next;
-        live_config_version_.store(write_version + 1, std::memory_order_release);
+        // An observer of the committed version must already be able to pin its image.
+        if (dispatch_) publish_dispatch(next.live);
+        live_config_version_.store(write_version + 1, std::memory_order_seq_cst);
+        if (live_config_mailboxes_)
+            for (uint32_t tid = 0; tid < nthreads(); ++tid) interrupt_parked(tid);
     }
 
     std::atomic<uint32_t> shutdown_timeout_seconds_{0};
@@ -4476,88 +4458,39 @@ private:
     AofManager aof_;
     // Declared after AOF so its destructor runs first and can detach an active rewrite callback.
     SnapshotManager snapshot_;
-#if TOMO_SPLIT_BUILD
-    FlipController flipctl_;
-#else
-    // splitout: every FLIP-only member below is compiled out of the default build. Its bytes stay
-    // as inert padding of exactly the same size, so every other Server member keeps its offset
-    // (the split build static_asserts each size against the real members; I-2 checks offsets).
-    alignas(8) unsigned char flipctl_storage_[1752];
-#endif
+    // The dispatch control, the boot backlog and the pressure state share this reserve.
+    std::unique_ptr<DispatchPublication> dispatch_;
+    ShardReadFloors shard_floors_;
+    uint64_t physical_memory_ = 0, view_ceiling_ = 0;
+    int effective_tcp_backlog_ = -1;  // boot somaxconn unavailable
+    alignas(
+        8) unsigned char reserved_control_[1752 - sizeof(dispatch_) - sizeof(ShardReadFloors) - 24];
 
     // Router is authoritative at bucket granularity. This commit-only derivative exists solely so
     // shard-granularity dispatch remains one flat-array load.
     std::atomic<uint32_t> shard_owner_[256] = {};
 
-    // FLIP is a cold, manually driven control-plane transaction.  The stage store is the global
+    // The database stage store is the global
     // dispatch barrier; acknowledgements are tagged with the transaction epoch so a late wakeup
     // from an earlier attempt cannot satisfy a later stage.
     std::mutex shape_transition_mu_;
-    std::atomic<FlipStage> flip_stage_{FlipStage::Idle};
-    std::atomic<uint64_t> flip_epoch_{0};
-#if TOMO_SPLIT_BUILD
-    std::atomic<uint64_t> flip_deadline_ns_{0};
-    std::atomic<uint32_t> flip_target_io_{0};
-    std::atomic<uint32_t> flip_target_ex_{0};
-#else
-    alignas(8) unsigned char flip_target_storage_[16];
-#endif
-    std::atomic<uint64_t> flip_ack_[kMaxThreads] = {};
-#if TOMO_SPLIT_BUILD
-    Role flip_convert_[kMaxThreads] = {};
-    uint32_t flip_surviving_io_[kMaxThreads] = {};
-    uint32_t flip_surviving_io_count_ = 0;
-    // Count planned transfers dropped because a source finds a closing client during
-    // ClientPrepare. The counter occupies the slot after flip_surviving_io_count_.
-    std::atomic<uint32_t> flip_dropped_client_transfers_{0};
-    std::vector<Client*> flip_client_plan_[kMaxThreads];
-    std::vector<uint32_t> flip_client_destinations_[kMaxThreads];
-    // Final count per surviving IO: the planner writes it, then sources adjust it
-    // when dropping a closing planned client. Atomic quotas permit those updates.
-    std::atomic<uint32_t> flip_client_quota_[kMaxThreads] = {};
-    uint32_t flip_bucket_quota_[kMaxThreads] = {};
-    uint32_t flip_shard_destination_[256] = {};
-    std::atomic<uint32_t> flip_incoming_clients_[kMaxThreads] = {};
-    std::atomic<uint32_t> flip_source_clients_[kMaxThreads] = {};
-    uint32_t flip_planned_client_transfers_ = 0;
-    uint32_t flip_planned_shard_transfers_ = 0;
-    uint32_t flip_coordinator_ = UINT32_MAX;
-#else
-    alignas(8) unsigned char flip_plan_storage_[9876];
-#endif
+    std::atomic<BoundaryStage> boundary_stage_{BoundaryStage::Idle};
+    std::atomic<uint64_t> boundary_epoch_{0};
+    // One shard's handoff. The word shares the line that every pass reads for the stage above.
+    static_assert(kMaxThreads == shard_seal::Word::kWorkers);
+    static_assert(std::extent_v<decltype(shard_owner_)> == shard_seal::Word::kShards);
+    std::atomic<uint64_t> handoff_word_{0};
+    std::unique_ptr<shard_seal::Board> handoff_;
+    std::atomic<uint64_t> boundary_ack_[kMaxThreads] = {};
+    alignas(8) unsigned char boundary_plan_storage_[9876];
     uint32_t unix_owner_tid_ = UINT32_MAX;
-#if TOMO_SPLIT_BUILD
-    std::atomic<bool> flip_failed_{false};
-    // DEBUG FLIP-STAGE-HOLD defaults to zero; occupies padding after flip_failed_.
-    std::atomic<uint16_t> debug_flip_stage_hold_us_{0};
-#else
-    unsigned char flip_failed_storage_[4];
-#endif
-    // Diagnostic stale-stage refusals from flip_stage_owed; wraps at 2^32. Shares
-    // the fixed padding after flip_failed_ with the stage-hold hook.
-    mutable std::atomic<uint32_t> flip_stale_stage_refusals_{0};
-#if TOMO_SPLIT_BUILD
-    mutable std::mutex flip_error_mu_;
-    std::string flip_error_;
-    std::atomic<uint64_t> flip_completed_{0};
-    std::atomic<uint64_t> flip_refused_{0};
-    std::atomic<uint64_t> flip_clients_transferred_{0};
-    std::atomic<uint64_t> flip_active_transfers_{0};
-    std::atomic<uint64_t> flip_last_transfers_{0};
-    std::atomic<uint64_t> flip_bucket_weight_spread_before_{0};  // fixed point, /1024
-    std::atomic<uint64_t> flip_bucket_weight_spread_after_{0};
-    std::atomic<uint64_t> flip_client_weight_spread_before_{0};
-    std::atomic<uint64_t> flip_client_weight_spread_after_{0};
-    std::atomic<uint64_t> flip_bucket_bytes_spread_before_{0};
-    std::atomic<uint64_t> flip_bucket_bytes_spread_after_{0};
-    std::atomic<uint64_t> flip_conservation_checks_{0};
-    std::atomic<uint64_t> flip_conservation_violations_{0};
-#else
-    alignas(8) unsigned char flip_error_storage_[176];
-#endif
+    unsigned char boundary_failed_storage_[4];
+    // Diagnostic stale-stage refusals from boundary_stage_owed; wraps at 2^32. Shares
+    // the fixed padding after boundary_failed_ with the stage-hold hook.
+    mutable std::atomic<uint32_t> boundary_stale_stage_refusals_{0};
+    alignas(8) unsigned char boundary_error_storage_[176];
 
-    // The monitor publishes PlanReady; the IO coordinator alone starts drains.
-    // EX movement uses FLIP quiescence; client movement pauses the selected
+    // Shard movement drains owners. Client movement pauses the selected
     // connection until the asynchronous transfer takes ownership.
     std::atomic<LbStage> lb_stage_{LbStage::Idle};
     std::atomic<uint64_t> lb_epoch_{0};
@@ -4568,49 +4501,17 @@ private:
     std::vector<LbShardMove> lb_shard_moves_;
     LbClientMove lb_client_move_;
     std::atomic<uint64_t> lb_client_inflight_id_{0};
-    uint32_t lb_bucket_hot_streak_ = 0;
-    uint32_t lb_client_hot_streak_ = 0;
-    bool lb_prefer_client_ = false;
-    std::atomic<uint64_t> lb_ticks_{0};
     std::atomic<uint64_t> lb_bucket_moves_{0};
     std::atomic<uint64_t> lb_client_moves_{0};
     std::atomic<uint64_t> lb_bucket_cross_domain_moves_{0};
     std::atomic<uint64_t> lb_client_cross_domain_moves_{0};
-    std::atomic<uint64_t> lb_no_candidate_{0};
-    std::atomic<uint64_t> lb_hysteresis_refused_{0};
-    std::atomic<uint64_t> lb_cooldown_refused_{0};
     std::atomic<uint64_t> lb_transition_refused_{0};
     std::atomic<uint64_t> lb_capacity_refused_{0};
     std::atomic<uint64_t> lb_client_refused_{0};
-    std::atomic<uint64_t> lb_hot_bucket_refused_{0};
-    std::atomic<uint64_t> lb_bucket_weight_spread_current_{0};
-    std::atomic<uint64_t> lb_bucket_weight_spread_before_{0};
-    std::atomic<uint64_t> lb_bucket_weight_spread_after_{0};
-    std::atomic<uint64_t> lb_client_weight_spread_current_{0};
-    std::atomic<uint64_t> lb_client_weight_spread_before_{0};
-    std::atomic<uint64_t> lb_client_weight_spread_after_{0};
-    std::atomic<uint64_t> lb_bucket_bytes_spread_current_{0};
-    std::atomic<uint64_t> lb_bucket_bytes_spread_before_{0};
-    std::atomic<uint64_t> lb_bucket_bytes_spread_after_{0};
-
-    // Weighted-placement state is absent when both key-lb and client-lb are 0. Bucket arrays
-    // are indexed by the immutable routing id; client state is keyed by the immutable connection id. The mutex is a
-    // once-per-controller-beat/read-side lock and is never acquired on an operation path.
+    // Absent when both balancers are off.
     std::unique_ptr<LbAutotune> lb_policy_;
-    mutable std::mutex lb_signal_mu_;
-    std::vector<uint32_t> lb_bucket_last_samples_;
-    std::vector<double> lb_bucket_weight_;
-    std::vector<uint64_t> lb_shard_last_move_ms_;  // physical shard is the transfer unit
-    std::vector<uint64_t> lb_thread_last_busy_;
-    std::vector<uint64_t> lb_thread_last_idle_;
-    std::vector<double> lb_thread_occupancy_;
-    bool lb_bucket_primed_ = false;
-    bool lb_occupancy_primed_ = false;
-    std::unordered_map<uint64_t, LbClientSignal> lb_clients_;
-    std::atomic<uint64_t> lb_client_owner_weight_[kMaxThreads] = {};
     // Boot-derived cold state, separate from the user configuration.
-    bool smt_mode_ = false;
-    uint64_t script_stage_bytes_ = 4ull * 1024 * 1024;
+    std::atomic<uint64_t> dataset_bytes_{0};  // as of the last statistics tick
     std::atomic<uint32_t> loading_{0};
 
     std::atomic<uint64_t> next_client_id_{1};
@@ -4621,13 +4522,16 @@ private:
     std::atomic<uint64_t> blocked_clients_{0};
     std::atomic<uint64_t> blocking_waiters_{0};
     std::atomic<uint64_t> live_config_version_{0};
+    // One memory budget for the server; every store and retire queue leases from it.
+    MemoryBudget memory_budget_;
+    std::atomic<uint64_t> memory_asks_{
+        0};  // how often the budget has asked all owners for a turn (ask_for_memory)
     std::atomic<uint64_t> live_maxmemory_{0};
     std::atomic<uint8_t> live_maxmemory_policy_{static_cast<uint8_t>(MaxmemoryPolicy::NoEviction)};
     std::atomic<uint32_t> live_maxmemory_samples_{5};
     std::atomic<uint32_t> live_maxclients_{10000};
     std::atomic<uint32_t> live_timeout_{0};
     std::atomic<uint32_t> live_tcp_keepalive_{300};
-    std::atomic<bool> client_cron_armed_{true};
     std::atomic<uint8_t> client_obuf_armed_{2};
     std::atomic<uint64_t> live_obuf_normal_hard_{0};
     std::atomic<uint64_t> live_obuf_normal_soft_{0};
@@ -4635,6 +4539,7 @@ private:
     std::atomic<uint64_t> live_obuf_pubsub_hard_{32ull * 1024 * 1024};
     std::atomic<uint64_t> live_obuf_pubsub_soft_{8ull * 1024 * 1024};
     std::atomic<uint32_t> live_obuf_pubsub_seconds_{60};
+    std::atomic<uint64_t> live_pubsub_room_{4ull * 1024 * 1024};
     std::atomic<uint32_t> live_notify_events_{0};
     std::atomic<uint8_t> live_save_armed_{kSaveConfigured};
     std::atomic<uint64_t> live_proto_max_bulk_len_{512ull * 1024 * 1024};
@@ -4659,6 +4564,7 @@ private:
     std::atomic<uint64_t> climon_tracking_prefixes_{0};
     // Fixed padding keeps the commit-watermark block at its required cache-line position.
     uint32_t atomic_window_layout_padding_ = 0;
+    alignas(64) atomic_window::Climb window_climb_;
     // The drawn sequence, safe read watermark and in-flight committer count share
     // a cache line. Readers touch that line; committers access all three together.
     std::atomic<uint64_t> commit_seq_{0};
@@ -4669,27 +4575,27 @@ private:
 #define TOMO_ORDER_M_BITS 16
 #endif
     order::Prefix ord_commit_{commit_seq_, atomic_commit_safe_, TOMO_ORDER_M_BITS, true};
+    struct ClockLeft {
+        const std::atomic<uint64_t>& drawn;
+        ~ClockLeft() { CommandClock::unbind(drawn); }
+    } clock_left_{commit_seq_};
     order::Iop strict_iop_;
 #endif
     std::atomic<uint8_t> snapshot_atomic_barrier_{0};  // bit 0: snapshot
     AtomicApplySlot atomic_apply_slots_[kMaxThreads] = {};
-    std::atomic<uint64_t> atomic_window_stalls_{0};
+    uint64_t reserved_window_stalls_ = 0;
     std::atomic<uint32_t> debug_atomic_direct_defer_{0};
     WbByteRow wb_byte_rows_[kMaxThreads];
-    std::unique_ptr<wblat::Thread[]> wblat_threads_;  // policy 2 only, boot allocation
+    std::unique_ptr<wblat::Thread[]> wblat_threads_;  // physical workers, boot allocation
     RlDrainCounters rl_drain_counters_[kMaxThreads];
-    std::atomic<uint32_t> debug_read_local_lane_cap_{0};  // 0 = derive (kInboxSlots)
+    std::atomic<uint32_t> debug_read_local_lane_cap_{0};  // 0 = derive from boot geometry
     std::atomic<uint32_t> debug_hop_delay_{0};
     std::atomic<bool> debug_atomic_commit_hold_{false};
     std::atomic<uint32_t> debug_atomic_read_delay_{0};
     std::atomic<uint32_t> debug_atomic_fanout_defer_{0};
     ExWeaveStats ex_weave_stats_[kMaxThreads];
-    ExChainStats ex_chain_stats_[kMaxThreads];
-#if TOMO_SPLIT_BUILD
-    SplitDrainStats split_drain_stats_[kMaxThreads];
-#else
-    alignas(64) unsigned char split_drain_storage_[64 * kMaxThreads];  // inert, same offsets
-#endif
+    alignas(64) unsigned char reserved_prefetch_[64 * kMaxThreads];
+    alignas(64) unsigned char reserved_drain_storage_[64 * kMaxThreads];
     ScanSpreadStats scan_spread_stats_[kMaxThreads];
     LongYieldStats long_yield_stats_[kMaxThreads];
     LongYieldStats long_yield_scan_stats_[kMaxThreads];
@@ -4705,15 +4611,11 @@ private:
     std::atomic<uint64_t> atomic_read_cuts_held_{0};
     std::atomic<uint64_t> atomic_fanout_cuts_{0};
     std::atomic<uint64_t> atomic_exec_read_cuts_{0};
-    AtomicAdmissionCredits atomic_credits_;
-    // Credit waiters: bit b names physical ids b and b+64. The word shares the
-    // atomic_credits_ cache line, so retirement reads a line its RMW already writes.
-    // The word and padding occupy a fixed 16-byte slot before atomic_activity_.
+    // Waiters for a barrier: bit b names physical ids b and b+64. Almost never written.
     std::atomic<uint64_t> atomic_credit_waiters_{0};
-    uint32_t atomic_credit_layout_padding_[2] = {};
     static_assert(kMaxThreads <= 128, "atomic_credit_waiters_ maps two thread ids to each bit");
     // Enabled is the high bit; every IO with admitted groups and every live record contributes
-    // one low-bit unit. Exact group counts belong to atomic_credits_.
+    // one low-bit unit. The exact count is atomic_inflight().
     // Dispatch therefore decides OFF/ON/draining with one acquire load and one predictable test.
     std::atomic<uint64_t> atomic_activity_{0};
     std::atomic<uint64_t> atomic_read_floors_[kMaxThreads] = {};
@@ -4750,7 +4652,7 @@ private:
     std::atomic<uint64_t> script_keys_released_{0};
     std::atomic<uint64_t> script_write_tickets_forced_{0};
     std::atomic<uint64_t> script_intent_owners_{0};
-    std::atomic<bool> script_certification_active_{false};
+    uint64_t spare_counter_ = 0;  // so that no member behind it moves
     std::atomic<uint64_t> pubsub_inflight_{0};
     std::atomic<uint64_t> pubsub_blobs_{0};
     std::atomic<uint64_t> pubsub_deliveries_{0};
@@ -4758,6 +4660,7 @@ private:
     std::atomic<uint64_t> pubsub_forwarded_stale_{0};
     std::atomic<uint64_t> pubsub_pending_{0};
     std::atomic<uint64_t> pubsub_home_entries_{0};
+    std::atomic<uint64_t> pubsub_name_bytes_{0};
     std::atomic<uint64_t> pubsub_active_channels_{0};
     std::atomic<uint64_t> pubsub_subscriptions_{0};
     std::atomic<uint64_t> pubsub_pattern_subscriptions_{0};
@@ -4791,6 +4694,8 @@ private:
     mutable std::mutex save_mu_;
     std::vector<SaveClause> save_clauses_;
     std::atomic<uint64_t> save_change_baseline_{0};
+    std::atomic<bool> save_changed_{true};  // the schedule has not been looked at since a change
+    std::atomic<uint32_t> save_cron_tid_{0};
     std::atomic<uint64_t> scheduled_save_triggers_{0};
     std::atomic<uint64_t> save_cron_checks_{0};
     // Read-local epoch state is absent when disabled. The owning pointer and test
@@ -4815,6 +4720,9 @@ private:
     // Fixed storage per physical worker plus one transfer consumer, allocated before workers start.
     // CONFIG copies into this storage; arbitrarily many updates or a stopped reader cannot grow it.
     std::unique_ptr<LiveConfigMailbox[]> live_config_mailboxes_;
+    std::atomic<uint64_t> tracking_since_{0};
+    std::atomic<uint64_t> tracking_fence_{0};
+    std::atomic<uint64_t> tracking_none_left_[kMaxThreads]{};
     LiveConfigValues live_config_committed_{};  // serialized CONFIG writer only
     // Cold IO-tenure diagnostics have their own cache line and no normal-pass access.
     alignas(64) IoTenureHistory<kMaxThreads> io_accounting_history_;
@@ -4827,33 +4735,44 @@ private:
     std::atomic<uint32_t> shutdown_snapshot_holds_{0};
     std::atomic<uint64_t> live_client_query_buffer_limit_{1024ull * 1024 * 1024};
     std::atomic<uint64_t> signal_shutdown_deadline_ns_{0};
-    // Owned only when LB is enabled. The monitor fills vectors/epochs under the
-    // shape-transition lock and seq_cst-publishes PlanReady; the IO coordinator
-    // acquires and consumes it. client_readers protects the separate active drain
-    // record during cancellation. Allocation failure refuses planning; a stale
-    // epoch or a live reader defers/discards consumption before record reuse.
+    // The connection move in progress. client_readers protects its record while a withdrawn
+    // drain is still being read: a new move waits for a zero.
     struct LbPlan {
-        uint64_t flip_epoch = 0, lb_epoch = 0;
-        bool choose_client = false;
-        LbClientMove client;
-        std::vector<LbShardMove> shards;
-        double shard_before = 0, shard_after = 0, bytes_before = 0, bytes_after = 0;
-        double client_before = 0, client_after = 0;
-        std::atomic<uint32_t> client_readers{0};  // cold record lifetime; absent when LB=0
+        std::atomic<uint32_t> client_readers{0};
+        // Registration spans all IO walks of a single ACL or CLIENT broadcast.
+        std::mutex census_mu;
+        uint64_t scans = 0;
+        // The destination reserves the whole prefix. Only one client
+        // drains at a time. A failure stops the remaining purchases.
+        // A lifted source can still finish its old control tail. Only
+        // that physical worker ever touches its own drain marker.
+        struct Drain {
+            uint64_t epoch = 0, client = 0;
+            bool draining = false;
+        };
+        std::array<Drain, kMaxThreads> sources{};
+        std::vector<uint64_t> bundle;
+        std::atomic<uint64_t> current{0}, allowance{LbAutotune::kMoveTimeoutNs};
+        uint64_t paid_epoch = 0;
+        size_t adopted = 0;
     };
-    std::unique_ptr<LbPlan> lb_plan_;                    // absent with both balancers off
-    // Listener records shared by FLIP (tomokv-split) and CONFIG port/bind rebinds (both builds).
-    std::shared_ptr<FlipListenerState> flip_listeners_;  // first real FLIP; never on an operation
+    std::unique_ptr<LbPlan> lb_plan_;  // only with client balancing
+    std::vector<uint8_t> core_kinds_;  // by worker, only with a balancer
+    std::shared_ptr<ListenerState> listeners_;
 
-    // Transaction-only counters occupy the cold tail. Each slot has one physical
-    // owner writer; INFO reads them with relaxed loads.
+    // Transaction-only counters occupy the cold tail. Each slot belongs to one physical
+    // worker (see note_txn_own); INFO reads them with relaxed loads.
     TxnOwnerCounters txn_counters_[kMaxThreads];
     ExecPollCounters exec_poll_counters_[kMaxThreads];
     MultiRetryLane multi_retry_lanes_[kMaxThreads];
+    atomic_window::Standing standing_[kMaxThreads];
+    TxnLineEvents txn_line_events_[kMaxThreads];
+    TxnRetryLine txn_retry_lines_[kMaxShards];
     std::atomic<uint32_t> debug_txn_place_defer_{0};
     // Cold client-cron policy occupies the tail, outside owner/publication fields.
     ClientHz client_hz_;
     DebugSleepCoordinator<kMaxThreads, Ring::kWaitTimeoutMs> debug_sleep_;
+    MainWait main_wait_;
 
     // Cold script-escalation state stays at the tail, outside ordinary dispatch.
     std::atomic<uint64_t> script_crossshard_window_waits_{0};
@@ -4862,7 +4781,17 @@ private:
     std::atomic<uint64_t> script_waiters_peak_{0};
     std::atomic<uint32_t> debug_script_apply_defer_{0};
     // One cache line per physical worker, owned for this Server's lifetime.
+    NotifyMask accept_waiters_;
+    std::unique_ptr<IdleDeadlines[]> idle_deadlines_{new IdleDeadlines[kMaxThreads]};
     std::unique_ptr<IdleStats[]> idle_stats_{new IdleStats[kMaxThreads]};
+    std::unique_ptr<StepSleepers> step_sleepers_{new StepSleepers};
+    std::unique_ptr<WaitLine[]> wait_lines_{new WaitLine[Lines]};
+    MemoryLeft memory_left_;
+    std::atomic<uint64_t> version_waits_{0};
+    // Read by every worker that publishes a floor, written only around such a wait: a line of their own.
+    static_assert(kMaxThreads == 128);
+    alignas(64) std::atomic<uint64_t> version_room_until_{0};
+    std::atomic<uint64_t> version_rooms_[2]{};
     std::array<ScriptClaimFirstLane, kMaxThreads> script_claim_first_;
     std::atomic<bool> debug_script_escalate_force_{false};
     std::array<ScriptOnewaveLane, kMaxThreads> script_onewave_;
@@ -4870,23 +4799,15 @@ private:
     std::unique_ptr<r7::ReorderLearn> reorder_learn_storage_;
 
     // Each executor writes only its own cache line; DEBUG aggregates cold reads.
-    struct alignas(64) UnitHistoryCounter { std::atomic<uint64_t> value{0}; };
+    struct alignas(64) UnitHistoryCounter {
+        std::atomic<uint64_t> value{0};
+    };
     UnitHistoryCounter unit_history_keys_[kMaxThreads];
     std::atomic<uint64_t> debug_script_stage_watch_{0};
     std::atomic<uint64_t> debug_script_stage_watch_tasks_{0};
 
     // Control-path diagnostics occupy the tail without shifting hot state.
-#if TOMO_SPLIT_BUILD
-    alignas(64) std::atomic<uint64_t> flip_session_clients_transferred_{0};
-    std::atomic<uint64_t> flip_refused_s2_{0};
-    std::atomic<uint64_t> flip_refused_close_{0};
-    std::atomic<uint64_t> flip_late_output_{0};
-    std::atomic<uint64_t> flip_output_transferred_{0};
-    std::atomic<uint64_t> flip_skipped_class_[3]{};
-    std::atomic<uint64_t> flip_refused_class_[3]{};
-#else
-    alignas(64) unsigned char flip_tail_storage_[88];
-#endif
+    alignas(64) unsigned char boundary_tail_storage_[88];
 
     // DEBUG-only blocking-registration delay, consumed once in microseconds. It
     // widens the interval between the empty probe and registry add to test whether
@@ -4897,6 +4818,7 @@ private:
     std::atomic<uint64_t> atomic_cut_window_refusals_{0};
     // Armed inbox extension; cold tail preserves every existing member offset.
     std::unique_ptr<r7::HeldOwner[]> held_owners_;
+    std::unique_ptr<TimeShare> time_share_;
     // Last on purpose: appended so that no existing member of Server changes its offset.
     std::unique_ptr<ScriptTimeState> script_time_state_;
     // Boot-only, absent at zero. Append to preserve all existing member offsets.
@@ -4905,6 +4827,80 @@ private:
     std::unique_ptr<StrictOrderCounters[]> strict_order_counters_;
     // Fused only, one cache line per physical worker, independent of shard ownership.
     std::unique_ptr<FusedDrainBudget[]> fused_drain_budgets_;
+    // txn_units_refused. A line of its own: every multi-key write reads the count, and an
+    // owner writes it only when a refused unit joins or leaves. Append preserves member offsets.
+    alignas(64) std::atomic<uint32_t> txn_refused_units_{0};
+    std::unique_ptr<std::atomic<uint16_t>[]> txn_refused_keys_{
+        new std::atomic<uint16_t>[kNumBuckets + 1] {}};
+    // Notification accounting, touched only while events or tracking are armed. Appended.
+    struct alignas(64) NotifyBacklog {
+        std::atomic<uint64_t> bytes{0}, going{0};
+    };
+    NotifyBacklog notify_backlog_[kMaxThreads];
+    std::atomic<uint64_t> notify_events_dropped_bytes_{0};
+    std::atomic<uint64_t> tracking_flushes_{0};
+    PubSubInbox pubsub_inbox_[kMaxThreads];
+    void init_scatter_memory();
+    std::shared_ptr<ScatterMemory[]> scatter_memory_;
+    // By physical shard id, so a shard that changes its owner keeps its signals.
+    alignas(64) BlockingSignal blocking_signals_[256];
+#if !TOMO_STRICT_BUILD
+    // What each committing thread has open (CommitSlot). Written by that thread alone, and read
+    // only by whoever finds the watermark standing still. Appended.
+    CommitSlot commit_slots_[kCommitSlots];
+    // Threads beyond the slots, which only a fixture can have, count their commits here.
+    std::atomic<uint32_t> commit_unslotted_{0};
+    inline static std::atomic<uint32_t> commit_threads_{1};
+#endif
+    struct alignas(64) DecidingLine {
+        std::atomic<uint64_t> steps{0};
+    };
+    DecidingLine deciding_[kMaxThreads];  // class Deciding. Appended.
+    // Reserved for the private copies of running cross-owner scripts. Appended.
+    alignas(64) std::atomic<uint64_t> script_copy_bytes_{0};
+    NotifyLine notify_lines_[kMaxShards];
+
+public:
+    // Cold tail. No knob-specific heap, per-operation counter or new client field.
+    alignas(64) ClientBudget<kMaxThreads> client_budget;
 };
+
+inline void Shard::owe_blocked_clients() const {
+    if (!server_) return;
+    std::atomic<bool>& owes = server_->blocking_signal(id_).owes;
+    if (!owes.load(std::memory_order_relaxed)) owes.store(true, std::memory_order_seq_cst);
+}
+inline void Shard::set_blocking_dirty() {
+    owe_blocked_clients();
+    blocking_dirty_.store(true, std::memory_order_relaxed);
+}
+inline void Shard::signal_blocking_ready() const {
+    server_->blocking_signal(id_).raised.fetch_add(1, std::memory_order_seq_cst);
+    fence_beside_rmw();  // the caller looks next whether the owner sleeps
+}
+inline bool Shard::blocking_dirty_pending() const {
+    if (blocking_dirty_.load(std::memory_order_relaxed)) return true;
+    if (!server_) return false;
+    const Server::BlockingSignal& signal = server_->blocking_signal(id_);
+    return signal.raised.load(std::memory_order_seq_cst) != signal.seen;
+}
+#if TOMO_STRICT_BUILD
+inline void Shard::read_until_seen(bool whole, uint64_t hash, uint64_t ticket, uint64_t conn) {
+    const uint64_t seen = server_->atomic_snapshot();
+    if (__builtin_expect(ticket <= seen, true)) return;
+    // Without memory for the note it waits here: for a few instructions of other workers.
+    if (!store_.strict_note_unseen(whole, hash, ticket, seen, conn))
+        server_->atomic_commit_reach(ticket);
+}
+#endif
+inline bool Shard::take_blocking_dirty() {
+    if (!blocking_dirty_pending()) return false;
+    if (server_) {  // what is raised after this load is still unseen afterwards
+        Server::BlockingSignal& signal = server_->blocking_signal(id_);
+        signal.seen = signal.raised.load(std::memory_order_seq_cst);
+    }
+    blocking_dirty_.store(false, std::memory_order_relaxed);
+    return true;
+}
 
 }  // namespace tomo

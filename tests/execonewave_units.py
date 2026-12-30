@@ -3,7 +3,7 @@
 import subprocess
 for image in ("", "-db0"):
     binary = "./build/execonewave" + image + "-unit"
-    for mode in ("1s", "2s"):
+    for mode in ('1s',):
         for atomic in ("0", "1"):
             subprocess.run([binary, mode, atomic], check=True, timeout=20)
             # onewave11 candidate (a): both modes run the arrival protocol; removing its

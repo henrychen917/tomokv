@@ -23,7 +23,7 @@ _parser.add_argument("--output", default="build/txnfix/audit")
 _options, _positional = _parser.parse_known_args()
 sys.argv[1:] = ([str(_options.port)] if _options.port else []) + _positional
 HEADLINE = str(Path(_options.binary).resolve())
-ORACLE = "/home/user/Projects/redis74/src/redis-server"
+ORACLE = "/opt/redis74/src/redis-server"
 CPUS = _options.cores
 OUTPUT = Path(_options.output).resolve()
 OUTPUT.mkdir(parents=True, exist_ok=True)

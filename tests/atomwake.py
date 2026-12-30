@@ -1,22 +1,8 @@
 #!/usr/bin/env python3
-"""mset8fix: a lone IO connection refused by the global atomic window must not wait for a timer.
+"""Check progress of a probe sharing its worker with competing MSET8 connections.
 
---atomic 1 admits every cross-shard MSET through one global credit window (16 x shards, at most
-1024). A refused frame stays unconsumed on its IO thread. If that thread then has nothing else to
-do it parks, and PRE has no path from another IO's credit retirement to the parked thread: only the
-50 ms ring-wait timeout (or the client-cron beat) rescues it. --hz 1 removes the cron cap, so on
-PRE every such stall costs a full 50 ms.
-
-Each repetition boots a fresh server (--shards 16: a 256-credit window) and places, through
-DEBUG IO-THREAD, exactly one PROBE connection alone on one IO thread and four HOG connections on
-every other IO thread. Every connection runs batch-synchronous pipelines of 32 MSET8 over its own
-eight keys, which DEBUG SHARDS proves cover eight distinct shards (so every MSET is an admitted
-group). The hogs keep 2.5-3.5x the window outstanding (640 MSETs in 2s, 896 in 1s). Six hogs per IO
-thread were tried first: the hogs' own credit contention then reached 20-94 ms per batch, and
-once the probe's (24 ms, 1 of 288 POST legs), which says nothing about a timer rescue; four keeps
-the window saturated with batch maxima near 4 ms on POST while PRE still starves the probe.
-
-A repetition PASSES iff all of these hold:
+Every IO has its own key share. Place competitors on the probe worker too.
+All clients have disjoint keys spanning eight shards. Check that
   * the window really refused admissions: INFO atomic_window_stalls grew (otherwise the leg is a
     vacuous FAIL, never a pass);
   * the probe's maximum batch latency is below --max-ms (20 ms);
@@ -165,8 +151,6 @@ def boot(a, label, read_local, databases):
             '--thread-mode', a.mode, '--read-local', str(read_local), '--atomic', '1',
             '--shards', '16', '--hz', '1', '--dynamic-hz', 'no', '--key-lb', '0',
             '--client-lb', '0', '--net-io', a.engine]
-    if a.mode == '2s':
-        argv += ['--ratio', a.ratio, '--flip-auto', '0']
     if a.strict_order:  # INT10A: the strict engine (lean on in an integrated image)
         argv += ['--strict-order', '1']
     (out / f'{label}-argv.json').write_text(json.dumps(argv) + '\n')
@@ -200,13 +184,13 @@ def private_keys(admin, prefix, used):
 
 
 def place(a, admin, io_threads):
-    """Exactly one probe alone on IO thread P; a.hogs hog connections on every other IO thread."""
+    """Exactly one probe on IO thread P and a.hogs hog connections on every IO thread."""
     admin_thread = io_thread(admin)
     candidates = [t for t in io_threads if t != admin_thread]
     if not candidates:
         raise AssertionError('no IO thread other than the admin connection')
     probe_thread = candidates[0]
-    want = {t: (1 if t == probe_thread else a.hogs) for t in io_threads}
+    want = {t: a.hogs + int(t == probe_thread) for t in io_threads}
     by_thread = {t: [] for t in io_threads}
     extras = []
     for _ in range(40 * len(io_threads) * (a.hogs + 1)):
@@ -224,8 +208,8 @@ def place(a, admin, io_threads):
         raise AssertionError(f'placement did not converge: { {t: len(v) for t, v in by_thread.items()} }')
     for conn in extras:
         conn.close()
-    probe = by_thread[probe_thread][0]
-    hogs = [(t, c) for t in io_threads if t != probe_thread for c in by_thread[t]]
+    probe = by_thread[probe_thread].pop()
+    hogs = [(t, c) for t in io_threads for c in by_thread[t]]
     return probe_thread, admin_thread, probe, hogs, len(extras)
 
 
@@ -246,7 +230,7 @@ def repetition(a, read_local, databases, rep):
             if server.get(field) != value:
                 raise AssertionError(f'INFO server {field}={server.get(field)!r}, wanted {value!r}')
         roles = topology(admin).roles
-        io_threads = sorted(t for t, role in roles.items() if role == ('fused' if a.mode == '1s' else 'io'))
+        io_threads = sorted(t for t, role in roles.items() if role == ('fused'))
         if len(io_threads) < 2:
             raise AssertionError(f'need two IO threads, found {roles}')
         probe_thread, admin_thread, probe, hogs, closed = place(a, admin, io_threads)
@@ -256,7 +240,7 @@ def repetition(a, read_local, databases, rep):
         hog_keys = [private_keys(admin, f'aw:{label}:hog{i}', used) for i in range(len(hogs))]
         result.update(io_threads=io_threads, probe_thread=probe_thread, admin_thread=admin_thread,
                       hogs_per_thread=a.hogs, hog_connections=len(hogs), placement_closed=closed,
-                      outstanding_hog_msets=len(hogs) * PIPELINE, window=16 * 16)
+                      outstanding_hog_msets=len(hogs) * PIPELINE)
         load = [c for c in sorted(os.sched_getaffinity(0)) if c not in set(cpu_list(a.cores))]
         if len(load) < 2:
             raise AssertionError(f'need two load CPUs outside the server mask; have {load}')
@@ -351,14 +335,13 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--cores', required=True, help='server CPUs (the slot\'s eight)')
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--engine', choices=('uring', 'epoll'), required=True)
     p.add_argument('--read-local', default='0,1')
     p.add_argument('--databases', default='1,16')
     p.add_argument('--repeats', type=int, default=3)
     p.add_argument('--seconds', type=float, default=5.0)
-    p.add_argument('--hogs', type=int, default=4, help='hog connections per non-probe IO thread (>= 4)')
+    p.add_argument('--hogs', type=int, default=4, help='hog connections per IO thread (>= 4)')
     p.add_argument('--max-ms', type=float, default=20.0)
     p.add_argument('--min-share', type=float, default=.25)
     p.add_argument('--strict-order', type=int, choices=(0, 1), default=0,
@@ -371,7 +354,6 @@ def main():
     os.environ['LC_ALL'] = 'C'
     legs = []
     for read_local in map(int, a.read_local.split(',')):
-        if a.mode == "2s" and read_local: continue
         for databases in map(int, a.databases.split(',')):
             for rep in range(a.repeats):
                 row = repetition(a, read_local, databases, rep)
@@ -381,7 +363,7 @@ def main():
                     'probe_share', 'probe_max_ms', 'probe_p99_ms', 'probe_batches_ge_20ms',
                     'reasons')}), flush=True)
     passed = all(row['passed'] for row in legs) and bool(legs)
-    document = dict(mode=a.mode, engine=a.engine, strict_order=a.strict_order, binary=str(a.binary), ratio=a.ratio,
+    document = dict(mode=a.mode, engine=a.engine, strict_order=a.strict_order, binary=str(a.binary),
                     seconds=a.seconds, hogs=a.hogs, max_ms=a.max_ms, min_share=a.min_share,
                     passed=passed, legs=legs)
     (a.output / 'result.json').write_text(json.dumps(document, indent=2) + '\n')

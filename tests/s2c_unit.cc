@@ -144,10 +144,7 @@ void cross(Server& server, const std::string& body, const std::string& key,
     run.phase(ScriptPhase::Read);
     run.phase(ScriptPhase::Run);
     require(run.request.reply() == expected, run.request.reply().c_str());
-    run.state->script_ticket = server.atomic_commit_reserve();
-    run.phase(ScriptPhase::Validate);
-    require(!run.state->script_conflict.load(), "uncontended validation");
-    run.state->script_apply_after_unpin = true;
+    const uint64_t ticket = server.atomic_commit_reserve();
     run.phase(ScriptPhase::Unpin);
     run.phase(ScriptPhase::Apply);
     require(!run.state->aborted.load() && !run.state->script_conflict.load(), "apply succeeded");
@@ -156,7 +153,7 @@ void cross(Server& server, const std::string& body, const std::string& key,
     for (uint32_t i = 0; i < run.state->nsub; ++i)
         complete_owner_record_wave(*run.state,
             server.worker_of_shard(run.state->groups[i].shard));
-    run.state->epoch.store(run.state->script_ticket, std::memory_order_release);
+    run.state->epoch.store(ticket, std::memory_order_release);
     server.atomic_commit_publish();
 }
 void suite(Server& server) {
@@ -235,9 +232,9 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owner fixture");

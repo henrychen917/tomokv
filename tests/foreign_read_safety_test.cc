@@ -80,8 +80,8 @@ void require_empty(const ForeignReadSafety& safety, const char* message) {
 
 static_assert(ForeignReadSafety::kCellCount == 4096);
 static_assert(alignof(ForeignReadSafety) == 64);
-static_assert(sizeof(ForeignReadSafety) == 49216,
-              "4096 cells, 4096 touch epochs, three owner witnesses, cacheline rounded");
+static_assert(sizeof(ForeignReadSafety) == 65600,
+              "4096 cells, 4096 64-bit touch epochs and owner witnesses, cacheline rounded");
 
 int main() {
     const CollisionSet collision = find_three_fingerprints_in_one_cell();
@@ -244,12 +244,22 @@ int main() {
     require_empty(rebuild_epochs, "rebuild epochs filter did not drain");
     rebuild_epochs.test_set_cell_epoch(other, UINT32_MAX);
     add(rebuild_epochs, {other});
-    require(rebuild_epochs.cell_epoch(other) == 0, "epoch wrap did not stay a plain modular step");
+    constexpr uint64_t carry = uint64_t{1} << 32;
+    require(rebuild_epochs.cell_epoch(other) == carry, "epoch must carry past bit 31");
     close_refs(rebuild_epochs, {other});
     rebuild_epochs.fail_closed_permanently();
-    require(
-        rebuild_epochs.cell_epoch(collision.first) == 4 && rebuild_epochs.cell_epoch(other) == 2,
-        "permanent poison did not touch every bucket");
+    require(rebuild_epochs.cell_epoch(collision.first) == 4 &&
+                rebuild_epochs.cell_epoch(other) == carry + 2,
+            "permanent poison did not touch every bucket");
+    ForeignReadSafety full_epoch;
+    full_epoch.test_set_cell_epoch(other, UINT64_MAX - 1);
+    add(full_epoch, {other});
+    require(full_epoch.cell_epoch(other) == UINT64_MAX, "last epoch transition");
+    close_refs(full_epoch, {other});
+    full_epoch.poison_open();
+    full_epoch.poison_close();
+    require(full_epoch.cell_epoch(other) == UINT64_MAX, "saturated epoch must never wrap");
+    require_empty(full_epoch, "saturation must not leak a reference");
 
     std::puts("foreign-read-safety unit: PASS");
     return 0;

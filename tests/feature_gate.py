@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Feature witnesses; each matrix cell is a mandatory boot, with ONE refusal class.
-
-A fused server has no io/ex split, so a controller that rebalances that split has nothing to
-actuate -- config.h refuses --flip-auto with --thread-mode 1s exactly as it refuses --ratio, for
-the same stated reason ("every thread handles networking and execution"). The eight 1s cells with
-flip-auto=1 therefore assert the REFUSAL and its documented message.
-
-That is not an "expected rejection" escape hatch: the row FAILS if the server boots, so deleting
-the guard turns these rows red, and it FAILS if the refusal cites a different reason. The
-combination stays covered either way. Every other cell is still a mandatory boot.
+"""Fused feature witnesses and exact startup refusals for both obsolete option values.
 
 gate.sh invokes --cell once per ledger row. --matrix runs just this tier for development.
 No rates are scored. Independent connections carry pipelined work; R7 must show fresh cross-client permutations when armed.
@@ -26,65 +17,48 @@ from _gate_process import (Conn, cpus, delta, encode, info, install_signals, lb_
                            number, pin_driver, require, server, thread_readers)
 
 
-MODES = ('1s', '2s')
-SWITCHES = ('read-local', 'client-lb', 'reorder', 'flip-auto')
-MATRIX = [f'{mode}-{r}-{c}-{q}-{f}' for mode in MODES
-          for r, c, q, f in itertools.product((0, 1), repeat=4)
-          if mode == '1s' or (r == 0 and q == 0)]
-TOPOLOGY = ('split-home-min', 'fused-home-max-nopin', 'split-shards-auto')
-# The refusal is part of the product surface, so its text is pinned here: a guard that starts
-# rejecting for a different reason is a different guard.
-FUSED_FLIP_REFUSAL = '--flip-auto is unavailable with --thread-mode 1s'
+MODES = ('fused',)
+SWITCHES = ('read-local', 'client-lb', 'reorder')
+MATRIX = [f'1s-{r}-{c}-{q}-{negative}'
+          for r, c, q, negative in itertools.product((0, 1), repeat=4)]
+TOPOLOGY = ('fused-home-max-nopin',)
+CELLS = MATRIX + list(TOPOLOGY)
+REFUSAL = ["unknown argument '--flip-auto' (see --help)",
+           '\'flip-auto\' ended with TomoKV 1.2. Remove it, see "Upgrading to 1.3" in the configuration guide.']
 
 
 def refuses_boot(cell):
-    """True for the cells the server must REJECT rather than boot."""
-    if cell in TOPOLOGY:
-        return False
-    mode, _read_local, _client_lb, _reorder, flip_auto = cell.split('-')
-    return mode == '1s' and int(flip_auto) == 1
-CELLS = MATRIX + list(TOPOLOGY)
+    return cell in MATRIX and cell.endswith('-1')
 
 
-def config(cell, cpu_list, ratio):
-    topo = cell in TOPOLOGY
-    if not topo:
-        mode, r, c, q, f = cell.split('-')
-        r, c, q, f = map(int, (r, c, q, f))
-        # Each binary knob is explicit, including both independent LB controls and atomic.
-        knobs = dict(zip(SWITCHES, (r, c, q, f)))
-        knobs.update({'thread-mode': mode, 'atomic': r ^ c, 'key-lb': q, 'client-lb': c,
-                      'shards': 16})
-        if mode == '2s':
-            knobs['ratio'] = ratio
+def config(cell, cpu_list, shards=256):
+    if cell in MATRIX:
+        r, c, q, _ = map(int, cell.split('-')[1:])
+        knobs = {'thread-mode': 'fused', 'shards': 16, 'read-local': r, 'client-lb': c,
+                 'reorder': q, 'atomic': r ^ c, 'key-lb': q}
     else:
-        mode = '1s' if cell.startswith('fused') else '2s'
-        knobs = {'thread-mode': mode, 'read-local': int(mode == '1s'), 'reorder': 0,
-                 'flip-auto': 0, 'atomic': 1, 'key-lb': 0, 'client-lb': 0}
-        if cell == 'split-shards-auto':
-            knobs.update(shards=-1, ratio=ratio)
-        else:
-            # Explicit CPUs deliberately reverse the ordinary order. Dense tids, not CPU
-            # numbers, name shard homes. The split row leaves several executors empty.
-            selected = list(reversed(cpus(cpu_list)))
-            require(len(selected) >= 4, 'topology rows need at least four server CPUs')
-            roles = ['ifid'] * (len(selected) // 2) + ['ex'] * (len(selected) - len(selected) // 2)
-            knobs['place'] = ','.join(f'{role}@{cpu}' for role, cpu in zip(roles, selected))
-            knobs['shards'] = 1 if mode == '2s' else 256
-            owners = [len(selected) - 1] if mode == '2s' else list(range(len(selected)))
-            knobs['shard-home'] = ','.join(f'{sid}:{owners[-1 - sid % len(owners)]}'
-                                         for sid in range(knobs['shards']))
+        require(cell in TOPOLOGY and shards in (1, -1, 256), 'unknown topology')
+        selected = list(reversed(cpus(cpu_list)))
+        require(len(selected) >= 4, 'topology requires at least four workers')
+        labels = ['ifid' if i < len(selected)//2 else 'ex' for i in range(len(selected))]
+        knobs = {'thread-mode': 'fused', 'read-local': 1, 'reorder': 0, 'atomic': 1,
+                 'key-lb': 0, 'client-lb': 0, 'shards': shards,
+                 'place': ','.join(f'{role}@{cpu}' for role, cpu in zip(labels, selected))}
+        if shards > 0:
+            knobs['shard-home'] = ','.join(f'{sid}:{len(selected)-1-sid % len(selected)}'
+                                          for sid in range(shards))
     args = [part for k, v in knobs.items() for part in (f'--{k}', str(v))]
-    if cell == 'fused-home-max-nopin':
-        args += ['--no-pin', '--net-incoming-cpu', '0']
+    if cell in TOPOLOGY:
+        args += ['--no-pin']
     return knobs, args
 
 
-def inventory(cpu_list, ratio):
-    require(len(MATRIX) == 20 and len(set(MATRIX)) == 20, 'mode/read-local/client-lb/reorder/flip matrix lost a row')
+
+def inventory(cpu_list):
+    require(len(MATRIX) == 16 and len(set(MATRIX)) == 16, 'feature pairs incomplete')
     values = {}
-    for cell in CELLS:
-        knobs, argv = config(cell, cpu_list, ratio)
+    for cell, shards in [*((cell, 16) for cell in MATRIX), *((TOPOLOGY[0], n) for n in (1, -1, 256))]:
+        knobs, argv = config(cell, cpu_list, shards)
         for key, value in knobs.items():
             values.setdefault(key, set()).add(value)
         require(all(f'--{key}' in argv for key in ('thread-mode', *SWITCHES,
@@ -94,18 +68,19 @@ def inventory(cpu_list, ratio):
         require(values[key] == {0, 1}, f'{key} no longer covers both values')
     require(values['thread-mode'] == set(MODES), 'thread-mode coverage')
     require(values['shards'] == {-1, 1, 16, 256}, 'shards grammar/boundary coverage')
-    require(all(key in values for key in ('ratio', 'place', 'shard-home')), 'topology coverage')
-    require('--no-pin' in config('fused-home-max-nopin', cpu_list, ratio)[1], 'no-pin coverage')
+    require(all(key in values for key in ('place', 'shard-home')), 'topology coverage')
+    require('--no-pin' in config(TOPOLOGY[0], cpu_list)[1], 'no-pin coverage')
 
 
 def check_config(row, knobs, cell, server_cpus):
     for key in ('thread-mode', *SWITCHES, 'atomic', 'key-lb', 'client-lb'):
         field = key.replace('-', '_')
-        require(row.get(field) == str(0 if key == "reorder" and row.get("reorder_retired") == "1" else knobs[key]),
+        expected = '1s' if key == 'thread-mode' else knobs[key]
+        require(row.get(field) == str(expected),
                 f'{key} requested {knobs[key]} but effective {field}={row.get(field)!r}')
     nshards = knobs['shards']
     if nshards == -1:
-        nshards = min(8 * int(knobs['ratio'].split(':')[1]), 256)
+        nshards = min(8 * len(cpus(server_cpus)), 256)
     require(number(row, 'shards') == nshards, '--shards was not applied')
     if 'shard-home' in knobs:
         require(row.get('shard_home') == knobs['shard-home'], '--shard-home was not applied')
@@ -116,13 +91,17 @@ def check_config(row, knobs, cell, server_cpus):
         require(row.get('thread_cpus') == expected, '--place was not applied')
     require(number(row, 'pin_threads') == int(cell != 'fused-home-max-nopin'), '--no-pin effective state')
     observed = {int(pair.split(':')[1]) for pair in row['thread_cpus'].split(',')}
-    require(observed <= set(cpus(server_cpus)), 'server placement escaped assigned CPUs')
-    if knobs['flip-auto']:
-        require(row.get('flipctl_state') not in (None, 'unavailable', 'disabled'),
-                'requested flip controller is unavailable/disabled')
+    require(observed == set(cpus(server_cpus)), 'worker placement differs from assigned CPUs')
+    require(number(row, 'fused_threads') == len(observed), 'wrong fused worker count')
+    require(not any('flip' in k.lower() for k in row), 'retired INFO field')
+    readers = thread_readers(row)
+    if knobs['read-local']:
+        require(set(readers) == set(range(len(observed))) and
+                number(row, 'read_local_active_threads') == len(observed) and
+                all(t['role'] == 'unified' and t['active'] == '1' for t in readers.values()),
+                f'incomplete fused reader inventory: {readers}')
     else:
-        allowed = ('unavailable', 'disabled') if knobs['thread-mode'] == '1s' else ('disabled',)
-        require(row.get('flipctl_state') in allowed, 'flip off still runs its controller')
+        require(not readers and 'read_local_active_threads' not in row, 'inactive reader inventory')
 
 
 def check_readers(before, after, enabled):
@@ -140,18 +119,25 @@ def check_readers(before, after, enabled):
     require(active == sum(int(t['active']) for t in a.values()), 'active reader count disagrees')
     for tid, t in a.items():
         was = b[tid]
-        eligible = t['role'] in ('ifid', 'unified')
-        require(int(t['active']) == int(eligible), f'thread {tid}: role/reader mismatch {t}')
-        # Lifetime totals can legitimately remain on a former reader after FLIP. Its delta
-        # must be zero in a stable nonreader interval; fresh ex-only threads must stay at zero.
+        require(was['role'] == t['role'] == 'unified' and was['active'] == t['active'] == '1',
+                f'thread {tid}: role/reader mismatch {was} -> {t}')
         for key in ('hits_total', 'mget_hits_total'):
-            d = int(t[key]) - int(was[key])
-            require(d >= 0, f'thread {tid}: {key} reset')
-            if eligible:
-                require(d > 0, f'active reader {tid} did not accumulate {key}')
-            elif was['role'] == t['role'] and was['active'] == '0':
-                require(d == 0 and int(was[key]) == 0,
-                        f'nonreader {tid} accumulated {key}: {was} -> {t}')
+            require(int(t[key]) > int(was[key]), f'active reader {tid} did not accumulate {key}')
+
+
+def check_reorder(before, after, enabled, nthreads):
+    # Current boots must honor the request. Only ABBA reads archived builds
+    # where a retirement marker could override it.
+    for row in (before, after):
+        require(row.get('reorder') == str(enabled), 'wrong effective reorder mode')
+        require(row.get('schedule_stats_threads') == (str(nthreads) if enabled else None),
+                'schedule counters disagree with active mechanisms')
+        if not enabled:
+            require(not any(key.startswith('reorder_') for key in row), 'disabled reorder exposed counters')
+    if enabled:
+        for field in ('reorder_batches', 'reorder_multi_client_runs', 'reorder_permuted_runs'):
+            require(delta(before, after, field) > 0, f'R7 witness {field} did not advance')
+        require(0 < number(after, 'reorder_max_batch') <= 128, 'reorder batch bound')
 
 
 def check_activity(before, after, knobs, nthreads, cross_owner):
@@ -159,21 +145,7 @@ def check_activity(before, after, knobs, nthreads, cross_owner):
     require(all(name not in after for name in ('overlap', 'overlap_enabled', 'overlap_schedule',
                                                'overlap_passes', 'overlap_interleaved_passes')),
             'retired overlap INFO field is visible')
-    require(after.get('reorder_retired') in ('0', '1'), 'missing reorder capability')
-    retired = after['reorder_retired'] == '1'
-    reorder_on = knobs['reorder'] and not retired
-    stats_on = reorder_on
-    require(after.get('reorder') == str(int(bool(reorder_on))), 'wrong effective reorder mode')
-    for field in ('reorder_batches', 'reorder_multi_client_runs', 'reorder_permuted_runs', 'reorder_max_batch'):
-        if not reorder_on:
-            require(field not in after, 'disabled reorder exposed counters')
-        elif field == 'reorder_max_batch':
-            require(0 < number(after, field) <= 128, 'reorder batch bound')
-        else:
-            require(delta(before, after, field) > 0, f'R7 witness {field} did not advance')
-    expect_stats = str(nthreads) if stats_on else None
-    require(after.get('schedule_stats_threads') == expect_stats,
-            'schedule counters disagree with active mechanisms')
+    check_reorder(before, after, knobs['reorder'], nthreads)
     if cross_owner:
         require((delta(before, after, 'atomic_groups') > 0) if knobs['atomic']
                 else number(after, 'atomic_groups') == 0, 'atomic groups did not match knob')
@@ -181,33 +153,44 @@ def check_activity(before, after, knobs, nthreads, cross_owner):
         require(delta(before, after, 'tomokv_keylb_ticks') > 0, 'LB controller did not tick')
     else:
         require(number(after, 'tomokv_keylb_ticks') == 0, 'LB off still ticks')
-    # A controller tick alone does not prove either independent signal collector is alive.
-    # The common hot bitmap and differently placed clients deliberately create nonzero weights.
-    for knob, field in (('key-lb', 'tomokv_keylb_bucket_weight_spread_current'),
-                        ('client-lb', 'tomokv_clientlb_weight_spread_current')):
-        require(field in after, f'missing LB signal witness {field}')
-        weight = float(after[field])
-        require(weight > 0 if knobs[knob] else weight == 0, f'{knob} signal collector did not match knob')
     if not knobs['key-lb']:
         require(number(after, 'tomokv_keylb_bucket_moves') == 0, 'key-lb off moved a bucket')
     if not knobs['client-lb']:
         require(number(after, 'tomokv_clientlb_moves') == 0, 'client-lb off moved a client')
-    if knobs['flip-auto']:
-        require(delta(before, after, 'flipctl_forced_triggers') > 0,
-                'enabled flip controller never consumed its trigger')
-    elif after.get('flipctl_state') == 'unavailable':
-        require('flipctl_triggers' not in after, 'unavailable flip controller exposed live counters')
-    else:
-        require(number(after, 'flipctl_triggers') == 0, 'disabled flip controller triggered')
+
+
+def check_info_fields(row):
+    '''Retired counters must disappear even from rows with per-thread names.'''
+    absent = {
+        'strict_order_waits_unfinished', 'strict_order_waits_watermark',
+        'strict_order_local_inline_hits', 'strict_order_local_inline_fallbacks',
+        'reorder_retired', 'reorder_shadow', 'long_yield_rule', 'wb_rule',
+        'long_yield_rule_0_slices', 'long_yield_rule_1_slices', 'wb_partial_byte_escape',
+        'read_local_defer_quota', 'read_local_fallback_order_fence',
+        'read_local_order_fence_opens', 'read_local_hash_fallback_order_fence',
+        'sort_deref_refusals', 'sort_deref_escapes', 'script_wave_inline_runs',
+        'io_threads_active', 'latest_fork_usec', 'script_onewave_arrival_parks', 'ex_weave_gate_skips',
+        'lb_thread_mode', 'lb_foreign_op_frac', 'tomokv_keylb_transition_refused', 'tomokv_keylb_capacity_refused',
+    }
+    bad = absent.intersection(row)
+    for key, value in row.items():
+        if key.startswith(('net_io_recv_adaptive_', 'recv_adaptive_thread_')) or (
+                key.startswith('wb_thread_') and key.endswith('_partial_byte_escape')):
+            bad.add(key)
+        for stem, retired in (('recv_ring_thread_', {'stalled', 'pinned_bytes'}),
+                              ('idle_thread_', {'spin_passes', 'shortened'})):
+            if key.startswith(stem):
+                fields = {item.partition('=')[0] for item in value.split(',')}
+                bad.update(key + '.' + name for name in fields.intersection(retired))
+    require(not bad, f'retired INFO fields present {sorted(bad)}')
 
 
 def smoke(conn, port, knobs):
     # Fresh connections/state on every bounded arming attempt. BITCOUNT supplies actual longer
     # execution among short INCRs; reads alone would bypass reorder on the armed local lane.
-    before = info(conn, 'SERVER', 'STATS', 'LB', 'FLIPCTL')
+    before = info(conn, 'SERVER', 'STATS', 'LB')
+    check_info_fields(before)
     baseline = lb_snapshot(conn)
-    if knobs['flip-auto']:
-        require(conn.must('DEBUG', 'FLIPCTL', 'TRIGGER') == b'OK', 'flip trigger rejected')
     last_error = None
     for attempt in range(3):
         with ExitStack() as stack:
@@ -249,7 +232,8 @@ def smoke(conn, port, knobs):
                 for _ in range(8):
                     require(conn.must('MSET', pair[0], '7', pair[1], '7') == b'OK', 'MSET failed')
                     require(conn.must('MGET', *pair) == [b'7', b'7'], 'MGET tore')
-            after = info(conn, 'SERVER', 'STATS', 'LB', 'FLIPCTL')
+            after = info(conn, 'SERVER', 'STATS', 'LB')
+            check_info_fields(after)
             try:
                 check_activity(before, after, knobs, len(baseline['threads']), bool(pair))
                 return dict(before=before, after=after, rounds=rounds, attempts=attempt + 1)
@@ -259,8 +243,27 @@ def smoke(conn, port, knobs):
     raise AssertionError(f'feature did not fire after 3 fresh arming attempts: {last_error}')
 
 
+def check_refusals(binary, server_cpus, port, directory, argv):
+    # __wrap_main prints the version on stdout. Under file redirection it can
+    # flush after the stderr diagnostic. Require exactly the same banner as
+    # on this cell's working boot, the exact error and no other output.
+    control = (directory / 'control' / 'server.log').read_text().splitlines()
+    banner, = [line for line in control if line.startswith('TomoKV ')]
+    for value in ('0', '1'):
+        probe = directory / ('reject-' + value)
+        try:
+            with server(binary, server_cpus, port, probe, [*argv, '--flip-auto', value]):
+                raise AssertionError('obsolete controller option reached readiness')
+        except RuntimeError:
+            log = (probe / 'server.log').read_text().splitlines()
+            result = json.loads((probe / 'exit.json').read_text())
+            require(sorted(log) == sorted([*REFUSAL, banner]) and
+                    result['exited_before_cleanup'] == result['returncode'] == 1 and
+                    not result['forced_kill'], f'wrong refusal for {value}: {log!r} {result!r}')
+
+
 def run_cell(args, cell):
-    knobs, argv = config(cell, args.server_cpus, args.ratio)
+    knobs, argv = config(cell, args.server_cpus)
     engine = args.net_io
     knobs['net-io'] = engine
     argv += ['--net-io', args.net_io]
@@ -269,18 +272,15 @@ def run_cell(args, cell):
     evidence = dict(cell=cell, requested=knobs, net_io=engine)
     if refuses_boot(cell):
         evidence['contract'] = 'refusal'
+        directory.mkdir(parents=True)
         try:
-            with server(args.binary, args.server_cpus, args.port, directory, argv):
-                pass
-            evidence.update(verdict='FAIL',
-                            reason='server BOOTED with --flip-auto in 1s: the config guard is gone')
+            # Recheck the positive sibling in this job, even when run on its own.
+            with server(args.binary, args.server_cpus, args.port, directory/'control', argv) as (conn, _):
+                check_config(info(conn, 'SERVER', 'STATS'), knobs, cell, args.server_cpus)
+            check_refusals(args.binary, args.server_cpus, args.port, directory, argv)
+            evidence.update(verdict='ok', reason=REFUSAL[0])
         except Exception as exc:
-            reason = str(exc)
-            if FUSED_FLIP_REFUSAL in reason:
-                evidence.update(verdict='ok', reason=f'refused as documented: {FUSED_FLIP_REFUSAL}')
-            else:
-                evidence.update(verdict='FAIL',
-                                reason=f'refused, but not for the documented reason: {reason}')
+            evidence.update(verdict='FAIL', reason=str(exc))
         evidence['seconds'] = time.monotonic() - start
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'result.json').write_text(json.dumps(evidence, indent=2) + '\n')
@@ -288,8 +288,14 @@ def run_cell(args, cell):
               f'{evidence["reason"]}', flush=True)
         return evidence['verdict'] == 'ok'
     try:
+        if cell in TOPOLOGY:
+            for shards in (1, -1):
+                probe, opts = config(cell, args.server_cpus, shards)
+                with server(args.binary, args.server_cpus, args.port, directory.with_name(cell+str(shards)),
+                            [*opts, '--net-io', engine]) as (conn, _):
+                    check_config(info(conn, 'SERVER', 'STATS'), probe, cell, args.server_cpus)
         with server(args.binary, args.server_cpus, args.port, directory, argv) as (conn, process):
-            actual = info(conn, 'SERVER', 'STATS', 'FLIPCTL')
+            actual = info(conn, 'SERVER', 'STATS')
             require(actual.get('net_io') == args.net_io, 'network engine differs from request')
             check_config(actual, knobs, cell, args.server_cpus)
             masks = [sorted(os.sched_getaffinity(int(path.name)))
@@ -304,10 +310,7 @@ def run_cell(args, cell):
                         'pin_threads=1 but worker CPU affinities are not installed')
             evidence['task_affinities'] = masks
             geometry = lb_snapshot(conn)
-            if 'ratio' in knobs:
-                actual_ratio = ':'.join(str(sum(t['role'] == role for t in geometry['threads'].values()))
-                                        for role in ('io', 'ex'))
-                require(actual_ratio == knobs['ratio'], '--ratio effective geometry mismatch')
+            require(len(geometry['threads']) == len(cpus(args.server_cpus)), 'worker inventory')
             evidence['evidence'] = smoke(conn, args.port, knobs)
         evidence['verdict'] = 'ok'
     except Exception as exc:
@@ -325,7 +328,6 @@ def main():
     parser.add_argument('--binary', default='./build/tomokv')
     parser.add_argument('--server-cpus', default='8-15')
     parser.add_argument('--load-cpus', default='96-127')
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--net-io', choices=('uring', 'epoll'), default=os.getenv('GATE_PROOF_NET_IO', os.getenv('GATE_NET_IO', 'uring')))
     parser.add_argument('--port', type=int, default=8620)
     parser.add_argument('--output', required=True, help='new artifact directory; never reuse a run')
@@ -335,7 +337,7 @@ def main():
     args = parser.parse_args()
     install_signals()
     pin_driver(args.server_cpus, args.load_cpus, correctness_only=True)
-    inventory(args.server_cpus, args.ratio)
+    inventory(args.server_cpus)
     results = [run_cell(args, cell) for cell in (CELLS if args.matrix else [args.cell])]
     return 0 if all(results) else 1
 

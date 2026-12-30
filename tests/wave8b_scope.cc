@@ -8,15 +8,6 @@
 #include <vector>
 #include <sched.h>
 using namespace tomo;
-#if TOMO_SINGLE_DATABASE
-#define NSM "8tomo_db0"
-#else
-#define NSM "4tomo"
-#endif
-extern "C" void production_split(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
-extern "C" void production_fused(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 #ifdef TOMO_LATENCY_SCAN_WITNESS
 bool wave8b_tracking = false;
 uint64_t wave8b_scans = 0;
@@ -59,14 +50,14 @@ struct CoreConcurrencyTest {
         if constexpr (Fused)
             need(server.placement_.build_fused(server.topo_, place.c_str()));
         else
-            need(server.placement_.build_even(server.topo_, 6, 2));
-        need(server.placement_.reserve_runtime_roles(8));
+            need(server.placement_.build_fused(server.topo_, nullptr));
+        need(server.placement_.total_threads() == 8);
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = 16;
         cfg.atomic = atomic;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.key_lb = cfg.client_lb = 0;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = 0;
         cfg.save.clear();
         cfg.slowlog_log_slower_than = slowlog;
@@ -76,7 +67,7 @@ struct CoreConcurrencyTest {
 #endif
         need(server.init(cfg));
         command_bind_server(&server);
-        auto loops = std::make_unique<ExLoopT<Fused>[]>(8);
+        auto loops = std::make_unique<ExLoop[]>(8);
         for (unsigned tid = 0; tid < 8; tid++) {
             auto& thread = server.thread(tid);
             need(Fused ? thread.init_task_inbox_local_fused()
@@ -207,10 +198,7 @@ struct CoreConcurrencyTest {
             }
             auto& loop = loops[server.worker_of_shard(0)];
             scope_begin();
-            if constexpr (Fused)
-                production_fused(&loop, tasks, n);
-            else
-                production_split(&loop, tasks, n);
+            loop.template exec_batch_prefetched<false>(tasks, n);
             scope_end();
             const std::string want = command == "SET" ? "+OK\r\n" : "$64\r\n" + value + "\r\n";
             unsigned completed = 0;
@@ -307,11 +295,8 @@ struct CoreConcurrencyTest {
 int main(int argc, char** argv) {
     if (argc != 6) return 2;
     if (!command_registry_init(false)) return 3;
-    if (std::string(argv[2]) == "1s")
-        CoreConcurrencyTest::run<true>(argv[1], std::stoul(argv[3]), std::stoi(argv[4]),
-                                       std::stoll(argv[5]));
-    else
-        CoreConcurrencyTest::run<false>(argv[1], std::stoul(argv[3]), std::stoi(argv[4]),
-                                        std::stoll(argv[5]));
+    if (std::string(argv[2]) != "1s") return 2;
+    CoreConcurrencyTest::run<true>(argv[1], std::stoul(argv[3]), std::stoi(argv[4]),
+                                   std::stoll(argv[5]));
     return 0;
 }

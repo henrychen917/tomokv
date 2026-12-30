@@ -42,7 +42,7 @@ int main() {
     tomo::submit_before_long(epoll, d, [] { return uint64_t(0); });
     require(epoll.reaps == 0, "epoll has no early entry");
     // Compare two placements: the baseline pays the same send in the previous submit phase;
-    // early submission pays it just before this service. Visible work exposes min(S,Q).
+    // early submission pays it just before this service. Visible work exposes S, the guarantee.
     for (uint64_t cost : {uint64_t(20), uint64_t(80)}) {
         uint64_t guarantees[2]{};
         for (bool enabled : {false, true}) {
@@ -62,7 +62,7 @@ int main() {
             require(service.gave_way == 1, "visible short work ends guaranteed service");
         }
         require(guarantees[0] == guarantees[1], "equal send cost must preserve guaranteed service");
-        require(guarantees[0] == (cost == 20 ? 30 : 50), "min(S,Q) guarantee");
+        require(guarantees[0] == cost + 10, "S is guaranteed, the time of everything else");
     }
     std::puts("PASS sendearly order, accounting, no-long, later entries, epoll");
 }

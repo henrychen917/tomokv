@@ -49,9 +49,12 @@ bool command_metadata_arity_ok(const CommandMetadata& metadata, uint32_t argc);
 // Transaction admission uses Redis's generated flags, including subcommand flags.
 bool command_metadata_no_multi(Op& op);
 bool command_metadata_write(Op& op);
+// Redis's own rule for scripts, subcommands included.
+bool command_metadata_noscript(const CommandMetadata& metadata);
 // Redis's deny-oom classification (getCommandFlags): the generated "denyoom" flag, subcommands
 // included, or for EVAL/EVALSHA/FCALL forms the declared script or function flags.
 bool command_metadata_deny_oom(Op& op);
+bool command_metadata_never_oom(const CommandMetadata& metadata);  // a write without DENYOOM
 bool command_metadata_skip_monitor(Op& op);
 
 // Append one complete 10-field COMMAND INFO row, including rich flags, ACL categories, tips,
@@ -66,6 +69,11 @@ CommandMetadataKeysResult command_metadata_collect_keys(Op& op, uint32_t command
                                                         const CommandMetadata& metadata,
                                                         std::vector<CommandKeyMetadata>& keys);
 
+// For a command whose keys stand at places that only the number of arguments decides, visits what
+// command_metadata_collect_keys would collect, in its order, without an Op or memory; stops when
+// `visit` returns false. Returns false, having visited nothing, for any other command.
+bool command_metadata_visit_fixed_keys(const CommandSpec& command, uint32_t argc, void* context,
+                                       bool (*visit)(void*, uint32_t));
 uint32_t command_metadata_key_flag_count();
 const char* command_metadata_key_flag_name(uint32_t index);
 

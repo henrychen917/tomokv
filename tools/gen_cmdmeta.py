@@ -144,12 +144,6 @@ def redis_json_commands(redis_root):
     return [row for name, row in rows.items() if "|" not in name]
 
 
-def local_commands():
-    # Existing TomoKV-only FLIP contract (3ca2c450e); never infer it from the generated artifact.
-    return [[b"flip", -2, [b"write", b"admin", b"noscript", b"no_async_loading", b"no_multi"],
-             0, 0, 0, [b"@write", b"@admin", b"@slow", b"@dangerous"], [], [], []]]
-
-
 def encode(argv):
     result = b"*%d\r\n" % len(argv)
     for argument in argv:
@@ -262,7 +256,6 @@ def generated_text(repo_root, host=None, port=None, *, redis_root=None):
     implemented = tomo_commands(repo_root)
     top_rows = (redis_json_commands(redis_root) if redis_root is not None
                 else oracle_command(host, port))
-    top_rows += [row for row in local_commands() if row[0].decode() in implemented]
     redis_top = {row[0].decode(): row for row in top_rows}
     missing = sorted(implemented - set(redis_top))
     if missing:
@@ -281,9 +274,7 @@ def generated_text(repo_root, host=None, port=None, *, redis_root=None):
     # sort the generated rows so this checked-in artifact is reproducible.
     rows.sort(key=lambda row: row[0])
 
-    # Local rows were added after the original Redis mask layout was frozen.
-    local_names = {row[0] for row in local_commands()}
-    command_flags = ordered_union([row for row in rows if row[0] not in local_names],
+    command_flags = ordered_union(rows,
                                   lambda row: [item.decode() for item in row[2]])
     all_specs = []
     for row in rows:

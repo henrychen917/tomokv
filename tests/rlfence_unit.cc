@@ -60,8 +60,7 @@ void complete(Ring& rob, Site site, uint64_t id) {
 
 void symmetry() {
     // Exercise every physical slot in two ROB generations, including bit 63 and wrap to zero.
-    // Direct bitmap fixtures also cover partial chunks; the parser normally drains older GETs
-    // before accepting an MGET, but the completion API must preserve an uncovered fence.
+    // Partial chunks must preserve an uncovered fence.
     for (unsigned offset = 0; offset < 2 * kRobWindow; ++offset) {
         for (Site site : {Site::Op, Site::Owner, Site::Mask}) {
             Ring rob;
@@ -117,12 +116,19 @@ void pipeline(unsigned count) {
     require(rob.refine_current_write_hash(11), "older write has a precise RYOW descriptor");
     write->state.store(OpState::Issued, std::memory_order_release);
     rob.publish();
-    unsigned hits = 0;
-    for (; hits < count && !rob.local_mget_fence_pending(); ++hits) {
-        const uint64_t id = enqueue(rob, 22, true);
+    const uint64_t first = rob.dispatch_id();
+    for (unsigned i = 0; i < count; ++i) {
+        enqueue(rob, 22, true);
         require(!rob.read_local_write_conflicts(22, touches), "disjoint MGET stays eligible");
         require(rob.local_mget_fence_pending(), "each pipelined MGET actually arms the fence");
+    }
+    require(rob.pending_read_local_count() == count, "all MGETs queued before the first drain");
+    unsigned hits = 0;
+    for (; hits < count; ++hits) {
+        const uint64_t id = first + hits;
         rob.complete_pending_read_local_mask(Ring::read_local_slot_bit(id));
+        require(rob.local_mget_fence_pending() == (hits + 1 < count),
+                "only the newest MGET releases the parser");
         rob.at(id).state.store(OpState::Done, std::memory_order_release);
         require(rob.read_local_write_conflicts(11, touches),
                 "clearing the MGET fence preserves the older same-key RYOW hazard");

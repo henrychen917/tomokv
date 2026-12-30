@@ -4,9 +4,8 @@
 #include "owner_arena_unit.cc"
 #undef main
 #include "src/core/io_loop.h"
-// Make extracts the boundary from the one production definition. Expected placement uses
-// this separate comparison, so patching the policy never changes the fixture's oracle.
-constexpr uint32_t kExpectedPrebuildThreshold = TOMO_L4_PREBUILD_TEST_BOUNDARY;
+// Independent oracle for the initial row, before live route calibration.
+constexpr uint32_t kExpectedPrebuildThreshold = 8192;
 
 namespace {
 struct PrebuildRequest {
@@ -16,7 +15,6 @@ struct PrebuildRequest {
     Client client{-1};
     ScatterArenaPool pool;
     ScatterState* state = nullptr;
-    std::vector<KvObj*> built;
     PrebuildRequest(Fixture& fixture, std::vector<std::string> argv, bool notify = false)
         : f(fixture), args(std::move(argv)) {
         op.reset();
@@ -34,19 +32,8 @@ struct PrebuildRequest {
         op.attach_scatter_state(state);
         for (unsigned i = 0; i < state->key_count; i++) {
             const auto& key = state->keys[i];
-            const bool eligible = f.server.thread_mode() == ThreadMode::Fused &&
-                                  args[0] == "MSET" && f.server.worker_of_shard(key.shard) != 0 &&
-                                  op.arg(key.arg + 1).n > kExpectedPrebuildThreshold;
-            require(bool(key.key_anchor) == eligible, "exact per-key prebuild policy");
-            require(key.stable_object == key.key_anchor, "candidate owns stable identity");
-            if (eligible) {
-                require(arena_of(key.key_anchor) == f.workers[0]->arena &&
-                            arena_of(key.key_anchor->str_data()) == f.workers[0]->arena,
-                        "both header and payload born on IO");
-                require(key.key_anchor->str_value() == op.arg(key.arg + 1),
-                        "IO copied exact bytes");
-            }
-            built.push_back(key.key_anchor);
+            require(!key.key_anchor && !key.stable_object,
+                    "SET prices never prebuild an MSET or MSETNX candidate");
         }
     }
     void execute() {
@@ -99,7 +86,7 @@ void check_value(Fixture& f, int32_t sid, const std::string& key, const std::str
                              "owner placement: key=%s bytes=%zu header_arena=%u owner_arena=%u\n",
                              key.c_str(), value.size(), arena_of(object), owner_arena);
             require(arena_of(object) == owner_arena, "inactive policy keeps header on owner");
-            if (value.size() > kEmbedThreshold)
+            if (object->encoding() == Enc::Extern)
                 require(arena_of(object->str_data()) == owner_arena,
                         "inactive policy keeps external payload on owner");
         }
@@ -107,17 +94,18 @@ void check_value(Fixture& f, int32_t sid, const std::string& key, const std::str
 }
 
 void mset_policy(Fixture& f) {
-    for (unsigned size : {64u, 192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8192u, 8193u}) {
+    for (unsigned size :
+         {64u, 192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8192u, 8193u}) {
         const auto a = f.key(f.sid_a, "pb-local-" + std::to_string(size));
         const auto b = f.key(f.sid_b, "pb-foreign-" + std::to_string(size));
         const std::string first(size, 'x'), last(size, 'y');
         PrebuildRequest r(f, {"MSET", a, first, b, first, b, last}, size == 8193);
         r.execute();
         require(!r.state->aborted.load(), "MSET commits");
-        check_value(f, f.sid_a, a, first, r.built[0], !r.built[0]);
-        check_value(f, f.sid_b, b, last, r.built[2], !r.built[2]);
+        check_value(f, f.sid_a, a, first, nullptr, true);
+        check_value(f, f.sid_b, b, last, nullptr, true);
     }
-    // One request crosses the boundary, so a command-wide size decision cannot pass.
+    // Both sides of the SET seed must remain owner-built within one MSET.
     {
         const auto a = f.key(f.sid_a, "pb-mixed-local-");
         const auto b = f.key(f.sid_b, "pb-mixed-small-");
@@ -126,9 +114,9 @@ void mset_policy(Fixture& f) {
         const std::string large(kExpectedPrebuildThreshold + 1, 'l');
         PrebuildRequest mixed(f, {"MSET", a, large, b, small, c, large});
         mixed.execute();
-        check_value(f, f.sid_a, a, large, mixed.built[0]);
-        check_value(f, f.sid_b, b, small, mixed.built[1]);
-        check_value(f, f.sid_b, c, large, mixed.built[2]);
+        check_value(f, f.sid_a, a, large);
+        check_value(f, f.sid_b, b, small);
+        check_value(f, f.sid_b, c, large);
     }
     const std::string big(8193, 'n');
     const auto a = f.key(f.sid_a, "pb-nx-a-"), b = f.key(f.sid_b, "pb-nx-b-");
@@ -142,71 +130,60 @@ void mset_policy(Fixture& f) {
         nx.execute();
         require(nx.state->aborted.load(), "NX existence failure is exercised");
     }
-    if (f.server.thread_mode() == ThreadMode::Fused) {
-        const auto c = f.key(f.sid_b, "pb-same-shard-");
-        PrebuildRequest same(f, {"MSET", b, big, c, big});
-        require(same.state->nsub == 1, "foreign same-shard MSET carries its IO candidates");
-        same.execute();
-        check_value(f, f.sid_b, c, big, same.built[1]);
-    }
-    // The inactive boundary must preserve the original same-shard localfast route, too.
-    for (const char* command : {"MSET", "MSETNX"}) {
-        Op op;
-        op.reset();
-        Client client{-1};
-        ScatterArenaPool pool;
-        ScatterDispatch dispatch;
-        const std::vector<std::string> args{
-            command, b, std::string(kExpectedPrebuildThreshold, 'b'), b, std::string(256, 's')};
-        for (const auto& arg : args) require(op.push_arg(slice(arg)), "localfast argv");
-        op.spec = command_lookup(op.arg(0));
-        const auto* original = op.spec;
-        f.workers[0]->call([&] {
-            require(xshard_prepare(f.server, op, pool, 0, client.id(), dispatch, false, &client) ==
-                        ScatterPrepare::NotScatter,
-                    "inactive same-shard request keeps localfast");
-            require(op.spec == original && !op.zc_ptr,
-                    "inactive same-shard request keeps original handler and no candidate");
-        });
-    }
-}
-
-void mset_oom(Fixture& f) {
-    if (f.server.thread_mode() != ThreadMode::Fused) return;
-    const auto a = f.key(f.sid_b, std::string(512, 'k') + "pb-oom-a-");
-    const auto b = f.key(f.sid_b, std::string(512, 'k') + "pb-oom-b-");
-    const std::string value(8193, 'v');
-    const size_t header = good_size(kvobj_alloc_size(a.size(), value.size(), false, Enc::Extern));
-    const size_t payload = good_size(value.size());
-    require(header == good_size(kvobj_alloc_size(b.size(), value.size(), false, Enc::Extern)),
-            "OOM keys use same header class");
-    for (bool fail_payload : {false, true})
-        for (unsigned occurrence : {1u, 2u}) {
+    // SET pricing must leave even large same-shard groups on localfast.
+    for (unsigned size : {8192u, 8193u})
+        for (const char* command : {"MSET", "MSETNX"}) {
             Op op;
+            op.reset();
             Client client{-1};
             ScatterArenaPool pool;
             ScatterDispatch dispatch;
-            const std::vector<std::string> args{"MSET", a, value, b, value};
-            op.reset();
-            for (const auto& arg : args) require(op.push_arg(slice(arg)), "OOM argv");
+            const std::vector<std::string> args{command, b, std::string(size, 'b'), b,
+                                                std::string(256, 's')};
+            for (const auto& arg : args) require(op.push_arg(slice(arg)), "localfast argv");
             op.spec = command_lookup(op.arg(0));
-            allocation_audit.start(header, payload);
+            const auto* original = op.spec;
             f.workers[0]->call([&] {
-                audit_allocations = true;
-                allocation_failed = false;
-                fail_size = fail_payload ? payload : header;
-                fail_occurrence = occurrence;
-                require(xshard_prepare(f.server, op, pool, 0, 888, dispatch, false, &client) ==
-                            ScatterPrepare::Error,
-                        "IO allocation failure rejects unpublished MSET");
-                require(allocation_failed, "OOM injection actually fired");
-                audit_allocations = false;
-                fail_size = 0;
-                fail_occurrence = 0;
+                require(xshard_prepare(f.server, op, pool, 0, client.id(), dispatch, false,
+                                       &client) == ScatterPrepare::NotScatter,
+                        "inactive same-shard request keeps localfast");
+                require(op.spec == original && !op.zc_ptr,
+                        "inactive same-shard request keeps original handler and no candidate");
             });
-            allocation_audit.finish(occurrence - 1 + fail_payload, occurrence - 1);
+        }
+}
+
+void mset_oom(Fixture& f) {
+    // The owner holds the MSET candidates. Fail each allocation on the
+    // second owner after the first group installed, then require rollback.
+    const std::string prefix(512, 'k'), value(8193, 'v');
+    const auto a = f.key(f.sid_a, prefix + "pb-oom-a-"), b = f.key(f.sid_a, prefix + "pb-oom-b-");
+    const auto c = f.key(f.sid_b, prefix + "pb-oom-c-"), d = f.key(f.sid_b, prefix + "pb-oom-d-");
+    const size_t header = good_size(kvobj_alloc_size(a.size(), value.size(), false, Enc::Extern));
+    const size_t payload = good_size(value.size());
+    for (const auto& key : {b, c, d})
+        require(header == good_size(kvobj_alloc_size(key.size(), value.size(), false, Enc::Extern)),
+                "OOM keys use same header class");
+    for (bool fail_payload : {false, true})
+        for (unsigned occurrence : {1u, 2u}) {
+            f.empty_reserve();
+            allocation_audit.start(header, payload);
+            {
+                Request request(f, {"MSET", a, value, b, value, c, value, d, value});
+                require(request.state->nsub == 2, "two owner groups");
+                request.group(0);
+                request.group(1, fail_payload ? payload : header, occurrence);
+                request.finish();
+                require(request.state->aborted.load() &&
+                            request.state->groups[1].error == WorkError::Oom,
+                        "second owner allocation failure aborts MSET");
+                for (const auto& key : {a, b, c, d}) request.expect(key, nullptr);
+            }
+            f.empty_reserve();
+            const unsigned complete = 2 + occurrence - 1;
+            allocation_audit.finish(complete + fail_payload, complete);
             require(f.server.atomic_inflight() == 0 && f.server.atomic_apply_inflight() == 0,
-                    "IO OOM releases both atomic admission windows");
+                    "owner OOM releases both atomic admission windows");
         }
 }
 
@@ -220,7 +197,7 @@ SetOutcome run_set(Fixture& f, const std::string& key, const std::vector<std::st
     const auto sid = f.sid_b;
     f.on(sid, [&] {
         f.server.shard(sid).store().erase(FlatStore::hash_key(slice(key)), slice(key));
-        f.server.shard(sid).set_cached_now_ms(1000, 0);
+        f.server.shard(sid).set_cached_now_ms(1000);
         f.server.shard(sid).set_notify_mask(
             notify ? NOTIFY_KEYEVENT | NOTIFY_STRING | NOTIFY_GENERIC | NOTIFY_NEW : 0);
         if (seed)
@@ -242,7 +219,7 @@ SetOutcome run_set(Fixture& f, const std::string& key, const std::vector<std::st
     KvObj* candidate = nullptr;
     if (prebuild)
         f.workers[0]->call([&] {
-            l4prebuild_prepare_set(op);
+            l4prebuild_prepare_set(op, 0, f.server.worker_of_shard(f.sid_b));
             require(op.spec != original && op.zc_ptr, "large SET selected alternate handler");
             candidate = reinterpret_cast<KvObj*>(const_cast<char*>(op.zc_ptr));
             require(arena_of(candidate) == f.workers[0]->arena &&
@@ -325,7 +302,7 @@ void set_oom_and_discard(Fixture& f) {
             allocation_failed = false;
             fail_size = failure == 1 ? header : failure == 2 ? payload : 0;
             fail_occurrence = failure != 0;
-            l4prebuild_prepare_set(op);
+            l4prebuild_prepare_set(op, 0, f.server.worker_of_shard(f.sid_b));
             require(failure ? allocation_failed && !op.zc_ptr && op.spec == g_hot_command_specs.set
                             : op.zc_ptr != nullptr,
                     "SET OOM keeps original owner handler");
@@ -348,8 +325,8 @@ void mset_nonatomic_and_migration(Fixture& f) {
         PrebuildRequest r(f, {"MSET", a, value, b, value});
         require(!r.state->atomic_write, "non-atomic MSET branch entered");
         r.execute();
-        check_value(f, f.sid_a, a, value, r.built[0]);
-        check_value(f, f.sid_b, b, value, r.built[1]);
+        check_value(f, f.sid_a, a, value);
+        check_value(f, f.sid_b, b, value);
     }
     f.server.set_atomic_enabled(true);
     // Quiesce the previous wave, transfer, and prepare again against the CURRENT owner, just
@@ -358,12 +335,12 @@ void mset_nonatomic_and_migration(Fixture& f) {
     {
         PrebuildRequest r(f, {"MSET", a, value, b, value});
         r.execute();
-        check_value(f, f.sid_b, b, value, r.built[1]);
+        check_value(f, f.sid_b, b, value);
     }
     f.move(f.sid_b, f.destination, true);
 }
 
-void prebuilt_qsbr(Fixture& f) {
+void mset_qsbr(Fixture& f) {
     if (!f.armed) return;
     const auto a = f.key(f.sid_a, "pb-grace-a-"), b = f.key(f.sid_b, "pb-grace-b-");
     const std::string old(8193, 'o'), fresh(8193, 'f');
@@ -376,10 +353,10 @@ void prebuilt_qsbr(Fixture& f) {
     {
         PrebuildRequest r(f, {"MSET", a, fresh, b, fresh});
         r.execute();
-        check_value(f, f.sid_b, b, fresh, r.built[1]);
+        check_value(f, f.sid_b, b, fresh);
         f.release_records();
         const auto tid = f.server.worker_of_shard(f.sid_b);
-        require(!f.queues[tid].empty(), "prebuilt replacement entered QSBR");
+        require(!f.queues[tid].empty(), "owner replacement entered QSBR");
         f.on(f.sid_b,
              [&] { require(f.queues[tid].drain_ready() == 0, "reader pins predecessor"); });
         require(captured->str_value() == slice(old), "reader's external bytes remain immutable");
@@ -428,7 +405,7 @@ struct CoreConcurrencyTest {
                     op->spec = g_hot_command_specs.set;
                     op->hash = hash;
                     op->shard = f.sid_b;
-                    l4prebuild_prepare_set(*op);
+                    l4prebuild_prepare_set(*op, 0, f.server.worker_of_shard(f.sid_b));
                     require(op->zc_ptr, "concurrent producer built candidate");
                     const uint64_t id = client.rob().dispatch_id();
                     client.rob().publish();
@@ -482,7 +459,8 @@ struct CoreConcurrencyTest {
                             f.server.placement().ifid_threads(), f.server.placement().ex_threads()),
                 "serverless task inboxes");
         for (bool local : {false, true})
-            for (unsigned size : {192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8192u, 8193u}) {
+            for (unsigned size : {192u, 193u, 256u, 512u, 513u, 768u, 769u, 1024u, 1025u, 8191u,
+                                  8192u, 8193u, 8194u}) {
                 const auto sid = local ? f.sid_a : f.sid_b;
                 // Keep the header's size class distinct from every boundary payload, including
                 // 513 B (the old 512-byte key put both allocations into jemalloc's 640 B class).
@@ -494,7 +472,10 @@ struct CoreConcurrencyTest {
                 c.set_id(999);
                 c.set_ifid_thread(0);
                 c.set_wb_slot(f.server.thread(0).assign_wb_slot(&c));
-                std::memcpy(c.rbuf(), wire.data(), wire.size());
+                size_t room;
+                auto* dst = c.read_space(wire.size(), room, true);
+                require(dst && room >= wire.size(), "complete parser input fits");
+                std::memcpy(dst, wire.data(), wire.size());
                 c.commit_read(wire.size());
                 auto& owner = f.server.thread(f.server.worker_of_shard(sid));
                 unsigned queued = 0;
@@ -504,8 +485,8 @@ struct CoreConcurrencyTest {
                             "refusal window actually opened");
                 });
                 const bool eligible = fused && !local && size > kExpectedPrebuildThreshold;
-                const size_t header = good_size(kvobj_alloc_size(
-                    key.size(), size, false, size > kEmbedThreshold ? Enc::Extern : Enc::Raw));
+                const size_t header =
+                    good_size(kvobj_alloc_size(key.size(), size, false, Enc::Extern));
                 if (eligible) allocation_audit.start(header, good_size(size));
                 auto parse = [&] {
                     if (fused)
@@ -518,9 +499,14 @@ struct CoreConcurrencyTest {
                     parse();
                     audit_allocations = false;
                 });
-                require(c.rpos() == 0 && c.rob().quiesced(),
-                        "refused post leaves parser and ROB untouched");
-                if (eligible) allocation_audit.finish(1, 1);
+                // Framing now advances the input cursor before admission.
+                // A refused frame stays pinned in full with no published slot.
+                require(c.has_frame() && c.frame_size() == wire.size() &&
+                            !std::memcmp(c.frame_data(), wire.data(), wire.size()) &&
+                            c.rob().quiesced() && !c.rob().dispatch_id(),
+                        "refused post keeps exactly the original frame unpublished");
+                // F1 reserves the inbox slot before candidate creation.
+                if (eligible) allocation_audit.finish(0, 0);
                 f.on(sid, [&] {
                     require(owner.drain_tasks_unmasked([](const Task&) {}) == queued,
                             "release saturated inbox");
@@ -529,10 +515,14 @@ struct CoreConcurrencyTest {
                 if (deny) allocation_audit.start(header, good_size(size));
                 f.workers[0]->call([&] {
                     audit_allocations = deny;
-                    parse();
+                    require(c.capacity_wait(), "F2 retained the refused frame");
+                    io.capacity_wait_retry([&](Client* head) {
+                        require(head == &c, "retry the same connection");
+                        parse();
+                    });
                     audit_allocations = false;
                 });
-                require(c.rpos() == c.rlen() && c.rob().in_flight() == 1,
+                require(!c.has_input() && !c.capacity_wait() && c.rob().in_flight() == 1,
                         "same frame posts after retry");
                 auto& op = c.rob().at(0);
                 require(bool(op.zc_ptr) == eligible,
@@ -548,7 +538,7 @@ struct CoreConcurrencyTest {
                             store.configure_maxmemory(true, 1, MaxmemoryPolicy::NoEviction, 5);
                             require(!store.budget_admit(slice(key)),
                                     "pre-handler OOM window actually armed");
-                            ExLoopT<true> executor;
+                            ExLoop executor;
                             executor.srv_ = &f.server;
                             executor.self_ = &owner;
                             require(executor.execute(task) &&
@@ -592,7 +582,7 @@ int main(int argc, char** argv) {
         set_options(f);
         set_oom_and_discard(f);
         mset_nonatomic_and_migration(f);
-        prebuilt_qsbr(f);
+        mset_qsbr(f);
     }
     if (!armed) {
         // The migration/abort cases intentionally free historical IO-arena blocks on the
@@ -602,14 +592,11 @@ int main(int argc, char** argv) {
         CoreConcurrencyTest::parser(fresh);
         CoreConcurrencyTest::handoff(fresh);
     }
-    require(!l4prebuild_policy(1024) && !l4prebuild_policy(1025) &&
-                !l4prebuild_policy(8192) && l4prebuild_policy(8193),
-            "8 KiB policy table pinned independently of production constant");
-    require(!l4prebuild_policy(kExpectedPrebuildThreshold) &&
-                l4prebuild_policy(kExpectedPrebuildThreshold + 1),
-            "exact policy boundary engaged");
+    require(!l4prebuild_policy(1024) && !l4prebuild_policy(1025) && !l4prebuild_policy(8192) &&
+                l4prebuild_policy(8193),
+            "8 KiB initial route boundary");
     std::printf(
-        "PASS l4prebuild threshold=%u %s %s: IO/owner arenas, sizes/owners, NX, OOM, SET options, "
+        "PASS l4prebuild seed above=%u %s %s: IO/owner arenas, sizes/owners, NX, OOM, SET options, "
         "notifications, atomic=0/1, QSBR, migration, parser retry\n",
         kExpectedPrebuildThreshold, argv[1], argv[2]);
     return 0;

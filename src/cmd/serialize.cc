@@ -3,6 +3,7 @@
 // This is deliberately a value codec, not a second persistence format.  DUMP reads an object only
 // on its shard owner and converts the type lane's logical snapshot image to an RDB value. RESTORE
 // performs the inverse conversion and lets the same type hook rebuild the current representation.
+#include "long_reply.h"
 #include "serialize.h"
 
 #include "command.h"
@@ -222,6 +223,28 @@ bool read_plain_length(Reader& reader, uint64_t& length) {
     return read_rdb_length(reader, length, special) && special == -1;
 }
 
+// What an LZF stream unpacks to, in bytes, read off its instructions alone. False: it is cut short.
+bool lzf_length(const uint8_t* input, size_t input_length, uint64_t& output_length) {
+    size_t at = 0;
+    output_length = 0;
+    while (at < input_length) {
+        const uint8_t control = input[at++];
+        if (control < 32) {  // that many literal bytes and one
+            output_length += control + 1u;
+            at += control + 1u;
+        } else {  // a reference: its length, perhaps a second byte of it, the low byte of its distance
+            output_length += (control >> 5) + 2u;
+            if ((control >> 5) == 7) {
+                if (at == input_length) return false;
+                output_length += input[at++];
+            }
+            ++at;
+        }
+        if (at > input_length) return false;
+    }
+    return true;
+}
+
 // LZF is Marc Lehmann's public-domain format.  Redis stores the compressed and uncompressed
 // lengths before this byte stream; literal runs and overlapping back-references are sufficient.
 bool lzf_decompress(const uint8_t* input, size_t input_length, uint8_t* output,
@@ -305,6 +328,11 @@ bool read_rdb_string(Reader& reader, std::string& out) {
         return false;
     const uint8_t* compressed = nullptr;
     if (!reader.bytes(static_cast<size_t>(compressed_length), compressed)) return false;
+    // The declared length is a claim. Memory follows only when the bytes keep it.
+    uint64_t produced = 0;
+    if (!lzf_length(compressed, static_cast<size_t>(compressed_length), produced) ||
+        produced != raw_length)
+        return false;
     out.resize(static_cast<size_t>(raw_length));
     return lzf_decompress(compressed, static_cast<size_t>(compressed_length),
                           reinterpret_cast<uint8_t*>(out.data()), out.size());
@@ -328,8 +356,7 @@ constexpr auto make_crc64_table() {
 
 constexpr auto kCrc64Table = make_crc64_table();
 
-uint64_t redis_crc64(const uint8_t* bytes, size_t length) {
-    uint64_t crc = 0;
+uint64_t redis_crc64(const uint8_t* bytes, size_t length, uint64_t crc = 0) {
     for (size_t i = 0; i < length; i++)
         crc = kCrc64Table.values[(crc ^ bytes[i]) & 0xff] ^ (crc >> 8);
     return crc;
@@ -372,7 +399,31 @@ bool native_string(Reader& native, Slice& value) {
     return true;
 }
 
+// Lower bounds on encoded bytes before reserving by count. Native strings
+// start with a u32 length. RDB lengths and encoded strings need at least a
+// tag byte (even a fixed-size decoded ID may be compressed on disk).
+namespace minimum {
+constexpr size_t u32 = sizeof(uint32_t), u64 = sizeof(uint64_t);
+constexpr size_t id = 2 * u64;
+constexpr size_t field = 2 * u32;
+constexpr size_t record = id + sizeof(uint8_t) + u32 + field;  // at least one field
+constexpr size_t group = u32 + id + u64 + 2 * u32;  // name, ID, read, consumer and PEL counts
+constexpr size_t consumer = u32 + 2 * u64;
+constexpr size_t pending = id + u32 + 2 * u64;
+constexpr size_t tag = sizeof(uint8_t);
+constexpr size_t node = 2 * tag;
+constexpr size_t rdb_group(uint8_t type) {
+    return tag + 2 * tag + (type >= kRdbStream2 ? tag : 0) + 2 * tag;
+}
+constexpr size_t rdb_pending = id + u64 + tag;
+constexpr size_t rdb_consumer(uint8_t type) {
+    return tag + u64 + (type >= kRdbStream3 ? u64 : 0) + tag;
+}
+constexpr size_t binary_member = tag + u64, legacy_member = tag + tag;
+}  // namespace minimum
+
 bool encode_stream(Reader& native, std::vector<uint8_t>& out);
+uint8_t rdb_rows_type(Type type);
 
 bool encode_rdb_value(const KvObj& object, std::vector<uint8_t>& out) {
     const Type type = static_cast<Type>(object.type);
@@ -439,10 +490,7 @@ bool encode_rdb_value(const KvObj& object, std::vector<uint8_t>& out) {
     }
     if (type == Type::Hash && native_encoding != 0) return false;
 
-    out.push_back(type == Type::List   ? kRdbList
-                  : type == Type::Hash ? kRdbHash
-                  : type == Type::Set  ? kRdbSet
-                                       : kRdbZset2);
+    out.push_back(rdb_rows_type(type));
     append_rdb_length(out, entries);
 
     if (type == Type::List || type == Type::Set) {
@@ -654,7 +702,7 @@ bool encode_stream(Reader& native, std::vector<uint8_t>& out) {
     if (!native.le32(version) || version != 2 || !native.le64(base_ms) || !native.le64(base_seq) ||
         !native.le64(last_ms) || !native.le64(last_seq) || !native.le64(deleted_ms) ||
         !native.le64(deleted_seq) || !native.le64(added) || !native.le32(records) ||
-        records > native.remaining() / 21)
+        records > native.remaining() / minimum::record)
         return false;
     out.push_back(kRdbStream3);
     append_rdb_length(out, records);
@@ -665,7 +713,7 @@ bool encode_stream(Reader& native, std::vector<uint8_t>& out) {
         uint8_t deleted = 0;
         uint32_t fields = 0;
         if (!native.le64(id.first) || !native.le64(id.second) || !native.byte(deleted) ||
-            !native.le32(fields) || !fields || fields > native.remaining() / 8)
+            !native.le32(fields) || !fields || fields > native.remaining() / minimum::field)
             return false;
         std::vector<Slice> names(fields), values(fields);
         for (uint32_t n = 0; n < fields; ++n)
@@ -697,14 +745,15 @@ bool encode_stream(Reader& native, std::vector<uint8_t>& out) {
          {length, last_ms, last_seq, first.first, first.second, deleted_ms, deleted_seq, added})
         append_rdb_length(out, value);
     uint32_t groups = 0;
-    if (!native.le32(groups) || groups > native.remaining() / 36) return false;
+    if (!native.le32(groups) || groups > native.remaining() / minimum::group) return false;
     append_rdb_length(out, groups);
     for (uint32_t g = 0; g < groups; ++g) {
         Slice name;
         uint64_t ms = 0, seq = 0, read = 0;
         uint32_t consumers = 0, pending_count = 0;
         if (!native_string(native, name) || !native.le64(ms) || !native.le64(seq) ||
-            !native.le64(read) || !native.le32(consumers) || consumers > native.remaining() / 20)
+            !native.le64(read) || !native.le32(consumers) ||
+            consumers > native.remaining() / minimum::consumer)
             return false;
         append_rdb_string(out, name);
         for (uint64_t value : {ms, seq, read}) append_rdb_length(out, value);
@@ -722,7 +771,8 @@ bool encode_stream(Reader& native, std::vector<uint8_t>& out) {
                 !by_name.emplace(std::string(client.name.p, client.name.n), c).second)
                 return false;
         }
-        if (!native.le32(pending_count) || pending_count > native.remaining() / 36) return false;
+        if (!native.le32(pending_count) || pending_count > native.remaining() / minimum::pending)
+            return false;
         append_rdb_length(out, pending_count);
         for (uint32_t p = 0; p < pending_count; ++p) {
             DumpStreamId id;
@@ -765,7 +815,7 @@ bool decode_stream(Reader& body, uint8_t type, std::vector<uint8_t>& out) {
     DumpStreamId previous{}, first{}, base{}, last{}, deleted{};
     out.resize(64, 0);
     snapshot_put_u32(out.data(), 2);
-    if (!read_plain_length(body, nodes) || nodes > body.remaining() / 2) return false;
+    if (!read_plain_length(body, nodes) || nodes > body.remaining() / minimum::node) return false;
     std::set<DumpStreamId> masters;
     for (uint64_t n = 0; n < nodes; ++n) {
         std::string key, blob;
@@ -849,7 +899,8 @@ bool decode_stream(Reader& body, uint8_t type, std::vector<uint8_t>& out) {
     for (size_t i = 0; i < 7; ++i) snapshot_put_u64(out.data() + 4 + 8 * i, metadata[i]);
     snapshot_put_u32(out.data() + 60, records);
     uint64_t groups = 0;
-    if (!read_plain_length(body, groups) || groups > UINT32_MAX || groups > body.remaining() / 5)
+    if (!read_plain_length(body, groups) || groups > UINT32_MAX ||
+        groups > body.remaining() / minimum::rdb_group(type))
         return false;
     append_u32(out, groups);
     std::set<std::string> group_names;
@@ -875,7 +926,7 @@ bool decode_stream(Reader& body, uint8_t type, std::vector<uint8_t>& out) {
         append_u64(out, id.second);
         append_u64(out, read);
         if (!read_plain_length(body, pending_count) || pending_count > UINT32_MAX ||
-            pending_count > body.remaining() / 25)
+            pending_count > body.remaining() / minimum::rdb_pending)
             return false;
         std::map<DumpStreamId, DumpPending> pel;
         for (uint64_t p = 0; p < pending_count; ++p) {
@@ -886,7 +937,7 @@ bool decode_stream(Reader& body, uint8_t type, std::vector<uint8_t>& out) {
                 return false;
         }
         if (!read_plain_length(body, consumers) || consumers > UINT32_MAX ||
-            consumers > body.remaining() / (type >= kRdbStream3 ? 18 : 10))
+            consumers > body.remaining() / minimum::rdb_consumer(type))
             return false;
         append_u32(out, consumers);
         std::set<std::string> consumer_names;
@@ -897,7 +948,7 @@ bool decode_stream(Reader& body, uint8_t type, std::vector<uint8_t>& out) {
                 return false;
             active = seen;
             if (type >= kRdbStream3 && !body.le64(active)) return false;
-            if (!read_plain_length(body, pending) || pending > body.remaining() / 16 ||
+            if (!read_plain_length(body, pending) || pending > body.remaining() / minimum::id ||
                 !append_native_string(out, name))
                 return false;
             append_u64(out, seen);
@@ -984,7 +1035,7 @@ bool decode_plain_sequence(Reader& body, Type type, uint64_t count, std::vector<
 }
 
 bool decode_binary_zset(Reader& body, uint64_t count, std::vector<uint8_t>& out) {
-    if (count > body.remaining() / 9) return false;
+    if (count > body.remaining() / minimum::binary_member) return false;
     for (uint64_t i = 0; i < count; i++) {
         std::string member;
         uint64_t bits = 0;
@@ -1015,7 +1066,7 @@ bool read_legacy_double(Reader& body, double& value) {
 }
 
 bool decode_legacy_zset(Reader& body, uint64_t count, std::vector<uint8_t>& out) {
-    if (count > body.remaining() / 2) return false;
+    if (count > body.remaining() / minimum::legacy_member) return false;
     for (uint64_t i = 0; i < count; i++) {
         std::string member;
         double score = 0;
@@ -1079,7 +1130,8 @@ bool decode_listpack_value(Reader& body, Type type, std::vector<uint8_t>& out) {
 
 bool decode_quicklist2(Reader& body, std::vector<uint8_t>& out) {
     uint64_t nodes = 0;
-    if (!read_plain_length(body, nodes) || nodes == 0 || nodes > body.remaining() / 2) return false;
+    if (!read_plain_length(body, nodes) || nodes == 0 || nodes > body.remaining() / minimum::node)
+        return false;
     uint64_t elements = 0;
     for (uint64_t i = 0; i < nodes; i++) {
         uint64_t container = 0;
@@ -1219,6 +1271,8 @@ bool restore_parse_i64(Slice input, int64_t& output) {
 struct RestoreOptions {
     bool replace = false;
     bool absttl = false;
+    int64_t idle_seconds = -1;  // IDLETIME; below zero: not given
+    int64_t frequency = -1;     // FREQ; the same
 };
 
 bool parse_restore_options(Op& op, RestoreOptions& options) {
@@ -1240,6 +1294,7 @@ bool parse_restore_options(Op& op, RestoreOptions& options) {
                 return false;
             }
             idletime_seen = true;
+            options.idle_seconds = seconds;
         } else if (op.arg(index).eq_icase("freq") && index + 1 < op.argc() && !idletime_seen) {
             int64_t frequency = 0;
             if (!restore_parse_i64(op.arg(++index), frequency)) {
@@ -1251,6 +1306,7 @@ bool parse_restore_options(Op& op, RestoreOptions& options) {
                 return false;
             }
             freq_seen = true;
+            options.frequency = frequency;
         } else {
             reply_syntax(op.sink());
             return false;
@@ -1281,6 +1337,109 @@ bool verify_dump_payload(Op& op, Slice envelope, Slice& encoded) {
     return true;
 }
 
+uint8_t rdb_rows_type(Type type) {
+    return type == Type::List   ? kRdbList
+           : type == Type::Hash ? kRdbHash
+           : type == Type::Set  ? kRdbSet
+                                : kRdbZset2;
+}
+
+// DUMP of a large object, in slices: the encoding of encode_rdb_value for rows (`rows`) or for one
+// string (`text`), with the checksum kept up as the bytes come.
+LongWork long_dump(Op& op, PinnedReadPtr rows, PinnedBytesPtr text, Type type) {
+    auto payload = std::make_shared<std::vector<uint8_t>>();
+    auto& out = *payload;
+    uint64_t crc = 0;
+    size_t summed = 0;
+    const auto sum = [&] {
+        crc = redis_crc64(out.data() + summed, out.size() - summed, crc);
+        summed = out.size();
+    };
+    if (rows) {
+        out.reserve(rows->bytes + rows->count * (type == Type::Zset ? 13 : 10) +
+                    16);  // address space
+        out.push_back(rdb_rows_type(type));
+        append_rdb_length(out, rows->count);
+        const auto add = [&](const PinnedRow& row) {
+            if (!append_rdb_string(out, row.name)) throw std::bad_alloc();
+            if (type == Type::Hash && !append_rdb_string(out, row.value)) throw std::bad_alloc();
+            if (type != Type::Zset) return;
+            uint64_t bits;
+            std::memcpy(&bits, &row.score, sizeof(bits));
+            append_u64(out, bits);
+        };
+        uint64_t left = co_await slices::sized(slices::Dump, rows->bytes, rows->count);
+        for (uint64_t at = 0; at < rows->count;) {
+            const auto n = static_cast<uint32_t>(std::min(left, rows->count - at));
+            rows->next(n, add);
+            sum();
+            at += n;
+            left = co_await Units{n};
+        }
+        rows.reset();
+    } else {
+        out.reserve(text->size + 32);
+        out.push_back(kRdbString);
+        append_rdb_length(out, text->size);
+        uint64_t left = co_await slices::sized(slices::Dump, slices::kLine, 1);
+        for (uint64_t at = 0; at < text->size;) {
+            const auto run = text->run(
+                at, std::min<uint64_t>(text->size - at,
+                                       std::min<uint64_t>(left, UINT32_MAX) * slices::kLine));
+            out.insert(out.end(), run.p, run.p + run.n);
+            sum();
+            at += run.n;
+            left = co_await Units{slices::lines(run.n)};
+        }
+        text.reset();
+    }
+    if (out.size() > UINT32_MAX - kDumpTrailerBytes) {
+        reply_err(op.sink(), "ERR object could not be serialized");
+        co_return;
+    }
+    out.push_back(static_cast<uint8_t>(kRdbVersion));
+    out.push_back(static_cast<uint8_t>(kRdbVersion >> 8));
+    sum();
+    append_u64(out, crc);
+    reply_bulk_header(op.sink(), static_cast<uint32_t>(out.size()));
+    auto built = std::make_shared<PinnedBytes>();
+    built->data = reinterpret_cast<const char*>(out.data());
+    built->size = out.size();
+    built->owner = payload;
+    co_await reply_long_bytes(op, std::move(built), 0, out.size());
+    co_await give_back(out);
+}
+
+// True: DUMP goes on in slices. A stream, and a hash with deadlines on its fields, are written whole.
+bool dump_in_slices(Shard& shard, Op& op, KvObj* object) try {
+    const Type type = static_cast<Type>(object->type);
+    if (type == Type::Stream) return false;
+    if (type == Type::String) {
+        KvObjRawReadBuffer raw;
+        if (object->is_int()) return false;
+        const Slice value = kvobj_string_value(object, raw);
+        const auto kind = slices::sized(slices::Dump, slices::kLine, 1);
+        if (!collection_yielding(op, kind, slices::lines(value.n))) return false;
+        auto text = pin_bytes(shard, value);
+        if (!text) return false;
+        yield_work(op, kind, long_dump(op, nullptr, std::move(text), type));
+        return true;
+    }
+    const CollectionRef ref(object);
+    const auto kind = slices::sized(slices::Dump, ref.payload_bytes(), ref.entries());
+    if (ref.encoding() == CollectionEncoding::Compact ||
+        !collection_yielding(op, kind, ref.entries()) ||
+        (type == Type::Hash && ref.external_as<HashVal>()->ttls))
+        return false;
+    auto rows = pin_all(object);
+    if (!rows) return false;
+    const auto first = slices::sized(slices::Dump, rows->bytes, rows->count);
+    yield_work(op, first, long_dump(op, std::move(rows), nullptr, type));
+    return true;
+} catch (const std::bad_alloc&) {
+    return false;
+}
+
 template <bool kNotify>
 void cmd_dump_impl(Shard& shard, Op& op) {
     KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
@@ -1290,6 +1449,7 @@ void cmd_dump_impl(Shard& shard, Op& op) {
         reply_null(op.sink(), op.resp3());
         return;
     }
+    if (dump_in_slices(shard, op, object)) return;
     try {
         std::vector<uint8_t> payload;
         if (!encode_rdb_value(*object, payload) ||
@@ -1358,7 +1518,7 @@ void cmd_restore_impl(Shard& shard, Op& op) {
             loaded = restored ? SnapshotHookStatus::Ok : SnapshotHookStatus::Oom;
         } else {
             loaded = hooks.load ? hooks.load(op.key(), decoded.encoding, expire_at_ms, native,
-                                              shard.type_limits(), restored)
+                                             shard.type_limits(), shard.now_ms(), restored)
                                 : SnapshotHookStatus::Corrupt;
         }
         if (loaded != SnapshotHookStatus::Ok || !restored) {
@@ -1386,6 +1546,8 @@ void cmd_restore_impl(Shard& shard, Op& op) {
                 reply_err(op.sink(), "ERR keyspace insert failed");
             return;
         }
+        // Before the clients that wait for this key can take it.
+        shard.store().set_restored_score(restored, options.idle_seconds, options.frequency);
         shard.store().note_loaded_object(op.hash, restored);
         if constexpr (kNotify)
             notify_record(shard, op, NOTIFY_GENERIC, NotifyEventId::Restore, op.key());

@@ -5,7 +5,7 @@ Boot: --atomic 1 --enable-debug-command yes.  The armed arms need DEBUG SHARD (g
 DEBUG ATOMIC-FANOUT-DEFER (floor pin) and DEBUG ATOMIC-COMMIT-DELAY (commit window); without
 them the battery cannot open its windows and says so.
 
-THE TWO DEFECTS THIS GATE LOCKS (AUDIT-ATOMICS.md S1 and S2)
+THE TWO DEFECTS THIS GATE LOCKS
 -------------------------------------------------------------
 S1  FLUSH READ-CUT LEAK.  FlatStore::atomic_tombstone_all (FLUSHDB/FLUSHALL/DEBUG RELOAD on a
     shard that still holds MVCC records) installed its tombstones through atomic_install_plain,

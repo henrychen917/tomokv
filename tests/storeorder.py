@@ -37,7 +37,7 @@ WHY IT IS NOT VACUOUS.  Two guards, both fatal:
   * CHECKER -- the reply checker is run against a hand-built transcript that contains one injected
     violation of each shape it can report, and it must find exactly those.  A checker that cannot
     say "bad" cannot say "good".
-The engine-level positive control is recorded in NOTES-STOREORDER.md: a build with
+The engine-level positive control uses a build with
 `ScatterState::barrier` forced false fails this battery on every repetition and in every family
 member.
 """

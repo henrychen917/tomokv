@@ -90,7 +90,7 @@ class ScopeTest(unittest.TestCase):
     def test_continuous_scope_requires_explicit_pre(self):
         path = scope.ROOT / "build" / "r7-scope-rejection-fixture"
         self.assertFalse(path.exists())
-        with mock.patch.object(Path, "read_text", return_value=continuous_source()), \
+        with mock.patch.object(scope.cpp, "read", return_value=continuous_source()), \
              self.assertRaisesRegex(ValueError, "shared probe measures the PRE"):
             scope.prepare(path)
         self.assertFalse(path.exists())

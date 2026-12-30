@@ -47,19 +47,8 @@ def build(args):
             run(flags + [unit, out / "oracle.o", out / "redis-geohash.o", out / "redis-util.o"] + objects +
                 ["-Wl,--gc-sections", "-ljemalloc", "-luring", "-lssl", "-lcrypto", "-lm",
                  "-o", out / (arm + "-" + namespace)])
-    # Deliberately broken, test-only cursor: reverse physical slots instead of logical homes.
-    # The growth/wraparound property must reject this even though it terminates.
-    source = (ROOT / "src/cmd/t_set.cc").read_text()
-    correct = "slot.state == Live && (static_cast<uint32_t>(mix64(slot.hash)) & mask) == home"
-    assert source.count(correct) == 1
-    broken = out / "physical-slot.cc"
-    broken.write_text(source.replace(correct, "slot.state == Live && pos == home"))
-    run(flags + ["-Isrc/cmd", "-c", broken, "-o", out / "physical-slot.o"])
-    objects = sorted(p for p in (args.post / "src").rglob("*.o") if p.name not in ("main.o", "version.o", "t_set.o"))
-    run(flags + [out / "multi.o", out / "physical-slot.o", out / "oracle.o",
-                 out / "redis-geohash.o", out / "redis-util.o"] + objects +
-        ["-Wl,--gc-sections", "-ljemalloc", "-luring", "-lssl", "-lcrypto", "-lm",
-         "-o", out / "PHYSICAL-multi"])
+    # The broken cursor that goes by physical slots instead of homes is a control of
+    # tests/v13_tables_model.py now: all collections walk one table (src/store/stepped_table.h).
     print("Built PRE/POST serverless witnesses in both database namespaces")
 
 
@@ -237,7 +226,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("build", "audit"))
     parser.add_argument("--pre", type=Path, default=Path("build/cdfix/PRE"))
     parser.add_argument("--post", type=Path, default=Path("build/cdfix/POST"))
-    parser.add_argument("--oracle", type=Path, default=Path("/tmp/claude-1000/redis74"))
+    parser.add_argument("--oracle", type=Path, default=Path("/opt/redis74"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--objects", nargs="*", help="optional object filenames for codegen diagnosis")
     args = parser.parse_args()

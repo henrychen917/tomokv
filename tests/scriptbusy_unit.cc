@@ -79,8 +79,19 @@ static void local(Server& server, const std::string& input) {
 }
 
 namespace tomo {
+// The in-memory IO harness has no executor loop. D-W2 refreshes the
+// key-miss flag on the bound executor even for a post-script PING.
+struct CoreConcurrencyTest {
+    static void bind(IoLoop& io, FusedExLoop& executor) {
+        executor.srv_ = io.srv_;
+        executor.self_ = io.self_;
+        executor.read_local_.impl = std::make_unique<ReadLocalExImpl>();
+        io.bind_fused_executor(&executor);
+    }
+};
 struct ScriptBusyTest {
     Server server;
+    FusedExLoop executor;
     IoLoop io;
     Client script{101}, killer{102}, helper{103};
     uint32_t worker = 0;
@@ -90,11 +101,11 @@ struct ScriptBusyTest {
         Config cfg;
         cfg.shards = 16;
         cfg.databases = 1;
-        cfg.even_ifid = cfg.even_ex = 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         cfg.net_io = NetIoEngine::Epoll;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = read_local;
         cfg.reorder = reorder;
         check(server.prepare_boot(cfg) && server.init(cfg), "serverless setup");
@@ -104,7 +115,9 @@ struct ScriptBusyTest {
         worker = server.placement().ifid_threads().front();
         io.srv_ = &server;
         io.self_ = &server.thread(worker);
+        if (read_local) CoreConcurrencyTest::bind(io, executor);
         io.epoll_ = true;
+        // Mirror B4's IO setup before producing a reserved UNIX handoff.
         for (Client* c : {&script, &killer, &helper}) {
             c->set_id(c->fd());
             c->set_ifid_thread(worker);
@@ -141,10 +154,14 @@ struct ScriptBusyTest {
         const bool written = std::string(scenario) == "written";
         const bool shutdown = std::string(scenario) == "shutdown";
         const bool remote = std::string(scenario) == "remote";
+        if (std::string(scenario) != "taskrun") {
+            g_ring_epoll_mode = true;
+            check(io.ring_.init(8), "epoll service mailbox");
+        }
         if (std::string(scenario) == "taskrun") {
             // Mock liburing's syscall boundary: CQEs exist only after GETEVENTS.
             // The production Ring drains real CQ/SQ layouts, without kernel setup.
-            unsigned cq_head = 0, cq_tail = 0, sq_head = 0, mask = 7, entries = 8;
+            unsigned cq_head = 0, cq_tail = 0, sq_head = 0, sq_flags = 0, mask = 7, entries = 8;
             io_uring_cqe cqes[8]{};
             io_uring_sqe sqes[8]{};
             auto* ring = io.ring_.raw();
@@ -157,6 +174,7 @@ struct ScriptBusyTest {
             ring->cq.ring_entries = entries;
             ring->cq.cqes = cqes;
             ring->sq.khead = &sq_head;
+            ring->sq.kflags = &sq_flags;
             ring->sq.kring_mask = &mask;
             ring->sq.kring_entries = &entries;
             ring->sq.ring_mask = mask;
@@ -216,11 +234,10 @@ struct ScriptBusyTest {
             io.script_busy_active_ = true;
             io.script_busy_client_ = &script;
             append(killer, frame({"PING"}) + frame({"PING"}));
-            io.wb_clock_.now_us = 123456;
             io.script_busy_parse(&killer);
             for (auto id = killer.rob().flush_id(); id != killer.rob().dispatch_id(); ++id)
-                check(killer.rob().at(id).wb_dispatch_us == 123456 &&
-                      !killer.rob().at(id).wb_latency_sample, "busy parser stamps unsampled local replies");
+                check(killer.rob().at(id).wb_group_valid &&
+                      wblat::group_end(killer.rob().at(id), id) == killer.rob().dispatch_id(), "one busy reply group");
             check(killer.rob().at(killer.rob().flush_id()).reply_skip() &&
                   !killer.rob().at(killer.rob().flush_id() + 1).reply_skip(),
                   "busy reparse restores SKIP receipt exactly once");
@@ -361,6 +378,33 @@ struct ScriptBusyTest {
                   wire[killer.fd()].find("-ERR AUTH") != std::string::npos &&
                   !killer.resp3() && server.script_busy_replies() == 0,
                   "HELLO/STATS/clean RESET/AUTH run local handlers while busy");
+            check(command_local_client() == nullptr && command_local_thread() == nullptr,
+                  "command TLS context restored");
+            return;
+        }
+        if (std::string(scenario) == "quit") {
+            // QUIT ends its connection from inside the handler. Its frame is consumed once: the
+            // cursor stays inside the input, and a command behind it stays unread.
+            const std::string quit = frame({"QUIT"});
+            io.script_busy_active_ = true;
+            io.script_busy_client_ = &script;
+            append(killer, quit);
+            append(helper, quit + frame({"PING"}));
+            io.script_busy_parse(&killer);
+            io.script_busy_parse(&helper);
+            io.script_busy_active_ = false;
+            io.script_busy_client_ = nullptr;
+            check(killer.closing() && killer.rpos() == killer.rlen() &&
+                  helper.closing() && helper.rpos() == quit.size() && helper.rlen() == 2 * quit.size(),
+                  "QUIT while busy consumes its frame once");
+            io.wb_.serve<true, false, true>(killer);
+            io.wb_.serve<true, false, true>(helper);
+            // The ordinary pass compacts the input of a quiescent connection next.
+            killer.reset_rbuf_at_quiescence();
+            helper.reset_rbuf_at_quiescence();
+            check(wire[killer.fd()] == "+OK\r\n" && wire[helper.fd()] == "+OK\r\n" &&
+                  killer.rlen() == 0 && helper.rlen() == quit.size() && server.script_busy_replies() == 0,
+                  "QUIT is answered once and nothing behind it is");
             check(command_local_client() == nullptr && command_local_thread() == nullptr,
                   "command TLS context restored");
             return;

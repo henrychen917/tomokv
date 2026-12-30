@@ -9,10 +9,13 @@
 //   out  task_in of the shard's owner        a parsed op to execute
 //   in   ready mask / client_in             completed ops to retire and send
 #pragma once
+#include "../base/test_point.h"
 #include "../net/query_limit_stats.h"
 #include "../net/idle_buffers.h"
 #include <array>
 #include <deque>
+#include <list>
+#include <map>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -24,6 +27,7 @@
 #include <optional>
 #include <new>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -42,12 +46,14 @@
 #include "../net/recv_multishot.h"
 #include "../net/recv_ring_control.h"
 #include "pass_requests.h"
+#include "walk.h"
 #include "broad_order.h"
 #include "../net/epoll.h"
 #include "../net/napi.h"
 #include "../net/wb.h"
 #include "../net/tls.h"
 #include "../cmd/command.h"
+#include "../cmd/pinned_read.h"
 #include "../cmd/scripting.h"
 #include "../cmd/debug_sleep.h"
 #include "../cmd/slowlog.h"
@@ -56,6 +62,7 @@
 #include "../cmd/acl.h"
 #include "../cmd/multi.h"
 #include "../cmd/notify.h"
+#include "../cmd/prefix_table.h"
 #include "../cmd/server_tail.h"
 #include "../cmd/xshard.h"
 #include "../snapshot/snapshot.h"
@@ -77,12 +84,15 @@ namespace tomo {
 // TLS context are borrowed. Task queues publish with release ordering; reply retirement observes
 // executor completion before releasing buffers. Migration must quiesce kernel and executor users.
 // Full queues leave frames/retries pending; transport failures close through deferred reclamation.
-class /* TOMO_TOOL_BIND IoLoop */ IoLoop {
-    friend struct FlipListenerState;
-    friend bool cfgfix_rebind(Server&, uint32_t, uint16_t, const std::string&, std::string&, int);
-    friend bool fliplisten_reserve(Server&, std::string&);
+// The worker vector stores these side by side. Keep each worker's first and last lines private.
+class alignas(ThreadCtx) /* TOMO_TOOL_BIND IoLoop */ IoLoop {
+    friend struct ListenerState;
+    friend bool cfgfix_rebind(Server&, uint32_t, uint16_t, const std::string&, std::string&, int,
+                              std::optional<AppendFsyncPolicy>, bool cut);
+    friend bool listener_reserve(Server&, std::string&);
     friend struct CoreConcurrencyTest;
     friend struct LbPlannerTest;
+    friend struct Server::PullHost;
     friend struct ScriptBusyTest;
     friend struct Adapt1Test;
 #ifdef TOMO_CORE_CONCURRENCY_TEST
@@ -92,12 +102,10 @@ class /* TOMO_TOOL_BIND IoLoop */ IoLoop {
     inline static void (*test_owner_publication_)(const Task&) = nullptr;
     inline static void (*test_strict_before_inline_)(Op&) = nullptr;
     inline static void (*test_strict_after_cut_)() = nullptr;
-    // Runs between the FLIP control pass's stage load and its first stage test.
-    inline static void (*test_after_stage_sample_)(uint32_t, FlipStage) = nullptr;
+    inline static void (*test_after_stage_sample_)(uint32_t, BoundaryStage) = nullptr;
     inline static bool test_live_epoch_ack_test_ = false;
 #endif
     friend struct wb_rule::Phase2;
-    friend struct wb_rule::HeldPhase2;
 
 public:
     WbEngine& engine() { return wb_; }
@@ -110,50 +118,56 @@ public:
 
     // Boot-only initialization: borrow srv/self/TLS context, take the supplied Unix listener,
     // and bind completion callbacks before activating this IO role. The caller must keep the
-    // borrowed objects alive through teardown; dormant initialization leaves listeners inactive.
+    // borrowed objects alive through teardown; listeners remain inactive until activate().
     // Returns false on ring, wake registration, epoll, or activation failure; partial resources
-    // remain attached for teardown. Runs on self_'s worker thread. Dormant initialization
-    // (every current caller) publishes nothing cross-thread; otherwise activate() release-
+    // remain attached for teardown. Runs on self_'s worker thread. activate() release-
     // publishes ring_/wb_ through ThreadCtx::set_ring/set_wb_engine.
     // Each IO has its own SO_REUSEPORT listener so kernel hashing distributes connections.
     // Boot must exclude another server process on the port: reuseport also permits that process
     // to receive connections, so successful bind alone cannot establish exclusive server ownership.
     bool init(Server* srv, ThreadCtx* self, const char* addr, uint16_t port,
-              int unix_listen_fd = -1, const TlsContext* tls_context = nullptr,
-              bool dormant = false) {
+              int unix_listen_fd = -1, const TlsContext* tls_context = nullptr) {
         srv_ = srv;
         self_ = self;
+#ifdef TOMO_MDBQSBR_TEST
         strict_order_ = srv_->cfg().strict_order != 0;
+#endif
         script_busy_global_ = srv_->script_busy_global_word();
         (void)addr;
         configured_port_ = port;
         tls_context_ = tls_context;
         unix_listen_fd_ = unix_listen_fd;
         epoll_ = srv_->cfg().net_io == NetIoEngine::Epoll;
-        cache_writeback_config();
-        accept_balance_ = srv_->cfg().accept_balance;
-        age_sample_rate_cached_ = srv_->effective_age_sample_rate();
-        age_signals_armed_ = age_sample_rate_cached_ != 0;
-        client_lb_signal_armed_ = srv_->client_lb_signals_enabled();
-        lb_controller_armed_ = srv_->lb_controller_enabled();
-        if (!ring_.init(4096)) return false;
-        ring_.bind_entry_counters(self_->id(), false);
-        if (!epoll_) {
-            const int setting = std::atoi(cfg_process_value(srv_->cfg(),
-                cfg_process_find(Slice("pass-requests"))));
-            if (setting) {
-                auto state = std::make_unique<PassRequests>();
-                state->setting = setting;
-                state->active.store(setting > 0, std::memory_order_relaxed);
-                pass_request_states[self_->id()] = std::move(state);
-            }
+        // Leave a retry slot for each listener even if the next allocation fails.
+        try {
+            deferred_timers_.reserve(kListenerKinds);
+        } catch (const std::bad_alloc&) {
+            return false;
         }
-        pass_requests_local = pass_request_states[self_->id()].get();
+        lb_controller_armed_ = srv_->lb_controller_enabled();
+        const auto entries = g_boot_rings.io_entries;
+        if (!ring_.init(entries ? entries
+                                : worker_ring_entries(srv_->nthreads(), srv_->maxclients())))
+            return false;
+        ring_.bind_entry_counters(self_->id(), false);
+        auto& budget = pass_request_states[self_->id()];
+        budget = std::make_unique<PassRequests>();
+        budget->allowance = task_pass_allowance(srv_->nthreads());
+        budget->bound = under_way_allowance(srv_->nthreads(), own_cache_bytes());
+        const auto& place = srv_->placement();
+        uint32_t near = 0;
+        for (uint32_t tid = 0; tid < srv_->nthreads(); ++tid)
+            near += place.domain_of_thread(tid) == place.domain_of_thread(self_->id());
+        budget->price = handover_price(srv_->nthreads(), near);
+        budget->arena_bytes =
+            uint64_t(srv_->nthreads()) *
+            std::max<uint32_t>(kMaskedQueueCacheLine,
+                               sizeof(Task) * task_lane_slots(srv_->nthreads(), srv_->nshards()));
+        pass_requests_local = budget.get();
         msr_init();  // multishot receive: provided-buffer ring, registered on this issuer
         if (!srv_->databases().watch_wake(self_->id(), ring_)) return false;
         if (epoll_ && !init_epoll()) return false;
-        napi_init_io(self_->id(), self_->cpu(), epoll_ ? ep_.fd() : ring_.raw()->ring_fd,
-                     epoll_, srv_->cfg().net_busy_poll_us, srv_->cfg().net_prefer_busy_poll);
+        napi_init_io(self_->id(), self_->cpu());
         wb_.bind(
             &ring_, this,
             [](void* ctx, int32_t shard, const char* ptr) {
@@ -166,32 +180,35 @@ public:
                     loop->tracking_retire_read(client, op);
                 const bool was_blocked = client.blocked();
                 NotifyBatch* notifications = nullptr;
-                if (op.has_scatter_state()) {
-                    loop->climon_flush_completed(op);
-                    notifications = notify_take_batch(op);
+                if (op.has_prebuilt_set()) {
+                    l4prebuild_discard_set(op);
+                } else if (op.has_scatter_state()) {
+                    loop->climon_flush_completed(client, op);
+                    notifications = notify_take_shown(*loop->srv_, client, op);
                     latency_xshard_retire(
                         *loop->srv_, *loop->self_, loop->ring_, client, op, loop->scatter_pool_,
                         loop->self_->id(), loop,
                         [](void* release_ctx, int32_t shard, const char* ptr) {
-                            static_cast<IoLoop*>(release_ctx)->queue_borrow_release(shard, ptr);
+                            static_cast<IoLoop*>(release_ctx)->wb_.release(shard, ptr);
                         },
                         [](void* release_ctx) {
                             static_cast<IoLoop*>(release_ctx)->wb_.note_zc_suppressed_tls();
                         });
                 } else if (op.has_blocking_state()) {
-                    notifications = notify_take_batch(op);
+                    notifications = notify_take_shown(*loop->srv_, client, op);
                     latency_blocking_retire(*loop->srv_, client, op, *loop->self_);
                 } else if (op.has_multi_state()) {
                     auto wb_slow = loop->wb_slow_scope(true);
-                    notifications = notify_take_batch(op);
+                    notifications = notify_take_shown(*loop->srv_, client, op);
                     loop->tracking_finish_multi(
                         client, *static_cast<MultiExecState*>(op.multi_state()), notifications);
+                    loop->climon_flush_completed(client, op);
                     latency_multi_retire(*loop, client, op);
                 } else if (__builtin_expect(op.has_notify_state(), false)) {
-                    notifications = notify_take_batch(op);
+                    notifications = notify_take_shown(*loop->srv_, client, op);
                 }
                 if (__builtin_expect(notifications != nullptr, false))
-                    notify_retire_batch_entry(*loop, notifications, client.id());
+                    notify_retire_batch_entry(*loop, notifications, client.id(), &client);
                 if (was_blocked && !client.blocked()) {
                     // A blocking wait is timeout-exempt, so its parked duration cannot become the
                     // idle age the first cron pass sees after retirement. The socket send refresh is
@@ -205,29 +222,54 @@ public:
             },
             srv_->client_obuf_armed_ptr(), this,
             [](void* ctx, Client& client) {
-                return static_cast<IoLoop*>(ctx)->client_obuf_check(&client, true);
+                auto* loop = static_cast<IoLoop*>(ctx);
+                if (client.output_failed()) {
+                    if (client.output_account().refused.load(std::memory_order_acquire) &&
+                        loop->client_obuf_check(&client, true))
+                        return true;
+                    // QUIT and KILL can mark closing while still awaiting a final reply.
+                    // No further output can make progress, even on a half-open socket.
+                    if (client.closing() && !client.dead()) {
+                        if (loop->epoll_) {
+                            client.set_recv_armed(false);
+                            client.set_send_inflight(false);
+                        }
+                        ::shutdown(client.fd(), SHUT_RDWR);
+                    }
+                    loop->note_reply_memory_close(client);
+                    loop->force_close_client(&client);
+                    return true;
+                }
+                return loop->client_obuf_check(&client, true);
             },
             &cached_now_s_, &self_->sig());
+        wb_.bind_send_turn(
+            [](void* ctx, Client& client) { static_cast<IoLoop*>(ctx)->enqueue_serve(&client); });
+        wb_.bind_limit_refresh([](void* ctx, Client& client) {
+            static_cast<IoLoop*>(ctx)->refresh_output_limit(client);
+        });
         wb_.bind_plain_hold([](void* ctx, Client& client) {
             auto* loop = static_cast<IoLoop*>(ctx);
             auto& rob = client.rob();
 #if TOMO_STRICT_BUILD
             if (rob.plain_hold().live())
 #endif
-            loop->scatter_pool_.plain_hold_retire(*loop->srv_, rob.plain_hold(), rob.flush_id(),
-                                                  rob.quiesced(), loop->self_->id());
+                loop->scatter_pool_.plain_hold_retire(
+                    *loop->srv_, rob.plain_hold(), rob.flush_id(),
+                    rob.quiesced() || loop->read_points_passed(client), loop->self_->id());
 #if TOMO_STRICT_BUILD
             order::wake_retired(loop->srv_->strict_iop(), client, loop->self_->id());
 #endif
         });
-        wb_.set_cold_send_classification(false);  // O1 submits at the ordinary IO boundary.
+        wb_.set_cold_send_classification(
+            false);  // replies are submitted at the ordinary IO boundary
         initialized_ = true;
-        return dormant || activate();
+        return true;
     }
 
     ~IoLoop() {
         if (self_) pubsub_shutdown_events();
-        fliplisten_shutdown();
+        listener_shutdown();
         if (listen_fd_ >= 0) close_listener(listen_fd_);
         if (tls_listen_fd_ >= 0) close_listener(tls_listen_fd_);
         if (unix_listen_fd_ >= 0) ::close(unix_listen_fd_);
@@ -262,24 +304,32 @@ public:
         sa.sin_family = AF_INET;
         sa.sin_port = htons(port);
         if (::inet_pton(AF_INET, addr, &sa.sin_addr) != 1) {
+            const int code = EINVAL;
             ::close(fd);
+            errno = code;
             return -1;
         }
         if (::bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+            const int code = errno;
             ::close(fd);
+            errno = code;
             return -1;
         }
         if ((incoming_cpu < 0 ? ::listen(fd, static_cast<int>(backlog))
                               : napi_listen(fd, static_cast<int>(backlog), incoming_cpu)) != 0) {
+            const int code = errno;
             ::close(fd);
+            errno = code;
             return -1;
         }
         return fd;
     }
 
     void close_listener(int fd) {
-        if (srv_ && srv_->cfg().net_incoming_cpu) napi_close_listener(fd);
-        else ::close(fd);
+        if (srv_ && srv_->cfg().pin_threads)
+            napi_close_listener(fd);
+        else
+            ::close(fd);
     }
 
     Ring& ring() { return ring_; }
@@ -288,8 +338,7 @@ public:
     // complete before the AF_UNIX pathname starts accepting. The caller retains fd ownership on
     // failure and releases it only after this method succeeds.
     bool attach_listener(int fd) {
-        if (fd < 0 || !initialized_ || active_role_ || prepared_role_ || unix_listen_fd_ >= 0)
-            return false;
+        if (fd < 0 || !initialized_ || unix_listen_fd_ >= 0) return false;
         unix_listen_fd_ = fd;
         return true;
     }
@@ -308,49 +357,18 @@ public:
     bool activate() {
         if (!initialized_) return false;
         refresh_save_cron_writer();
-#if TOMO_SPLIT_BUILD
-        // An IO tenure that begins inside a live FLIP (EX -> IO, after the role store) holds its
-        // closes until that FLIP retires, like every IO that acknowledged IoDrain: RoleReady and
-        // completion compare its transferred connections with its quota exactly.
-        flip_close_pin_ = flip_stage_holds_closes(srv_->flip_stage());
-#endif
-        if (active_role_) {
-            self_->set_ring(&ring_);
-            self_->set_wb_engine(&wb_);
-            return true;
-        }
         if (!prepare_activation()) return false;
-        accept_quiescing_ = accepts_paused();
-#if TOMO_SPLIT_BUILD
-        if (accept_quiescing_) fliplisten_install();
-#endif
+        accept_quiescing_ = false;
         accept_cancel_submitted_ = tls_accept_cancel_submitted_ = false;
         self_->set_ring(&ring_);
         self_->set_wb_engine(&wb_);
-        active_role_ = true;
         return true;
     }
 
-    // Prepare every fallible role-tenure resource while the thread is still an EX owner and no
-    // connection or bucket ownership edge has occurred. ExLoop invokes this through ThreadCtx's
-    // type-erased role hook on the physical thread that owns this IoLoop.
     bool prepare_activation() {
         if (!initialized_) return false;
-        // The request-side hook only reserves shared cold storage on an active
-        // IO. It never mutates that physical owner's ring or tenure.
-        if (active_role_) {
-#if TOMO_SPLIT_BUILD
-            std::string error;
-            return fliplisten_reserve(*srv_, error);
-#else
-            return true;  // no FLIP listener hand-off to reserve (tomokv-split only)
-#endif
-        }
-        if (prepared_role_) return true;
-#if TOMO_SPLIT_BUILD
-        if (accepts_paused()) return fliplisten_prepare_activation();
-#endif
         auto fail = [&]() {
+            const int code = errno;
             if (listen_fd_ >= 0) {
                 close_listener(listen_fd_);
                 listen_fd_ = -1;
@@ -359,20 +377,21 @@ public:
                 close_listener(tls_listen_fd_);
                 tls_listen_fd_ = -1;
             }
-            prepared_role_ = false;
+            errno = code;
             return false;
         };
         accept_generation_++;
+        tls_accept_generation_++;
         if (configured_port_ && listen_fd_ < 0) {
             listen_fd_ = make_reuseport_listener(srv_->cfg().bind_addr, configured_port_,
                                                  srv_->cfg().tcp_backlog, false,
-                                                 srv_->cfg().net_incoming_cpu ? self_->cpu() : -1);
+                                                 srv_->cfg().pin_threads ? self_->cpu() : -1);
             if (listen_fd_ < 0) return fail();
         }
         if (tls_context_ && tls_listen_fd_ < 0) {
             tls_listen_fd_ = make_reuseport_listener(srv_->cfg().bind_addr, srv_->cfg().tls_port,
                                                      srv_->cfg().tcp_backlog, true,
-                                                     srv_->cfg().net_incoming_cpu ? self_->cpu() : -1);
+                                                     srv_->cfg().pin_threads ? self_->cpu() : -1);
             if (tls_listen_fd_ < 0) return fail();
         }
         if (epoll_ && !register_epoll_listeners()) return fail();
@@ -384,44 +403,41 @@ public:
             }
             aof_bound_ = true;
         }
-        prepared_role_ = true;
         return true;
     }
 
-    void cancel_prepared_activation() {
-        if (active_role_) return;
-#if TOMO_SPLIT_BUILD
-        fliplisten_cancel_activation();
-#endif
-        prepared_role_ = false;
-    }
-
-    void deactivate() {
-        if (!active_role_) return;
-        if (!self_->clients().empty() || !client_migrations_.empty()) std::abort();
-        // Channel homes are members of the live IO set. A thread leaving that set retires its
-        // owner-local indexes here; every new/surviving IO rebuilds the next epoch in RoleReady.
-        pubsub_clear_home_indexes();
-        // ClientCommit installed the listeners on surviving IO rings. Closing a listener
-        // here would destroy its accept/SYN queues; only process shutdown closes one.
-        if (unix_listen_fd_ >= 0 || listen_fd_ >= 0 || tls_listen_fd_ >= 0) std::abort();
-        accept_generation_++;  // makes any late multishot CQE recognisably stale
-        accept_cancel_submitted_ = tls_accept_cancel_submitted_ = false;
-        active_role_ = false;
-        prepared_role_ = false;
-    }
-
-    // Called only on this loop's physical thread by the migration control lane. The public split
-    // keeps preflight (no state change) distinct from request (source remains owner until an async
-    // recv cancellation has acknowledged that the old ring released Client*).
-    bool client_transfer_ready(Client* client, uint32_t destination, std::string& error,
-                               bool hold_for_commit = false) const {
+    bool client_transfer_ready(Client* client, uint32_t destination, std::string& error) const {
         if (!client || destination >= srv_->nthreads() || destination == self_->id()) {
             error = "invalid client transfer owner";
             return false;
         }
         if (client->ifid_thread() != self_->id() || client->dead() || client->closing()) {
             error = "connection is not live on the source IO thread";
+            return false;
+        }
+        if (const auto* pass = pass_requests_local) {
+            const auto it = pass->paused.find(client);
+            if (pass->queued(client) || (it != pass->paused.end() &&
+                                         (it->second.client_id != client->id() ||
+                                          it->second.dispatch != client->rob().dispatch_id() ||
+                                          it->second.end <= it->second.dispatch ||
+                                          it->second.bytes > client->rlen() - client->rpos()))) {
+                error = "connection has an unsettled input reservation";
+                return false;
+            }
+        }
+#if TOMO_STRICT_BUILD
+        if (client->strict_order_parked() ||
+            client->strict_sleepers(0).load(std::memory_order_acquire) ||
+            client->strict_sleepers(1).load(std::memory_order_acquire)) {
+            error = "connection has an outstanding order registration";
+            return false;
+        }
+#endif
+        if (client->rob().plain_hold().live() || client->capacity_wait() ||
+            (client->events_ahead() && client->events_ahead()->held) || client->output_failed() ||
+            client->receive_failed()) {
+            error = "connection has a registration, capacity wait or transport failure";
             return false;
         }
         if (script_busy_pending(client)) {
@@ -443,16 +459,7 @@ public:
             error = "connection is draining its end of stream";
             return false;
         }
-        const auto protocol_idle = [&] {
-#if TOMO_SPLIT_BUILD
-            if (hold_for_commit && flip_output_held(client)) return client->flip_held_output_idle();
-            return hold_for_commit ? client->flip_migration_protocol_idle()
-                                   : client->migration_protocol_idle();
-#else
-            (void)hold_for_commit;  // only FLIP (tomokv-split) holds a transfer for its commit
-            return client->migration_protocol_idle();
-#endif
-        };
+        const auto protocol_idle = [&] { return client->migration_protocol_idle(); };
         if (!protocol_idle()) {
             error = "connection ROB, reply, borrow, or owner-local protocol state is busy";
             return false;
@@ -478,6 +485,9 @@ public:
             active_.v.reserve(active_.v.size() + incoming);
             pubsub_local_.reserve(pubsub_local_.size() + incoming);
             climon_conn_.reserve(climon_conn_.size() + incoming);
+            routing_arrived_.reserve(routing_arrived_.size() + incoming);
+            if (auto* pass = pass_requests_local)
+                pass->paused.reserve(pass->paused.size() + incoming);
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -485,42 +495,11 @@ public:
     }
 
     bool request_client_transfer(Client* client, uint32_t destination, std::string& error) {
-        return epoll_ ? request_client_transfer_impl<true>(client, destination, false, error)
-                      : request_client_transfer_impl<false>(client, destination, false, error);
-    }
-
-    bool prepare_client_transfer(Client* client, uint32_t destination, std::string& error) {
-        return epoll_ ? request_client_transfer_impl<true>(client, destination, true, error)
-                      : request_client_transfer_impl<false>(client, destination, true, error);
-    }
-
-    bool reserve_client_transfer_state(uint32_t count) {
-        try {
-            client_migrations_.reserve(client_migrations_.size() + count);
-            return true;
-        } catch (...) {
-            return false;
-        }
+        return epoll_ ? request_client_transfer_impl<true>(client, destination, error)
+                      : request_client_transfer_impl<false>(client, destination, error);
     }
 
     bool client_transfers_idle() const { return client_migrations_.empty(); }
-    bool client_transfers_prepared() const {
-        for (const auto& migration : client_migrations_)
-            if (!migration.prepared) return false;
-        return true;
-    }
-    void commit_prepared_client_transfers() {
-        if (epoll_)
-            commit_prepared_client_transfers_impl<true>();
-        else
-            commit_prepared_client_transfers_impl<false>();
-    }
-    void cancel_prepared_client_transfers() {
-        if (epoll_)
-            cancel_prepared_client_transfers_impl<true>();
-        else
-            cancel_prepared_client_transfers_impl<false>();
-    }
     uint64_t client_transfer_failures() const { return client_transfer_failures_; }
 
     // ---- epoll engine: registration -----------------------------------------------------------
@@ -547,7 +526,7 @@ public:
         auto add_listener = [&](int fd, UrKind kind) {
             if (fd < 0) return true;
             if (!set_nonblocking(fd)) return false;
-            return ep_.add(fd, EPOLLIN, ur_tag(kind, nullptr));
+            return ep_.add(fd, EPOLLIN, accept_tag(kind));
         };
         if (!add_listener(listen_fd_, UrKind::Accept)) return false;
         if (!add_listener(tls_listen_fd_, UrKind::TlsAccept)) return false;
@@ -555,64 +534,26 @@ public:
         return true;
     }
 
-#if TOMO_SPLIT_BUILD  // split-role IO loop entries (tomokv-split)
-    // Choose the split-loop specialization once per role entry. Template arguments select
-    // Unix listeners, TLS listeners, and epoll versus io_uring, keeping those engine/shape
-    // branches outside per-operation dispatch. Notification handlers follow the same principle:
-    // parse_and_dispatch selects CommandSpec::handler_notify shadow rows (cmd/command.h)
-    // from the per-batch notify_armed_ cache.
-    void run_split() {
-        const bool has_unix =
-            unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket) ||
-            srv_->cfg().accept_balance != 0;
-        if (epoll_) {
-            if (tls_context_) {
-                if (has_unix)
-                    run_loop<true, true, true, false>();
-                else
-                    run_loop<false, true, true, false>();
-            } else {
-                if (has_unix)
-                    run_loop<true, false, true, false>();
-                else
-                    run_loop<false, false, true, false>();
-            }
-            return;
-        }
-        if (tls_context_) {
-            if (has_unix)
-                run_loop<true, true, false, false>();
-            else
-                run_loop<false, true, false, false>();
-        } else {
-            if (has_unix)
-                run_loop<true, false, false, false>();
-            else
-                run_loop<false, false, false, false>();
-        }
-    }
-
-    void run() {
-        // This is a split-role entry, including after FLIP. It has no R7 arm.
-        run_split();
-    }
-
-#endif
     void bind_fused_executor(FusedExLoop* executor) { fused_executor_ = executor; }
 
     // Even with empty inboxes and no new CQEs, IO may owe a buffered
-    // parse, reply or ring entry. Epoll needs a poll to see socket input.
+    // parse, reply or ring entry. New socket input of an epoll worker takes a poll to
+    // see: long work goes on for as long as the last passes took, then the worker looks.
     bool r7_held_io_busy() const {
-        return g_ring_epoll_mode || receive_work_pending_ || !capacity_waiters_.empty() ||
-               !pending_serve_.empty() || ring_.buffered_completion_ready() ||
-               ring_.completion_service_needed();
+        return receive_work_pending_ || turn_ready() || !pending_serve_.empty() ||
+               ring_.buffered_completion_ready() || ring_.sq_ready();
+    }
+    // Somebody stands in line and can have a turn. With no room nobody can: then an answer wakes this
+    // worker, or the time from which on it is a standstill (idle_deadline_ns).
+    bool turn_ready() const {
+        return turns_.size() && (!pass_requests_local || pass_requests_local->room());
     }
 
     void fused_executor_completion(Client* client) {
         if (!client || client->dead()) return;
         // A completion notice also drives blocked/scatter continuations. WB's
         // prefix filter must never suppress that scheduling edge.
-        mark_active(client);
+        completed(client);
         if (wblat::local && !wblat::local->news(*client, wblat::CompletionNews)) return;
         enqueue_serve(client);
     }
@@ -621,31 +562,39 @@ public:
 
 private:
     friend struct NetcmdRegression;
-    void refresh_age_sampling() {
-        const uint32_t wanted = srv_->effective_age_sample_rate();
-        if (wanted == age_sample_rate_cached_) return;
-        age_sample_rate_cached_ = wanted;
-        age_signals_armed_ = wanted != 0;
-        self_->sig().configure_age_sampling(wanted);
-        if (!wanted) {
-            rob_head_ages_.clear();
-            rob_head_ages_.rehash(0);
-        }
-    }
-
     enum class DispatchResult : uint8_t {
         Progress,
         NeedInput,
+        Held,   // CLIENT PAUSE or a full queue holds the next frame, and the end of that lets the
+                // connection go on (held_at_gate, climon_release_held)
+        Waits,  // the next frame waits for older commands of its own connection; each of them
+                // announces its end, so the connection need not be looked at until then
+        WaitsInWalk,  // the same, but the last thing it waits for rings the worker only, not the
+                      // connection: the worker may sleep, the connection stays in the walk
         Error,
         Closed,
     };
+
+    // Its own events come back to it, as its older commands do. At a gate for all it keeps its turn.
+    // False: there is no memory for a place, so it stays in the walk.
+    bool held_at_gate(Client* c) {
+        return (c->events_ahead() && c->events_ahead()->held) || turns_.hold(c);
+    }
+
+    // The pass took no frame, and looking again changes nothing before something arrives.
+    static bool parse_waits(DispatchResult r) {
+        return r >= DispatchResult::NeedInput && r <= DispatchResult::WaitsInWalk;
+    }
+    static bool waits_for_older(DispatchResult r) {
+        return r == DispatchResult::Waits || r == DispatchResult::WaitsInWalk;
+    }
 
     // Cold owner-managed re-entry state; IoLoop has no locked layout. These vectors
     // retain readiness/EOF events without running control or teardown in a Lua hook.
     uint64_t script_busy_generation_ = 0;
     std::unordered_map<Client*, uint64_t> script_busy_first_;
     bool script_busy_active_ = false;
-    // H1 candidate: the Server's process-wide busy word (a static zero until init binds it, so
+    // The Server's process-wide busy word (a static zero until init binds it, so
     // serverless fixtures that never call init read "no script busy").
     inline static const std::atomic<uint64_t> kNoScriptBusy{0};
     const std::atomic<uint64_t>* script_busy_global_ = &kNoScriptBusy;
@@ -665,9 +614,9 @@ private:
     struct ClientMigration {
         Client* client = nullptr;
         uint32_t destination = 0;
-        bool cancel_submitted = false;
-        bool hold_for_commit = false;
-        bool prepared = false;
+        bool rolling_back = false, shutdown_sent = false, retry_sent = false;
+        uint64_t cancel_token = 0;
+        uint64_t retry_ns = 0, allowance_ns = 0;
         bool destination_registered = false;
         int source_backup_fd = -1;
         void* catalog = nullptr;
@@ -676,7 +625,8 @@ private:
 
     friend bool multi_dispatch_entry(IoLoop&, Client&, Op&, uint32_t);
 #if TOMO_STRICT_BUILD
-    friend bool strict_read_dispatch_entry(IoLoop&, Client&, Op&, uint32_t); TOMO_STRICT_LEAN_FRIENDS
+    friend bool strict_read_dispatch_entry(IoLoop&, Client&, Op&, uint32_t);
+    TOMO_STRICT_LEAN_FRIENDS
 #endif
     template <bool IofusedPrivateQueue>
     friend bool multi_dispatch_entry_impl(IoLoop&, Client&, Op&, uint32_t);
@@ -685,6 +635,7 @@ private:
     friend bool acl_finish_dispatch_denial(IoLoop&, Client&, Op&, uint32_t, AclDeniedReason,
                                            uint32_t);
     friend void acl_command_entry(IoLoop&, Client&, Op&);
+    friend void acl_command_run(IoLoop&, Client&, Op&);
     friend void acl_broadcast_user_change(IoLoop&, uint32_t, const AclPerm*, bool);
     friend void multi_retire_entry(IoLoop&, Client&, Op&);
     friend bool multi_exec_io_commands(IoLoop&, MultiExecState&);
@@ -693,9 +644,13 @@ private:
     template <bool IofusedPrivateQueue>
     friend uint32_t multi_owner_pass_entry_impl(IoLoop&);
     friend uint32_t multi_owner_reap_entry(IoLoop&);
+    friend void multi_release_cut(IoLoop&, SnapshotCut&);
+    friend void multi_release_idle_reads(IoLoop&);
+    friend void multi_barrier_pass(IoLoop&);
     friend void multi_close_entry(IoLoop&, Client&);
     friend void multi_shutdown_entry(IoLoop&);
-    friend void notify_retire_batch_entry(IoLoop&, NotifyBatch*, uint64_t);
+    friend void notify_retire_batch_entry(IoLoop&, NotifyBatch*, uint64_t, Client*);
+    friend class NotifyTurn;
 #include "pubsub.inc"
 
     // Run an IO tenure on self_'s physical worker until stop or a role change. HasUnix/HasTls
@@ -703,33 +658,38 @@ private:
     // Requires initialized transport and the matching fused executor when that path is enabled.
     // Owns client queues during the tenure. Publish read-local epochs before foreign probes and
     // park the publication before waiting; arm_blocked plus inbound rechecks prevents lost wakes.
-    // Queue/SQE pressure is retried on later passes; idle waits are bounded. Exit parks read-local
+    // Queue/SQE pressure is retried on later passes. A sleep ends with a message, a completion or a
+    // time of idle_deadline_ns; there is no other timer. Exit parks read-local
     // state and drains deferred closes, while the shutdown guards own final issuer/join teardown.
     /* TOMO_TOOL_FUNCTION run_loop */
     template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND run_loop */ run_loop() {
+        static_assert(Fused);
 #if TOMO_STRICT_BUILD
         order::ExecutionScope ord_loop_scope(self_->id(), nullptr);
 #endif
         struct BusyBinding {
             BusyBinding(IoLoop* loop) {
-                script_bind_busy_pass(loop, [](void* raw, Op* op, bool function, uint64_t generation) {
-                    static_cast<IoLoop*>(raw)->script_busy_connections<kEp>(op, function, generation);
-                });
+                script_bind_busy_pass(loop,
+                                      [](void* raw, Op* op, bool function, uint64_t generation) {
+                                          static_cast<IoLoop*>(raw)->script_busy_connections<kEp>(
+                                              op, function, generation);
+                                      });
             }
             ~BusyBinding() { script_bind_busy_pass(nullptr, nullptr); }
         } busy_binding(this);
         // Phase 1: bind tenure state, read-local publication, and listener receives.
         LoopSignals& sig = self_->sig();
-        IoTenure tenure(sig);
+        /* TOMO_TOOL_R7 bind */ IoTenure tenure(sig); /* TOMO_TOOL_END bind */
         Ring::RegisteredFd registered_io(Fused ? &ring_ : nullptr);
-        Ring::RegisteredFd registered_ex(
-            Fused && fused_executor_ ? &fused_executor_->ring() : nullptr);
+        Ring::RegisteredFd registered_ex(Fused && fused_executor_ ? &fused_executor_->ring()
+                                                                  : nullptr);
         // Thread identity is fixed for this run. Hoist hint addressing out of
         // both boundaries rather than rediscovering it through the executor.
         const auto* const owner_bell = &fused_owner_bells[self_->id()];
-        wb_rule::IdleWindow wb_idle;
-        wb_rule::LatencyWindow wb_latency;
+        auto* account = srv_->fused_drain_budget(self_->id()).load_account();
+        pull::Binding account_binding(account);
+        pull::Period account_period(sig);
         auto* const wb_groups = srv_->wb_group_thread(self_->id());
         wblat::Binding wb_binding(wb_groups);
         wb_group_bind();
@@ -737,9 +697,7 @@ private:
         if constexpr (Fused) {
             if (srv_->read_local_enabled()) {
                 // Resume BEFORE sampling the epoch, as at the network-wait boundary.
-                if (ThreadCtx::read_local_publication_parked(self_->read_local_publication()))
-                    self_->resume_read_local_tick();
-                self_->publish_read_local_tick(srv_->read_local_epoch());
+                self_->publish_read_local_quiescent(srv_->read_local_epoch());
                 self_->set_read_local_lane_active(true);
             }
         }
@@ -749,67 +707,70 @@ private:
             if constexpr (HasUnix)
                 if (unix_listen_fd_ >= 0) arm_accept(UrKind::UnixAccept);
         }
-        while (!self_->stop_flag().load(std::memory_order_relaxed) && self_->role() == Role::Ifid) {
+        auto& idle_stats = srv_->idle_stats(self_->id());
+        arena_decay_.bind();
+        while (!self_->stop_flag().load(std::memory_order_relaxed)) {
+            // A pass begins with its number, and what it sends has left before the next one begins.
+            // The check of a timer return builds on that (idle_audit_pass).
+            sig.iterations++;
             PassRequestWindow request_window;
             // Phase 2: snapshot pass controls and reclaim clients past their grace steps.
             srv_->debug_sleep_poll(self_->id());
             const uint64_t pass_ns = tenure.pass();
+            if (request_window.state)
+                request_window.state->at(pass_ns, sig.idle_ns, srv_->aof().syncs_replies());
             if (wb_groups) wb_groups->pass(pass_ns);
-            wb_clock_ = {pass_ns / 1000, wb_groups ? uint16_t{0} : wb_latency.bound_us(), false, UINT32_MAX,
-                         wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 ? &wb_latency : nullptr};
+            if (__builtin_expect(
+                    pass_ns >= srv_->window_climb().due_ns.load(std::memory_order_relaxed), false))
+                srv_->window_turn(pass_ns, self_->id());
             Server::DatabaseWorkScope database_work(*srv_, self_->id());
 #ifdef TOMO_MDBQSBR_TEST
             if (DatabaseMapTestHooks::loop_pass) {
-                DatabaseMapTestHooks::loop_pass(*srv_, *self_, 0);
+                /* TOMO_TOOL_R7 db_hook */ DatabaseMapTestHooks::loop_pass(
+                    *srv_, *self_, 0); /* TOMO_TOOL_END db_hook */
                 continue;
             }
 #endif
             /* TOMO_TOOL_BIND lb_pass_begin */
-            lb_pass_begin();    // one shared pause snapshot before any connection parsing
-            flip_pass_begin();  // one acquire before any parser or cron in this IO pass
+            lb_pass_begin();  // one shared pause snapshot before any connection parsing
+            if (account) {
+                account_period.beat(pass_ns, account->route());
+                account->parse_gate(lb_pause_id_ != 0);
+            }
+            boundary_pass_begin();  // one acquire before any parser or cron in this IO pass
             refresh_notify_config();
             // One relaxed (unordered) load of the shared feature mask per IO batch;
             // per-operation hooks use the cached armed decision.
             if (__builtin_expect(srv_->climon_armed() != climon_armed_cached_, false))
-                climon_refresh_armed();
+                climon_pass_begin();
             const bool pause_armed = climon_pause_armed();
-            const bool client_cron_armed = !flip_dispatch_paused() && srv_->client_cron_armed();
-            const bool client_lb_signal_armed = client_lb_signal_armed_;
             // The elected IO checks periodic saves on the one-second beat and signal stops
             // every pass, so a signal request does not wait for the next save-cron deadline.
             // Election is private: never read Placement's mutable vectors on a hot pass.
-            const bool save_cron_armed = !flip_dispatch_paused() && save_cron_writer_;
-            const bool client_cron_newly_armed = client_cron_armed && !client_cron_was_armed_;
-            if (!client_cron_armed && __builtin_expect(client_cron_was_armed_, false)) {
-                // Turning the last client cron consumer off also retires output accounting once.
-                // The disabled write-back specialization then has no per-serve cleanup branch.
-                for (Client* c : self_->clients()) c->stop_obuf_tracking();
-            }
-            client_cron_was_armed_ = client_cron_armed;
-            sig.iterations++;
-            if constexpr (Fused) fused_executor_->long_yield_begin_rotation();
+            const bool save_cron_armed = save_cron_writer_;
+            // A service pause changes scheduling only. Both clocks travel
+            // with the Client, including across a cancelled transfer.
+            /* TOMO_TOOL_R7 begin */ if constexpr (Fused)
+                fused_executor_->long_yield_begin_rotation(); /* TOMO_TOOL_END begin */
             reap_dead();  // free clients dead for a full iteration -- see close_client
-            scatter_pool_.reap_deferred();
+            // The beat (two divisions) is asked for when the pool will use it.
+            scatter_pool_.reap_deferred(cached_now_ms_,
+                                        scatter_pool_.busy_since_pass() ? 1000 / worker_hz() : 0);
 
-            uint32_t did = 0;
+            uint32_t did = srv_->idle_deadlines(self_->id()).service(pass_ns);
             uint32_t wb_completions = 0;
             {
                 // The pass-boundary clock is already sampled. Reuse that same cut for
                 // every monotonic millisecond consumer instead of issuing separate clock_gettime
                 // reads for pause, cron and WAIT. A pass is microseconds; their public granularity
                 // is milliseconds or seconds.
-                bool pass_time_cached = pause_armed || client_cron_armed || save_cron_armed ||
-                                        client_lb_signal_armed || lb_controller_armed_ ||
-                                        !deferred_timers_.empty();
-                if (__builtin_expect(pass_time_cached, true)) {
-                    cached_now_ms_ = pass_ns / 1000000ull;
-                    cached_now_s_ = static_cast<uint32_t>(cached_now_ms_ / 1000);
-                }
+                cached_now_ms_ = pass_ns / 1000000ull;
+                cached_now_s_ = static_cast<uint32_t>(cached_now_ms_ / 1000);
                 if (__builtin_expect(pause_armed && cached_now_ms_ >= climon_pause_deadline_ms_,
                                      false))
                     climon_release_pause();
-                if (client_cron_newly_armed) {
-                    for (Client* c : self_->clients()) c->set_last_interaction_s(cached_now_s_);
+                if (!client_cron_started_) {
+                    client_cron_started_ = true;
                     client_cron_beat_ms_ = cached_now_ms_;
                 }
                 if (self_->sample_depth(pass_ns / 1000)) {
@@ -817,27 +778,17 @@ private:
                     // only (model demand uses wall-idle; physical placement uses busy/idle), so sample it
                     // on the 100us signal beat instead of every hot pass.
                     sig.cpu_ns = thread_cpu_ns();
-                    refresh_age_sampling();
-                    if (age_signals_armed_) sample_rob_head_age(sig.cached_now_us);
                 }
                 // Phase 3: drain transport, migrations, owner work, and reply retirement.
                 // A dropped accept re-arm means the server stops taking connections entirely, so it
                 // is retried every pass until it lands.
                 if constexpr (!kEp) {
-                    if (accept_pending_) fliplisten_retry_accept(UrKind::Accept);
+                    if (accept_pending_) listener_retry_accept(UrKind::Accept);
                     if constexpr (HasTls)
                         if (tls_accept_pending_) arm_accept(UrKind::TlsAccept);
                     if constexpr (HasUnix)
                         if (unix_accept_pending_) arm_accept(UrKind::UnixAccept);
                 }
-                // BUGS9: frames refused for capacity retry, oldest first, before this pass's receive
-                // completions parse fresh frames (capacity_wait.inc).
-                if (__builtin_expect(!capacity_waiters_.empty(), false))
-                    did += capacity_wait_retry([this](Client* c) {
-                        if constexpr (HasTls)
-                            if (c->is_tls()) return parse_entry<true, Fused ? kGenthreadIfidBatchOps : 0>(c);
-                        return parse_entry<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
-                    });
                 {
                     // In epoll mode this drains the doorbell mailbox instead of a CQ ring; the tag
                     // stream, and therefore this switch, is identical. See uring.h.
@@ -845,28 +796,42 @@ private:
                         [&](io_uring_cqe* cqe) { on_cqe<HasTls, kEp, Fused>(cqe); });
                     if constexpr (!kEp) {
                         msr_publish();  // returned provided buffers, one store
-                        if (recv_ring_controls[self_->id()]) msr_ring_pass(pass_ns);
                     }
                     if constexpr (kEp) did += epoll_pass<HasUnix, HasTls, Fused>(0);
                 }
+                // Take the level before retry. A racing release survives the park audit.
+                if (self_->take_task_room()) {
+                    // A channel that had refused something has room. What waits for it is tried again
+                    // in this pass or, for the executor's part, in the next one: so one must follow.
+                    ++did;
+                    if (delivery_markers_) pubsub_pass_pending_ = true;
+                    if constexpr (Fused) fused_executor_->channel_room_came();
+                    if (wb_groups && !wb_groups->room.empty()) wb_groups->room.invalidate(now_ns());
+                }
+                // CQ intake only appends bytes. Changed waiters take the first
+                // turn, before any fresh parse in flush_ready.
+                if (__builtin_expect(!capacity_waiters_.empty(), false))
+                    did += capacity_wait_retry([this](Client* c) {
+                        if constexpr (HasTls)
+                            if (c->is_tls())
+                                return parse_entry < true, Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                        return parse_entry < false, Fused ? kGenthreadIfidBatchOps : 0 > (c);
+                    });
                 did += service_client_migrations<kEp>();
                 did += drain_client_transfers<kEp>();
                 did += scatter_pool_.refresh_snapshot_floor(*srv_, self_->id());
                 if constexpr (HasUnix) did += flush_handoffs();
                 if constexpr (Fused) {
-                    if (owner_bell->runnable.load(std::memory_order_relaxed))
-                        did += fused_executor_->fused_owner_turn();
+                    /* TOMO_TOOL_R7 bell_before */
+                    if (owner_bell->runnable.load(
+                            std::memory_order_relaxed)) /* TOMO_TOOL_END bell_before */
+                        did += /* TOMO_TOOL_R7 turn_before */ fused_executor_
+                                   ->fused_owner_turn() /* TOMO_TOOL_END turn_before */;
                 }
                 did += multi_owner_pass_entry(*this);
                 if (aof_writer_bound()) did += srv_->aof().writer_pass(*self_, ring_);
                 if (snapshot_writer_bound()) did += srv_->snapshot().writer_pass(*self_, ring_);
                 if (__builtin_expect(!deferred_timers_.empty(), false)) {
-                    // CQ processing above may have created the first timer after the prologue.
-                    if (!pass_time_cached) {
-                        cached_now_ms_ = pass_ns / 1000000ull;
-                        cached_now_s_ = static_cast<uint32_t>(cached_now_ms_ / 1000);
-                        pass_time_cached = true;
-                    }
                     did += deferred_timer_pass(cached_now_ms_);
                 }
                 did += flush_borrow_releases();
@@ -881,56 +846,69 @@ private:
                         client_routing_cleanup_pass();
                     did += flush_ready<HasTls, kEp>();
                 }
+                // Count the CQ arrivals and the direct bridges they
+                // caused together, once all the arms of this pass exist.
+                if constexpr (!kEp)
+                    if (recv_ring_controls[self_->id()]) msr_ring_pass(pass_ns);
                 if constexpr (Fused)
-                    did += fused_executor_->long_yield_owner_service([](void* context) {
-                        auto& loop = *static_cast<IoLoop*>(context);
-                        return loop.self_->long_yield_inbound_ready(true) || loop.ring_.long_yield_completion_ready();
-                    }, this, &ring_
+                    /* TOMO_TOOL_R7 service */ did += fused_executor_->long_yield_owner_service(
+                        /* TOMO_TOOL_END service */
+                        [](void* context) {
+                            auto& loop = *static_cast<IoLoop*>(context);
+                            return loop.self_->long_yield_inbound_ready(true) ||
+                                   loop.ring_.long_yield_completion_ready();
+                        },
+                        this, &ring_
 #ifdef TOMO_SIGNALACCT_WITNESS
-                    , [](void* witness) { static_cast<IoTenure<>*>(witness)->did_submit(); }, &tenure
+                        ,
+                        [](void* witness) { static_cast<IoTenure<>*>(witness)->did_submit(); },
+                        &tenure
 #endif
                     );
                 if constexpr (Fused) {
-                    if (owner_bell->runnable.load(std::memory_order_relaxed))
-                        did += fused_executor_->fused_owner_turn();
+                    /* TOMO_TOOL_R7 bell_after */
+                    if (owner_bell->runnable.load(
+                            std::memory_order_relaxed)) /* TOMO_TOOL_END bell_after */
+                        did += /* TOMO_TOOL_R7 turn_after */ fused_executor_
+                                   ->fused_owner_turn() /* TOMO_TOOL_END turn_after */;
                 }
                 // Phase 4: advance role/load control and deadline-driven maintenance.
-                did += flip_control_pass<kEp>();
-                if (__builtin_expect(
-                        client_lb_signal_armed && cached_now_ms_ >= lb_client_signal_beat_ms_,
-                        false)) {
-                    did += lb_client_signal_pass();
-                    lb_client_signal_beat_ms_ = cached_now_ms_ + 1000;
-                }
+                did += boundary_control_pass<kEp>();
                 did += /* TOMO_TOOL_BIND lb_control_pass */ lb_control_pass();
                 did += lb_wake_all_pass();
-                if (__builtin_expect(client_cron_armed && cached_now_ms_ >= client_cron_beat_ms_,
-                                     false)) {
-                    const uint32_t hz = srv_->client_hz();
-                    did += client_cron_pass(hz);
+                did += handoff_pass();
+                if (__builtin_expect(did && srv_->client_budget.limit(), false))
+                    did += client_budget_pass(did);
+                if (__builtin_expect(client_shortage_due(), false)) did += client_shortage_pass();
+                if (__builtin_expect(cached_now_ms_ >= client_cron_beat_ms_, false)) {
+                    const uint32_t hz = worker_hz();
+                    const uint32_t cron = client_cron_pass(hz, did != 0);
+                    did += cron;
+                    idle_stats.upkeep += cron;
                     client_cron_beat_ms_ = cached_now_ms_ + 1000 / hz;
                 }
                 if (__builtin_expect(save_cron_armed && (srv_->signal_shutdown_pending() ||
                                                          cached_now_ms_ >= save_cron_beat_ms_),
                                      false)) {
-                    did += srv_->save_cron_pass(*self_, ring_);
+                    const uint32_t cron = srv_->save_cron_pass(*self_, ring_, &save_look_);
+                    did += cron;
+                    idle_stats.upkeep += cron;
+                    if (cron) cron_began();
                     save_cron_beat_ms_ = cached_now_ms_ + 1000;
                 }
-            }
-            if (wb_config_.policy == 1) wb_idle.observe(pass_ns, wb_clock_.completed);
-            if constexpr (!Fused) {
-                if (!did && wb_config_.policy == 1 && !pending_serve_.empty() && wb_idle.active(pass_ns))
-                    did = 1;
             }
 #if TOMO_STRICT_BUILD
             srv_->ord_poll(self_->id());
 #endif
+            if (__builtin_expect(idle_stats.audit_state() != IdleStats::Off, false))
+                idle_audit_pass(idle_stats, did, false);
             // Phase 5: submit useful work, or sweep all clients before considering a park.
             // Flush prepared SQEs before looping. Recv re-arms and cross-ring wakes are
             // PREPARED during the work section but only reach the kernel on submit; taking
             // the busy path without submitting strands them in the SQ forever, and the peer
             // that is waiting on that wake never runs.
             if (did) {
+                awake_.worked(pass_ns);
                 {
                     ring_.submit_and_reap();
 #ifdef TOMO_SIGNALACCT_WITNESS
@@ -945,142 +923,148 @@ private:
             // Mask-independent sweep before parking. The mask is a hint for the hot path; it must
             // not be the only thing that can find queued work, or one lost bit wedges a connection
             // forever. Runs only when this thread has already concluded it has nothing to do.
-            IdleStats::note(srv_->idle_stats(self_->id()).empty_passes);
-            uint32_t sweep_work = 0;
-            // The sweep's resume visits recompute this: true iff a connection still holds a
-            // frame the global atomic window refused (script_window_resume).
-            self_->atomic_admission_state().credit_wait = false;
-            sweep_work = sweep<HasUnix, HasTls, kEp, Fused>();
-            if (sweep_work) {
-                {
-                    ring_.submit_and_reap();
-#ifdef TOMO_SIGNALACCT_WITNESS
-                    tenure.sweep_submit();
-#endif
+            IdleStats::note(idle_stats.empty_passes);
+            // Commands wait here for a step of another worker, and the look at everything found nothing
+            // else: go on with short looks for a while. The time counts as idle, as in a sleep.
+            if (awake_.until && idle_stats.audit_state() == IdleStats::Off) {
+                if (const uint64_t now = now_ns(); awake_.on(now)) {
+                    IdleStats::note(idle_stats.spin_passes);
+                    sig.idle_ns += now - pass_ns;
+                    account_period.audit(now);
+                    if (ring_.sq_ready() || ring_.buffered_completion_ready())
+                        ring_.submit_and_reap();
+                    else
+                        __builtin_ia32_pause();
+                    continue;
                 }
+            }
+            // The sweep recomputes whether a frame is still waiting for atomic credit.
+            self_->atomic_admission_state().credit_wait = false;
+            // Before that look: tasks here can wait for a step of another worker.
+            StepSleep step_sleep(srv_->step_sleepers(), idle_stats, self_->id(),
+                                 fused_executor_->waits_for_steps());
+            const uint32_t swept = sweep<HasUnix, HasTls, kEp, Fused>();
+            if (idle_stats.audit_state() != IdleStats::Off)
+                idle_audit_pass(idle_stats, swept, true);
+            if (swept) {
+                awake_.worked(pass_ns);
+                ring_.submit_and_reap();
+#ifdef TOMO_SIGNALACCT_WITNESS
+                tenure.sweep_submit();
+#endif
                 continue;
             }
 
-            // Phase 6: publish the park, recheck every wake source, then wait and resume.
-            // Idle accounting includes publication, inbound recheck,
-            // epoll callbacks, the wait, and resume/clear.
             Span idle(sig.idle_ns);
-            if (wb_config_.policy == 1) wb_idle.park();
-#if !TOMO_STRICT_BUILD
-            if (!capacity_waiters_.empty()) capacity_batch_park();
-#endif
-            const unsigned wait_ms = idle_timeout_ms(idle.start_ns() / 1000);
+            account_period.audit(idle.start_ns());
+            // The unmasked sweep has just found nothing. Look for a shard to take before the decision
+            // to sleep, even if the check after arming then cancels the sleep.
+            if (account && srv_->shard_pulls()) srv_->pull_idle(self_->id(), account->data());
+            // Release control messages before advertising sleep. The enter
+            // can make local receive, task-run or overflow work visible.
+            if constexpr (!kEp)
+                if (ring_.sq_ready()) ring_.submit_and_reap();
+            if (idle_stats.audit_state() == IdleStats::Off &&
+                awake_.begin(idle.start_ns(), waiting_here(), waits_ended()))
+                continue;
             if constexpr (Fused) {
                 if (__builtin_expect(srv_->read_local_enabled(), false))
                     self_->publish_read_local_parked(srv_->read_local_epoch());
+                fused_executor_->note_sleep();
             }
             self_->arm_blocked();
 #if TOMO_STRICT_BUILD
             const bool order_pending = srv_->ord_prepare_park(self_->id());
 #endif
-            // Paired with SlowScope's seq_cst publication before its parked
-            // check. Either this recheck sees a changed owner or its wake sees us.
-            const bool wb_busy_ready = wb_groups && wb_groups->busy_changed();
-            const bool local_io_ready = receive_work_pending_ || ring_.buffered_completion_ready();
-            // Credit-doorbell waiter: retired window credit has no inbound-channel entry.
-            // Publish this IO after arm_blocked(), then recheck; a retirement's
-            // Server::atomic_credit_doorbell() rings it so credit need not wait for the park timeout.
-            const bool credit_room =
-                __builtin_expect(self_->atomic_admission_state().credit_wait, false) &&
-                srv_->atomic_credit_wait_arm(self_->id());
-            // Fused owners: recheck owned shards' blocking dirty flags after the
-            // arm_blocked fence, so a producer's lost conditional wake does not strand a blocked
-            // client until the timeout. Cold: gated on a blocked client existing anywhere.
-            [[maybe_unused]] const bool blocking_owed =
-                Fused && __builtin_expect(srv_->blocking_waiters() != 0, false) &&
-                blocking_owner_dirty_pending(*self_);
-            // The IO retry lane is a park predicate too. Its producers CAS the head (seq_cst) and
-            // then wake only a parked IO; this load after arm_blocked() is the other Dekker half,
-            // so either it sees the node or the producer sees parked_ set and rings.
-            const bool retry_ready = __builtin_expect(
-                srv_->multi_retry_lane(self_->id()).head.load(std::memory_order_seq_cst) != nullptr,
-                false);
-            if (retry_ready) multi_retry_lane_note_pending();
-            if constexpr (kEp) {
-                // The park. Same 50ms ceiling as the ring wait, and for the same reason: the stop
-                // flag is only re-read at the top of the loop, so an unbounded block would make
-                // shutdown depend on a connection arriving.
-                if constexpr (Fused) {
-                    if (!wb_busy_ready && !local_io_ready && !credit_room && !blocking_owed && !retry_ready &&
-                        !fused_executor_->fused_owner_ready() &&
-                        !self_->any_fused_inbound() &&
-                        !fused_executor_->long_yield_park_pending()
+            wblat::SlowWait slow_wait(wb_groups, idle_stats, self_->id());
+            // Fresh credit waiters and a private replacement held by the snapshot bit.
+            const bool credit_room = capacity_credit_ready();
+            // Offered shards are due at once. This acquire follows arm_blocked().
+            const bool offered =
+                account && srv_->shard_pulls() && srv_->shard_pulls()->ready(self_->id());
+            uint64_t timer_due;
+            uint64_t deadline = std::min(idle_deadline_ns(idle.start_ns(), &timer_due),
+                                         offered ? idle.start_ns() : UINT64_MAX);
+            auto ready = [&] {
+                return credit_room || idle_work_pending(wb_groups) || client_shortage_due() ||
+                       ring_.buffered_completion_ready() || ring_.sq_ready();
+            };
+            // The wait looks for ready events before it sleeps, so nobody has to ask ahead of it.
+            const bool sleep =
+                !ready() &&
+                /* TOMO_TOOL_R7 park_before */
+                !fused_executor_->long_yield_park_pending() /* TOMO_TOOL_END park_before */
 #if TOMO_STRICT_BUILD
-                        && !order_pending
+                && !order_pending
 #endif
-                        ) {
-#ifdef TOMO_SIGNALACCT_WITNESS
-                        tenure.park();
-#endif
-                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
-                        database_work.park();
-                        epoll_pass<HasUnix, HasTls, Fused>(wait_ms);
-                        database_work.resume();
-                    }
-                } else if (!wb_busy_ready && !local_io_ready && !credit_room && !retry_ready && !self_->any_io_inbound()) {
+                ;
+            int events = 0;
+            if (sleep) {
+                if (wb_groups) wb_groups->awake = 0;
+                // Releasing a burst can consume the remainder of this deadline, and leave the rest of
+                // the work to the cron.
+                if (receive_quiet()) {
+                    receive_idle<kEp>();
+                    deadline = std::min(deadline, cron_deadline_ns());
+                }
+                const uint64_t stamp = now_ns();
+                if (deadline > stamp) {
+                    // Only a blocking wait leaves the map scope and counts as a park.
+                    database_work.park();
+                    pull::Period::park();
 #ifdef TOMO_SIGNALACCT_WITNESS
                     tenure.park();
 #endif
-                    IdleStats::note(srv_->idle_stats(self_->id()).parks);
-                    database_work.park();
-                    epoll_pass<HasUnix, HasTls, false>(wait_ms);
+                    IdleStats::note(idle_stats.parks);
+#ifdef TOMO_PARK_NET_MS
+                    const bool selected = ring_.sample().begin(stamp);
+#endif
+                    const uint64_t left =
+                        deadline == UINT64_MAX ? Ring::kNoTimeout : deadline - stamp;
+                    idle_stats.waits.store(true, std::memory_order_release);
+                    if constexpr (kEp)
+                        events = ep_.wait_ns(left);
+                    else
+                        events = ring_.submit_and_wait_ns(1, left);
+                    idle_stats.waits.store(false, std::memory_order_relaxed);
+#ifdef TOMO_PARK_NET_MS
+                    if (selected)
+                        ring_.finish_sample(
+                            events,
+                            kEp && events == 1 && ur_kind(ep_.event(0).data.u64) == UrKind::Wake);
+#endif
                     database_work.resume();
+                    if (const uint32_t took = self_->since_rung()) {
+                        awake_.woken(took);
+                        idle_stats.wake_ns.store(awake_.cost, std::memory_order_relaxed);
+                    }
+                    if (events == (kEp ? 0 : -ETIME)) idle_timer_return(wb_groups, timer_due);
                 }
-            } else {
-                if constexpr (Fused) {
-                    if (!wb_busy_ready && !local_io_ready && !credit_room && !blocking_owed && !retry_ready &&
-                        !fused_executor_->fused_owner_ready() &&
-                        !self_->any_fused_inbound() &&
-                        !fused_executor_->long_yield_park_pending()
-#if TOMO_STRICT_BUILD
-                        && !order_pending
-#endif
-                        ) {
-#ifdef TOMO_SIGNALACCT_WITNESS
-                        tenure.park();
-#endif
-                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
-                        database_work.park();
-                        ring_.submit_and_wait(1, wait_ms);
-                        database_work.resume();
-                    } else
-                        ring_.submit_and_reap();
-                } else {
-                    if (!wb_busy_ready && !local_io_ready && !credit_room && !retry_ready && !self_->any_io_inbound()) {
-#ifdef TOMO_SIGNALACCT_WITNESS
-                        tenure.park();
-#endif
-                        IdleStats::note(srv_->idle_stats(self_->id()).parks);
-                        database_work.park();
-                        ring_.submit_and_wait(1, wait_ms);
-                        database_work.resume();
-                    } else
-                        ring_.submit_and_reap();
-                }
+            } else if constexpr (!kEp) {
+                // A task-run or overflow indication requires an enter
+                // even if the issuer prepared no SQEs on this pass.
+                ring_.submit_and_reap();
             }
             if constexpr (Fused) {
-                // Become active conservatively before sampling the epoch. With the retirement RMW
-                // and grace scan in the same seq-cst order, a reclaimer either sees this old tick
-                // and waits or completed while we were parked; the epoch sample then acquires that
-                // unlink before any later foreign slot probe.
-                if (__builtin_expect(srv_->read_local_enabled(), false)) {
-                    self_->resume_read_local_tick();
-                    self_->publish_read_local_tick(srv_->read_local_epoch());
-                }
+                // Wake itself acquires no foreign pointers. The first capture
+                // performs the SC resume and sampling sequence, even in strict v1.
+                if (__builtin_expect(srv_->read_local_enabled(), false))
+                    self_->require_read_local_quiescent();
             }
-            self_->clear_blocked();
+            if (idle_stats.audit_state() == IdleStats::Off) self_->clear_blocked();
+            // Consume each ET batch once, after reacquiring the map and
+            // leaving the read-local parked state.
+            if constexpr (kEp)
+                if (events > 0) epoll_pass<HasUnix, HasTls, Fused>(events);
         }
         if constexpr (Fused) {
             if (fused_executor_) fused_executor_->long_yield_rotation(true);
         }
+        idle_audit_end(idle_stats);  // a stopped worker is not asleep
         // Phase 7: end the tenure, park read-local state, and finish deferred reclamation.
-        const auto io_tenure = tenure.finish(self_->role() != Role::Ifid,
-                                             self_->stop_flag().load(std::memory_order_relaxed));
+        const auto io_tenure =
+            tenure.finish(false, self_->stop_flag().load(std::memory_order_relaxed));
+        if (account) account_period.beat(io_tenure.end_ns, account->route());
         if constexpr (Fused) {
             // The read loop is over for this tenure. Teardown may take longer than another
             // owner's bounded retire queue can tolerate, but it performs no foreign store probe.
@@ -1108,12 +1092,37 @@ private:
         // steps so TlsConn/SSL/BIO ownership is released before shutdown accounting is printed.
         reap_dead();
         reap_dead();
-        wb_clock_.latency = nullptr;  // stack estimator ends with this IO tenure
     }
 
     // ---- submission -----------------------------------------------------------------------------
+    static constexpr unsigned kListenerKinds = 3;
+    static constexpr unsigned accept_bit(UrKind kind) {
+        return kind == UrKind::Accept ? 1 : kind == UrKind::TlsAccept ? 2 : 4;
+    }
+    uint64_t accept_generation(UrKind kind) const {
+        // Unix is installed once, never replaced by CONFIG.
+        return kind == UrKind::UnixAccept  ? 0
+               : kind == UrKind::TlsAccept ? tls_accept_generation_
+                                           : accept_generation_;
+    }
+    uint64_t accept_tag(UrKind kind, bool next = false) const {
+        return ur_tag(kind, reinterpret_cast<void*>(accept_generation(kind) + next));
+    }
+    void advance_accept(UrKind kind) {
+        auto& generation = kind == UrKind::Accept ? accept_generation_ : tls_accept_generation_;
+        generation = reinterpret_cast<uintptr_t>(ur_ptr<void>(accept_tag(kind, true)));
+    }
+    int listener_fd(UrKind kind) const {
+        return kind == UrKind::UnixAccept  ? unix_listen_fd_
+               : kind == UrKind::TlsAccept ? tls_listen_fd_
+                                           : listen_fd_;
+    }
     void arm_accept(UrKind kind) {
-        if (self_->role() != Role::Ifid || accept_quiescing_) return;
+        if (accept_quiescing_ || accept_armed_ref(kind) || listener_fd(kind) < 0) return;
+        if (accept_syscall_ & accept_bit(kind)) {
+            backoff_accept(kind);
+            return;
+        }
         const bool unix_socket = kind == UrKind::UnixAccept;
         const bool tls_socket = kind == UrKind::TlsAccept;
         io_uring_sqe* s = ring_.sqe();
@@ -1130,12 +1139,11 @@ private:
                 accept_pending_ = true;
             return;
         }
-        const int listener = unix_socket  ? unix_listen_fd_
-                             : tls_socket ? tls_listen_fd_
-                                          : listen_fd_;
-        io_uring_prep_multishot_accept(s, listener, nullptr, nullptr, 0);
-        s->user_data =
-            ur_tag(kind, reinterpret_cast<void*>(static_cast<uintptr_t>(accept_generation_)));
+        if (accept_single_ & accept_bit(kind))
+            io_uring_prep_accept(s, listener_fd(kind), nullptr, nullptr, 0);
+        else
+            io_uring_prep_multishot_accept(s, listener_fd(kind), nullptr, nullptr, 0);
+        s->user_data = accept_tag(kind);
         accept_armed_ref(kind) = true;
         if (unix_socket)
             unix_accept_pending_ = false;
@@ -1163,11 +1171,23 @@ private:
     uint64_t queued_query_bytes(const Client& c) const {
         const auto* pass = pass_request_states[self_->id()].get();
         return (pass ? pass->queued(&c) : 0) +
-               (__builtin_expect(c.multi_session() != nullptr, false) ? multi_session_query_bytes(c) : 0);
+               (__builtin_expect(c.multi_open(), false) ? multi_session_query_bytes(c) : 0);
     }
     bool query_buffer_exceeded(const Client& c) const {
         return c.query_buffer_exceeded(query_buffer_limit(c), queued_query_bytes(c)) &&
-               note_query_limit_disconnect_once(c);
+               query_limit_reached(c) && note_query_limit_disconnect_once(c);
+    }
+    // The limit is for one command, as in Redis, which parses before it reads on and so never
+    // holds complete commands that wait. Here bytes can arrive faster than their connection is
+    // parsed, and what the read buffer did not take waits in line (parked, by the multishot
+    // receive). Those bytes count once the parser has found the command before them incomplete:
+    // then they are its continuation. Behind input that the parser has not looked at they may be
+    // commands of their own, which the receive window bounds and nothing closes.
+    [[gnu::noinline, gnu::cold]] bool query_limit_reached(const Client& c) const {
+        const auto* pass = pass_request_states[self_->id()].get();
+        const uint64_t parked = pass ? pass->queued(&c) : 0;
+        return c.receive_partial() ||
+               c.query_buffer_exceeded(query_buffer_limit(c), queued_query_bytes(c) - parked);
     }
     [[gnu::noinline, gnu::cold]] bool note_query_limit_disconnect_once(const Client& c) const {
         // epoll defers teardown until its active-set walk ends; the same client can be
@@ -1175,29 +1195,134 @@ private:
         if (c.closing() || c.dead()) return true;
         for (const Client* queued : epoll_closes_)
             if (queued == &c) return true;
+        std::fprintf(stderr, "Closing client id=%llu that reached max query buffer length\n",
+                     static_cast<unsigned long long>(c.id()));
         return note_query_limit_disconnect();
+    }
+
+    // "POST" or "Host:" came where a command belongs. As Redis: one line in the log per minute, and
+    // the connection ends with nothing more sent, also no reply of the same burst.
+    [[gnu::noinline, gnu::cold]] void close_cross_protocol(Client* c) {
+        static std::atomic<int64_t> logged_s{-61};
+        sockaddr_storage local{};
+        socklen_t length = sizeof(local);
+        const bool unix_socket =
+            ::getsockname(c->fd(), reinterpret_cast<sockaddr*>(&local), &length) == 0 &&
+            local.ss_family == AF_UNIX;
+        int64_t last = logged_s.load(std::memory_order_relaxed);
+        const int64_t now = now_ns() / 1000000000;
+        if (now - last > 60 &&
+            logged_s.compare_exchange_strong(last, now, std::memory_order_relaxed))
+            std::fprintf(
+                stderr,
+                "Possible SECURITY ATTACK detected. It looks like somebody is sending POST or "
+                "Host: commands to TomoKV. This is likely due to an attacker attempting to use "
+                "Cross Protocol Scripting to compromise your instance. Connection from %s "
+                "aborted.\n",
+                socket_address(c->fd(), unix_socket, true).c_str());
+        force_close_client(c);
+    }
+
+    // A nap is not idleness. Under a moderate load a worker sleeps between any two requests, and
+    // giving its receive memory back each time cost a cancel and a new receive for nearly every
+    // request. It goes back when a whole background beat (hz) has brought no input.
+    bool receive_quiet() {
+        const auto input = self_->sig().net_input_bytes.load(std::memory_order_relaxed);
+        if (input == quiet_input_ && cached_now_ms_ < quiet_beat_ms_) return false;
+        const bool quiet = input == std::exchange(quiet_input_, input);
+        quiet_beat_ms_ = cached_now_ms_ + 1000 / worker_hz();
+        receive_rests_ = quiet;
+        return quiet;
+    }
+
+    // Runs only after the idle path has armed and rechecked all readiness sources.
+    // An armed raw pointer is cancelled, never relocated here. The
+    // original terminal CQE retries the trim before any new arm.
+    template <bool kEp>
+    void receive_idle() {
+        release_packed_rows();
+        if constexpr (!kEp) msr_idle();
+        for (Client* c : self_->clients()) {
+            if (c->closing() || c->dead() || c->has_input() || c->msr_held() ||
+                c->capacity_wait() || c->parse_backpressure() || find_client_migration(c))
+                continue;
+            TlsConn* tls = tls_engine(c);
+            if (tls && tls->input_pending()) continue;
+            c->receive_drain();
+            if (c->rcap() <= kRbufInitial) continue;
+            const bool pinned = !kEp && c->recv_armed() && !c->msr_armed() &&
+                                (!tls || tls->ktls()) && !receive_eof_pending(c);
+            if (!idle_buffers_.trim_input(*c, pinned)) continue;
+            if (auto* sqe = ring_.sqe()) {
+                io_uring_prep_cancel64(sqe, ur_tag(UrKind::Recv, c), 0);
+                sqe->user_data = ur_tag(UrKind::MigrateCancel, nullptr);
+            }
+        }
+    }
+
+    // Apply the demand limit to new reads only. The crossing frame can
+    // extend once per actual parser observation, never once per recv().
+    char* receive_space(Client* c, size_t& avail) {
+        const size_t room = c->receive_room();
+        if (!room) {
+            avail = 0;
+            return nullptr;
+        }
+        // A tail too short for what the last window brought would cut the next batch in two, and
+        // its replies with it. Better a new block; the old one stays with the commands that read it.
+        const size_t tail = std::max<size_t>({1, c->rlen() - c->rpos(), c->receive_brought()});
+        const size_t want = std::min(room, c->rlen() == c->rcap() ? 2 * c->rcap() : tail);
+        auto* p = c->read_space(want, avail, true, proto_max_bulk_len_, query_buffer_limit(*c),
+                                queued_query_bytes(*c));
+        avail = std::min(avail, room);
+        return p;
+    }
+
+    // A window ends when all that came is parsed, even while a reply still pins its block.
+    // Whether the peer has more in the socket does not matter to it, so nobody asks the kernel.
+    template <bool kEp>
+    void receive_frontier(Client* c, TlsConn* tls) {
+        if (c->has_input()) {
+            c->receive_left();  // what the visit took, for a parser that does not keep up
+            // The visit has left more than the credit allows. If more arrives now, the request
+            // ends and the socket keeps the rest (msr_place). Ending it here already cost a
+            // cancellation and a new request for every batch that only waited for its turn.
+            c->receive_over(c->msr_armed() && !c->receive_room());
+            return;
+        }
+        if (c->msr_held() || c->closing() || c->dead() || c->capacity_wait() ||
+            c->parse_backpressure())
+            return;
+        const auto& credit = c->receive_credit();
+        if (!credit.used && !credit.exhausted && credit.allowance == kRbufInitial) return;
+        if (tls && tls->input_pending()) {
+            c->receive_queued();
+            return;
+        }
+        c->receive_next();
     }
 
     template <bool kEp>
     void arm_recv(Client* c) {
         if (__builtin_expect(script_busy_active_, false) &&
-            (!script_busy_eligible(c) || c->rob().full())) return;
+            (!script_busy_eligible(c) || c->rob().full()))
+            return;
         if (c->recv_armed() || c->closing() || find_client_migration(c)) return;
         if constexpr (kEp) {
             epoll_recv(c);
             return;
         }
+        if (!c->receive_room() && !(c->msr_flags() & Client::kMsrEof)) return;
         // Multishot receive: one request stays armed across completions (recv_multishot.inc).
         // msr_arm returns true only for a connection in its single-shot state, which takes the
         // plain recv below.
         if (__builtin_expect(msr_on_, false) && c->msr_eligible() && !msr_arm(c)) return;
         size_t avail = 0;
-        // may_grow ONLY at quiescence: realloc moves the buffer that every in-flight argv Slice
-        // points into. See Conn::read_space.
-        const bool may_grow = c->rob().quiesced();
-        char* dst = c->read_space(kRbufInitial, avail, may_grow, proto_max_bulk_len_,
-                                  query_buffer_limit(*c), queued_query_bytes(*c));
-        if (!dst) return;  // no usable space yet: let the ROB drain first
+        char* dst = receive_space(c, avail);
+        if (!dst) {
+            if (c->receive_failed()) force_close_client(c);
+            return;  // otherwise wait for the parser
+        }
         io_uring_sqe* s = ring_.sqe();
         if (!s) {
             self_->sig().sqe_starved++;
@@ -1206,6 +1331,12 @@ private:
         }  // retried from flush_ready next pass
         io_uring_prep_recv(s, c->fd(), dst, avail, 0);
         s->user_data = ur_tag(UrKind::Recv, c);
+        if (c->msr_single()) {
+            c->set_receive_offer(static_cast<uint32_t>(avail));
+            if (recv_bridge(c->msr_streak()))
+                if (auto* state = recv_ring_controls[self_->id()].get())
+                    state->post(c->bridge_epoch());
+        }
         c->set_recv_armed(true);
     }
 
@@ -1218,9 +1349,11 @@ private:
     void epoll_recv(Client* c) {
         for (;;) {
             size_t avail = 0;
-            char* dst = c->read_space(kRbufInitial, avail, c->rob().quiesced(), proto_max_bulk_len_,
-                                      query_buffer_limit(*c), queued_query_bytes(*c));
-            if (!dst) return;  // no usable space: stay un-armed so a later pass retries
+            char* dst = receive_space(c, avail);
+            if (!dst) {
+                if (c->receive_failed()) epoll_request_close(c);
+                return;  // credit exhausted: stay unarmed so a later pass retries
+            }
             const ssize_t n = ::recv(c->fd(), dst, avail, MSG_DONTWAIT);
             if (n > 0) {
                 self_->sig().epoll_recvs++;
@@ -1241,8 +1374,10 @@ private:
                 continue;  // filled the offer: there may be more behind it
             }
             if (n == 0) {
-                if (c->is_tls()) receive_tls_end(c);
-                else receive_fin(c, true);
+                if (c->is_tls())
+                    receive_tls_end(c);
+                else
+                    receive_fin(c, true);
                 return;
             }
             if (errno == EINTR) continue;
@@ -1250,8 +1385,10 @@ private:
                 c->set_recv_armed(true);
                 return;
             }
-            if (c->is_tls() && errno == EIO) receive_tls_end(c);
-            else epoll_request_close(c);
+            if (c->is_tls() && errno == EIO)
+                receive_tls_end(c);
+            else
+                epoll_request_close(c);
             return;
         }
     }
@@ -1261,7 +1398,8 @@ private:
     void /* TOMO_TOOL_BIND arm_tls_recv */ arm_tls_recv(Client* c) {
         ScriptBusyTransportGuard busy_failure{*this, c};
         if (__builtin_expect(script_busy_active_, false) &&
-            (!script_busy_eligible(c) || c->rob().full())) return;
+            (!script_busy_eligible(c) || c->rob().full()))
+            return;
         if (c->recv_armed() || c->closing()) return;
         TlsConn* tls = tls_engine(c);
         if (!tls || tls->input_ended || !tls->memory_bio()) return;
@@ -1277,10 +1415,11 @@ private:
         // a request/response client until it happens to send unrelated bytes.
         if (tls->input_pending()) return;
         char* dst = nullptr;
-        const int avail = tls->reserve_input(dst, kRbufInitial);
+        const int avail = tls->reserve_input(dst, SSL3_RT_MAX_PLAIN_LENGTH);
         if (avail <= 0) return;
         if constexpr (kEp) {
-            const ssize_t n = ::recv(c->fd(), dst, static_cast<size_t>(avail), MSG_DONTWAIT);
+            const ssize_t n = retry_interrupted(
+                [&] { return ::recv(c->fd(), dst, static_cast<size_t>(avail), MSG_DONTWAIT); });
             if (n > 0) {
                 self_->sig().epoll_recvs++;
                 on_tls_recv<kEp, Fused>(c, static_cast<int>(n));
@@ -1288,11 +1427,13 @@ private:
             }
             tls->abandon_input();
             if (n == 0) {
-                if (!tls->handshaking()) receive_tls_end(c);
-                else epoll_request_close(c);
+                if (!tls->handshaking())
+                    receive_tls_end(c);
+                else
+                    epoll_request_close(c);
                 return;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 c->set_recv_armed(true);
                 return;
             }
@@ -1319,7 +1460,7 @@ private:
     // instead of spinning drive_tls until the peer moves.
     template <bool kEp>
     void arm_tls_socket_poll(Client* c, TlsOp wanted) {
-        if (c->closing()) return;
+        if (c->transport_lost()) return;  // an orderly close still waits to write
         TlsConn* tls = tls_engine(c);
         if (!tls || tls->poll_armed(wanted)) return;
         if constexpr (kEp) {
@@ -1368,23 +1509,28 @@ private:
     // drains payloads that arrived after its earlier drain.
     /* TOMO_TOOL_FUNCTION epoll_pass */
     template <bool HasUnix, bool HasTls, bool Fused = false>
-    uint32_t /* TOMO_TOOL_BIND epoll_pass */ epoll_pass(int timeout_ms) {
+    uint32_t /* TOMO_TOOL_BIND epoll_pass */ epoll_pass(int received) {
         std::vector<epoll_event> deferred;
         deferred.swap(script_busy_epoll_);
-        const int n = ep_.wait(deferred.empty() ? timeout_ms : 0);
+        const int n = received > 0 ? received : ep_.wait(0);
         if (n <= 0 && deferred.empty()) return 0;
+        pull::Period::epoll_ready();
         self_->sig().epoll_events += static_cast<uint64_t>(n);
         uint32_t work = 0;
         for (size_t i = 0; i < size_t(n) + deferred.size(); i++) {
-            const epoll_event& ev = i < deferred.size() ? deferred[i] : ep_.event(i - deferred.size());
+            const epoll_event& ev =
+                i < deferred.size() ? deferred[i] : ep_.event(i - deferred.size());
             switch (ur_kind(ev.data.u64)) {
                 case UrKind::Accept:
+                    if (ev.data.u64 != accept_tag(UrKind::Accept)) break;
                     work += epoll_accept<true, Fused>(UrKind::Accept);
                     break;
                 case UrKind::TlsAccept:
+                    if (ev.data.u64 != accept_tag(UrKind::TlsAccept)) break;
                     if constexpr (HasTls) work += epoll_accept<true, Fused>(UrKind::TlsAccept);
                     break;
                 case UrKind::UnixAccept:
+                    if (ev.data.u64 != accept_tag(UrKind::UnixAccept)) break;
                     if constexpr (HasUnix) work += epoll_accept<true, Fused>(UrKind::UnixAccept);
                     break;
                 case UrKind::Wake:
@@ -1399,6 +1545,7 @@ private:
                     break;
                 case UrKind::DatabaseWake:
                     srv_->databases().consume_wake(self_->id(), ring_);
+                    self_->sig().wakes_recv++;
                     work++;
                     break;
                 case UrKind::Shutdown:
@@ -1407,7 +1554,6 @@ private:
                     break;
                 case UrKind::Recv: {
                     Client* c = ur_ptr<Client>(ev.data.u64);
-                    // During FLIP preflight the fd may already be registered here while source
                     // ownership is still live. Do not touch even a flag until the owner edge.
                     if (!c || c->ifid_thread() != self_->id() || c->dead() ||
                         c->wb_slot() == Client::kWbMigrationInstalling || find_client_migration(c))
@@ -1415,7 +1561,8 @@ private:
                     // EPOLLERR/EPOLLHUP are folded into the read side on purpose: the recv that
                     // follows returns 0 or the real errno, and close_client is then reached through
                     // the one path that already knows how to tear a connection down.
-                    if ((ev.events & EPOLLRDHUP) && (!c->is_tls() || !tls_engine(c))) receive_fin(c, false);
+                    if ((ev.events & EPOLLRDHUP) && (!c->is_tls() || !tls_engine(c)))
+                        receive_fin(c, false);
                     if (ev.events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
                         c->set_recv_armed(false);
                     if (ev.events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) enqueue_serve(c);
@@ -1438,7 +1585,6 @@ private:
                     break;
                 }
                 default:
-                    work += fliplisten_epoll(ev.data.u64);
                     break;
             }
         }
@@ -1514,6 +1660,8 @@ private:
                     break;
                 case UrKind::DatabaseWake:
                     srv_->databases().consume_wake(self_->id(), ring_);
+                    self_->sig()
+                        .wakes_recv++;  // a message like any other, on a descriptor of its own
                     break;
                 case UrKind::Shutdown:
                     if (!self_->stop_flag().load(std::memory_order_relaxed)) {
@@ -1537,13 +1685,13 @@ private:
                 case UrKind::Close:
                     break;
                 case UrKind::MigrateCancel:
+                    migration_cancel_result(cqe->user_data, cqe->res);
                     break;
                 case UrKind::TlsReadPoll:
                     break;
                 case UrKind::TlsWritePoll:
                     break;
                 default:
-                    fliplisten_cqe(cqe);
                     break;
             }
         } else {
@@ -1585,6 +1733,8 @@ private:
                     break;
                 case UrKind::DatabaseWake:
                     srv_->databases().consume_wake(self_->id(), ring_);
+                    self_->sig()
+                        .wakes_recv++;  // a message like any other, on a descriptor of its own
                     break;
                 case UrKind::Shutdown:
                     if (!self_->stop_flag().load(std::memory_order_relaxed)) {
@@ -1608,9 +1758,9 @@ private:
                 case UrKind::Close:
                     break;
                 case UrKind::MigrateCancel:
+                    migration_cancel_result(cqe->user_data, cqe->res);
                     break;
                 default:
-                    fliplisten_cqe(cqe);
                     break;
             }
         }
@@ -1630,59 +1780,32 @@ private:
         return accept_armed_;
     }
 
-#if TOMO_SPLIT_BUILD
-    bool accepts_quiesced() const { return fliplisten_quiet(); }
-#endif
-
-#if !TOMO_SPLIT_BUILD
-    // Only a FLIP pauses accepts; database boundaries admit (see the split build's body below).
-    static constexpr bool accepts_paused() { return false; }
-#else
-    bool accepts_paused() const {
-        const FlipStage stage = srv_->flip_stage();
-        // SWAPDB borrows the dispatch fence, but never converts an IO owner.
-        // Closing accepts here resets a concurrent swapper before its first
-        // command. Admit it normally; its unconsumed frames obey the
-        // execution boundary, including after this IO acknowledged the drain.
-        // Use one stage snapshot so admission cannot mix two transitions.
-        if constexpr (!kSingleDatabase)
-            if (stage >= FlipStage::DatabaseIoDrain && stage <= FlipStage::DatabaseRun)
-                return false;
-        return stage != FlipStage::Idle;
-    }
-
-    void quiesce_accepts_for_conversion() { fliplisten_quiesce(); }
-
-    bool restore_accepts_after_rollback() {
-        // Admission and rearming follow the rollback acknowledgement barrier.
-        return accepts_quiesced();
-    }
-#endif
-
     /* TOMO_TOOL_FUNCTION on_accept */
     template <bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND on_accept */ on_accept(io_uring_cqe* cqe, UrKind kind) {
         io_uring_cqe saved = *cqe;
         cqe = &saved;
-        const uint64_t generation = reinterpret_cast<uintptr_t>(ur_ptr<void>(cqe->user_data));
-        if (generation != accept_generation_ || self_->role() != Role::Ifid) {
-            fliplisten_stale(cqe, kind);
+        if (cqe->user_data != accept_tag(kind)) {
+            listener_stale(cqe, kind);
             return;
         }
         if (cqe->res < 0) {
             // Report failed accepts: without the error a resource limit can look like a hung listener.
             self_->sig().accept_err++;
-            if (cqe->res == -EMFILE || cqe->res == -ENFILE) {
-                accept_armed_ref(kind) = false;
-                backoff_accept(kind);
-                return;
+            if (cqe->flags & IORING_CQE_F_MORE) return;
+            accept_armed_ref(kind) = false;
+            const int error = -cqe->res;
+            if (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP) {
+                if (!(accept_single_ & accept_bit(kind))) {
+                    accept_single_ |= accept_bit(kind);
+                    arm_accept(kind);
+                    return;
+                }
+                // A kernel without ACCEPT can still serve the listener via
+                // a nonblocking syscall from the owner timer.
+                accept_syscall_ |= accept_bit(kind);
             }
-            rearm_accept(cqe, kind);
-            return;
-        }
-        if (accepts_paused()) {
-            fliplisten_retain(cqe->res, kind);
-            rearm_accept(cqe, kind);
+            backoff_accept(kind);
             return;
         }
         admit_fd<kEp, Fused>(cqe->res, kind);
@@ -1695,7 +1818,6 @@ private:
     /* TOMO_TOOL_FUNCTION epoll_accept */
     template <bool kEp, bool Fused = false>
     uint32_t /* TOMO_TOOL_BIND epoll_accept */ epoll_accept(UrKind kind) {
-        if (accepts_paused()) return 0;
         const int listener = kind == UrKind::UnixAccept  ? unix_listen_fd_
                              : kind == UrKind::TlsAccept ? tls_listen_fd_
                                                          : listen_fd_;
@@ -1704,18 +1826,15 @@ private:
         for (;;) {
             const int fd = ::accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (fd < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EMFILE || errno == ENFILE) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                     self_->sig().accept_err++;
                     backoff_accept(kind);
-                    return taken;
                 }
-                if (errno != EAGAIN && errno != EWOULDBLOCK) self_->sig().accept_err++;
                 return taken;
             }
             taken++;
             admit_fd<kEp, Fused>(fd, kind);
-            if (__builtin_expect(script_busy_active_, false) && taken >= kRobWindow) return taken;
+            if (taken >= kRobWindow) return taken;
         }
     }
 
@@ -1725,18 +1844,11 @@ private:
     /* TOMO_TOOL_FUNCTION admit_fd */
     template <bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND admit_fd */ admit_fd(int fd, UrKind kind) {
-        if (accepts_paused()) {
-            fliplisten_retain(fd, kind);
-            return;
-        }
         admit_retained_fd<kEp, Fused>(fd, kind);
     }
 
-    // Take an accepted fd on this IO worker, reserve the global client slot, then adopt it
-    // or release-post a Unix handoff. Requires a listener kind matching the fd and live IO
-    // placement. Admission/allocation/TLS refusal closes the fd and cancels the reservation;
-    // a full handoff channel retains the Client in pending_handoffs_ for retry. Container
-    // allocation exceptions are not recovered in this method.
+    // Reserve a global slot and choose a destination before attaching TLS.
+    // A full channel leaves the fd and its reservation on pending_handoffs_.
     /* TOMO_TOOL_FUNCTION admit_retained_fd */
     template <bool kEp, bool Fused = false>
     __attribute__((always_inline)) void /* TOMO_TOOL_BIND admit_retained_fd */ admit_retained_fd(
@@ -1744,11 +1856,6 @@ private:
         const bool unix_socket = kind == UrKind::UnixAccept;
         const bool tls_socket = kind == UrKind::TlsAccept;
         NapiAccept placement(fd, self_->id(), !unix_socket, retained);
-        self_->sig().accepts++;
-        if (tls_socket)
-            self_->sig().tls_accepts++;
-        else
-            self_->sig().plain_accepts++;
         // Redis admits exactly maxclients. IO threads accept concurrently, so the slot is
         // reserved before any other admission work and every later refusal releases it.
         if (!srv_->client_reserve()) {
@@ -1785,17 +1892,14 @@ private:
             srv_->client_reserve_cancel();
             return;
         }
+        // Redis counts a connection once both refusals above are behind it.
+        self_->sig().accepts++;
+        if (tls_socket)
+            self_->sig().tls_accepts++;
+        else
+            self_->sig().plain_accepts++;
         auto* c = new (std::nothrow) Client(fd);
-        if (!c) {
-            ::close(fd);
-            self_->sig().accept_err++;
-            srv_->client_reserve_cancel();
-            return;
-        }
-        // Read-local sidecars are allocated on the first write after a local read arms the
-        // connection, by its IO owner. Idle and pure-read clients need no write-ring allocation.
-        // Allocation failure there uses the unarmed contract without rejecting this connection.
-        if (tls_socket && !attach_tls(c)) {
+        if (!c || !c->rbuf()) {
             delete c;
             ::close(fd);
             self_->sig().accept_err++;
@@ -1805,71 +1909,114 @@ private:
         c->set_authenticated(!srv_->requirepass_enabled());
         c->set_acl_user_idx(kAclDefaultUser);
         c->set_id(srv_->next_client_id().fetch_add(1, std::memory_order_relaxed));
-        if (__builtin_expect(accept_balance_ != 0, false) && !tls_socket &&
-            (unix_socket || !srv_->cfg().net_incoming_cpu)) {
-            const uint32_t target = accept_balance_target();
-            placement.owner(target);
-            c->set_ifid_thread(target);
-            if (target == self_->id())
-                adopt_client<kEp, Fused>(c, unix_socket);
-            else if (!srv_->thread(target).post_client(self_->id(), c, ring_, self_->sig()))
-                pending_handoffs_.push_back(c);
-        } else if (unix_socket) {
-            const auto& ios = srv_->placement().ifid_threads();
-            const uint32_t target = ios[unix_rr_++ % ios.size()];
-            c->set_ifid_thread(target);
-            if (target == self_->id())
-                adopt_client<kEp, Fused>(c, true);
-            else if (!srv_->thread(target).post_client(self_->id(), c, ring_, self_->sig()))
-                pending_handoffs_.push_back(c);
-        } else {
-            c->set_ifid_thread(self_->id());
-            adopt_client<kEp, Fused>(c, false, tls_socket);
-        }
-    }
-
-    // Accept-only approximate loads, not an instantaneous snapshot of two atomics.
-    // Read reservations first: observing a release also observes the preceding adopted
-    // count. A concurrent adoption can temporarily count twice, never needs a reader retry.
-    // CAS prevents publishing against the same observed reservation word; four failed
-    // attempts fall back locally. This is not a hard bound on simultaneous accept skew.
-    [[gnu::cold, gnu::noinline]] uint32_t accept_balance_target() {
-        const uint32_t own = self_->id();
-        const auto& ios = srv_->placement().ifid_threads();
-        for (unsigned attempt = 0; attempt < 4; ++attempt) {
-            const uint32_t own_pending = srv_->accept_inflight(own);
-            const uint64_t own_load = uint64_t(own_pending) + self_->client_count();
-            uint32_t best = own, seen = own_pending;
-            uint64_t best_load = own_load;
-            const uint32_t start = accept_scan_++ % ios.size();
-            for (uint32_t i = 0; i < ios.size(); ++i) {
-                const uint32_t tid = ios[(start + i) % ios.size()];
-                const uint32_t pending = srv_->accept_inflight(tid);
-                const uint64_t load = uint64_t(pending) + srv_->thread(tid).client_count();
-                if (load < best_load) {
-                    best = tid;
-                    best_load = load;
-                    seen = pending;
+        const auto own = self_->id();
+        const auto accept_balance_target = [&]() -> uint32_t {
+            std::lock_guard guard(AcceptBook::mutex);
+            const int cpu = srv_->cfg().pin_threads ? placement.cpu() : -1;
+            const auto [chosen, homed] = this->accept_balance_target(cpu);
+            if (chosen == own) reserve_accept(own);
+            c->set_homed(homed);
+            return chosen;
+        };
+        const uint32_t target = accept_balance_target();
+        placement.owner(target);
+        c->set_ifid_thread(target);
+        if (target != own) {
+            // Only fresh accepts use the unclaimed client inbox. This marker
+            // names no TLS engine. Consume it before adoption or joined cleanup.
+            if (tls_socket) c->set_tls_slot(kPendingAcceptTls);
+            if (srv_->thread(target).post<Door::Client>(*self_, ring_, c) == Posted::Kept) {
+                try {
+                    pending_handoffs_[target].push_back(c);
+                } catch (const std::bad_alloc&) {
+                    srv_->accept_handoff_landed(target);
+                    reject_uninstalled(c);
                 }
             }
-            if (best == own || own_load < best_load + accept_balance_) return own;
-            if (srv_->accept_inflight_cas(best, seen, seen + 1)) return best;
+            return;
         }
-        return own;
+        AcceptBook::Landing landing(srv_, target);
+        if (!tls_socket || (tls_context_ && attach_tls(c)))
+            adopt_client<kEp, Fused>(c, unix_socket, tls_socket);
+        else
+            reject_uninstalled(c);
     }
 
-    // Only fresh inbox entries own an accept reservation; completions/null hints do not.
-    // Retain it through adoption, including epoll failure/close and immediate receive EOF.
-    // No interval before add_client or before failure disposal loses the connection count.
+    using AcceptBook = accept_place::Book<Server, kMaxThreads>;
+    static constexpr uint32_t kPendingAcceptTls = Client::kNoTlsSlot - 1;
+
+    void reject_uninstalled(Client* c) {
+        ::close(c->fd());
+        delete c;
+        self_->sig().accept_err++;
+        srv_->client_reserve_cancel();
+    }
+
+    void reserve_accept(uint32_t tid) {
+        // The already reserved maxclients slot bounds this increment.
+        srv_->accept_inflight_[tid].fetch_add(1, std::memory_order_release);
+    }
+
+    // What the workers have more to do than their connections say, in connections. Without a balancer nobody
+    // knows, and it is nothing. Asked once per pass at most.
+    const auto& accept_burdens() {
+        const auto pass = self_->sig().iterations;
+        if (auto* pulls = srv_->shard_pulls(); pulls && accept_burdens_pass_ != pass) {
+            accept_burdens_pass_ = pass;
+            Server::PullHost host{*srv_, self_->id()};
+            pulls->burdens(host, self_->id(), now_ns(), accept_burdens_);
+        }
+        return accept_burdens_;
+    }
+    // Caller holds the decision lock through the local reservation too. The worker with the least work,
+    // unless the one whose core gets the packets may keep it (accept_place.h). Keep an
+    // equally local accept on the accepting worker to avoid a post. The second value: there is such a one.
+    [[gnu::cold, gnu::noinline]] std::pair<uint32_t, bool> accept_balance_target(int cpu = -1) {
+        const uint32_t own = self_->id();
+        const auto& ios = srv_->placement().ifid_threads();
+        uint32_t best = own;
+        const auto& more = accept_burdens();
+        const auto work = [&](uint32_t tid) {
+            return double(AcceptBook::load(*srv_, tid)) + more[tid];
+        };
+        const auto own_load = work(own);
+        auto load = own_load;
+        auto locality = napi_locality(own, cpu);
+        uint32_t home = locality == NapiLocality::Exact ? own : UINT32_MAX;
+        const uint32_t start = accept_scan_++ % ios.size();
+        for (uint32_t i = 0; i < ios.size(); ++i) {
+            const uint32_t tid = ios[(start + i) % ios.size()];
+            if (tid == own) continue;
+            const auto candidate = work(tid);
+            const auto distance = napi_locality(tid, cpu);
+            if (distance == NapiLocality::Exact) home = tid;
+            if (candidate > load) continue;
+            if (candidate < load || distance > locality) {
+                best = tid;
+                load = candidate;
+                locality = distance;
+            }
+        }
+        if (home != UINT32_MAX && accept_place::stays_home(work(home), load)) best = home;
+        if (best != own) reserve_accept(best);
+        return {best, home != UINT32_MAX};
+    }
+
     template <bool kEp>
     [[gnu::cold, gnu::noinline]] void adopt_accept_handoff(Client* c) {
-        const uint32_t target = c->ifid_thread();
+        AcceptBook::Landing landing(srv_, c->ifid_thread());
+        if (c->tls_slot() == kPendingAcceptTls) {
+            c->set_tls_slot(Client::kNoTlsSlot);
+            if (!tls_context_ || !attach_tls(c)) return reject_uninstalled(c);
+            adopt_client<kEp>(c, false, true);
+            return;
+        }
         sockaddr_storage address{};
         socklen_t length = sizeof(address);
-        const bool unix_socket = ::getsockname(c->fd(), reinterpret_cast<sockaddr*>(&address),
-                                               &length) == 0 && address.ss_family == AF_UNIX;
+        const bool unix_socket =
+            ::getsockname(c->fd(), reinterpret_cast<sockaddr*>(&address), &length) == 0 &&
+            address.ss_family == AF_UNIX;
         adopt_client<kEp>(c, unix_socket);
-        srv_->accept_handoff_landed(target);
     }
 
     std::string socket_address(int fd, bool unix_socket, bool remote) const {
@@ -1946,6 +2093,78 @@ private:
         self_->sig().tls_connections_freed++;
     }
 
+    // Only this IO can admit a frame. The cached parse gate seals the
+    // prefix before the next visit. Wake a dormant reply group on that edge
+    // and latch release for the remainder of the old, finite ROB interval.
+    uint32_t drain_client_request(Client& c, const LbClientMove& move, uint64_t epoch) {
+        if (srv_->lb_epoch() != epoch) return 1;
+        auto& watch = srv_->lb_plan_->sources[self_->id()];
+        if (watch.epoch != epoch || watch.client != move.id) watch = {epoch, move.id};
+        auto refuse = [&](LbStallReason why) {
+            if (srv_->lb_refuse_stalled(epoch, why)) {
+                if (pubsub_sealed_ == c.id()) pubsub_unseal();
+                lb_pause_id_ = 0;
+                mark_active(&c);
+                lb_schedule_wake_all();
+            }
+            return 1u;
+        };
+        if (srv_->lb_timed_out()) return refuse(LbStallReason::PassLimit);
+        if (find_client_migration(&c) || c.closing() || c.dead() || !c.migration_admissible() ||
+            script_busy_pending(&c))
+            return refuse(LbStallReason::ClientState);
+        // A connection can lose the fresh visit altogether. Preserve
+        // bytes already waiting then too, ahead of a racing receive.
+        if (!watch.draining && pass_requests_local && c.has_input()) {
+            auto& pass = *pass_requests_local;
+            if (pass.queued(&c)) return refuse(LbStallReason::Protocol);
+            const auto dispatch = c.rob().dispatch_id();
+            try {
+                auto [it, inserted] = pass.paused.try_emplace(
+                    &c, PassRequests::Gate{c.id(), dispatch, dispatch + kRobWindow,
+                                           c.rlen() - c.rpos(), c.last_interaction_s()});
+                // The cut ends the old group on both terminal paths.
+                it->second.group_begin = dispatch;
+                it->second.room = {};
+            } catch (const std::bad_alloc&) {
+                return refuse(LbStallReason::ClientState);
+            }
+        }
+        // A busy connection is what an overloaded worker has to give, and at any moment it has commands or a reply under
+        // way. Nothing new is read from it, so both end by themselves: wait for them, up to the deadline.
+        if (!watch.draining && (!c.rob().quiesced() || c.send_inflight())) {
+            watch.draining = true;
+            if (c.wb_dormant()) enqueue_serve(&c);
+            if (c.wb_wait_active()) wb_group_release(c, true);
+            for (auto id = c.rob().flush_id(); id < c.rob().dispatch_id(); ++id) {
+                auto& op = c.rob().at(id);
+                if (op.wb_group_valid && wblat::group_end(op, id) == id + 1)
+                    op.wb_group.slow = UINT64_MAX;
+            }
+        }
+        if (watch.draining && (!c.rob().quiesced() || c.serve_pending() || c.send_inflight() ||
+                               !c.nothing_to_write()))
+            return 1;
+        const bool sealed = pubsub_sealed_ == move.id;
+        if (sealed && !pubsub_seal_complete(c)) return 1;
+        std::string error;
+        if (!client_transfer_ready(&c, move.destination, error)) {
+            const auto why = lb_stall_reason(error);
+            if (why == LbStallReason::Executor ||
+                (sealed &&
+                 (why == LbStallReason::DeferredOutput || why == LbStallReason::Protocol)))
+                return 1;
+            return refuse(why);
+        }
+        if (!srv_->lb_acked(move.destination) || !pubsub_seal(c)) return 1;
+        if (!srv_->lb_client_move_started(move.id)) return 1;
+        if (!request_client_transfer(&c, move.destination, error))
+            srv_->lb_client_move_cancelled(move.id);
+        lb_pause_id_ = 0;
+        lb_schedule_wake_all();
+        return 1;
+    }
+
     ClientMigration* find_client_migration(const Client* client) {
         for (ClientMigration& migration : client_migrations_)
             if (migration.client == client) return &migration;
@@ -1990,38 +2209,34 @@ private:
             migration->routing = nullptr;
         }
         const uint64_t client_id = client->id();
+        const bool lifted = migration->rolling_back;
         erase_client_migration(client);
-        srv_->lb_client_move_cancelled(client_id);
+        if (pubsub_sealed_ == client_id) pubsub_unseal();
+        client_budget_refresh(*client);
+        if (!lifted) srv_->lb_client_move_cancelled(client_id);
         client_transfer_failures_++;
         mark_active(client);
         arm_recv<kEp>(client);
     }
 
     // Begin migration on the source IO worker while it still owns client. Require protocol,
-    // executor, and writeback quiescence and a current/prepared destination IO. Reserve local
-    // state and both epoll outcomes before detach; io_uring waits for the original receive.
-    // commit_client_transfer publishes ownership: inside this call for epoll non-FLIP moves,
-    // from service_client_migrations after io_uring's receive fence, or later from
-    // commit_prepared_client_transfers for FLIP. False means preflight refusal with error set
-    // or an epoll preparation rollback with error empty. True means committed, prepared or
-    // waiting for the io_uring receive fence; a synchronous io_uring rollback also returns true.
-    // Rollback-registration inconsistencies abort rather than waive the ownership fence.
     template <bool kEp>
-    bool request_client_transfer_impl(Client* client, uint32_t destination, bool hold_for_commit,
-                                      std::string& error) {
-        if (!client_transfer_ready(client, destination, error, hold_for_commit)) return false;
-#if TOMO_SPLIT_BUILD
-        if (srv_->thread(destination).role() != Role::Ifid &&
-            !(srv_->flip_stage() != FlipStage::Idle &&
-              srv_->flip_final_role(destination) == Role::Ifid)) {
-#else
-        if (srv_->thread(destination).role() != Role::Ifid) {
-#endif
-            error = "destination thread is not a current or prepared IO owner";
+    bool request_client_transfer_impl(Client* client, uint32_t destination, std::string& error) {
+        if (!client_transfer_ready(client, destination, error)) return false;
+        if (srv_->client_lb_signals_enabled() && !srv_->client_detach_guard()) {
+            error = "client census in progress";
+            return false;
+        }
+        if (!pubsub_seal_complete(*client)) {
+            error = "subscriber has deliveries on their way";
             return false;
         }
         if (find_client_migration(client)) {
             error = "connection transfer is already active";
+            return false;
+        }
+        if (!srv_->client_lb_signals_enabled()) {
+            error = "client load balancing is disabled";
             return false;
         }
         if (!srv_->thread(destination).client_transfer_free_slots(self_->id())) {
@@ -2029,8 +2244,17 @@ private:
             return false;
         }
         try {
-            client_migrations_.push_back(ClientMigration{
-                client, destination, false, hold_for_commit, false, false, -1, nullptr, nullptr});
+            auto& move = client_migrations_.emplace_back();
+            move.client = client;
+            move.destination = destination;
+            const auto now = now_ns();
+            const auto deadline = srv_->client_move_deadline(client->id());
+            // At the deadline the move is given up and everybody else goes on. If the kernel has not given the receive
+            // back by then, the connection alone still waits for its buffer. That wait holds up nobody, and it ends
+            // with a shut socket: so it has the long limit, however short the deadline of the move was.
+            move.allowance_ns =
+                std::max(LbAutotune::kMoveTimeoutNs, deadline > now ? deadline - now : 0);
+            move.retry_ns = deadline ? deadline : rounds::add(now, move.allowance_ns);
         } catch (const std::bad_alloc&) {
             error = "could not allocate connection-transfer state";
             return false;
@@ -2045,11 +2269,9 @@ private:
             return false;
         }
 
-        if (client->in_active()) {
-            client->set_in_active(false);
-            active_.erase(client);
-        }
-        capacity_wait_forget(client);  // BUGS9: the destination re-queues it if refused there
+        walk_forget(client);
+        // Enrolled waiters were refused above. capacity_wait_forget also
+        // erases an unframed arrival gate, which must survive either exit.
         if constexpr (kEp) {
             // Reserve BOTH possible outcomes before removing the original source interest. The
             // duplicate is already registered on source: rollback adopts that fd without ADD.
@@ -2093,17 +2315,21 @@ private:
     bool finish_client_transfer(Client* client) {
         ClientMigration* migration = find_client_migration(client);
         if (!migration || client->recv_armed()) return false;
+        const auto deadline = srv_->client_move_deadline(client->id());
+        if (migration->rolling_back || (deadline && now_ns() >= deadline)) {
+            cancel_client_transfer<kEp>(client);
+            return false;
+        }
         // Parked multishot buffers belong to this ring: copy them into the read buffer first.
         if constexpr (!kEp)
             if (__builtin_expect(client->msr_held(), false) && !msr_settle_transfer(client))
                 return false;
-        if (migration->prepared) return true;
         const uint32_t destination = migration->destination;
         ThreadCtx& target = srv_->thread(destination);
-        if (!target.client_transfer_free_slots(self_->id())) return false;
+        if (!target.client_transfer_room(*self_, ring_)) return false;
 
         std::string error;
-        if (!client_transfer_ready(client, destination, error, migration->hold_for_commit)) {
+        if (!client_transfer_ready(client, destination, error) || !pubsub_seal_complete(*client)) {
             cancel_client_transfer<kEp>(client);
             return false;
         }
@@ -2111,16 +2337,12 @@ private:
             cancel_client_transfer<kEp>(client);
             return false;
         }
+        client_budget_refresh(*client);
         migration->catalog = command_client_migration_extract(client);
         if (!migration->catalog) {
             cancel_client_transfer<kEp>(client);
             return false;
         }
-        if (migration->hold_for_commit) {
-            migration->prepared = true;
-            return true;
-        }
-
         return commit_client_transfer<kEp>(client);
     }
 
@@ -2128,13 +2350,19 @@ private:
     bool commit_client_transfer(Client* client) {
         ClientMigration* migration = find_client_migration(client);
         if (!migration || !migration->catalog || client->recv_armed()) return false;
+        // An earlier census pins membership until its last owner has walked.
+        // A later one must see the inbox post before it can send its first
+        // event. pubsub_drain_events waits for installation before that walk.
+        auto census = srv_->client_detach_guard();
+        const auto deadline = srv_->client_move_deadline(client->id());
+        if (!census || (deadline && now_ns() >= deadline)) {
+            if (census) census.unlock();
+            cancel_client_transfer<kEp>(client);
+            return false;
+        }
         if (client->rob().plain_hold().live()) std::abort();
         if (client->msr_held()) std::abort();  // provided buffers never cross rings
         const uint32_t destination = migration->destination;
-#if TOMO_SPLIT_BUILD
-        const bool flip_transfer = migration->hold_for_commit;
-        const bool session_transfer = flip_transfer && client->multi_session();
-#endif
         ThreadCtx& target = srv_->thread(destination);
         if (!target.client_transfer_free_slots(self_->id())) std::abort();
         if constexpr (kEp) {
@@ -2146,63 +2374,80 @@ private:
         }
         void* const catalog = migration->catalog;
         void* const routing = migration->routing;
-        std::vector<PubSubEvent*> rebind_events;
-        client_routing_commit_extract(*migration, rebind_events);
+        client_routing_commit_extract(*migration);
 
         // Everything below was reserved or validated above. The owner store is deliberately last
         // among source touches. A failed transport push after the capacity check is an invariant
         // failure: attempting rollback would make ownership ambiguous.
-        const uint64_t client_id = client->id();
-#if TOMO_SPLIT_BUILD
-        if (flip_transfer) flip_output_detach(client);
-#endif
         wb_group_detach(*client);
         self_->release_wb_slot(client->wb_slot());
         // Destination epoll readiness may arrive as soon as the owner store publishes. This
         // sentinel keeps those events inert until the pre-reserved client/catalog/WB install.
         client->set_wb_slot(Client::kWbMigrationInstalling);
+        scatter_pool_.trim();
         idle_buffers_.forget(client->id());
         if (!self_->remove_client(client)) std::abort();
+
+        // Since the move was asked for, something may have happened here that every connection of a worker is
+        // told of, as the end of a pause. From now on only the destination visits this one.
+        walk_forget(client);
 
         const ClientTransfer transfer{client, catalog, routing, self_->id()};
         // Last source-side touch before the owner store, so the moved connection's cold arm
         // counters land on the thread that will actually be doing the arming from here on.
         client->rob().set_read_local_arm_stats(target.read_local_arm_stats_or_null());
         client_work_fences_.erase(client);
-        client->set_ifid_thread(destination);  // THE single connection ownership edge
-        command_client_directory_move(client_id, destination);
+        tracking_older_forget(client);
+        command_client_budget_move(catalog, *client, destination);
         if (!target.post_client_transfer(self_->id(), transfer, ring_, self_->sig())) std::abort();
-        // These ModifyRequests were allocated while source still owned the connection. Posting
-        // after the owner edge lets every channel home resolve the live destination. The receiver
-        // drains its transfer inbox before pub/sub events, so a newly routed delivery cannot beat
-        // installation of the moved local catalog.
-        for (PubSubEvent* event : rebind_events) {
-            srv_->pubsub_event_created();
-            pubsub_post(event->target_io, event);
-        }
-#if TOMO_SPLIT_BUILD
-        if (flip_transfer) {
-            srv_->flip_note_client_transferred(client_id, destination);
-            if (session_transfer) srv_->flip_note_session_transferred();
-        }
-#endif
+        // The directory and the channel homes still name this IO. The destination changes both
+        // once it has installed the connection. What arrives here until then, and until every IO
+        // has answered its fence, goes on behind the transfer (ClientForwardRoute).
+        census.unlock();
         erase_client_migration(client);  // pointer comparison only; source never dereferences
-        srv_->lb_client_move_committed(client_id, self_->id(), destination);
+        lb_pause_id_ = 0;                // it was for this connection
+        // Installation publishes Idle. Until then no following placement
+        // or snapshot can observe a connection between its two owners.
         return true;
     }
 
-    template <bool kEp>
-    void commit_prepared_client_transfers_impl() {
-        while (!client_migrations_.empty()) {
-            ClientMigration& migration = client_migrations_.back();
-            if (!migration.prepared || !commit_client_transfer<kEp>(migration.client)) std::abort();
+    // The cancel ACK carries an issuer-local attempt number, never a
+    // pointer that could have been freed or re-used. Other cancellation
+    // paths use the zero payload. Only Recv / terminal RecvMulti ends a pin.
+    void migration_cancel_result(uint64_t token, int result) {
+        if (!(token & kUrAddressMask) || result >= 0) return;
+        for (auto& move : client_migrations_) {
+            if (move.cancel_token != token) continue;
+            // One immediate retry per interval. ENOENT can simply mean
+            // the original CQE is waiting for us. Do not spin on it.
+            if (!move.retry_sent) {
+                move.cancel_token = 0;
+                move.retry_sent = true;
+            }
+            return;
         }
     }
 
-    template <bool kEp>
-    void cancel_prepared_client_transfers_impl() {
-        while (!client_migrations_.empty())
-            cancel_client_transfer<kEp>(client_migrations_.back().client);
+    void expire_client_receive(ClientMigration& move, uint64_t now) {
+        auto* c = move.client;
+        if (!move.rolling_back) {
+            // Reopen the unchanged source gate and release global exclusion.
+            // The old receive still owns its buffer. Keep the private record
+            // reachable through close and prohibit rearm until terminal CQ.
+            move.rolling_back = true;
+            if (pubsub_sealed_ == c->id()) pubsub_unseal();
+            srv_->lb_client_move_cancelled(c->id());
+            lb_pause_id_ = 0;
+            mark_active(c);
+        } else if (!move.shutdown_sent) {
+            // A checked retry has itself had a full service interval.
+            // Shutdown forces an outstanding socket read to return. It
+            // does not grant permission to recycle the fd or buffer.
+            move.shutdown_sent = ::shutdown(c->fd(), SHUT_RDWR) == 0 || errno == ENOTCONN;
+        }
+        move.cancel_token = 0;
+        move.retry_sent = false;
+        move.retry_ns = rounds::add(now, move.allowance_ns);
     }
 
     template <bool kEp>
@@ -2223,7 +2468,12 @@ private:
                 continue;
             }
             if constexpr (!kEp) {
-                if (!migration.cancel_submitted) {
+                const auto now = now_ns();
+                const auto deadline = srv_->client_move_deadline(client->id());
+                if (now >= migration.retry_ns ||
+                    (!migration.rolling_back && deadline && now >= deadline))
+                    expire_client_receive(migration, now);
+                if (!migration.cancel_token) {
                     io_uring_sqe* sqe = ring_.sqe();
                     if (!sqe) {
                         self_->sig().sqe_starved++;
@@ -2234,9 +2484,11 @@ private:
                     const bool multishot = client->msr_armed();
                     io_uring_prep_cancel64(
                         sqe, ur_tag(multishot ? UrKind::RecvMulti : UrKind::Recv, client), 0);
-                    sqe->user_data = ur_tag(UrKind::MigrateCancel, client);
+                    if (++next_cancel_token_ > kUrAddressMask) std::abort();
+                    migration.cancel_token =
+                        ur_tag(UrKind::MigrateCancel, nullptr) | next_cancel_token_;
+                    sqe->user_data = migration.cancel_token;
                     if (multishot) client->msr_set(Client::kMsrCancel);
-                    migration.cancel_submitted = true;
                     work++;
                 }
             }
@@ -2252,17 +2504,16 @@ private:
             if (!client || client->ifid_thread() != self_->id()) std::abort();
             if (client->rob().plain_hold().live()) std::abort();
             if (!command_client_migration_install(transfer.catalog)) std::abort();
-            if (!client_routing_install(transfer.routing, client, transfer.source)) std::abort();
             try {
                 self_->add_client(client);
             } catch (...) {
                 std::abort();
             }
             client->set_wb_slot(self_->assign_wb_slot(client));
+            srv_->reorder_learning()->moved();  // invalidate pending hints as well as cached ones
             wb_group_attach(*client);
-#if TOMO_SPLIT_BUILD
-            flip_output_adopt(client);  // LB supplies no held serve: a no-op for LB transfers
-#endif
+            if (!client_routing_install(transfer.routing, client, transfer.source)) std::abort();
+            client_budget_refresh(*client);
             // Epoll's actual registration was installed during reversible preflight. io_uring
             // needs no registration; arm_recv below retries harmless SQ starvation.
             mark_active(client);
@@ -2273,211 +2524,420 @@ private:
     }
 
     bool closing_client_ready(Client* client);
-#if TOMO_SPLIT_BUILD  // FLIP maneuver: output holds, drains, plans and rollback (tomokv-split)
-    bool flip_output_hold();
-    void flip_output_prepare();
-    void flip_output_unhold(Client* client);
-    bool flip_output_plan();
-    void flip_output_release();
-    void flip_output_adopt(Client* client);
-    void flip_output_detach(Client* client);
-    bool flip_output_held(const Client* client) const;
-    void flip_output_observe();
-    bool flip_post_drain() const;
-    uint8_t flip_immovable_kind(const Client* client) const;
-    bool flip_immovable_refused();
-    bool flip_client_drained(const Client* client, bool coordinator) const;
-    bool flip_timers_drained() const;
-    void flip_skip_stayers();
-    bool flip_client_stays(const Client* client) const;
-    void flip_borrow_hold();
-    void flip_borrow_resume();
-    void flip_borrow_release();
-    bool flip_session_drain_refused() const;
-    bool flip_session_close_held();
 
-    bool flip_io_drained() const {
-        if (!script_busy_ends_.empty() || !script_busy_epoll_.empty() ||
-            !script_busy_closes_.empty() || !script_busy_client_posts_.empty()) return false;
-        if (!pending_serve_.empty() || !pending_releases_.empty() || !pending_handoffs_.empty() ||
-            !flip_timers_drained() || !client_migrations_.empty() || !epoll_closes_.empty() ||
-            !dead_next_.empty() || !dead_ready_.empty() || !multi_deferred_.empty() ||
-            !pending_multi_cleanups_.empty() || !pubsub_notification_chains_.empty() ||
-            !self_->io_inbound_quiesced() || srv_->pubsub_inflight() != 0 ||
-            srv_->pubsub_pending() != 0)
-            return false;
-        // close_client removes a connection from ThreadCtx::clients before its
-        // lifetime fence releases live_clients. Such a connection stays active
-        // for retry. Planning before that retry would see a false ownership-count
-        // violation; committing could also strand its cleanup on a former IO.
-        // While this IO's FLIP pin holds (a later drain of the same FLIP), a closing
-        // connection is held BEFORE that removal: it is still owned and counted, it stays
-        // on this surviving IO, and waiting for it here would wait for the FLIP itself.
-        if (!flip_close_pin_)
-            for (Client* client : active_.v)
-                if (client->closing() && !client->dead()) return false;
-        for (Client* client : self_->clients()) {
-            if (flip_close_pin_ && client->closing()) continue;
-            const bool coordinator_op = self_->id() == srv_->flip_coordinator() &&
-                                        client == flip_client_ &&
-                                        flip_epoch_local_ == srv_->flip_epoch();
-            if (!flip_client_drained(client, coordinator_op)) return false;
-        }
-        return true;
-    }
-
-    bool flip_candidate_clients_ready(std::string& error) const {
-        const uint32_t planned = srv_->flip_source_clients(self_->id());
-        for (uint32_t ordinal = 0; ordinal < planned; ordinal++) {
-            Client* client = srv_->flip_client_at(self_->id(), ordinal);
-            if (!client) continue;  // this source retained a durable blocker in its plan row
-            if (client == flip_client_ || client->ifid_thread() != self_->id()) {
-                error = "the weighted FLIP connection set changed after planning";
-                return false;
-            }
-            // Pinned, so still allocated and owned here. A planned connection that is closing
-            // never becomes transferable: it is dropped when this source claims the epoch.
-            if (client->closing()) continue;
-            std::string refused;
-            if (!client_transfer_ready(client, srv_->flip_client_destination(self_->id(), ordinal),
-                                       refused, true)) {
-                error =
-                    refused.empty() ? "a weighted FLIP connection is not transferable" : refused;
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Source side, after this IO claimed the ClientPrepare epoch. A non-null planned entry is
-    // either still pinned here (allocated and owned) or a detached transfer. A closing entry that
-    // is not detached is dropped exactly once: forgotten in the plan row (so it is never read
-    // again once the pin is released) and its quota unit moved off its planned destination.
-    void flip_drop_closing_planned(uint32_t planned, bool converting_to_ex) {
-        for (uint32_t ordinal = 0; ordinal < planned; ordinal++) {
-            Client* client = srv_->flip_client_at(self_->id(), ordinal);
-            if (!client || !client->closing() || find_client_migration(client)) continue;
-            srv_->flip_drop_planned_client(self_->id(),
-                                           srv_->flip_client_destination(self_->id(), ordinal),
-                                           !converting_to_ex);
-            srv_->flip_forget_planned_client(self_->id(), ordinal);
-            flip_output_unhold(client);
-            flip_dropped_local_++;
-        }
-    }
-
-    // IoDrain orders LB moves and the knob-off UNIX producer: the move is posted
-    // before LB leaves ClientMoving, and the UNIX owner posts before acknowledging.
-    // Accept balancing has multiple producers, so this ordering alone cannot drain
-    // their late handoffs. After all acks the coordinator also waits for reservations.
-    bool flip_io_drain_ordered() const {
-        if (srv_->lb_stage() == LbStage::ClientMoving) return false;
-        const uint32_t unix_owner = srv_->unix_owner_tid();
-        return unix_owner >= srv_->nthreads() || unix_owner == self_->id() ||
-               srv_->flip_acked(unix_owner, FlipStage::IoDrain);
-    }
-
-    static bool flip_stage_holds_closes(FlipStage stage) {
-        return stage >= FlipStage::Planning && stage <= FlipStage::Rollback;
-    }
-
-    // Reached only while flip_close_pin_ is set: the teardown gate (pubsub_disconnect_ready)
-    // holds a close until the FLIP that set the pin retires, then clears the stale flag.
-    __attribute__((noinline, cold)) bool flip_close_held() {
-        if (flip_stage_holds_closes(srv_->flip_stage())) return true;
-        flip_close_pin_ = false;
-        return false;
-    }
-
-    void flip_wake_all() {
-        for (uint32_t tid = 0; tid < srv_->nthreads(); tid++) {
-            if (tid == self_->id()) continue;
-            Ring* target = srv_->thread(tid).ring();
-            if (!target) continue;
-            if (ring_.msg_to(*target, ur_tag(UrKind::Wake, nullptr)))
-                self_->sig().wakes_sent++;
-            else
-                self_->sig().sqe_starved++;
-        }
-    }
-
-#endif
-    void lb_schedule_wake_all() { lb_wake_cursor_ = 0; }
+    // Once per pass, however many steps of the drain have asked for it.
+    void lb_schedule_wake_all() { lb_wake_all_ = true; }
 
     uint32_t lb_wake_all_pass() {
-        if (lb_wake_cursor_ == UINT32_MAX) return 0;
-        while (lb_wake_cursor_ < srv_->nthreads()) {
-            const uint32_t tid = lb_wake_cursor_++;
-            if (tid == self_->id()) continue;
-            Ring* target = srv_->thread(tid).ring();
-            if (!target) continue;
-            if (ring_.msg_to(*target, ur_tag(UrKind::Wake, nullptr))) {
-                self_->sig().wakes_sent++;
-                continue;
-            }
-            self_->sig().sqe_starved++;
-            lb_wake_cursor_--;  // retry this exact target after the pending SQEs are submitted
-            return 1;
-        }
-        lb_wake_cursor_ = UINT32_MAX;
+        if (!lb_wake_all_) return 0;
+        lb_wake_all_ = false;
+        srv_->wake_peers_from(self_->id(), false);
         return 1;
     }
 
-#if TOMO_SPLIT_BUILD  // FLIP maneuver: stage publication and completion (tomokv-split)
-    void flip_publish_stage(FlipStage stage) {
-        srv_->flip_set_stage(stage);
-        flip_wake_all();
+    // Included from io_loop.h. One worker's part in a shard handoff (core/handoff.h).
+    shard_seal::Desk& handoff_desk() const { return srv_->handoff_board().desks[self_->id()]; }
+
+    // Once per pass, behind the last owner turn: all owner work of the pass is over, and what
+    // this IO parsed is posted. With no handoff it costs the word and this worker's own desk.
+    uint32_t handoff_pass() {
+        const auto word = srv_->handoff_word();
+        if (__builtin_expect(!word.live() && !handoff_desk().seen.live(), true)) return 0;
+        auto* pulls = srv_->shard_pulls();
+        if (!pulls || !pulls->paid(word.epoch())) return handoff_control(word);
+        const auto start = now_ns();
+        const auto progress = handoff_control(word);
+        pulls->charged(self_->id(), now_ns() - start);
+        return progress;
     }
 
-    void finish_flip_command(const char* error = nullptr) {
-        // An automatic FLIP is issued by the main monitor and deliberately owns no client ROB
-        // slot. Manual FLIP retains the exact asynchronous completion path below.
-        if (!flip_client_) return;
-        if (flip_epoch_local_ != srv_->flip_epoch()) std::abort();
-        Op& op = flip_client_->rob().at(flip_op_id_);
-        if (error)
-            reply_err(op.sink(), error);
-        else
-            reply_ok(op.sink());
-        op.state.store(OpState::Done, std::memory_order_release);
-        enqueue_serve(flip_client_);
-        mark_active(flip_client_);
-        flip_client_ = nullptr;
-        flip_op_id_ = 0;
+    [[gnu::cold, gnu::noinline]] uint32_t handoff_control(shard_seal::Word word) {
+        auto& desk = handoff_desk();
+        uint32_t work = 0;
+        // The epoch served last has ended, with a move or without. An IO can miss the moment and
+        // find the next round already open: the route is current either way.
+        if (desk.seen.live() && (!word.live() || word.epoch() != desk.seen.epoch())) {
+            handoff_close(desk);
+            work = 1;  // pass again: held frames, resumed commands and debts have a way on now
+        }
+        switch (word.stage()) {
+            case shard_seal::Stage::Idle:
+                break;
+            case shard_seal::Stage::Round:
+                work += handoff_round(desk, word);
+                break;
+            case shard_seal::Stage::Seal:
+                work += handoff_seal(desk, word);
+                break;
+            case shard_seal::Stage::Surrender:
+                break;  // the giver passes through inside one call of its own
+            case shard_seal::Stage::Adopt:
+                if (word.to() != self_->id()) break;
+                srv_->handoff_adopt(word);
+                handoff_close(desk);
+                work = 1;
+                break;
+        }
+        return work;
     }
 
-    void flip_enter_rollback(const std::string& error) {
-        srv_->flip_note_failure(error);
-        if (srv_->flip_stage() != FlipStage::Rollback) flip_publish_stage(FlipStage::Rollback);
+    void handoff_close(shard_seal::Desk& desk) {
+        const uint32_t tid = self_->id();
+        if (desk.seen.from() == tid) fused_executor_->handoff_prefer(-1);
+        desk.latched = desk.held = -1;
+        desk.answered = false;
+        desk.frozen = nullptr;
+        desk.check = 0;
+        desk.pending.clear();
+        desk.seen = {};
     }
 
-#endif
+    // This worker's longest pass of late, as far as its account knows.
+    uint64_t handoff_longest() const {
+        if (!pull::local) return 0;
+        const auto& s = pull::local->data();
+        return std::max({s.longest, s.previous_longest, s.last_pass});
+    }
+    // How much this worker has yet to work off up to these positions. It can only get less.
+    uint64_t handoff_left(const uint32_t* posted) const {
+        uint64_t left = 0;
+        for (uint32_t from = 0; from < srv_->nthreads(); ++from)
+            left += self_->inbound_left(from, posted[from]);
+        return left;
+    }
+
+    // Nobody waits here and nothing is refused. It prices the seal that follows: how long a wake
+    // and a pass take on every worker, and on the giver also its log writer and the readers.
+    uint32_t handoff_round(shard_seal::Desk& desk, shard_seal::Word round) {
+        const uint32_t tid = self_->id();
+        auto& board = srv_->handoff_board();
+        const uint64_t now = now_ns();
+        if (desk.seen != round) {
+            desk.seen = round;
+            desk.check = now + board.round_allowance();
+            board.longest_pass(tid, handoff_longest());
+            if (round.from() != tid) {
+                srv_->handoff_answer(tid, round, now);
+                return 0;
+            }
+            const uint64_t began = board.began_ns.load(std::memory_order_relaxed);
+            desk.since = now > began ? now - began : 0;
+        }
+        // Somebody has not answered (it is inside a long command), or the giver's own log or readers are not
+        // through. Whoever gets here first after the last progress plus the allowance gives the round up, as with
+        // a seal: no other move can be decided while it is open.
+        auto late = [&]() -> uint32_t {
+            if (now < desk.check) return 0;
+            desk.check = board.round_deadline(round, srv_->nthreads());
+            return now >= desk.check && srv_->handoff_lift(round, shard_seal::Lift::Deadline, now);
+        };
+        if (round.from() != tid || !board.all_arrived(round, srv_->nthreads())) return late();
+        // Everyone else has read the round, so whoever ends this wait knows that there is one.
+        auto& drain = board.drain;
+        if (!desk.answered) {
+            desk.answered = true;
+            handoff_frontier(drain);
+            drain.since = now;
+            board.milestone(tid, round, now);  // progress like every answer
+        }
+        if (!handoff_frontier_passed(drain)) return late();
+        const uint64_t passed = now_ns();
+        srv_->handoff_seal(round, std::max(desk.since, passed - drain.since), passed);
+        return 1 + handoff_control(srv_->handoff_word());
+    }
+
+    uint32_t handoff_seal(shard_seal::Desk& desk, shard_seal::Word seal) {
+        const uint32_t tid = self_->id();
+        const int32_t sid = static_cast<int32_t>(seal.shard());
+        const bool giver = seal.from() == tid;
+        auto& board = srv_->handoff_board();
+        const uint64_t now = now_ns();
+        if (desk.seen != seal) {
+            // Latch first, then look at what has already started. The set can only shrink.
+            desk.seen = seal;
+            desk.latched = sid;
+            desk.answered = false;
+            desk.since = now;
+            desk.check = now + board.allowance();
+            if (giver) {
+                fused_executor_->handoff_prefer(sid);
+                uint64_t releases;
+                for (uint32_t from = 0; from < srv_->nthreads(); ++from)
+                    self_->inbound_posted(from, desk.posted[from], releases);
+                desk.left = handoff_left(desk.posted);
+                board.milestone(tid, seal, now);
+            }
+            if (!handoff_collect(desk, sid)) {
+                srv_->handoff_lift(seal, shard_seal::Lift::Room, now);
+                return 1;
+            }
+        }
+        uint32_t work = 0;
+        if (!desk.answered && handoff_finished(desk, sid)) {
+            if (handoff_debts_posted(sid)) {
+                desk.answered = true;
+                desk.held = sid;  // from here this worker posts nothing that names the shard
+                if (giver)
+                    board.milestone(tid, seal, now);
+                else
+                    srv_->handoff_answer(tid, seal, now);
+            } else {
+                work = 1;  // a full lane drains by itself, and nobody rings for it
+            }
+        }
+        if (giver && desk.answered && board.all_arrived(seal, srv_->nthreads())) {
+            work += handoff_drain(desk, seal);
+            if (srv_->handoff_word() != seal) return work;
+        } else if (giver && desk.left) {
+            // What the others had started for the shard waits in this queue, and they answer when it has run. So
+            // every task worked off is progress. What was posted later is not counted, so this ends.
+            if (const auto left = handoff_left(desk.posted); left < desk.left) {
+                desk.left = left;
+                board.milestone(tid, seal, now);
+            }
+        }
+        // The giver may sit in a long command. Whoever gets here first enforces the deadline.
+        if (now >= desk.check) {
+            const uint64_t deadline = board.deadline(desk.since, seal, srv_->nthreads());
+            desk.check = deadline;
+            if (now >= deadline) work += srv_->handoff_lift(seal, shard_seal::Lift::Deadline, now);
+        }
+        return work;
+    }
+
+    // The giver, with every answer in. No post that names the shard is on its way any more.
+    uint32_t handoff_drain(shard_seal::Desk& desk, shard_seal::Word seal) {
+        const uint32_t tid = self_->id(), workers = srv_->nthreads();
+        const int32_t sid = static_cast<int32_t>(seal.shard());
+        auto& board = srv_->handoff_board();
+        auto& drain = board.drain;
+        auto& owner = *fused_executor_;
+        Shard& shard = srv_->shard(sid);
+        using Step = shard_seal::Drain::Step;
+        if (!desk.frozen) {
+            desk.frozen = &shard;
+            drain.step = Step::Lanes;
+            drain.lane = 0;
+            for (uint32_t from = 0; from < workers; ++from)
+                self_->inbound_posted(from, drain.tasks[from], drain.releases[from]);
+            desk.left = handoff_left(drain.tasks);
+            board.milestone(tid, seal, now_ns());
+        }
+        if (srv_->aof().failed()) {
+            // The shard's last records may be missing from the file. Leave the failure as it is
+            // and the shard where it is.
+            srv_->handoff_lift(seal, shard_seal::Lift::Log, now_ns());
+            return 1;
+        }
+        if (drain.step == Step::Lanes) {
+            const auto was = drain.lane;
+            while (drain.lane < workers &&
+                   self_->inbound_finished(drain.lane, drain.tasks[drain.lane],
+                                           drain.releases[drain.lane]))
+                ++drain.lane;
+            // Tasks worked off are progress like every other step, and renew the deadline.
+            const auto left = handoff_left(drain.tasks);
+            if (drain.lane != was || left < desk.left) board.milestone(tid, seal, now_ns());
+            desk.left = left;
+            if (drain.lane < workers) return 1;
+            drain.step = Step::Effects;
+        }
+        if (drain.step == Step::Effects) {
+            if (owner.handoff_residue(sid) || !owner.handoff_effects(shard)) return 1;
+            handoff_frontier(drain);
+            shard_seal::Stats::note(board.stats.retire_entries, owner.handoff_retired_waiting());
+            drain.step = Step::Frontier;
+            board.milestone(tid, seal, now_ns());
+        }
+        const bool logged = drain.logged, graced = drain.graced;
+        const bool passed = handoff_frontier_passed(drain);
+        if (logged != drain.logged || graced != drain.graced) board.milestone(tid, seal, now_ns());
+        if (!passed) return 0;
+        if (!CommandClock::settled()) return 1;
+        // Nothing has touched the shard since its positions were taken. Look once more.
+        if (owner.handoff_residue(sid)) {
+            drain.step = Step::Effects;
+            return 1;
+        }
+        srv_->handoff_surrender(seal, now_ns());
+        return 1;
+    }
+
+    // Two positions behind everything the giver has done so far: in its channel to the log
+    // writer, and in its queue of entries that wait for the readers.
+    void handoff_frontier(shard_seal::Drain& drain) {
+        drain.logged = drain.graced = false;
+        drain.waited_log = drain.waited_readers = false;
+        drain.log = srv_->aof().posted_position(self_->id());
+        drain.retired = fused_executor_->handoff_retired_total();
+    }
+
+    bool handoff_frontier_passed(shard_seal::Drain& drain) {
+        const uint32_t tid = self_->id();
+        auto& board = srv_->handoff_board();
+        if (!drain.logged) {
+            drain.logged = srv_->aof().consumed_through(tid, drain.log);
+            if (!drain.logged) {
+                if (!std::exchange(drain.waited_log, true))
+                    shard_seal::Stats::note(board.stats.log_waits);
+                // Consumption rings by itself. A log that closes instead rings its gate waiters.
+                srv_->aof().register_send_gate_wait(tid);
+                drain.logged = srv_->aof().consumed_through(tid, drain.log);
+            }
+        }
+        if (!drain.graced) {
+            board.reader_wait.store(true, std::memory_order_seq_cst);
+            drain.graced = fused_executor_->handoff_reclaimed(drain.retired);
+            if (drain.graced)
+                board.reader_wait.store(false, std::memory_order_relaxed);
+            else if (!std::exchange(drain.waited_readers, true))
+                shard_seal::Stats::note(board.stats.retire_waits);
+        }
+        return drain.logged && drain.graced;
+    }
+
+    // Everything already started here that can still reach the shard. False: no memory for the
+    // list, and an answer without it would be a guess.
+    bool handoff_collect(shard_seal::Desk& desk, int32_t sid) {
+        desk.pending.clear();
+        auto add = [&](Client* c) {
+            const auto& rob = c->rob();
+            for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id)
+                if (handoff_may_reach(*c, id, sid)) desk.pending.emplace_back(c, id);
+        };
+        try {
+            for (Client* c : self_->clients()) add(c);
+            // close_client can already have taken a connection out of clients().
+            for (Client* c : active_.v)
+                if (c->closing()) add(c);
+        } catch (const std::bad_alloc&) {
+            desk.pending.clear();
+            return false;
+        }
+        return true;
+    }
+
+    bool handoff_finished(shard_seal::Desk& desk, int32_t sid) const {
+        while (!desk.pending.empty()) {
+            const auto [c, id] = desk.pending.back();
+            if (c->rob().flush_id() <= id && handoff_may_reach(*c, id, sid)) return false;
+            desk.pending.pop_back();
+        }
+        return true;
+    }
+
+    // An operation this IO has published. A set that only its execution knows can hold any shard.
+    // Read nothing that an owner still writes: the command and the routed shard are final.
+    bool handoff_may_reach(const Client& c, uint64_t id, int32_t sid) const {
+        const Op& op = c.rob().at(id);
+        const OpState state = op.state.load(std::memory_order_acquire);
+        // An operation that waits for the log has made its last access.
+        if (state == OpState::Done || state == OpState::AofWait) return false;
+        if (c.blocked() && blocking_registry_only(op)) return false;
+        const CommandSpec* spec = op.spec;
+        if (!spec) return true;
+        // These wait for time, for the log or for other connections.
+        if (spec->flags & CmdFlags::PubSub) return false;
+        if ((spec->flags & CmdFlags::ConnLocal) && !(spec->flags & CmdFlags::Transaction))
+            return false;
+        if ((spec->flags & CmdFlags::DebugSleep) && c.barrier_held_by(BarrierOwner::Sleep))
+            return false;
+        return !command_point_route(op) || op.shard < 0 || op.shard == sid;
+    }
+
+    static bool handoff_names(const MultiExecState* state, int32_t sid) {
+        if (sid < 0) return false;
+        for (uint32_t i = 0; i < multi_dispatch_count(state); ++i)
+            if (multi_dispatch_shard(state, i) == sid) return true;
+        return false;
+    }
+
+    // Borrows to give back, WATCHes to remove and forwarded work, posted to the shard's owner.
+    bool handoff_debts_posted(int32_t sid) {
+        flush_borrow_releases();
+        if (pending_releases_.names(sid)) return false;
+        for (const MultiExecState* state : pending_multi_cleanups_)
+            if (handoff_names(state, sid)) return false;
+        return !fused_executor_->handoff_forwards(sid);
+    }
+
+    // The connection is gone, and with it the last operation that the list could name.
+    void handoff_forget(Client* client) {
+        if (__builtin_expect(!srv_->handoff_word().live(), true)) return;
+        std::erase_if(handoff_desk().pending,
+                      [client](const auto& entry) { return entry.first == client; });
+    }
+
+    // A complete frame, stamped and unread, on an IO that has latched. It may start only if it
+    // cannot touch the shard. Declared keys decide; whatever only execution can tell, waits.
+    [[gnu::cold, gnu::noinline]] bool handoff_admits(const Client& c, Op& op) {
+        const int32_t sid = handoff_desk().latched;
+        if (sid < 0 || handoff_avoids(c, op, sid)) return true;
+        shard_seal::Stats::note(srv_->handoff_board().stats.frames_held);
+        srv_->handoff_held_wait();
+        return false;
+    }
+    bool handoff_avoids(const Client& c, Op& op, int32_t sid) const {
+        const uint32_t flags = op.spec->flags;
+        if (flags & CmdFlags::Transaction) return op.cmd_name().eq_icase("multi");
+        if (multi_session_active(c)) return true;  // queued, not run
+        if (flags & CmdFlags::PubSub) return true;
+        if (flags & CmdFlags::ConfigRoute) {
+            if (command_config_routes_all_shards(op)) return false;
+            // Other DEBUG forms look into tables that an owner may be changing.
+            return !op.cmd_name().eq_icase("debug") ||
+                   (op.argc() > 1 &&
+                    (op.arg(1).eq_icase("handoff") || op.arg(1).eq_icase("sleep")));
+        }
+        if (flags & CmdFlags::ConnLocal) return true;
+        const XshardKeyPlan keys = command_keys(op);
+        for (uint32_t i = 0; i < keys.key_count; ++i)
+            if (srv_->router().shard_of(FlatStore::hash_key(command_key(op, keys, i))) == sid)
+                return false;
+        return keys.key_count != 0;
+    }
+
+    // The last look before sleep, behind arm_blocked()'s fence. Everything that handoff_pass
+    // could do now, and nothing that merely waits.
+    bool handoff_due() {
+        const auto word = srv_->handoff_word();
+        const auto& desk = handoff_desk();
+        if (!word.live()) return desk.seen.live();
+        return handoff_live_due(word, desk);
+    }
+    [[gnu::cold, gnu::noinline]] bool handoff_live_due(shard_seal::Word word,
+                                                       const shard_seal::Desk& desk) {
+        const uint32_t tid = self_->id();
+        if (word.stage() == shard_seal::Stage::Adopt) return word.to() == tid;
+        if (!word.open()) return false;
+        if (desk.seen != word) return true;
+        const auto& board = srv_->handoff_board();
+        if (word.stage() == shard_seal::Stage::Seal && !desk.answered)
+            return desk.pending.empty() ||
+                   desk.pending.back().first->rob().flush_id() > desk.pending.back().second ||
+                   !handoff_may_reach(*desk.pending.back().first, desk.pending.back().second,
+                                      desk.latched);
+        if (word.from() != tid || !board.all_arrived(word, srv_->nthreads())) return false;
+        const auto& drain = board.drain;
+        if (!desk.answered) return true;  // a round whose positions are not taken yet
+        if (word.stage() == shard_seal::Stage::Seal &&
+            (!desk.frozen || drain.step != shard_seal::Drain::Step::Frontier))
+            return true;
+        return srv_->aof().failed() ||
+               (!drain.logged && srv_->aof().consumed_through(tid, drain.log)) ||
+               (!drain.graced && fused_executor_->handoff_reclaim_ready());
+    }
+    // 0: this worker holds no deadline. A round has one like a seal.
+    uint64_t handoff_deadline_ns() const {
+        const auto word = srv_->handoff_word();
+        return word.open() && handoff_desk().seen == word ? handoff_desk().check : 0;
+    }
 
     template <class Id>
     __attribute__((always_inline)) bool lb_parse_paused(Id id) const {
-        uint64_t pause;
-        // The ordinary path loads its private pause snapshot. An offline behaviour-twin ELF
-        // can replace this patch site with a jump to the comparison gate. Metadata shares the
-        // COMDAT group so discarded inline copies cannot leave stale patch sites.
-        asm goto(
-            "1: movq %[cache], %[pause]\n"
-            "2:\n"
-            ".pushsection .lbplanner_gates,\"?\",@progbits\n"
-            ".quad 1b, 2b, %l[pre]\n"
-            ".popsection\n"
-            : [pause] "=r"(pause)
-            : [cache] "m"(lb_pause_id_)
-            :
-            : pre);
+        const uint64_t pause = lb_pause_id_;
         return pause && (pause == UINT64_MAX || pause == id());
-    pre:
-        return lb_controller_armed_ && srv_->lb_should_pause_pad(self_->id(), id());
     }
-
-    // Comparison entry points for offline controls; the ordinary call graph does not enter them.
-    void lb_pass_begin_pad();
-    uint32_t lb_control_actuate_pad();
-    uint32_t lb_control_pass_pad();
 
     __attribute__((noinline)) void lb_pass_begin() {
         if (!lb_controller_armed_) return;
@@ -2492,8 +2952,40 @@ private:
                 if (move.source == self_->id()) pause = move.id;
             }
         }
+        if (stage == LbStage::ClientMoving)
+            for (const auto& move : client_migrations_)
+                if (!move.rolling_back) pause = move.client->id();
         lb_pause_id_ = pause;
     }
+
+#if TOMO_STRICT_BUILD
+    // Strict readers can post another wave after the IO retry pass, even
+    // with no credit, apply window, or snapshot slot outstanding. Once an
+    // executor acknowledges ExDrain it cannot service that wave. Check the
+    // IO-owned ROB interval only while this IO owes its publication fence.
+    [[gnu::cold, gnu::noinline]] bool lb_reader_pending() {
+        auto pending = [](Client* c) {
+            const auto& rob = c->rob();
+            for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id) {
+                const Op& op = rob.at(id);
+                // The command stays fixed through the synthetic EXEC
+                // fallback. Its scatter pointer and marker do not.
+                const auto* spec = op.spec;
+                if (spec && spec->id < 256 && strict_lean_shapes[spec->id] == 1 &&
+                    strict_reader_classes[spec->id] == StrictReaderClass::Keyed &&
+                    op.state.load(std::memory_order_acquire) != OpState::Done)
+                    return true;
+            }
+            return false;
+        };
+        for (Client* c : self_->clients())
+            if (pending(c)) return true;
+        // close_client can already have removed a client from clients().
+        for (size_t i = 0; i < active_.size(); ++i)
+            if (active_.at(i)->closing() && pending(active_.at(i))) return true;
+        return false;
+    }
+#endif
 
     // Advance load-balancer control at this IO's pass tail, after all sampled owner tasks
     // are posted or abandoned. Stage reads acquire the controller's publication; acknowledgements
@@ -2513,22 +3005,23 @@ private:
 #ifdef TOMO_CORE_CONCURRENCY_TEST
         if (test_after_lb_observe_) test_after_lb_observe_(*this);
 #endif
-        if (stage == LbStage::PlanReady) {
-            if (srv_->lb_consume_plan(self_->id())) {
-                lb_schedule_wake_all();
-                return 1;
-            }
-            // A deferred consumption (busy transition lock, an old reader still retiring) is
-            // retried every pass: nothing wakes the coordinator of a plan it has not yet taken,
-            // and the pending plan refuses SAVE/BGSAVE and listener changes meanwhile.
-            return srv_->lb_stage() == LbStage::PlanReady && srv_->lb_coordinator() == self_->id();
+        // A drain that ended without the move must not keep a subscriber's deliveries back.
+        // A private receive fence from a previous lift must not hold
+        // another subscriber's deliveries behind an abandoned seal.
+        if (__builtin_expect(pubsub_sealed_ != 0, false) && stage != LbStage::ClientDrain &&
+            std::none_of(client_migrations_.begin(), client_migrations_.end(), [&](const auto& m) {
+                return !m.rolling_back && m.client->id() == pubsub_sealed_;
+            })) {
+            pubsub_unseal();
+            return 1;
         }
-        if (stage != LbStage::ClientDrain) lb_client_wake_pending_ = false;
-        if (stage == LbStage::Idle || stage == LbStage::ClientMoving) return 0;
-        // The coordinator itself can be executing a slow held command. Let
-        // the first available IO tail enforce the shared reorder deadline.
-        if ((stage == LbStage::IoDrain || stage == LbStage::ExDrain) &&
-            srv_->held_owners() && srv_->lb_timed_out()) {
+        if (stage == LbStage::Idle || stage == LbStage::PlanReady ||
+            stage == LbStage::ClientMoving || stage == LbStage::Handoff)
+            return 0;
+        // The coordinator itself can be inside a long command (a held reorder command, an EVAL,
+        // KEYS, a large DEL) while both shard drains pause every IO's parse. Let the first
+        // available IO tail enforce the deadline: the shared reorder allowance, otherwise 5 s.
+        if ((stage == LbStage::IoDrain || stage == LbStage::ExDrain) && srv_->lb_timed_out()) {
             srv_->lb_stage_timed_out();
             lb_schedule_wake_all();
             return 1;
@@ -2536,7 +3029,13 @@ private:
         if (stage == LbStage::IoDrain) {
             // This control tail is outside dispatch: all owner samples taken by this IO
             // have either been posted (including quiet batches) or abandoned for reparse.
-            if (srv_->lb_ack_observed(self_->id(), observed)) {
+            // Withhold only the acknowledgement. Keep the coordinator's
+            // timeout check and the ordinary owner and retry passes live.
+            if (
+#if TOMO_STRICT_BUILD
+                observed.ack != observed.tag() && !lb_reader_pending() &&
+#endif
+                srv_->lb_ack_observed(self_->id(), observed)) {
                 lb_schedule_wake_all();
             }
             if (self_->id() == srv_->lb_coordinator()) {
@@ -2570,17 +3069,8 @@ private:
         auto record = srv_->lb_client_read();
         if (!record) return 1;  // this observed drain was withdrawn; no readiness wait
         const LbClientMove move = srv_->lb_client_move();
-        auto wake_source = [&]() {
-            Ring* source = srv_->thread(move.source).ring();
-            if (source && ring_.msg_to(*source, ur_tag(UrKind::Wake, nullptr))) {
-                self_->sig().wakes_sent++;
-                lb_client_wake_pending_ = false;
-            } else {
-                self_->sig().sqe_starved++;
-            }
-            return 1u;
-        };
-        if (lb_client_wake_pending_) return wake_source();
+        if (pubsub_sealed_ && pubsub_sealed_ != move.id) pubsub_unseal();
+        if (move.source != self_->id() && move.destination != self_->id()) return 0;
         uint32_t work = 0;
         if (move.destination == self_->id() && observed.ack != observed.tag()) {
             if (!prepare_client_transfer_capacity(1)) {
@@ -2590,8 +3080,8 @@ private:
                 return 1;
             }
             if (!srv_->lb_ack_observed(self_->id(), observed)) return 1;
-            lb_client_wake_pending_ = true;
-            work += wake_source();
+            srv_->thread(move.source).knock(*self_, ring_);
+            ++work;
         }
         if (move.source == self_->id() && srv_->lb_stage() == LbStage::ClientDrain) {
             Client* selected = nullptr;
@@ -2606,37 +3096,7 @@ private:
                 lb_schedule_wake_all();
                 return 1;
             }
-            std::string error;
-            if (client_transfer_ready(selected, move.destination, error)) {
-                if (!srv_->lb_acked(move.destination)) {
-                    // Charge only a real readiness/ACK wait, after consulting the fence.
-                    // Busy clients are refused below on this first tail, with their reason.
-                    if (srv_->lb_drain_pass_expired(self_->id(), stage)) {
-                        lb_pause_id_ = 0;
-                        lb_schedule_wake_all();
-                    }
-                    return 1;
-                }
-                if (!srv_->lb_client_move_started(move.id, cached_now_ms_)) return 1;
-                const bool started = request_client_transfer(selected, move.destination, error);
-                if (!started) srv_->lb_client_move_cancelled(move.id);
-                lb_pause_id_ = 0;
-                lb_schedule_wake_all();
-                return 1;
-            }
-            // Busy predicates may need more work than our drain budget allows. Decline this candidate
-            // immediately; none of the lifetime, ROB, output, or protocol fences may be waived.
-            if (srv_->lb_refuse_stalled(srv_->lb_epoch(), lb_stall_reason(error))) {
-                lb_pause_id_ = 0;
-                lb_schedule_wake_all();
-                return 1;
-            }
-            if (selected->is_tls() || selected->multi_session() != nullptr || selected->blocked()) {
-                srv_->lb_refuse_client_request();
-                lb_pause_id_ = 0;
-                lb_schedule_wake_all();
-                return 1;
-            }
+            return drain_client_request(*selected, move, observed.epoch);
         }
         if (self_->id() == srv_->lb_coordinator() && srv_->lb_timed_out()) {
             srv_->lb_stage_timed_out();
@@ -2646,96 +3106,81 @@ private:
         return work + 1;
     }
 
-#if TOMO_SPLIT_BUILD  // FLIP role commit (tomokv-split)
-    void flip_commit_roles_and_evacuate_shards() {
-        // The exact final owner of every physical shard was chosen and reserved before CLIENT
-        // COMMIT. A future EX may receive into its dormant shard vector while dispatch is paused;
-        // this avoids a staging owner and makes every changed shard cross exactly one owner edge.
-        for (uint32_t sid = 0; sid < srv_->nshards(); sid++) {
-            const uint32_t source = srv_->worker_of_shard(static_cast<int32_t>(sid));
-            const uint32_t destination = srv_->flip_shard_destination(sid);
-            if (source == destination) continue;
-            if (!srv_->transfer_shard_quiesced(static_cast<int32_t>(sid), source, destination))
-                std::abort();
-            srv_->flip_note_bucket_transferred();
-        }
-
-        for (uint32_t tid = 0; tid < srv_->nthreads(); tid++) {
-            const Role target = srv_->flip_candidate_target(tid);
-            if (target == Role::Idle) continue;
-            if (srv_->thread(tid).role() == target) continue;  // peer changed with its SMT unit
-            srv_->flip_change_role(tid, target);  // direct old->new store; no Idle ownership hole
-            if (Ring* peer = srv_->thread(tid).ring())
-                (void)ring_.msg_to(*peer, ur_tag(UrKind::Wake, nullptr));
-        }
-        flip_publish_stage(FlipStage::RoleReady);
-    }
-
-#endif
     // Advance a database-map boundary on this IO worker after dispatch. Acquire Done states
     // before acknowledging IO drain. The elected owner advances DatabaseIoDrain ->
     // DatabaseExDrain -> DatabaseRun after the required acknowledgements. It ends the boundary
     // (Idle + wake) when the initiating op is Done or retired, or immediately if its client
-    // closes while that op is still unpublished. Ordinary dispatch stays fenced until the
+    // closes while that op is still unpublished. With blocked clients, three steps on every
+    // worker come first (blocking_swap_step). Ordinary dispatch stays fenced until the
     // boundary ends. Closing clients in active_ participate in the drain;
     // unready work retains the boundary and reports progress for another control pass.
     __attribute__((noinline)) uint32_t database_control_pass() {
         auto& map = srv_->databases();
-        const auto stage = srv_->flip_stage();
+        const auto stage = srv_->boundary_stage();
         const bool coordinator = self_->id() == map.boundary_owner.load();
+        const auto advance = [&](BoundaryStage next) {
+            srv_->boundary_set_stage(next);
+            map.wake_workers();
+        };
+        if (stage >= BoundaryStage::DatabaseMove) {
+            if (boundary_owed(stage)) {
+                if (fused_executor_)
+                    blocking_swap_step(*srv_, *self_, fused_executor_->ring(), stage);
+                srv_->boundary_ack(self_->id(), stage);
+            }
+            if (!coordinator || !srv_->boundary_all_acked(stage)) return 1;
+            if (stage == BoundaryStage::DatabaseServe)
+                srv_->database_boundary_end(*map.boundary_client.load(), map.boundary_op.load());
+            else
+                advance(stage == BoundaryStage::DatabaseMove ? BoundaryStage::DatabasePlace
+                                                             : BoundaryStage::DatabaseServe);
+            return 1;
+        }
         if (coordinator) {
             Client* client = map.boundary_client.load();
             const uint64_t id = map.boundary_op.load();
-            if (client &&
-                ((client->closing() && client->rob().dispatch_id() == id) ||
-                 client->rob().flush_id() > id ||
-                 (client->rob().dispatch_id() > id &&
-                  client->rob().at(id).state.load(std::memory_order_acquire) == OpState::Done))) {
-                srv_->database_boundary_end(*client, id);
+            const bool abandoned = client && client->closing() && client->rob().dispatch_id() == id;
+            if (abandoned ||
+                (client &&
+                 (client->rob().flush_id() > id ||
+                  (client->rob().dispatch_id() > id &&
+                   client->rob().at(id).state.load(std::memory_order_acquire) == OpState::Done)))) {
+                // An abandoned swap renamed nothing, and the shards whose waiters it held are
+                // still marked. After a swap that ran, nobody can register any more.
+                if (!abandoned && srv_->blocking_waiters())
+                    advance(BoundaryStage::DatabaseMove);
+                else
+                    srv_->database_boundary_end(*client, id);
                 return 1;
             }
-            // The boundary's own op (SWAPDB, or an EXEC around it) is still executing.
-            if (stage == FlipStage::DatabaseRun) map.note_drain_waiting();
         }
-        if (stage == FlipStage::DatabaseIoDrain) {
-            // Judge the drain only for a live boundary epoch this IO still owes (flip_stage_owed:
+        if (stage == BoundaryStage::DatabaseIoDrain) {
+            // Judge the drain only for a live boundary epoch this IO still owes (boundary_stage_owed:
             // the sample may belong to a boundary that has already ended).
-            if (flip_owed(stage)) {
+            if (boundary_owed(stage)) {
                 // This tail follows publication of every local parse/post batch.
                 // Done proves execution; socket output need not drain. Parked blocking
                 // commands retain their deadlines and are remapped after publication.
+                // The fence: an owner that claims one after this look sees the boundary.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 bool drained = multidb_io_drained(*self_);
                 // Closing clients can already have left ThreadCtx::clients(), but
                 // remain in the IO active set until their executor references drain.
-                for (size_t i = 0; drained && i < active_.size(); ++i) {
-                    const auto& rob = active_.at(i)->rob();
-                    for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id)
-                        if (rob.at(id).state.load(std::memory_order_acquire) != OpState::Done &&
-                            !blocking_namespace_quiesced(rob.at(id))) {
-                            drained = false;
-                            break;
-                        }
-                }
-                if (drained)
-                    srv_->flip_ack(self_->id(), stage);
-                else
-                    map.note_drain_waiting();  // a command in flight holds SWAPDB, as on Redis
+                for (size_t i = 0; drained && i < active_.size(); ++i)
+                    drained = multidb_client_drained(*active_.at(i));
+                if (drained) srv_->boundary_ack(self_->id(), stage);
             }
-            if (coordinator && srv_->flip_all_role_acked(Role::Ifid, stage)) {
-                srv_->flip_set_stage(FlipStage::DatabaseExDrain);
-                map.wake_workers();
-            }
-        } else if (stage == FlipStage::DatabaseExDrain) {
-            if (fused_executor_ && flip_owed(stage) && fused_executor_->flip_quiesced())
-                srv_->flip_ack(self_->id(), stage);
+            if (coordinator && srv_->boundary_all_acked(stage))
+                advance(BoundaryStage::DatabaseExDrain);
+        } else if (stage == BoundaryStage::DatabaseExDrain) {
+            if (fused_executor_ && boundary_owed(stage) && fused_executor_->owner_quiesced())
+                srv_->boundary_ack(self_->id(), stage);
             if (coordinator) {
                 bool drained = true;
                 for (uint32_t tid = 0; tid < srv_->nthreads(); ++tid)
-                    if (srv_->live_executor(tid) && !srv_->flip_acked(tid, stage)) drained = false;
-                if (drained) {
-                    srv_->flip_set_stage(FlipStage::DatabaseRun);
-                    map.wake_workers();
-                }
+                    if (srv_->live_executor(tid) && !srv_->boundary_acked(tid, stage))
+                        drained = false;
+                if (drained) advance(BoundaryStage::DatabaseRun);
             }
         }
         // Keep the control transaction progressing even if all network peers sleep.
@@ -2743,295 +3188,40 @@ private:
         return 1;
     }
 
-    // Test whether this thread still owes the sampled FLIP/database-boundary stage.
-    bool flip_owed(FlipStage stage) const {
+    bool boundary_owed(BoundaryStage stage) const {
 #ifdef TOMO_CORE_CONCURRENCY_TEST
         // Negative control: use the current epoch's acknowledgement without revalidating
         // that the sampled stage is still live.
-        if (test_live_epoch_ack_test_) return !srv_->flip_acked(self_->id(), stage);
+        if (test_live_epoch_ack_test_) return !srv_->boundary_acked(self_->id(), stage);
 #endif
-        return srv_->flip_stage_owed(self_->id(), stage);
+        return srv_->boundary_stage_owed(self_->id(), stage);
     }
 
-    // Advance FLIP on this IO worker using the pass snapshot plus a live acquired stage.
     // Each acknowledgement must belong to the sampled epoch; an Idle snapshot cannot ACK
     // a drain that later parsing might cross. Prepare resources and quiesce owners before
     // publishing client/role changes. This IO owns its local migration/pin state; only the
     // coordinator advances global stages. Before ClientCommit, refusal/timeout rolls back;
     // after ownership commit, complete installation without exposing ambiguous ownership.
     template <bool kEp>
-    uint32_t flip_control_pass() {
+    uint32_t boundary_control_pass() {
         // An Idle pass may finish publishing work before acknowledging a newly opened drain.
         // Defer that acknowledgement to the next pass: sweep/epoll can still parse after this
         // tail, and they must never dispatch through an Idle snapshot AFTER a drain ACK.
         // Phase 1: reconcile the pass snapshot with the live epoch and resume held resources.
-        if (__builtin_expect(flip_stage_snapshot_ == FlipStage::Idle, true)) return 0;
+        if (__builtin_expect(boundary_stage_snapshot_ == BoundaryStage::Idle, true)) return 0;
         // Keep the live acquire on the armed control path. A previous stage may have finished
         // and a new epoch started during this pass; its stage/ACK must not use the old sample.
-        const FlipStage stage = srv_->flip_stage();
+        const BoundaryStage stage = srv_->boundary_stage();
 #ifdef TOMO_CORE_CONCURRENCY_TEST
         if (test_after_stage_sample_) test_after_stage_sample_(self_->id(), stage);
 #endif
-        if (flip_stage_snapshot_ != kNoFlipSnapshot) flip_stage_snapshot_ = stage;
-        if (stage == FlipStage::Idle) {
-#if TOMO_SPLIT_BUILD
-            flip_close_pin_ =
-                false;  // the FLIP retired: held closes resume (pubsub_disconnect_ready)
-#endif
+        if (boundary_stage_snapshot_ != kNoBoundarySnapshot) boundary_stage_snapshot_ = stage;
+        if (stage == BoundaryStage::Idle) {
             return 0;
         }
-        if constexpr (!kSingleDatabase)
-            if (stage <= FlipStage::DatabaseRun) return database_control_pass();
-#if !TOMO_SPLIT_BUILD
-        // No FLIP exists in the default build: only database boundaries leave Idle.
+        // Every image runs this: DB0 has no SWAPDB, but DEBUG RELOAD/LOADAOF use the same boundary.
+        if (stage <= BoundaryStage::DatabaseServe) return database_control_pass();
         return 0;
-#else
-        flip_borrow_resume();
-        fliplisten_resume();
-        flip_output_prepare();
-        // A pinned close may have refused this epoch earlier in this IO pass.
-        // Do not drop/unpin it in ClientPrepare before rollback retires the FLIP.
-        if (stage < FlipStage::ClientCommit) {
-            std::string failure;
-            if (srv_->flip_failed(failure)) {
-                if (self_->id() == srv_->flip_coordinator()) flip_enter_rollback(failure);
-                return 1;
-            }
-        }
-
-        // Each stage action tests Server::flip_stage_owed(), never flip_acked() alone: `stage` was
-        // sampled above and may belong to a FLIP that has since finished.
-        // Phase 2: perform this worker's drain, prepare, install, or rollback action.
-        if (stage == FlipStage::IoDrain && flip_owed(stage)) {
-            // A pin left by an earlier FLIP must not hide a detached close from this drain.
-            flip_close_pin_ = false;
-            fliplisten_quiesce();
-            if (!flip_session_drain_refused() && !flip_immovable_refused() && accepts_quiesced() &&
-                flip_io_drained() && flip_io_drain_ordered() && flip_output_hold()) {
-                // Hold every close before it leaves ThreadCtx::clients until the FLIP retires.
-                // Late accept handoffs may still append here; the coordinator waits for their
-                // reservations before planning. A converting IO releases the pin once its
-                // ClientPrepare is decided.
-                flip_close_pin_ = true;
-                srv_->flip_ack(self_->id(), stage);
-            }
-        } else if (stage == FlipStage::IoPrepare && flip_owed(stage)) {
-            if (!flip_output_plan())
-                srv_->flip_note_failure("ERR FLIP could not reserve socket-output handover");
-            if (!fliplisten_prepare())
-                srv_->flip_note_failure("ERR FLIP could not register destination listeners");
-            if (!prepare_client_transfer_capacity(srv_->flip_incoming_clients(self_->id())))
-                srv_->flip_note_failure("ERR FLIP could not reserve destination connection state");
-            srv_->flip_ack(self_->id(), stage);
-        } else if (stage == FlipStage::ClientPrepare && flip_owed(stage)) {
-            const bool converting_to_ex = srv_->flip_candidate_target(self_->id()) == Role::Ex;
-            if (converting_to_ex) quiesce_accepts_for_conversion();
-            const uint32_t planned = srv_->flip_source_clients(self_->id());
-            if (planned && flip_prepare_epoch_ != srv_->flip_epoch()) {
-                flip_skip_stayers();
-                std::string ready_error;
-                if (!flip_candidate_clients_ready(ready_error)) {
-                    // A busy pipelined connection can drain while dispatch is held. Leave the epoch
-                    // unclaimed and retry readiness on each pass; report failure only at the FLIP deadline.
-                    // A transient in-flight reply must not veto preparation, and a stuck connection must
-                    // still fail rather than bypass the quiescence fences.
-                    if (srv_->flip_timed_out()) {
-                        flip_prepare_epoch_ = srv_->flip_epoch();
-                        srv_->flip_note_failure("ERR FLIP cannot quiesce a connection: " +
-                                                ready_error);
-                    }
-                } else {
-                    flip_prepare_epoch_ = srv_->flip_epoch();
-                    flip_dropped_local_ = flip_skipped_local_;
-                    if (!reserve_client_transfer_state(planned)) {
-                        srv_->flip_note_failure(
-                            "ERR FLIP could not reserve source connection state");
-                    } else {
-                        for (uint32_t ordinal = 0; ordinal < planned; ordinal++) {
-                            Client* client = srv_->flip_client_at(self_->id(), ordinal);
-                            if (!client) continue;            // retained on this surviving source
-                            if (client->closing()) continue;  // dropped below, never detached
-                            std::string error;
-                            if (!prepare_client_transfer(
-                                    client, srv_->flip_client_destination(self_->id(), ordinal),
-                                    error)) {
-                                srv_->flip_note_failure("ERR FLIP could not detach a connection: " +
-                                                        error);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            const bool accepts_ready = !converting_to_ex || accepts_quiesced();
-            // While the quiesce retry above has not yet claimed the epoch, no prepare has run and
-            // client_transfers_prepared() is vacuously true over an empty migration list -- the
-            // mismatch test below would misread "still draining" as "set changed" and kill the
-            // flip on its first not-ready iteration. Judge outcomes only after the prepare
-            // actually ran for THIS flip epoch.
-            const bool prepared_this_epoch =
-                planned == 0 || flip_prepare_epoch_ == srv_->flip_epoch();
-            // A planned connection closing before its detach, or whose detach lost the race with
-            // its peer's EOF (cancelled, then held closing by the pin), stays out of the transfer.
-            if (planned && prepared_this_epoch)
-                flip_drop_closing_planned(planned, converting_to_ex);
-            const uint32_t expected = planned - (planned ? flip_dropped_local_ : 0);
-            const bool transfers_prepared = client_transfers_prepared();
-            // A converting IO keeps no connection. Once every remaining planned connection is
-            // detached (none can close any more), its dropped ones finish closing before
-            // ClientInstall, which waits for them while reading Placement before any role store.
-            if (converting_to_ex && prepared_this_epoch && transfers_prepared &&
-                client_migrations_.size() == expected)
-                flip_close_pin_ = false;
-            if (prepared_this_epoch && transfers_prepared &&
-                client_migrations_.size() == expected && accepts_ready)
-                srv_->flip_ack(self_->id(), stage);
-            else if (prepared_this_epoch && transfers_prepared &&
-                     client_migrations_.size() != expected)
-                srv_->flip_note_failure(
-                    "ERR FLIP source connection set changed during reversible preflight");
-        } else if (stage == FlipStage::ClientCommit && flip_owed(stage)) {
-            fliplisten_install();
-            if (srv_->flip_source_clients(self_->id()))
-                commit_prepared_client_transfers_impl<kEp>();
-            // Ownership is already published: discard source pointers without dereferencing.
-            flip_held_output_.clear();
-            srv_->flip_ack(self_->id(), stage);
-        } else if (stage == FlipStage::ClientInstall && flip_owed(stage)) {
-            const bool converting_to_ex = srv_->flip_candidate_target(self_->id()) == Role::Ex;
-            // EX is frozen at this stage, so this execution/transit drain fences notify,
-            // pub/sub, tracking, and client-scatter messages which were posted just after a peer's
-            // earlier IoDrain acknowledgement. The global event count prevents every consumer
-            // from acknowledging while a payload is still between queues. Listener accepts stay
-            // cancelled until the final quota check and retained-descriptor admission barrier.
-            if (flip_io_drained() && self_->client_transfers_quiesced() &&
-                (!converting_to_ex || accepts_quiesced())) {
-                flip_output_observe();
-                srv_->flip_ack(self_->id(), stage);
-            }
-        } else if (stage == FlipStage::RoleReady && flip_owed(stage)) {
-            refresh_save_cron_writer();
-            if (flip_pubsub_rehome_epoch_ != srv_->flip_epoch()) {
-                flip_pubsub_rehome_epoch_ = srv_->flip_epoch();
-                pubsub_rehome_local(flip_pubsub_rehome_epoch_);
-            }
-            if (self_->client_transfers_quiesced() &&
-                self_->client_count() == srv_->flip_client_quota(self_->id()) &&
-                srv_->pubsub_inflight() == 0)
-                srv_->flip_ack(self_->id(), stage);
-        } else if (stage == FlipStage::Rollback && flip_owed(stage)) {
-            const bool converting_to_ex = srv_->flip_candidate_target(self_->id()) == Role::Ex;
-            fliplisten_quiesce();
-            if (client_transfers_prepared() && accepts_quiesced()) {
-                cancel_prepared_client_transfers_impl<kEp>();
-                flip_output_release();
-                if (converting_to_ex && !restore_accepts_after_rollback()) return 1;
-                srv_->flip_ack(self_->id(), stage);
-            }
-        }
-
-        // Phase 3: let the coordinator decide rollback and advance acknowledged stages.
-        if (self_->id() != srv_->flip_coordinator()) return 1;
-
-        std::string failure;
-        // A pending SIGTERM/SIGINT stop is served by the save cron, which no IO runs while
-        // a FLIP stage is live. Withdraw a reversible FLIP at once (later stages are bounded and
-        // complete); a FLIP begun while the stop is pending is withdrawn the same way.
-        if (stage < FlipStage::ClientCommit && stage != FlipStage::Rollback &&
-            srv_->signal_shutdown_pending())
-            srv_->flip_note_failure("ERR FLIP aborted: the server is shutting down");
-        if (stage < FlipStage::ClientCommit && stage != FlipStage::Rollback &&
-            srv_->flip_timed_out())
-            srv_->flip_note_failure("ERR FLIP timed out before the ownership commit");
-        const bool failed = srv_->flip_failed(failure);
-        if (failed && stage < FlipStage::ClientCommit && stage != FlipStage::Rollback) {
-            flip_enter_rollback(failure);
-            return 1;
-        }
-
-        switch (stage) {
-            case FlipStage::IoDrain:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage) &&
-                    srv_->flip_accept_handoffs_drained()) {
-                    if (!srv_->flip_build_client_plan(flip_client_, failure))
-                        flip_enter_rollback(failure);
-                    else if (!fliplisten_plan())
-                        flip_enter_rollback("ERR FLIP could not reserve listener handover");
-                    else
-                        flip_publish_stage(FlipStage::IoPrepare);
-                }
-                break;
-            case FlipStage::IoPrepare: {
-                bool ex_io_prepared = true;
-                for (uint32_t tid = 0; tid < srv_->nthreads(); tid++)
-                    if (srv_->flip_candidate_target(tid) == Role::Ifid &&
-                        !srv_->flip_acked(tid, stage))
-                        ex_io_prepared = false;
-                if (srv_->flip_all_role_acked(Role::Ifid, stage) && ex_io_prepared)
-                    flip_publish_stage(FlipStage::ExDrain);
-                break;
-            }
-            case FlipStage::ExDrain:
-                if (srv_->flip_all_role_acked(Role::Ex, stage)) {
-                    if (!srv_->flip_reserve_shard_plan(failure))
-                        flip_enter_rollback(failure);
-                    else
-                        flip_publish_stage(FlipStage::ClientPrepare);
-                }
-                break;
-            case FlipStage::ClientPrepare:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage)) {
-                    // Serialize the irreversible listener/ownership commit with cold close refusal.
-                    // A failure observed under this mutex prevents entering ClientCommit.
-                    std::lock_guard<std::mutex> lock(srv_->flip_error_mu_);
-                    if (!srv_->flip_failed_.load(std::memory_order_acquire)) {
-                        fliplisten_commit();
-                        flip_publish_stage(FlipStage::ClientCommit);
-                    }
-                }
-                break;
-            case FlipStage::ClientCommit:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage))
-                    flip_publish_stage(FlipStage::ClientInstall);
-                break;
-            case FlipStage::ClientInstall:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage))
-                    flip_commit_roles_and_evacuate_shards();
-                break;
-            case FlipStage::RoleReady: {
-                bool ready = true;
-                for (uint32_t tid = 0; tid < srv_->nthreads(); tid++) {
-                    const Role target = srv_->flip_candidate_target(tid);
-                    if (target != Role::Idle && srv_->thread(tid).ready_role() != target)
-                        ready = false;
-                }
-                if (ready) {
-                    if (srv_->flip_all_role_acked(Role::Ifid, stage)) {
-                        flip_publish_stage(FlipStage::ShardCommit);
-                        flip_publish_stage(FlipStage::ExInstall);
-                    }
-                }
-                break;
-            }
-            case FlipStage::ExInstall:
-                if (srv_->flip_all_role_acked(Role::Ex, stage) && fliplisten_finish(false)) {
-                    srv_->flip_finish_active();
-                    finish_flip_command();
-                }
-                break;
-            case FlipStage::Rollback:
-                if (srv_->flip_all_role_acked(Role::Ifid, stage) &&
-                    srv_->flip_all_role_acked(Role::Ex, stage) && fliplisten_finish(true)) {
-                    srv_->flip_refuse_active();
-                    finish_flip_command(failure.empty() ? "ERR FLIP refused" : failure.c_str());
-                }
-                break;
-            default:
-                break;
-        }
-        flip_wake_all();
-        return 1;
-#endif
     }
 
     // Adopt a live accepted/handed-off client on its destination IO worker. Requires an
@@ -3044,7 +3234,7 @@ private:
     void /* TOMO_TOOL_BIND adopt_client */ adopt_client(Client* c, bool unix_socket,
                                                         bool tls_socket = false) {
         // ARMED ONCE FOR THIS OWNERSHIP TENURE. Both directions are edge triggered. Normal teardown
-        // still lets ::close() deregister; migration alone pre-registers destination + rollback
+        // removes the interest at final close. Migration pre-registers destination + rollback
         // interests and removes the old tenure's original registration around the owner edge.
         // Registration belongs here rather than at accept because an AF_UNIX connection can be
         // accepted by one IO thread and owned by another.
@@ -3115,12 +3305,16 @@ private:
 
     uint32_t flush_handoffs() {
         uint32_t sent = 0;
-        while (!pending_handoffs_.empty()) {
-            Client* c = pending_handoffs_.front();
-            ThreadCtx& target = srv_->thread(c->ifid_thread());
-            if (!target.post_client(self_->id(), c, ring_, self_->sig())) break;
-            pending_handoffs_.pop_front();
-            sent++;
+        for (auto it = pending_handoffs_.begin(); it != pending_handoffs_.end();) {
+            auto& [tid, waiting] = *it;
+            ThreadCtx& target = srv_->thread(tid);
+            // A full channel holds back the connections of its own worker only.
+            while (!waiting.empty() &&
+                   target.post<Door::Client>(*self_, ring_, waiting.front()) != Posted::Kept) {
+                waiting.pop_front();
+                sent++;
+            }
+            it = waiting.empty() ? pending_handoffs_.erase(it) : std::next(it);
         }
         return sent;
     }
@@ -3134,6 +3328,11 @@ private:
     template <bool HasTls, bool kEp, bool Fused = false>
     void /* TOMO_TOOL_BIND on_recv */ on_recv(Client* c, int res) {
         c->set_recv_armed(false);  // the kernel has released its pointer
+        if (c->bridge_epoch())
+            recv_ring_controls[self_->id()]->settle(
+                c->bridge_epoch(), res > 0 && static_cast<size_t>(res) < kRbufInitial);
+        if (res == -ECANCELED && c->trim_pending() && !c->closing() && !c->dead())
+            idle_buffers_.trim_input(*c, false);
         if (res > 0)
             self_->sig().net_input_bytes.store(
                 self_->sig().net_input_bytes.load(std::memory_order_relaxed) +
@@ -3150,7 +3349,7 @@ private:
                     return;
                 }
                 (void)finish_client_transfer<kEp>(c);
-            } else if (res == -ECANCELED) {
+            } else if (res == -ECANCELED || retryable_socket_completion(res)) {
                 (void)finish_client_transfer<kEp>(c);
             } else {
                 // Rollback normally re-arms reception. EOF already released the
@@ -3169,11 +3368,17 @@ private:
         // alive until this CQE arrives, but it is a corpse: positive bytes must not resurrect it by
         // parsing and dispatching new Tasks after the teardown quiescence fence.
         if (c->dead()) return;
+        if (__builtin_expect(c->closing(), false)) {
+            // A completion that was already on its way when the close began, or the end of input
+            // that the close asked for. It released the buffer; its bytes admit nothing.
+            mark_active(c);
+            return;
+        }
         if (res <= 0) {
             // Only the original Recv CQE releases the kernel's raw buffer pointer. A cancel
             // acknowledgement is insufficient. Migration already consumed its own cancels above.
-            if (res == -ECANCELED && !c->closing()) {
-                client_buffer_cron(c);
+            if (res == -ECANCELED || retryable_socket_completion(res)) {
+                if (res == -ECANCELED) client_buffer_cron(c);
                 mark_active(c);
                 return;
             }
@@ -3181,33 +3386,23 @@ private:
             connreset::note(*c, self_->id(), res == 0 ? "recv_eof" : "recv_error",
                             std::source_location::current(), res);
 #endif
-            if (!c->closing() && c->is_tls() && (res == 0 || res == -EIO))
+            if (c->is_tls() && (res == 0 || res == -EIO))
                 receive_tls_end(c);
-            else if (res == 0 && !c->closing())
+            else if (res == 0)
                 receive_fin(c, true);
             else
                 close_client(c);
             return;
         }
+        c->commit_read(static_cast<size_t>(res));
         // Adaptive receive: count this receive toward the connection's switch back to multishot.
         if constexpr (!kEp)
             if (__builtin_expect(msr_on_, false)) msr_single_recv(c, res);
-        c->commit_read(static_cast<size_t>(res));
         if (query_buffer_exceeded(*c)) {
             close_client(c);
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        if (!pass_requests_local || !pass_requests_local->limit() || c->is_tls()) {
-            if constexpr (HasTls) {
-                if (c->is_tls())
-                    parse_entry<true, Fused ? kGenthreadIfidBatchOps : 0>(c);
-                else
-                    parse_entry<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
-            } else {
-                parse_entry<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
-            }
-        }
         // Deliberately NOT re-armed here. flush_ready() re-arms AFTER it may have reset the read
         // buffer; arming first would leave the kernel holding a pointer that the reset then moves.
         mark_active(c);
@@ -3229,8 +3424,6 @@ private:
             return;
         }
         c->set_last_interaction_s(cached_now_s_);
-        if (!pass_requests_local || !pass_requests_local->limit())
-            parse_entry<false, Fused ? kGenthreadIfidBatchOps : 0>(c);
         mark_active(c);
     }
 
@@ -3240,7 +3433,7 @@ private:
     // and adopt_client runs before receive arming. Socket-poll and epoll callers may have
     // recv_armed() set: poll arming and epoll's owed-edge flag pin no BIO frontier.
     // Borrow the TLS slot, flush output before further reads,
-    // and grow receive storage only at ROB quiescence. WANT_READ/WRITE arms retry readiness;
+    // and use the same plaintext credit and frame pins. WANT_READ/WRITE arms retry readiness;
     // Terminal input enters the EOF admission drain before teardown. True means the TLS engine has
     // not failed or is waiting, not that application work necessarily progressed.
     /* TOMO_TOOL_FUNCTION drive_tls */
@@ -3282,6 +3475,10 @@ private:
 
         if (tls->socket_userspace() && tls->has_pinned_plain()) {
             (void)wb_.pump_tls<kEp, false>(*c, *tls);
+            if (tls->failed()) {  // the peer is gone; accepted commands still run
+                receive_tls_end(c);
+                return false;
+            }
             if (tls->has_pinned_plain()) {
                 arm_tls_socket_poll<kEp>(c, tls->wanted());
                 return true;
@@ -3317,13 +3514,16 @@ private:
             if (!tls->connected() || tls->output_pending() || c->send_inflight()) return true;
         }
 
-        [[maybe_unused]] bool decrypted = false;
         while (tls->connected()) {
             size_t avail = 0;
-            bool may_grow = c->rob().quiesced();
-            char* dst = c->read_space(kRbufInitial, avail, may_grow, proto_max_bulk_len_,
-                                      query_buffer_limit(*c), queued_query_bytes(*c));
-            if (!dst) break;
+            char* dst = receive_space(c, avail);
+            if (!dst) {
+                if (c->receive_failed()) {
+                    force_close_client(c);
+                    return false;
+                }
+                break;
+            }
             const TlsIoResult result = tls->read_plain(dst, avail);
             if (result.op == TlsOp::Progress) {
                 // Only decrypted bytes enter the RESP buffer. Ciphertext counts are committed to
@@ -3338,7 +3538,7 @@ private:
                     return false;
                 }
                 self_->sig().tls_plaintext_input_bytes += result.bytes;
-                decrypted = true;
+                mark_active(c);
                 if (tls->output_pending()) {
                     (void)wb_.pump_tls<kEp, false>(*c, *tls);
                     break;
@@ -3360,11 +3560,7 @@ private:
             }
             break;
         }
-        {
-            if (decrypted || c->rpos() < c->rlen())
-                parse_entry<true, Fused ? kGenthreadIfidBatchOps : 0>(c);
-        }
-        return !tls->failed();
+        return !c->dead() && !tls->failed();
     }
 
     /* TOMO_TOOL_FUNCTION on_tls_socket_poll */
@@ -3379,7 +3575,16 @@ private:
         tls->set_poll_armed(wanted, false);
         c->set_recv_armed(tls->any_poll_armed());
         if (c->dead()) return;
-        if (c->closing() || res < 0) {
+        if (c->closing()) {
+            mark_active(c);  // the active walk sends the rest of an orderly close's output
+            return;
+        }
+        if (retryable_socket_completion(res)) {
+            arm_tls_socket_poll<kEp>(c, wanted);
+            if (!tls->poll_armed(wanted)) mark_active(c);
+            return;
+        }
+        if (res < 0) {
             close_client(c);
             return;
         }
@@ -3396,13 +3601,16 @@ private:
             close_client(c);
             return;
         }
-        if (c->dead()) {
+        if (c->dead() || c->closing()) {  // as in on_recv
             tls->abandon_input();
+            mark_active(c);
             return;
         }
         if (res <= 0) {
             tls->abandon_input();
-            if (res == 0 && !tls->handshaking())
+            if (retryable_socket_completion(res))
+                mark_active(c);
+            else if (res == 0 && !tls->handshaking())
                 receive_tls_end(c);
             else
                 close_client(c);
@@ -3442,7 +3650,6 @@ private:
     }
 
     // A demotion is planned before the stateful MONITOR/tracking gate. A complete plan is not
-    // published until ACL and FLIP admit the current frame; per-producer reservations make that
     // later commit infallible. If the scatter snapshot window accepts only a prefix, that
     // prefix contains exclusively older, already-admitted reads and is committed before the
     // current frame crosses any stateful hook; the unconsumed frame is then safe to reparse.
@@ -3454,8 +3661,9 @@ private:
     // and stable routing during the parse/owner pass. Destruction cancels unused credits and
     // scatter state; no work is published by preparation alone. Allocation/capacity refusal
     // leaves a retryable frame; partial success contains only older, already-admitted reads.
-    [[gnu::cold, gnu::noinline]] void note_read_local_key_kept(
-        Rob<kRobWindow>& rob, const bool* selected = nullptr, uint32_t pending = 0) {
+    [[gnu::cold, gnu::noinline]] void note_read_local_key_kept(Rob<kRobWindow>& rob,
+                                                               const bool* selected = nullptr,
+                                                               uint32_t pending = 0) {
         uint32_t kept = 0;
         if (selected) {
             for (uint32_t i = 0; i < pending; ++i) kept += !selected[i];
@@ -3504,52 +3712,34 @@ private:
                      bool reserve_current_without_reads = false,
                      const uint64_t* fallback_ids = nullptr,
                      const ReadLocalFallbackReason* fallback_reasons = nullptr,
-                     uint32_t fallback_count = 0, const Op* intersect_command = nullptr,
+                     uint32_t fallback_count = 0, bool intersect_keyset = false,
                      bool intersect_filter_miss = false) {
-            // Phase 1: validate the request and refine precise write hazards before early exits.
+            // Phase 1: validate the request before early exits.
             if (loop_ || !client) std::abort();
             if (reason == ReadLocalFallbackReason::None) std::abort();
             if ((fallback_ids == nullptr) != (fallback_reasons == nullptr) ||
                 (fallback_count != 0) != (fallback_ids != nullptr) ||
-                (fallback_count && intersect_command) ||
-                (intersect_filter_miss && !intersect_command))
+                (fallback_count && intersect_keyset) ||
+                (intersect_filter_miss && !intersect_keyset))
                 std::abort();
+            auto& line = loop.self_->task_line();
+            if (fallback_count) line.demotion = {};
             Rob<kRobWindow>& rob = client->rob();
-            // The variadic registry routes even one-key DEL/UNLINK here,
-            // after mark_current_write() staged a conservative generation. Refine
-            // this already-taken broad-write edge before either early-out: younger
-            // reads need the point hash even when there are no pending older reads.
-            // Ordinary GET/SET never enter this classification. The executor/scatter
-            // route uses xshard_prepare, which handles argc==2.
-            if (reason == ReadLocalFallbackReason::InflightWrite && !require_hash_match &&
-                reserve_shard < 0 && !fallback_count && !intersect_command) {
-                Op& write = rob.at(rob.dispatch_id());
-                if (write.spec && (write.spec->flags & CmdFlags::MultiShard) && write.argc() == 2 &&
-                    (write.cmd_name().eq_icase("del") || write.cmd_name().eq_icase("unlink")) &&
-                    loop.fused_executor_->read_local_point_writes_precise()) {
-                    hash = FlatStore::hash_key(write.arg(1));
-                    (void)rob.refine_current_write_hash(hash);
-                    write.mark_read_local_precise_write();
-                    require_hash_match = true;
-                }
-            }
             const bool reserve_current = reserve_current_without_reads && reserve_shard >= 0;
             // A caller that already walked a complete precise keyset may pass its authoritative
             // pending-filter miss. Consume it before reloading the same filter; hit/unknown remains
             // false and takes the exact-selection path below.
-            if (!reserve_current && !fallback_count && intersect_filter_miss)
-                return true;
+            if (!reserve_current && !fallback_count && intersect_filter_miss) return true;
             // Current intersect callers also passed a known hit when they reach the exact path.
             // Unknown remains safe without this shortcut: collecting an empty set returns below.
-            if (!intersect_command && !rob.has_pending_read_local() && !reserve_current)
-                return true;
+            if (!intersect_keyset && !rob.has_pending_read_local() && !reserve_current) return true;
             // Superset pre-check (ReadLocalPendingFilter, rob.h): the filter holds every key hash
             // any still-pending local read of this connection can touch, so a miss PROVES that no
             // pending read shares the point hash / any declared key of the exact command. The
             // ordinary disjoint write returns here without allocating or walking anything; a hit
             // runs the exact plan below. EX seeds are selected by id, and a reserved
             // current op needs the plan regardless of reads, so neither consults the filter.
-            if (!reserve_current && !fallback_count && !intersect_command && require_hash_match &&
+            if (!reserve_current && !fallback_count && !intersect_keyset && require_hash_match &&
                 !rob.read_local_pending_may_touch(hash)) {
                 if (reason != ReadLocalFallbackReason::InflightWrite)
                     loop.note_read_local_key_kept(rob);
@@ -3569,8 +3759,14 @@ private:
             // pending-key filter and hand it back: false hits never accumulate.
             ReadLocalPendingFilter exact;
             bool exact_known = false;
+            // Until the last MGET leaves, take only prefixes. Selecting by
+            // overlap could move that last MGET past a disjoint one, releasing
+            // the fence while the older read can still take a newer view.
+            const bool local_run = !kStrictBuild && fallback_count && rob.local_mget_fence_pending();
             if (pending && fallback_count) {
-                selective = true;
+                selective = !local_run;
+                if (local_run)
+                    std::fill_n(reasons, pending, ReadLocalFallbackReason::ContextRoute);
                 for (uint32_t seed = 0; seed < fallback_count; seed++) {
                     if (fallback_reasons[seed] == ReadLocalFallbackReason::None) continue;
                     bool found = false;
@@ -3584,12 +3780,13 @@ private:
                     }
                     if (!found) std::abort();
                 }
-            } else if (pending && intersect_command) {
+            } else if (pending && intersect_keyset) {
                 selective = true;
                 exact_known = true;
                 for (uint32_t i = 0; i < pending; i++) {
-                    selected[i] = read_local_commands_overlap_precise_keyset_collect(
-                        rob.at(ids[i]), *intersect_command, exact);
+                    selected[i] = read_local_collect(rob.at(ids[i]), exact, [&](uint64_t key) {
+                        return rob.staged_keyset_touches(key);
+                    });
 #ifdef TOMO_RLKEY_NC_PLAN
                     selected[i] = false;
 #endif
@@ -3631,10 +3828,10 @@ private:
                     }
                 } while (changed);
             }
-            // Only the transitive key closure leaves the lane. Disjoint pending reads
-            // remain local; ROB retirement still preserves reply order.
-            if (selective &&
-                (any_selected || (!fallback_count && reason != ReadLocalFallbackReason::InflightWrite)))
+            // Selective waves leave disjoint reads local. A queued MGET
+            // instead needs a prefix, even across disjoint keys.
+            if (selective && (any_selected || (!fallback_count &&
+                                               reason != ReadLocalFallbackReason::InflightWrite)))
                 loop.note_read_local_key_kept(rob, selected, pending);
             uint32_t count = pending;
             if (selective) {
@@ -3664,11 +3861,37 @@ private:
                 storage_->scatter[i] = nullptr;
                 storage_->scatter_tasks[i] = 0;
             }
+            // H bounds the whole vector even with every shard on the same owner.
+            // The suffix stays armed. Never split a single MGET across waves.
+            const auto limit = loop.srv_->nshards();
+            uint32_t tasks = 0;
+            auto cut_at = [&](uint32_t i) {
+                if (!i) std::abort();
+                // The published prefix can include the last MGET. A later
+                // parser demotion of a remaining point must cover it too.
+                if (local_run) {
+                    const auto cut = loop.srv_->atomic_snapshot();
+                    for (uint32_t j = i; j < count_; ++j)
+                        rob.at(storage_->ids[j]).set_read_cut(cut);
+                }
+                partial_begin_ = i;
+                partial_count_ = count_ - i;
+                count_ = i;
+                partial_ = true;
+            };
             for (uint32_t i = 0; i < count_; i++) {
+                if (tasks == limit) {
+                    cut_at(i);
+                    break;
+                }
                 Op& op = rob.at(storage_->ids[i]);
+                // A preceding scatter may have confirmed a newer cut during
+                // preparation. Point and single-shard reads use the Op stamp.
+                if (local_run) op.set_read_cut(loop.srv_->atomic_snapshot());
                 if (read_local_mget(op)) {
                     read_local_clear_reply(op);
                     ScatterDispatch dispatch;
+                    dispatch.by_worker = true;
                     const ScatterPrepare prepared =
                         xshard_prepare(*loop.srv_, op, loop.scatter_pool_, loop.self_->id(),
                                        client->id(), dispatch, false, client);
@@ -3676,15 +3899,11 @@ private:
                         // A local run can contain more cross-shard reads than the
                         // snapshot window admits concurrently. Publish the already prepared ROB
                         // prefix as one ordered wave and leave this op plus the exact selected
-                        // remainder tagged in the local lane. The next EX pass demotes only entries
-                        // that overlap the unfinished owner wave; parser callers reparse their
+                        // remainder tagged in the local lane. The next EX pass continues that
+                        // handoff in order. Parser callers reparse their
                         // unconsumed current frame after the same prefix commit.
                         if (i) {
-                            const uint32_t selected_count = count_;
-                            partial_begin_ = i;
-                            partial_count_ = selected_count - i;
-                            count_ = i;
-                            partial_ = true;
+                            cut_at(i);
                             break;
                         }
                         cancel();
@@ -3695,6 +3914,14 @@ private:
                         continue;
                     }
                     if (prepared == ScatterPrepare::Ready) {
+                        if (dispatch.nshards > limit - tasks) {
+                            xshard_abandon_unpublished(dispatch.state, loop.scatter_pool_,
+                                                       loop.self_->id());
+                            read_local_clear_reply(op);
+                            cut_at(i);
+                            break;
+                        }
+                        tasks += dispatch.nshards;
                         storage_->kinds[i] = ReadKind::Scatter;
                         storage_->scatter[i] = dispatch.state;
                         storage_->scatter_tasks[i] = dispatch.nshards;
@@ -3707,12 +3934,30 @@ private:
                     }
                 }
                 if (op.shard < 0) std::abort();
+                ++tasks;
                 add_owner(loop.srv_->worker_of_shard(op.shard));
             }
+            // Read-local fallback waves are published holders. Only a
+            // parser-driven prefix adds physical posts to the fresh visit.
+            if (!fallback_count && pass_requests_local) pass_requests_local->used += tasks;
             if (!partial_ && reserve_shard >= 0) {
-                reserved_current_worker_ =
-                    static_cast<int32_t>(loop.srv_->worker_of_shard(reserve_shard));
-                add_owner(static_cast<uint32_t>(reserved_current_worker_));
+                const uint32_t tid = loop.srv_->worker_of_shard(reserve_shard);
+                uint32_t older = 0;
+                for (uint32_t i = 0; i < nowners_; ++i)
+                    if (storage_->owners[i] == tid) older = storage_->remaining[i];
+                if (tasks == limit ||
+                    loop.self_->fresh_task_slots(loop.srv_->thread(tid)) <= older) {
+                    if (!count_) {
+                        line.refused.set(tid, 1);
+                        loop.capacity_wait_join(client);
+                        cancel();
+                        return false;
+                    }
+                    cut_at(count_);  // only the unconsumed current frame remains
+                } else {
+                    reserved_current_worker_ = static_cast<int32_t>(tid);
+                    add_owner(tid);
+                }
             }
 
             // Phase 4: reserve all producer credits, rolling back every partial reservation on refusal.
@@ -3726,6 +3971,13 @@ private:
                 for (uint32_t i = 0; i < reserved; i++)
                     loop.srv_->thread(storage_->owners[i])
                         .cancel_task_reservation(loop.self_->id(), storage_->remaining[i]);
+                auto& dst = loop.srv_->thread(storage_->owners[reserved]);
+                if (fallback_count) {
+                    for (uint32_t i = 0; i < nowners_; ++i)
+                        line.demotion.set(storage_->owners[i], storage_->remaining[i]);
+                }
+                if (loop.self_->await_task_room(dst, storage_->remaining[reserved]))
+                    loop.self_->signal_task_room(nullptr);
                 discard_prepared_reads();
                 clear();
                 return false;
@@ -3770,7 +4022,8 @@ private:
                     for (uint32_t task = 0; task < dispatch.nshards; task++) {
                         const int32_t shard = xshard_dispatch_shard(dispatch, task);
                         const uint32_t worker = loop_->srv_->worker_of_shard(shard);
-                        if (loop_->wb_group_policy()) wblat::route(*client_, op, storage_->ids[i], worker, true);
+                        if (loop_->wb_group_policy())
+                            wblat::route(*client_, op, storage_->ids[i], worker, true);
                         loop_->srv_->thread(worker).post_task_reserved_quiet(
                             loop_->self_->id(), Task{client_, storage_->ids[i], shard, state},
                             loop_->self_->sig());
@@ -3779,7 +4032,8 @@ private:
                     }
                 } else {
                     const uint32_t worker = loop_->srv_->worker_of_shard(op.shard);
-                    if (loop_->wb_group_policy()) wblat::route(*client_, op, storage_->ids[i], worker);
+                    if (loop_->wb_group_policy())
+                        wblat::route(*client_, op, storage_->ids[i], worker);
                     loop_->srv_->thread(worker).post_task_reserved_quiet(
                         loop_->self_->id(), Task{client_, storage_->ids[i], -1, nullptr},
                         loop_->self_->sig());
@@ -3808,7 +4062,7 @@ private:
             }
             if (completed_locally) {
                 // Error lowering can finish an MGET locally; release its fence through the
-                // ordinary completion wake in both O1 modes.
+                // ordinary completion wake in both modes of submission.
                 loop_->fused_executor_completion(client_);
             }
             count_ = 0;  // every prepared scatter/marker is now owned by its published Op
@@ -3822,7 +4076,8 @@ private:
         void post_current(const Task& task, uint32_t worker) {
             if (!loop_ || reserved_current_worker_ != static_cast<int32_t>(worker)) std::abort();
             if (loop_->wb_group_policy())
-                wblat::route(*client_, client_->rob().at(task.op_id), task.op_id, worker, task.scatter != nullptr);
+                wblat::route(*client_, client_->rob().at(task.op_id), task.op_id, worker,
+                             task.scatter != nullptr);
             loop_->srv_->thread(worker).post_task_reserved_quiet(loop_->self_->id(), task,
                                                                  loop_->self_->sig());
             consume(worker);
@@ -3919,10 +4174,22 @@ public:
 private:
     struct EmptyReadLocalDemotionPlan {};
 
-    void touch_worker(uint32_t worker) {
+    [[gnu::always_inline]] void touch_worker(uint32_t worker) {
         if (touched_[worker]) return;
         touched_[worker] = true;
         touched_list_[ntouched_++] = worker;
+    }
+
+    // Before a write is published, for the reads over several keys that come behind it: they wait for it if
+    // they touch one of its keys (own_writes_open). With local reads the parser has it on record already
+    // (read_local_parse.inc). In strict order a reply waits for what it shows.
+    [[gnu::always_inline]] void note_write(const Client& client, const Op& op) {
+#if TOMO_STRICT_BUILD
+        (void)client, (void)op;
+#else
+        if (OpenWrites* open = client.rob().open_writes(); __builtin_expect(open != nullptr, false))
+            xshard_note_write(*open, *srv_, client, op);
+#endif
     }
 
     // Dispatch a prepared atomic write on its connection's IO worker. Requires nonempty
@@ -3933,7 +4200,8 @@ private:
     // After publication a refused post or inconsistent shard total is an invariant abort.
     /* TOMO_TOOL_FUNCTION dispatch_atomic_scatter */
     __attribute__((noinline)) bool /* TOMO_TOOL_BIND dispatch_atomic_scatter */
-    dispatch_atomic_scatter(Client* c, Op& op, const ScatterDispatch& dispatch) {
+    dispatch_atomic_scatter(Client* c, Op& op, const ScatterDispatch& dispatch,
+                            const ScatterRoom& room) {
         // Only atomic writes enter this frame. Ordinary GET/SET and the plain scatter arm keep
         // their own scratch; no capacity-sized Task default construction lives on their frame.
         // Stack storage scales with this group's shards/participants and allocates no heap.
@@ -3956,7 +4224,11 @@ private:
         }
         for (uint32_t p = 0; p < nparticipants; ++p) {
             const uint32_t tid = participants[p];
-            if (srv_->thread(tid).task_free_slots(self_id) < needed[tid]) {
+            // This producer has neither posted nor changed reservations or
+            // older demand since prepare. Recheck a new lane or larger bundle.
+            if (!room.covers(tid, needed[tid]) &&
+                self_->fresh_task_slots(srv_->thread(tid)) < needed[tid]) {
+                self_->task_line().refused.assign(needed, srv_->nthreads());
                 // The only retry exit: no ROB publication or group count yet. Clear every
                 // touched owner before abandoning, including those after the refusing owner.
                 for (uint32_t q = 0; q < nparticipants; ++q) needed[participants[q]] = 0;
@@ -3964,14 +4236,9 @@ private:
                 return false;
             }
         }
-        // Allocate the bundle only after capacity succeeds. Construct only the used Tasks,
-        // including their zero enqueue stamps. Destruction is trivial after the queues copy them.
-        static_assert(std::is_trivially_destructible_v<Task>);
-        auto* posts = static_cast<Task*>(__builtin_alloca(sizeof(Task) * nshards));
-        auto* participant_begin =
-            static_cast<uint32_t*>(__builtin_alloca(sizeof(uint32_t) * nparticipants));
         const uint64_t op_id = c->rob().dispatch_id();
         op.attach_scatter_state(dispatch.state);
+        note_write(*c, op);
         if (wb_group_policy())
             for (uint32_t p = 0; p < nparticipants; ++p)
                 wblat::route(*c, op, op_id, participants[p], true);
@@ -3980,6 +4247,24 @@ private:
 #endif
         c->atomic_group_started();
         c->rob().publish();
+        // Equal counts mean each route was the first for its owner. The route
+        // array is already the ordered bundle list, with one task per bundle.
+        // Keep the same preflight, publication, age sample and folded wake.
+        if (nparticipants == nshards) {
+            for (uint32_t p = 0; p < nparticipants; ++p) needed[participants[p]] = 0;
+            for (uint32_t i = 0; i < nshards; ++i) {
+                const auto [tid, sid] = routes[i];
+                const Task task{c, op_id, sid, dispatch.state};
+                if (!srv_->thread(tid).post_task_quiet(self_id, task, self_->sig())) std::abort();
+                touch_worker(tid);
+            }
+            return true;
+        }
+        // Only repeated owners need a permutation and a separate array of tasks.
+        static_assert(std::is_trivially_destructible_v<Task>);
+        auto* posts = static_cast<Task*>(__builtin_alloca(sizeof(Task) * nshards));
+        auto* participant_begin =
+            static_cast<uint32_t*>(__builtin_alloca(sizeof(uint32_t) * nparticipants));
         uint32_t cursor = 0;
         for (uint32_t p = 0; p < nparticipants; ++p) {
             const uint32_t tid = participants[p];
@@ -4009,11 +4294,10 @@ private:
     }
 
     [[gnu::cold]] [[gnu::noinline]] bool prepare_long_yield_diagnostic(Op* op) {
-        if ((op->argc() == 2 || op->argc() == 3) &&
-            op->arg(1).eq_icase("long-yield-diagnostics")) {
+        if ((op->argc() == 2 || op->argc() == 3) && op->arg(1).eq_icase("long-yield-diagnostics")) {
             uint64_t diagnostic_shard = 0;
             if (op->argc() == 2 || (command_parse_scan_cursor(op->arg(2), diagnostic_shard) &&
-                                   diagnostic_shard < srv_->nshards())) {
+                                    diagnostic_shard < srv_->nshards())) {
                 // Owner-private TLS must be read on the chosen shard's owner,
                 // including in split placement; DEBUG is otherwise IO-local.
                 op->hash = 0;
@@ -4046,16 +4330,43 @@ private:
     [[gnu::noinline]] bool strict_older_writes_performed(Client& client);
 #endif
     [[gnu::noinline]] uint64_t strict_retire_limit(Client& client);
-    template <bool HasTls, bool kEp, bool Fused, bool Reordered = false>
+    // For a frame that needs its older commands executed, not finished. A finished one announces
+    // itself. One that has run and waits for the log (OpState::AofWait) does so only for a
+    // connection that asked, and the request must be visible before the look that relies on it:
+    // the first refusal asks and looks once more, the next one waits.
+    [[gnu::cold, gnu::noinline]] DispatchResult wait_executed(Client& c) {
+        if (!srv_->aof().configured() || c.wants_executed()) return DispatchResult::Waits;
+        c.want_executed();
+        return DispatchResult::Progress;
+    }
+#if TOMO_STRICT_BUILD
+    // The last of these waits is for other connections' writes, and it rings the worker only.
+    [[gnu::cold, gnu::noinline]] DispatchResult wait_performed(Client& c) {
+        const auto result = wait_executed(c);
+        return result == DispatchResult::Waits ? DispatchResult::WaitsInWalk : result;
+    }
+#endif
+    template <bool HasTls, bool kEp, bool Fused>
     [[gnu::noinline]] uint32_t strict_serve();
+    // Serve what the log covers (AofManager::hold_replies): the cut through this pass's finished
+    // replies, then strict_serve up to each client's limit.
+    template <bool HasTls, bool kEp, bool Fused>
+    [[gnu::noinline]] uint32_t aof_serve();
+    uint32_t aof_gate_replies();
+    uint64_t aof_reply_limit(const Client& client) const;
+    bool aof_shows_uncovered(Client& client) const;  // for the serve inside a busy script
+    void aof_reopen_replies();                       // AOF is being turned off
     [[gnu::cold, gnu::noinline]] DispatchResult strict_script_busy_parse(Client* c);
     [[gnu::always_inline]] DispatchResult script_busy_parse_entry(Client* c) {
-        if (__builtin_expect(strict_order_, false) && !kStrictBuild) return strict_script_busy_parse(c);
+        if (strict_order_ && !kStrictBuild) return strict_script_busy_parse(c);
         return script_busy_parse(c);
     }
     [[gnu::noinline]] PubSubStartResult pubsub_start_publish_chained(Client* client, Op& op);
     void strict_tracking_send(const std::shared_ptr<PubSubNotificationChain>& chain);
-    void strict_tracking_done(PubSubEvent& event);
+    void strict_tracking_flush(ClimonIoMask targets,
+                               const std::shared_ptr<PubSubNotificationChain>& chain,
+                               bool forwarded = false);
+    void strict_tracking_done(const std::shared_ptr<PubSubNotificationChain>& chain);
 
     template <bool NoBorrow, uint32_t BatchOps>
     [[gnu::noinline]] DispatchResult strict_dispatch(Client* c);
@@ -4064,26 +4375,32 @@ private:
 
     template <bool NoBorrow, uint32_t BatchOps = 0>
     [[gnu::always_inline]] DispatchResult parse_entry(Client* c) {
-        if (__builtin_expect(strict_order_, false))
-            return strict_dispatch<NoBorrow, BatchOps>(c);
+        if (strict_order_) return strict_dispatch<NoBorrow, BatchOps>(c);
         return parse_and_dispatch<NoBorrow, BatchOps>(c);
     }
     template <bool NoBorrow, uint32_t BatchOps = 0>
     [[gnu::always_inline]] DispatchResult r7_parse_entry(Client* c) {
-        if (__builtin_expect(strict_order_, false))
-            return r7_strict_dispatch<NoBorrow, BatchOps>(c);
+        if (strict_order_) return r7_strict_dispatch<NoBorrow, BatchOps>(c);
         return r7_parse_and_dispatch<NoBorrow, BatchOps>(c);
     }
 
     /* TOMO_TOOL_FUNCTION parse_and_dispatch */
     template <bool NoBorrow, uint32_t BatchOps = 0, bool Strict = false>
     DispatchResult /* TOMO_TOOL_BIND parse_and_dispatch */ parse_and_dispatch(Client* c) {
-        // H1 candidate: while any thread's script is past busy-reply-threshold every thread
+        if (__builtin_expect(c->capacity_wait(), false) &&
+            (!capacity_turn_ || capacity_turn_->client != c))
+            return DispatchResult::NeedInput;
+        Server::DispatchPass admission(*srv_, self_->id());
+        const auto& controls = admission.controls();
+        // While any thread's script is past busy-reply-threshold every thread
         // answers through the restricted busy parser (BUSY / allow-busy commands only).
         if (__builtin_expect(script_busy_active_, false) ||
             __builtin_expect(script_busy_global_->load(std::memory_order_relaxed) != 0, false)) {
-            if constexpr (Strict && !kStrictBuild) return strict_script_busy_parse(c);
-            else return script_busy_parse(c);
+            c->discard_parked_head();
+            if constexpr (Strict && !kStrictBuild)
+                return strict_script_busy_parse(c);
+            else
+                return script_busy_parse(c);
         }
         if constexpr (Strict && !kStrictBuild) {
             if (!c->rob().strict_all_finished()) {
@@ -4105,30 +4422,57 @@ private:
         if constexpr (Strict && !kStrictBuild) {
             if constexpr (Fused)
                 if (read_local_enabled) fused_executor_->strict_local_read_begin();
-        } else {
-        if constexpr (Fused)
-            if (read_local_enabled && !fused_executor_->read_local_parse_slice())
-                return DispatchResult::Progress;
         }
         Rob<kRobWindow>& rob = c->rob();
         wblat::GroupScope wb_group(*c, wb_group_policy());
         LoopSignals& sig = self_->sig();
         const uint32_t pass_rpos = conn.rpos();
         const char* const pass_rbuf = conn.rbuf();
-        const uint32_t pass_rlen = conn.rlen();
+        PassVisit visit(*c, kRobWindow - rob.in_flight());
+        limit_wait_visit(c, visit);
+        const uint32_t pass_rlen = visit.limit;
         const uint32_t self_id = self_->id();
-        auto task_free_slots = [&](ThreadCtx& owner) { return owner.task_free_slots(self_id); };
+        auto& costs = *srv_->reorder_learning();
+        auto& cost_hints = costs.workers[self_id].hints;
+        auto task_free_slots = [&](ThreadCtx& owner) { return self_->fresh_task_slots(owner); };
         auto post_task_quiet = [&](ThreadCtx& owner, const Task& task) {
-            if (wb_group_policy()) wblat::route(*c, rob.at(task.op_id), task.op_id, owner.id(), task.scatter != nullptr);
+            if (wb_group_policy())
+                wblat::route(*c, rob.at(task.op_id), task.op_id, owner.id(),
+                             task.scatter != nullptr);
             return owner.post_task_quiet(self_id, task, sig);
         };
         DispatchResult result = DispatchResult::Progress;
-        bool head_candidate = true;  // only the pass's FIRST dispatch can be the direct head
-        const uint8_t security_flags = srv_->security_flags();
+        // Every wait for the connection's own older commands ends the pass through here. After a
+        // frame was taken the pass is progress, and the next one gives this answer.
+        const auto wait_older = [&](DispatchResult why) {
+            if (conn.rpos() == pass_rpos) result = why;
+        };
+        const bool bounded_output = refresh_output_limit(conn).hard_bytes != 0;
+        const uint64_t output_begin = bounded_output ? rob.dispatch_id() : 0;
+        bool rotated = false;
+        bool head_candidate = !bounded_output;  // only the first unbounded dispatch can be direct
+        // Rotate after a request at a window of staged inline buffers. A peer
+        // that writes its entire request stream before reading must still be
+        // able to feed the oldest command. Shared notifications belong to
+        // this IO's scheduler, never to an individual subscriber's omem.
+        const bool output_pressure = conn.staged_output_bytes() >= kRobWindow * kWbufInline ||
+                                     (controls.live.notify_events && notify_backlog_full());
+        // CQ intake and parsing may straddle a completed control command.
+        // Refresh before choosing either the clean or observing handlers.
+        refresh_notify_config();
+        if (__builtin_expect(srv_->climon_armed() != climon_armed_cached_ || climon_pause_armed(),
+                             false))
+            climon_refresh_armed();
+        if (__builtin_expect(notify_config_version_ != controls.live.version ||
+                                 (climon_armed_cached_ & ~kClimonRefreshPending) != controls.armed,
+                             false))
+            return DispatchResult::Progress;
+        const uint8_t security_flags = controls.security;
         const bool auth_required = (security_flags & Server::kSecurityAuth) != 0;
         const bool acl_active = (security_flags & Server::kSecurityAcl) != 0;
-        const bool notify_armed = notify_armed_;
-        const uint64_t pass_max_bulk_len = proto_max_bulk_len_;
+        const bool notify_armed =
+            controls.live.notify_events || controls.live.save_armed || controls.armed;
+        const uint64_t pass_max_bulk_len = controls.live.proto_max_bulk_len;
         const bool default_bulk_limit = pass_max_bulk_len == 512ull * 1024 * 1024;
         // IoDrain waits for this whole parse/post pass before opening ExDrain. A task whose
         // owner was sampled here therefore reaches that owner before it can acknowledge.
@@ -4137,14 +4481,17 @@ private:
 #ifdef TOMO_LB_STALL_DEBUG
             srv_->lb_debug_park(self_id, pass_rlen - pass_rpos);
 #endif
-            flip_fingerprint_finish_pass();
             return result;
         }
         // Idle can become a drain while parsing, but that drain cannot commit until this IO's
         // later ACK. A paused sample remains conservative through completion. All per-frame
         // map stamping, demotion and dispatch gates use this same decision; no mixed-stage
         // stamp can escape. The coordinator connection below retains its immediate live gate.
-        const bool flip_pause_this_pass = flip_dispatch_paused();
+        const bool boundary_pause_this_pass = boundary_dispatch_paused();
+        // This IO's own latch on a sealed shard. It cannot change inside a pass, and it shares the
+        // one test below that every frame already takes before its first effect.
+        const bool sealed_this_pass = srv_->handoff_sealed(self_id);
+        const bool gated_this_pass = boundary_pause_this_pass | sealed_this_pass;
         // ONE epoch for the whole parse pass, not one per op. Monotonicity needs the stamps to be
         // non-decreasing along the connection, not distinct: every op this pass parses may share
         // the pass's cut, and the next pass's cut is >= this one because the sequence only moves
@@ -4154,50 +4501,199 @@ private:
         // EXEC and scripts remain atomic at --atomic 0, including groups admitted after this
         // pass begins. Their future versions must be excluded even if tracking is idle now.
         uint64_t pass_read_cut = srv_->atomic_snapshot();
+        // A command that looks at the newest state can have found more than the watermark covers. Then the
+        // first read of this pass takes it there.
+        bool read_cut_behind = !kStrictBuild && c->seen() > pass_read_cut;
+        const auto cover_seen = [&] {
+            srv_->atomic_commit_reach(c->seen());
+            pass_read_cut = srv_->atomic_snapshot();
+            read_cut_behind = false;
+        };
 #ifdef TOMO_CORE_CONCURRENCY_TEST
-        if constexpr (Strict && !kStrictBuild) if (test_strict_after_cut_) test_strict_after_cut_();
+        if constexpr (Strict && !kStrictBuild)
+            if (test_strict_after_cut_) test_strict_after_cut_();
 #endif
         bool pass_hold = false;
         uint8_t pass_hold_bucket = 0;
         uint64_t pass_hold_end = 0;
-        uint64_t batch_start_ops = 0;
+        uint64_t pass_hold_begun = UINT64_MAX;  // where a hold that this pass took begins
         [[maybe_unused]] bool read_local_batch = false;
-        // LANE ADMISSION: how many lane slots (pending local reads) this connection may
-        // hold during this pass. UINT32_MAX unless the thread's local-read lane is under pressure,
-        // in which case it is the lane divided among the active connections
-        // (ExLoop::read_local_lane_quota). The pressure byte is tested FIRST and on its own,
-        // because active_.size() would otherwise be evaluated eagerly on every pass and active_
-        // lives on an IoLoop cache line this pass never otherwise touches -- see
-        // read_local_lane_under_pressure(). Steady state: one byte test per pass on a line the pass
-        // already owns; the per-op compare below is a popcount against a register.
-        [[maybe_unused]] uint32_t read_local_quota = UINT32_MAX;
-        if constexpr (Fused)
-            if (read_local_enabled &&
-                __builtin_expect(fused_executor_->read_local_lane_under_pressure(), false))
-                read_local_quota = fused_executor_->read_local_lane_quota(active_.size());
-        if constexpr (BatchOps != 0) batch_start_ops = sig.ops;
-        // Split O1 needs no per-op schedule budget. This IO thread owns both parsing and
-        // retirement, and no WB stage runs inside this parse pass: acquire() already stops at
-        // the 64-slot ROB boundary. Local/error completions publish Done; they do not retire.
-        for (;;) {
-            // Phase 2: reserve a ROB slot and parse a frame without consuming retryable input.
-            PassRequests* pass_budget = c->is_tls() ? nullptr : pass_requests_local;
-            if (pass_budget && conn.rpos() < conn.rlen() && pass_budget->full()) break;
-            PassRequestCharge request_charge(pass_budget, rob);
-            if constexpr (BatchOps != 0)
-                if (sig.ops - batch_start_ops >= BatchOps) break;
-            // The coordinator's own connection already holds the unfinished FLIP head. Do not
-            // parse behind it. Other connections may still parse the FLIP report/control command
+        auto begin_hold = [&](uint64_t id) {
+            auto& hold = rob.plain_hold();
+            if (hold.b_slot == PlainReadHold::kNone) pass_hold_begun = id;
+            pass_read_cut = scatter_pool_.plain_hold_begin(
+                *srv_, hold, pass_read_cut, static_cast<uint16_t>(id), pass_hold_bucket, self_id);
+            pass_hold_end = pass_hold_begun != UINT64_MAX ? pass_hold_begun : hold.b_end;
+            pass_hold = true;
+        };
+        auto prepare_direct = [&](Op& op) {
+            head_candidate = false;
+            if (rob.in_flight() == 0 && c->nothing_to_write()) {
+                auto& fb = c->fill_buf();
+                op.arm_direct(fb.data(), fb.cap());
+            }
+        };
+        // One exclusive IO visit. Only its owner can change the connection
+        // flags, receive block, ROB frontiers or producer credits. No callback
+        // or local command may intervene between opening and posting a lane.
+        // The first non-point (including partial input) goes to the normal
+        // decoder continuation below, with the actual parser result intact.
+        struct Decoded {
+            Op* op = nullptr;
+            const char* err = nullptr;
+            uint32_t pos;
+            ParseResult result;
+            const CommandSpec* spec = nullptr;
+        } tail;
+        bool stopped = false;
+#if !TOMO_STRICT_BUILD && !defined(TOMO_TORNREG_OFF) && !defined(TOMO_TORNREG_PER_READ)
+        if constexpr (!NoBorrow && !Strict) {
+            if (!read_local_enabled && !gated_this_pass && !notify_armed && !security_flags &&
+                default_bulk_limit && !bounded_output && !output_pressure &&
+                !conn.inline_scanned() && !conn.multi_open() && !conn.subscriber_mode() &&
+                !conn.blocked() && !conn.has_atomic_group_io() && !conn.scatter_barrier() &&
+                !conn.barrier_held_by(BarrierOwner::Publish) && !conn.parse_backpressure() &&
+                !conn.capacity_wait() && !capacity_turn_ && !sig.age_sample_rate &&
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+                !test_owner_publication_ &&
+#endif
+                pass_rpos < pass_rlen && id_before(visit.begin, visit.end)) {
+                using Lane = decltype(self_->task_line().fresh_run(self_id, 0, 0));
+                Lane lanes[kMaxThreads];
+                bool open[kMaxThreads]{};
+                uint32_t owners[kRobWindow], count = 0;
+                const auto flags = conn.op_route_flags();
+                const bool group = wb_group_policy();
+                const auto flush = rob.flush_id();
+                OpenWrites* const writes = rob.open_writes();
+                if (read_cut_behind) [[unlikely]]
+                    cover_seen();
+                uint64_t id = visit.begin;
+                uint32_t pos = pass_rpos;
+                while (pos < pass_rlen && id_before(id, visit.end) && pass_rbuf[pos] == '*') {
+                    if (TOMO_TEST_BLOCKED(parser, !admission.current())) {
+                        stopped = true;
+                        break;
+                    }
+                    Op* op = rob.prepare_slot<Fused>(id, flags);
+                    if (!op) [[unlikely]] {
+                        result = DispatchResult::Error;
+                        stopped = true;
+                        break;
+                    }
+                    wblat::prepare(*op);
+                    const auto pr =
+                        resp_parse_t<false, true>(pass_rbuf, pass_rlen, pos, *op, &tail.err, 0, 0,
+                                                  &conn.multibulk_frontier());
+                    if (pr != ParseResult::Ok) {
+                        tail = {op, tail.err, pos, pr};
+                        break;
+                    }
+                    const auto* spec = TOMO_TEST_BEFORE(parser, command_lookup(op->cmd_name()));
+                    if (!plain_point(spec, op->argc()) || !command_arity_ok(*spec, op->argc())) {
+                        tail = {op, tail.err, pos, pr, spec};
+                        break;
+                    }
+                    if (TOMO_TEST_BLOCKED(selection, !admission.current())) {
+                        stopped = true;
+                        break;
+                    }
+                    op->spec = spec;
+                    op->cost_width = cost::stamped(cost::parsed_width(*op));
+                    if (group) wblat::command(*op, *spec);
+                    if constexpr (!kSingleDatabase)
+                        multidb_stamp(*srv_, *op, conn.session().db_index);
+                    if (TOMO_TEST_BLOCKED(hooks, !admission.current())) {
+                        stopped = true;
+                        break;
+                    }
+                    if (srv_->aof().failed()) {
+                        tail = {op, tail.err, pos, pr, spec};
+                        break;
+                    }
+                    op->hash = FlatStore::hash_key(op->arg(1));
+                    op->shard = srv_->router().shard_of(op->hash);
+                    if (TOMO_TEST_BLOCKED(point_commit, !admission.current())) {
+                        stopped = true;
+                        break;
+                    }
+                    const auto dst = srv_->worker_of_shard(op->shard);
+                    if (!open[dst]) {
+                        auto& inbox = srv_->thread(dst).task_line();
+                        lanes[dst] = inbox.fresh_run(self_id, self_->task_line().floor(dst),
+                                                     uint32_t(visit.end - id));
+                        if (lanes[dst].remaining) {
+                            open[dst] = true;
+                            owners[count++] = dst;
+                        }
+                    }
+                    if (!lanes[dst].append(c, id, -1, nullptr)) [[unlikely]] {
+                        // The consumer may have added room. Retry this decoded
+                        // frame with the normal fresh check and subscription.
+                        tail = {op, tail.err, pos, pr, spec};
+                        break;
+                    }
+                    if (!(spec->flags & CmdFlags::Write)) {
+                        if (!pass_hold && id != flush) begin_hold(id);
+                        op->set_read_cut(pass_read_cut);
+                    } else if (writes) [[unlikely]] {
+                        writes->add(
+                            flush, id, 1, [&](uint32_t) { return op->hash; },
+                            [&] { srv_->atomic_commit_reach(writes->ticket()); });
+                    }
+                    if constexpr (Fused)
+                        if (spec == g_hot_command_specs.set && dst != self_id &&
+                            !prebuild::routes.empty())
+                            l4prebuild_prepare_set(*op, self_id, dst);
+                    if (head_candidate) prepare_direct(*op);
+                    wblat::route_first(*op, dst);
+                    conn.advance_parse(pos - conn.rpos());
+                    ++id;
+                }
+                if (id != visit.begin) {
+                    conn.pin_points(id - 1);
+                    rob.publish_points(id);
+                    pass_hold_end = id;
+                    const auto issued = id - visit.begin;
+                    if (visit.pass) visit.pass->used += issued;
+                    sig.ops += issued;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const auto dst = owners[i];
+                        lanes[dst].publish();
+                        touch_worker(dst);
+                    }
+                    mark_active(c);
+                }
+                if (stopped && result == DispatchResult::Error) force_close_client(c);
+                if (stopped && result != DispatchResult::Error && pos != conn.rpos()) {
+                    conn.frame_at(pos);
+                    if (visit.pass) ++visit.pass->used;
+                }
+            }
+        }
+#endif
+        // Q gates a visit. Once admitted, the captured bytes and free ROB
+        // slots bound this group, including on a resumed capacity turn.
+        while (!stopped) {
+            if (output_pressure && (conn.rpos() != pass_rpos || rob.dispatch_id() != visit.begin)) {
+                rotated = true;
+                break;
+            }
+            if (!conn.has_input(pass_rlen) || !id_before(rob.dispatch_id(), visit.end) ||
+                (c->capacity_wait() && !capacity_turn_))
+                break;
             // below so live-vs-target remains observable while the dispatch barrier is active.
-            // A FLIP command can start on this IO after the outer pass sampled Idle. Its own
             // unfinished head must still stop reparsing immediately. Test the private pointer
             // first: all other connections avoid this shared load entirely.
-#if TOMO_SPLIT_BUILD
-            if (__builtin_expect(c == flip_client_ && srv_->flip_dispatch_paused(), false)) break;
-#endif
-            if (c->scatter_barrier() || c->parse_backpressure()) break;
-            if constexpr (Fused)
-                if (read_local_enabled && rob.local_mget_fence_pending()) break;
+            if (!tail.op &&
+                (TOMO_TEST_BLOCKED(parser, !admission.current() || c->scatter_barrier() ||
+                                               c->parse_backpressure())))
+                break;
+            const auto behind_local_mget = [&] {
+                return read_local_enabled && rob.local_mget_fence_pending();
+            };
+            if constexpr (Strict || kStrictBuild)
+                if (behind_local_mget()) break;
             if constexpr (Strict && !kStrictBuild) {
 #ifndef TOMO_STRICT_NC_FENCE
                 if (!rob.strict_all_finished()) {
@@ -4211,30 +4707,40 @@ private:
                     break;  // No connection completion wakes a watermark waiter.
                 }
             }
-            Op* op;
+            const bool decoded = tail.op != nullptr;
+            Op* op = tail.op;
             bool immediate_stream = false;
-            if constexpr (Fused) {
-                op = read_local_enabled ? rob.acquire_read_local(conn.op_route_flags())
-                                        : rob.acquire<true>(conn.op_route_flags());
-                // Both fused arms set reply_code_ok_ and use coded replies;
-                // only the split parser below keeps byte replies.
-            } else {
-                op = rob.acquire<false>(conn.op_route_flags());  // 2s keeps the byte path
-            }
-            if (!op) [[unlikely]] break;  // window full: backpressure; let replies drain first
-            if (wb_group_policy()) wblat::prepare(*op);
-            else {
-                op->wb_dispatch_us = wb_clock_.now_us;
-                op->wb_latency_sample = false;
+            if (!op) {
+                if constexpr (Fused) {
+                    op = read_local_enabled ? rob.acquire_read_local(conn.op_route_flags())
+                                            : rob.acquire<true>(conn.op_route_flags());
+                } else {
+                    // Unbatched callbacks still use byte replies, including strict dispatch.
+                    op = rob.acquire<false>(conn.op_route_flags());
+                }
+                if (!op) [[unlikely]] {
+                    // A full window has a retirement wake. A failed chunk has none.
+                    // Still run phase 8 for every older post and its plain read hold.
+                    if (!rob.full() && c->has_input()) {
+                        force_close_client(c);
+                        result = DispatchResult::Error;
+                    }
+                    break;
+                }
+                if (bounded_output) op->bind_output(conn.output_account());
+                wblat::prepare(*op);
             }
             using DemotionPlan =
                 std::conditional_t<Fused, ReadLocalDemotionPlan, EmptyReadLocalDemotionPlan>;
             [[maybe_unused]] std::optional<DemotionPlan> read_local_demotion;
-            if constexpr (Fused)
-                if (read_local_enabled) {
-                    read_local_demotion.emplace();
-                    ++read_local_plan_constructions_;
+            // A point write can stage its hash without moving any reads.
+            // Roll back on every refused attempt, including a partial drain.
+            struct StagedWrite {
+                Rob<kRobWindow>* target = nullptr;
+                ~StagedWrite() {
+                    if (target) target->cancel_current_write();
                 }
+            } staged_write;
             [[maybe_unused]] bool read_local_owner_conflict = false;
             [[maybe_unused]] ReadLocalFallbackReason read_local_owner_conflict_reason =
                 ReadLocalFallbackReason::None;
@@ -4252,19 +4758,29 @@ private:
             // the eligibility walk below (no second hashing pass). A point read reports exactly
             // one hash and reaches mark_current_read_local_hash() without building a summary.
             [[maybe_unused]] ReadLocalPendingFilter read_local_pending_keys{};
-            // Owner-task demand this read would need if demoted: GET one, MGET its touched-shard
-            // bound. Computed once here; the lane room gate and the lane append both consume it.
+            // A point needs one lookup. Count every key copied by MGET, including duplicates.
             [[maybe_unused]] uint32_t read_local_lane_demand = 1;
             uint32_t pos = conn.rpos();
             const char* err = nullptr;
-            op->rbuf_off = pos;
             // The authenticated path uses constant-folded parser limits. Pre-AUTH connections
             // use the smaller explicit limits; a nondefault bulk limit selects the bounded parser.
             bool security_check = auth_required && !conn.authenticated();
             ParseResult pr;
-            if (__builtin_expect(conn.multibulk_pending(), false)) {
+            if (tail.op) {
+                pos = tail.pos;
+                err = tail.err;
+                pr = tail.result;
+                tail.op = nullptr;
+            } else if (__builtin_expect(conn.has_parked_head(), false) &&
+                       xshard_restore_head(*srv_, conn, self_id, *op, pos,
+                                           security_check ? 0 : pass_max_bulk_len, &err)) {
+                pr = err ? ParseResult::Error : ParseResult::Ok;
+            } else if (__builtin_expect(conn.has_frame(), false)) {
+                pr = conn.rebuild_frame(*op, &err, security_check ? 10 : 1024 * 1024,
+                                        security_check ? 16384 : pass_max_bulk_len);
+            } else if (__builtin_expect(conn.multibulk_pending(), false)) {
                 pr = conn.resume_multibulk(pos, *op, &err, security_check ? 10 : 1024 * 1024,
-                                           security_check ? 16384 : pass_max_bulk_len);
+                                           security_check ? 16384 : pass_max_bulk_len, pass_rlen);
             } else if (__builtin_expect(pos < pass_rlen && pass_rbuf[pos] != '*', false)) {
                 pr = resp_parse_inline(pass_rbuf, pass_rlen, pos, *op, &err, conn.inline_scanned());
             } else if (__builtin_expect(security_check, false)) {
@@ -4280,12 +4796,16 @@ private:
             security_check |= acl_active;
 
             if (pr == ParseResult::Empty) [[unlikely]] {
+                if (behind_local_mget()) break;
                 conn.advance_parse(pos - conn.rpos());
                 continue;
             }
             if (pr == ParseResult::Incomplete) [[unlikely]] {
                 if (pos < pass_rlen && pass_rbuf[pos] == '*') conn.suspend_multibulk();
+                conn.note_partial(pass_rlen);
+                visit.incomplete = true;
                 if (pass_rlen == UINT32_MAX) {
+                    if (visit.pass) ++visit.pass->used;
                     finish_locally(c, *op, "ERR command exceeds receive buffer limit");
                     conn.advance_parse(pass_rlen - conn.rpos());
                     c->mark_closing();
@@ -4294,16 +4814,22 @@ private:
                 }
                 // No complete frame was consumed in this pass. The buffered tail is deliberately
                 // left in place; only a new recv/readability completion may make it actionable.
-                if (conn.rpos() == pass_rpos) result = DispatchResult::NeedInput;
+                if (conn.rpos() == pass_rpos && pass_rlen == conn.rlen())
+                    result = DispatchResult::NeedInput;
                 break;
             }
+            if (visit.pass) ++visit.pass->used;
             if (pr == ParseResult::Error) [[unlikely]] {
+                if (behind_local_mget()) break;
                 if (op->reply.size())
                     finish_prebuilt(c, *op);
                 else {
                     if (auth_required && !conn.authenticated())
-                        err = resp_preauth_error(pass_rbuf, pass_rlen, conn.rpos(),
-                                                 pass_max_bulk_len, err);
+                        err = conn.has_frame()
+                                  ? resp_preauth_error(conn.frame_data(), conn.frame_size(), 0,
+                                                       pass_max_bulk_len, err)
+                                  : resp_preauth_error(pass_rbuf, pass_rlen, conn.rpos(),
+                                                       pass_max_bulk_len, err);
                     finish_locally(c, *op, err ? err : "ERR protocol error");
                 }
                 conn.advance_parse(pass_rlen - conn.rpos());
@@ -4311,53 +4837,35 @@ private:
                 result = DispatchResult::Error;
                 break;
             }
-            // The parse cursor is deliberately NOT advanced here. It advances only once this op is
-            // certain to be answered — see the dispatch-refusal path below for why.
-            const uint32_t consumed = pos - conn.rpos();
+            // A refusal keeps this exact range ahead of the unparsed suffix.
+            const uint32_t consumed = conn.frame_at(pos);
 
             // Phase 3: validate command grammar, choose handlers, and stamp the database map.
-            const CommandSpec* spec = command_lookup(op->cmd_name());
+            const CommandSpec* spec =
+                decoded ? tail.spec : TOMO_TEST_BEFORE(parser, command_lookup(op->cmd_name()));
+            if (TOMO_TEST_BLOCKED(selection, !admission.current())) break;
             if (!spec) [[unlikely]] {
+                if (behind_local_mget()) break;
                 conn.advance_parse(consumed);
-                // Redis names the command and echoes the first arguments; client libraries and
-                // humans both read this line to tell a typo from an unsupported command. The
-                // shape is exact: each argument is quoted and followed by one space, the argument
-                // list stops once it reaches 128 bytes, and the argument that crosses that line
-                // is truncated to the remaining budget (so the trailing space is always there,
-                // even with no arguments at all).
-                char message[512];
-                const Slice name = op->cmd_name();
-                int used = std::snprintf(message, sizeof(message),
-                                         "ERR unknown command '%.*s', with args beginning with: ",
-                                         static_cast<int>(name.n), name.p);
-                if (used < 0 || static_cast<size_t>(used) >= sizeof(message))
-                    used = static_cast<int>(sizeof(message)) - 1;
-                const int args_begin = used;
-                for (uint32_t i = 1; i < op->argc(); i++) {
-                    const int args_len = used - args_begin;
-                    if (args_len >= 128) break;
-                    const int budget = 128 - args_len;
-                    const int room = static_cast<int>(sizeof(message)) - used;
-                    const int wrote =
-                        std::snprintf(message + used, static_cast<size_t>(room), "'%.*s' ",
-                                      static_cast<int>(std::min<uint32_t>(
-                                          op->arg(i).n, static_cast<uint32_t>(budget))),
-                                      op->arg(i).p);
-                    if (wrote < 0 || wrote >= room) {
-                        used = static_cast<int>(sizeof(message)) - 1;
-                        break;
-                    }
-                    used += wrote;
+                if (command_is_cross_protocol(*op)) {
+                    close_cross_protocol(c);
+                    result = DispatchResult::Error;
+                    break;
                 }
-                finish_locally(c, *op, message);
+                command_reply_unknown(*op);
+                finish_prebuilt(c, *op);
                 continue;
             }
             if (!command_arity_ok(*spec, op->argc())) {
+                if (behind_local_mget()) break;
                 // Routed containers and SLOWLOG keep a broad container bound in the registry so
                 // malformed requests are rejected before ACL and MULTI. On this already-taken
                 // cold error path, recover Redis's more specific subcommand name/grammar.
                 const bool container_reply = command_reply_container_outer_arity(
                     *op, *spec, auth_required && !conn.authenticated());
+                // EXEC ends its transaction also when it is refused for its arguments.
+                if (__builtin_expect(conn.multi_session() != nullptr, false))
+                    multi_exec_refused_entry(*this, conn, spec);
                 conn.advance_parse(consumed);
                 if (container_reply) {
                     finish_prebuilt(c, *op);
@@ -4377,6 +4885,11 @@ private:
                 finish_locally(c, *op, message);
                 continue;
             }
+            // frame_at keeps these exact bytes for reparse. Only a local
+            // candidate can proceed to the classifier behind a queued MGET.
+            if (!(spec->flags & (CmdFlags::ReadLocalEligible | CmdFlags::ReadLocalHash)) &&
+                behind_local_mget())
+                break;
             if ((spec->flags & (CmdFlags::SubcmdRoute | CmdFlags::ClientCommandName)) &&
                 command_reply_container_subcommand_arity(*op, *spec, c)) {
                 // A known child has its own generated arity and Redis checks that before ACL and
@@ -4393,8 +4906,8 @@ private:
                 if (read_local_enabled && read_local_batch) {
                     extend_read_local_batch = (spec->flags & CmdFlags::ReadLocalEligible) &&
                                               !command_is_read_local_mget(*spec) &&
-                                              conn.multi_session() == nullptr &&
-                                              rob.pending_read_local_count() < read_local_quota &&
+                                              !conn.multi_open() &&
+                                              (!Strict || !conn.multi_session()) &&
                                               fused_executor_->local_read_lane_has_room();
                     if (!extend_read_local_batch) read_local_batch = false;
                 }
@@ -4411,18 +4924,26 @@ private:
                 if constexpr (NoBorrow) spec = command_tls_variant(spec);
                 op->spec = spec;
             }
+            op->cost_width = cost::stamped(cost::parsed_width(*op));
             if (wb_group_policy()) wblat::command(*op, *spec);
             auto arm_broad = [this](Client* client) { barrier_arm(client, BarrierOwner::Broad); };
-            BroadOrderPublication<!Strict || kStrictBuild, decltype(arm_broad)> broad_order(arm_broad);
+            BroadOrderPublication<!Strict || kStrictBuild, decltype(arm_broad)> broad_order(
+                arm_broad);
             if constexpr (!Strict || kStrictBuild) {
 #ifndef TOMO_BROAD_ORDER_NEGATIVE_CONTROL
                 // One predictable test of the already-hot barrier field. The
                 // keyed path never scans the ROB, including while publications wait.
                 if (__builtin_expect(c->barrier_held_by(BarrierOwner::Publish), false) &&
-                    !command_is_publish(*op)) break;
+                    !command_is_publish(*op)) {
+                    wait_older(DispatchResult::Waits);
+                    break;
+                }
                 if (__builtin_expect(command_is_broad_admission(*op), false)) {
 #if TOMO_STRICT_BUILD
-                    if (!strict_older_writes_performed(*c)) break;
+                    if (!strict_older_writes_performed(*c)) {
+                        wait_older(wait_performed(*c));
+                        break;
+                    }
 #endif
                     // A broad route conflicts with the entire older prefix, including
                     // local reads and unbarriered scatters. Wait before hooks, snapshot
@@ -4430,9 +4951,15 @@ private:
                     // Completion is enough: replies need not have been flushed.
                     if (command_is_publish(*op)) {
                         // Only older non-publishes order this channel-home FIFO.
-                        if (!broad_all_finished<true>(rob)) break;
+                        if (!broad_all_finished<true>(rob)) {
+                            wait_older(wait_executed(*c));
+                            break;
+                        }
                     } else {
-                        if (!broad_all_finished(rob)) break;
+                        if (!broad_all_finished(rob)) {
+                            wait_older(wait_executed(*c));
+                            break;
+                        }
                         broad_order.arm(c);
                     }
                 }
@@ -4447,48 +4974,54 @@ private:
                 // check, letting an old physical stamp through the new Idle stage.
                 // Starting from Idle is safe: a new boundary needs this pass's
                 // tail acknowledgement before it can publish its map.
-                if (flip_pause_this_pass && !(spec->flags & CmdFlags::FlipAsync) &&
-                    !multidb_dispatch_allowed(*srv_, *c)) {
-                    c->set_flip_backpressure(true);
+                if (boundary_pause_this_pass && !multidb_dispatch_allowed(*srv_, *c)) {
+                    c->set_boundary_backpressure(true);
                     break;
                 }
                 multidb_stamp(*srv_, *op, conn.session().db_index);
             }
             // Phase 4: plan local-read admission/demotion before any stateful command hooks.
+            if constexpr (Fused)
+                if (read_local_enabled && TOMO_TEST_BLOCKED(local_read, !admission.current()))
+                    break;
 #include "read_local_parse.inc"
             if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion->active() &&
+                if (read_local_demotion && read_local_demotion->active() &&
                     read_local_demotion->partial()) {
-                    if (__builtin_expect(flip_pause_this_pass, false) &&
-                        !(spec->flags & CmdFlags::FlipAsync) &&
-                        !(!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))) {
-                        c->set_flip_backpressure(true);
+                    if (__builtin_expect(boundary_pause_this_pass, false) &&
+                        !multidb_dispatch_allowed(*srv_, *c)) {
+                        c->set_boundary_backpressure(true);
                         break;
                     }
                     // Only older, already-admitted reads are published here. The current frame is
-                    // still unconsumed, the FLIP fence above admitted publication, and it has not
                     // crossed MONITOR/tracking or ACL, so it can be reparsed after the bounded wave
                     // without replaying stateful hooks.
                     read_local_demotion->commit_reads();
                     break;
                 }
             }
-            if (__builtin_expect(flip_pause_this_pass, false) &&
-                !(spec->flags & CmdFlags::FlipAsync) &&
-                !(!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))) {
+            if (__builtin_expect(gated_this_pass, false) &&
+                ((boundary_pause_this_pass && !multidb_dispatch_allowed(*srv_, *c)) ||
+                 (sealed_this_pass && !handoff_admits(*c, *op)))) {
                 // No ordinary request may create IO-local fanout or executor work after the first
-                // drain acknowledgement. Leave the frame unconsumed and unpublished: TCP framing
-                // keeps younger frames behind it without a ROB barrier, while FlipAsync commands
-                // at the head of other connections remain reachable throughout the pause.
-                c->set_flip_backpressure(true);
+                // drain acknowledgement, and none that could touch a sealed shard after the latch.
+                // Keep the framed head unpublished. Its pin keeps younger frames behind it without
+                // a ROB barrier.
+                c->set_boundary_backpressure(true);
                 break;
             }
+            if (TOMO_TEST_BLOCKED(hooks, !admission.current())) break;
             // Phase 5: apply security/persistence gates and lower transactions and IO commands.
-            // FLIP holds precede stateful hooks. Later backpressure exits may
             // reparse this frame; the armed gate keys its receipt by ROB number.
-            if (__builtin_expect(notify_armed, false) &&
-                __builtin_expect(climon_armed_gate(c, *op), false))
-                break;
+            if (__builtin_expect(notify_armed, false)) {
+                if (__builtin_expect(climon_armed_gate(c, *op), false)) {
+                    if (rob.dispatch_id() == visit.begin && held_at_gate(c)) result = DispatchResult::Held;
+                    break;
+                }
+                // A tracked read is on record now, so whoever changes its keys finds it. What was
+                // announced before is shown (notify_shown_first), and this cut covers it.
+                if (climon_local_trackers_ != 0) pass_read_cut = srv_->atomic_snapshot();
+            }
             if (__builtin_expect(security_check, false) &&
                 acl_dispatch_entry(*this, conn, *op, consumed, security_flags))
                 continue;
@@ -4499,7 +5032,6 @@ private:
                 continue;
             }
             if constexpr (Fused) {
-                // This must follow the per-frame FLIP gate above: demotion itself publishes owner
                 // Tasks. Non-point routes may touch any key, so move every unresolved local read
                 // before any of their lowering paths can publish.
                 if (read_local_enabled && read_local_commit_before_lowering) {
@@ -4509,8 +5041,10 @@ private:
                     read_local_demotion->commit_reads();
                 }
             }
-            if (__builtin_expect((spec->flags & CmdFlags::Transaction) != 0, false) ||
-                __builtin_expect(conn.multi_session() != nullptr, false)) {
+            // A RESP2 subscriber may open no transaction: the subscriber check below refuses it.
+            if ((__builtin_expect((spec->flags & CmdFlags::Transaction) != 0, false) &&
+                 (!conn.subscriber_mode() || op->resp3() || conn.multi_open())) ||
+                __builtin_expect(conn.multi_open(), false)) {
                 if constexpr (Fused) {
                     if (read_local_enabled &&
                         __builtin_expect((spec->flags & CmdFlags::ReadLocalEligible) &&
@@ -4522,19 +5056,31 @@ private:
                 if constexpr (Strict) {
                     // EXEC's IO effects may publish before the parent retires.
                     // First retire older events/invalidations into this IO's FIFO.
-                    if (op->cmd_name().eq_icase("exec") && !rob.quiesced() &&
-                        (notify_config_armed_ || (srv_->climon_armed() & Server::kClimonTracking))) {
+                    if (spec->verb() == CommandVerb::Exec && !rob.quiesced() &&
+                        (notify_config_armed_ ||
+                         (srv_->climon_armed() & Server::kClimonTracking))) {
                         note_strict_wait(StrictOrderEvent::Publish);
+                        wait_older(DispatchResult::Waits);
                         break;
                     }
                 }
 #if TOMO_STRICT_BUILD
 #ifndef TOMO_STRICT3_EXEC_NO_WAIT
-                if (op->cmd_name().eq_icase("exec") && multi_session_writes(conn) &&
-                    !strict_older_writes_performed(conn)) break;
+                if (spec->verb() == CommandVerb::Exec && multi_session_writes(conn) &&
+                    !strict_older_writes_performed(conn)) {
+                    wait_older(wait_performed(conn));
+                    break;
+                }
 #endif
 #endif
-                if (multi_dispatch_entry(*this, conn, *op, consumed)) continue;
+                const bool adding_watch = spec->verb() == CommandVerb::Watch;
+                if (multi_dispatch_entry(*this, conn, *op, consumed)) {
+                    // The Exec barrier is acquired only on a successful post.
+                    // WatchAdd keeps the session list until a later reset.
+                    if (conn.barrier_held_by(BarrierOwner::Exec) && !adding_watch)
+                        conn.release_watch_list();
+                    continue;
+                }
             }
             const bool config_scatter =
                 (spec->flags & CmdFlags::ConfigRoute) && command_config_routes_all_shards(*op);
@@ -4543,10 +5089,9 @@ private:
             // Redis subscriber command set is legal until the last subscription is removed.
             const bool subscriber_mode = __builtin_expect(c->subscriber_mode(), false);
             if (subscriber_mode) {
-                if (op->cmd_name().eq_icase("reset")) {
+                if (spec->verb() == CommandVerb::Reset) {
                     conn.advance_parse(consumed);
                     self_->note_command(spec->id);
-                    flip_fingerprint_note(*spec, *op);
                     climon_reset_client(c, *op);
                     pubsub_start_reset(c, *op);
                     sig.ops++;
@@ -4554,24 +5099,18 @@ private:
                     break;
                 }
                 if (op->resp3()) goto subscriber_checks_done;
-                const bool subscription_control = op->cmd_name().eq_icase("subscribe") ||
-                                                  op->cmd_name().eq_icase("unsubscribe") ||
-                                                  op->cmd_name().eq_icase("psubscribe") ||
-                                                  op->cmd_name().eq_icase("punsubscribe") ||
-                                                  op->cmd_name().eq_icase("ssubscribe") ||
-                                                  op->cmd_name().eq_icase("sunsubscribe");
-                if (op->cmd_name().eq_icase("ping")) {
+                const bool subscription_control = spec->verb() >= CommandVerb::Subscribe &&
+                                                  spec->verb() <= CommandVerb::Sunsubscribe;
+                if (spec->verb() == CommandVerb::Ping) {
                     conn.advance_parse(consumed);
                     self_->note_command(spec->id);
-                    flip_fingerprint_note(*spec, *op);
                     pubsub_reply_ping(*op);
                     finish_prebuilt(c, *op);
                     continue;
                 }
-                if (!subscription_control && !op->cmd_name().eq_icase("quit")) {
+                if (!subscription_control && spec->verb() != CommandVerb::Quit) {
                     conn.advance_parse(consumed);
                     self_->note_command(spec->id);
-                    flip_fingerprint_note(*spec, *op);
                     pubsub_reply_restricted(*op);
                     finish_prebuilt(c, *op);
                     continue;
@@ -4579,22 +5118,22 @@ private:
             }
         subscriber_checks_done:
 #if TOMO_STRICT_BUILD
-            if (strict_read_dispatch_entry(*this, conn, *op, consumed)) continue;
+            /* TOMO_TOOL_R7 reader */ if (strict_read_dispatch_entry(*this, conn, *op, consumed))
+                continue; /* TOMO_TOOL_END reader */
 #endif
             if (spec->flags & CmdFlags::PubSub) {
                 if constexpr (Strict) {
 #ifndef TOMO_STRICT_NC_PUBLISH
-                    const bool publish = op->cmd_name().eq_icase("publish") ||
-                                         op->cmd_name().eq_icase("spublish");
+                    const bool publish = (spec->flags & CmdFlags::Publish) != 0;
                     if (publish && (notify_config_armed_ ||
                                     (srv_->climon_armed() & Server::kClimonTracking))) {
                         if (!rob.quiesced()) {
                             note_strict_wait(StrictOrderEvent::Publish);
+                            wait_older(DispatchResult::Waits);
                             break;  // Retirement runs in this IO's serve phase.
                         }
                         conn.advance_parse(consumed);
                         self_->note_command(spec->id);
-                        flip_fingerprint_note(*spec, *op);
                         if (pubsub_start_publish_chained(c, *op) == PubSubStartResult::Async) {
                             sig.ops++;
                             mark_active(c);
@@ -4607,7 +5146,6 @@ private:
                 }
                 conn.advance_parse(consumed);
                 self_->note_command(spec->id);
-                flip_fingerprint_note(*spec, *op);
                 const PubSubStartResult result = pubsub_start_command(c, *op);
                 if (result == PubSubStartResult::Async) {
                     sig.ops++;
@@ -4636,54 +5174,23 @@ private:
                 // through the ROB-head barrier the blocking lowering already uses. Everything
                 // else keeps the parse-time answer. The barrier break runs FIRST so a barred op
                 // retries from scratch before any lane hook fires.
-                if (__builtin_expect((spec->flags & CmdFlags::OrderedLocal) != 0, false) &&
-                    rob.in_flight() != 0)
-                    break;
-#if TOMO_SPLIT_BUILD  // the FLIP mutation form (tomokv-split)
-                if (__builtin_expect((spec->flags & CmdFlags::FlipAsync) != 0, false) &&
-                    op->argc() == 3) {
-                    auto parse_count = [](Slice input, uint32_t& value) {
-                        if (!input.n) return false;
-                        uint64_t parsed = 0;
-                        for (uint32_t i = 0; i < input.n; i++) {
-                            if (input.p[i] < '0' || input.p[i] > '9') return false;
-                            parsed = parsed * 10 + static_cast<uint32_t>(input.p[i] - '0');
-                            if (parsed > UINT32_MAX) return false;
-                        }
-                        value = static_cast<uint32_t>(parsed);
-                        return true;
-                    };
-                    uint32_t target_io = 0, target_ex = 0;
-                    std::string error;
-                    bool started =
-                        parse_count(op->arg(1), target_io) && parse_count(op->arg(2), target_ex);
-                    if (!started) {
-                        error = "ERR FLIP io and ex must be unsigned integers";
-                        srv_->flip_note_refused();
-                    } else
-                        started = srv_->flip_begin(target_io, target_ex, self_id, error);
-                    conn.advance_parse(consumed);
-                    self_->note_command(spec->id);
-                    flip_fingerprint_note(*spec, *op);
-                    if (!started || srv_->flip_stage() == FlipStage::Idle) {
-                        if (started)
-                            reply_ok(op->sink());
-                        else
-                            reply_err(op->sink(), error.c_str());
-                        op->state.store(OpState::Done, std::memory_order_release);
-                        rob.publish();
-                        enqueue_serve(c);
-                        mark_active(c);
-                        continue;
+                // A FUNCTION form that logs also waits while the log has no room, as an owner's
+                // commands do.
+                if (__builtin_expect((spec->flags & CmdFlags::OrderedLocal) != 0, false)) {
+                    if (rob.in_flight() != 0) {
+                        wait_older(DispatchResult::Waits);
+                        break;
                     }
-                    flip_client_ = c;
-                    flip_op_id_ = rob.dispatch_id();
-                    flip_epoch_local_ = srv_->flip_epoch();
-                    rob.publish();  // sole unfinished op on the coordinator connection
-                    mark_active(c);
-                    break;
+                    // Nobody announces to a connection that the log has room again: it stays in
+                    // the walk and asks once more in the next pass.
+                    if (srv_->aof().configured() && function_logs(*op) &&
+                        srv_->aof().holds_command())
+                        break;
                 }
-#endif
+                // SAVE and a saving SHUTDOWN wait out a client move that can no longer be withdrawn.
+                if (__builtin_expect((spec->flags & CmdFlags::Admin) != 0, false) &&
+                    server_tail_capture_waits(*srv_, *op))
+                    break;
                 // DEBUG SLEEP orders behind older replies, then retains its ROB slot while
                 // every worker rendezvouses and pauses. Other DEBUG forms use their own handler path.
                 if (__builtin_expect((spec->flags & CmdFlags::DebugSleep) != 0, false)) {
@@ -4697,7 +5204,10 @@ private:
                         op->shard = 0;
                         goto ordinary_shard_ready;
                     }
-                    if (op->argc() == 3 && op->arg(1).eq_icase("sleep") && !rob.quiesced()) break;
+                    if (op->argc() == 3 && op->arg(1).eq_icase("sleep") && !rob.quiesced()) {
+                        wait_older(DispatchResult::Waits);
+                        break;
+                    }
                     uint64_t delay_us = 0;
                     const uint64_t slow_started =
                         __builtin_expect(slowlog_armed_, false) ? now_ns() : 0;
@@ -4712,7 +5222,6 @@ private:
                         if (started > 0) {
                             conn.advance_parse(consumed);
                             self_->note_command(spec->id);
-                            flip_fingerprint_note(*spec, *op);
                             rob.publish();
                             c->set_blocked(true);
                             // As with WAIT, retirement releases the barrier only after the timer's
@@ -4733,7 +5242,6 @@ private:
                         }
                         conn.advance_parse(consumed);
                         self_->note_command(spec->id);
-                        flip_fingerprint_note(*spec, *op);
                         op->state.store(OpState::Done, std::memory_order_release);
                         rob.publish();
                         enqueue_serve(c);
@@ -4762,7 +5270,6 @@ private:
                         } else {
                             conn.advance_parse(consumed);
                             self_->note_command(spec->id);
-                            flip_fingerprint_note(*spec, *op);
                             rob.publish();
                             c->set_blocked(true);
                             // Released by the quiescence backstop, not here: a parked WAIT's own
@@ -4782,7 +5289,6 @@ private:
                     latency_tracking_finish(self_id, *op, latency_started);
                     conn.advance_parse(consumed);
                     self_->note_command(spec->id);
-                    flip_fingerprint_note(*spec, *op);
                     op->state.store(OpState::Done, std::memory_order_release);
                     rob.publish();
                     enqueue_serve(c);
@@ -4797,7 +5303,6 @@ private:
                     climon_reset_client(c, *op);
                 conn.advance_parse(consumed);
                 self_->note_command(spec->id);
-                flip_fingerprint_note(*spec, *op);
                 command_set_local_context(c, self_);
                 snapshot_bind_io(self_, &ring_);
                 const bool acl_command = __builtin_expect(op->cmd_name().eq_icase("acl"), false);
@@ -4820,7 +5325,10 @@ private:
                 }
                 snapshot_bind_io(nullptr, nullptr);
                 command_set_local_context(nullptr, nullptr);
-                op->state.store(OpState::Done, std::memory_order_release);
+                // An ACL change that waits for the commands under way has armed its barrier;
+                // the last result finishes the slot (climon_fence_begin).
+                if (!(acl_command && c->barrier_held_by(BarrierOwner::Climon)))
+                    op->state.store(OpState::Done, std::memory_order_release);
                 rob.publish();
                 enqueue_serve(c);
                 mark_active(c);
@@ -4856,46 +5364,51 @@ private:
             // The one exception is XREAD's immediate form (the form that cannot park): it
             // answers in this pass like any read, so it joins the ordinary read cut/hold.
             immediate_stream = (spec->flags & CmdFlags::Blocking) &&
-                (spec->flags & CmdFlags::StreamRoute) && !blocking_wants_dispatch(*op);
+                               (spec->flags & CmdFlags::StreamRoute) &&
+                               !blocking_wants_dispatch(*op);
 #ifndef TOMO_STRICT_NC_CUT
             if constexpr (!Strict || kStrictBuild)
 #endif
             {
 #ifdef TOMO_TORNREG_OFF
-            // Keep independent scatter/script and local-read cuts and holds intact.
-            if (read_local_eligible ||
-                (spec->flags & (CmdFlags::AllShards | CmdFlags::MultiShard |
-                                CmdFlags::ConfigRoute | CmdFlags::ScriptRoute)))
+                // Keep independent scatter/script and local-read cuts and holds intact.
+                if (read_local_eligible ||
+                    (spec->flags & (CmdFlags::AllShards | CmdFlags::MultiShard |
+                                    CmdFlags::ConfigRoute | CmdFlags::ScriptRoute)))
 #endif
-            if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
-                (__builtin_expect(!(spec->flags & CmdFlags::Blocking) || immediate_stream, true))) {
-                if (__builtin_expect(
+                    if (!(spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) &&
+                        (__builtin_expect(!(spec->flags & CmdFlags::Blocking) || immediate_stream,
+                                          true))) {
+                        if (read_cut_behind) [[unlikely]]
+                            cover_seen();
+                        if (__builtin_expect(
 #ifdef TOMO_TORNREG_PER_READ
-                        true,
+                                true,
 #else
-                        !pass_hold,
+                            !pass_hold,
 #endif
-                        false) && rob.in_flight() != 0) [[unlikely]] {
-                    auto& hold = rob.plain_hold();
-                    pass_read_cut = scatter_pool_.plain_hold_begin(
-                        *srv_, hold, pass_read_cut, static_cast<uint16_t>(rob.dispatch_id()),
-                        pass_hold_bucket, self_id);
-                    pass_hold_end = pass_hold_bucket == 1 ? hold.a_end : hold.b_end;
-                    pass_hold = true;
-                }
-                op->set_read_cut(pass_read_cut);
-                if (immediate_stream) srv_->s1a_note(self_id, 0);
-            }
+                                false) &&
+                            (rob.in_flight() != 0 || (spec->flags & CmdFlags::YieldEligible)))
+                            [[unlikely]] {
+                            begin_hold(rob.dispatch_id());
+                        }
+                        op->set_read_cut(pass_read_cut);
+                        if (immediate_stream) srv_->s1a_note(self_id, 0);
+                    }
             }
 
             if (spec->flags & CmdFlags::Blocking) [[unlikely]] {
                 // Only forms that may park need blocking lowering and its connection barrier.
-                if (immediate_stream)
-                    goto nonblocking_dispatch;
+                if (immediate_stream) goto nonblocking_dispatch;
                 // A blocking command is a connection barrier, including against older frames.
                 // Waiting to issue it until the ROB head preserves same-connection program order
                 // without teaching the owner registry about younger operations.
-                if (rob.in_flight() != 0) break;
+                if (rob.in_flight() != 0) {
+                    wait_older(DispatchResult::Waits);
+                    break;
+                }
+                if (read_cut_behind) [[unlikely]]
+                    cover_seen();  // XREAD takes the watermark for its cut
                 BlockingDispatch dispatch;
                 const BlockingPrepare prepared =
                     blocking_prepare(*srv_, *c, *op, rob.dispatch_id(), dispatch);
@@ -4904,6 +5417,7 @@ private:
                     finish_prebuilt(c, *op);
                     continue;
                 }
+                pass_fanout(dispatch.nshards);
                 uint32_t needed[kMaxThreads] = {};
                 for (uint32_t i = 0; i < dispatch.nshards; i++) {
                     const int32_t sid = blocking_dispatch_shard(dispatch, i);
@@ -4917,8 +5431,13 @@ private:
                     }
                 }
                 if (!room) {
+                    self_->task_line().refused.assign(needed, srv_->nthreads());
                     blocking_destroy_unpublished(dispatch.state);
                     capacity_wait_join(c);  // BUGS9: ordered retry (capacity_wait.inc)
+                    break;
+                }
+                if (TOMO_TEST_BLOCKED(registration, !admission.current())) {
+                    blocking_destroy_unpublished(dispatch.state);
                     break;
                 }
                 const uint64_t op_id = rob.dispatch_id();
@@ -4940,7 +5459,6 @@ private:
                     }
                 }
                 self_->note_command(spec->id);
-                flip_fingerprint_note(*spec, *op);
                 conn.advance_parse(consumed);
                 sig.ops++;
                 c->set_blocked(true);
@@ -4962,6 +5480,8 @@ private:
                 if (__builtin_expect(srv_->debug_barrier_hold_armed(), false))
                     barrier_arm(c, BarrierOwner::Debug);
                 mark_active(c);
+                // A unit has no tasks of its own (BlockingState::unit). Refused, it is tried again in every pass.
+                if (!dispatch.nshards) (void)capacity_resume_move(c);
                 break;
             }
 
@@ -4976,8 +5496,7 @@ private:
                             head_candidate = false;
                             if (rob.in_flight() == 0 && c->nothing_to_write()) {
                                 auto& fb = c->fill_buf();
-                                op->direct = fb.data();
-                                op->direct_cap = static_cast<uint32_t>(fb.cap());
+                                op->arm_direct(fb.data(), fb.cap());
                             }
                         }
                         if (wb_group_policy()) wblat::route(*c, *op, rob.dispatch_id(), self_id);
@@ -4986,18 +5505,17 @@ private:
 #endif
                         read_local_fallback_reason = fused_executor_->strict_local_read(*op);
                         if (read_local_fallback_reason == ReadLocalFallbackReason::None) {
-                        op->state.store(OpState::Done, std::memory_order_release);
-                        rob.publish();
-                        enqueue_serve(c);
-                        conn.advance_parse(consumed);
-                        sig.ops++;
-                        flip_fingerprint_note(*spec, *op);
-                        mark_active(c);
-                        continue;
+                            op->state.store(OpState::Done, std::memory_order_release);
+                            rob.publish();
+                            enqueue_serve(c);
+                            conn.advance_parse(consumed);
+                            sig.ops++;
+                            mark_active(c);
+                            continue;
                         }
                         read_local_eligible = false;
                     } else {
-                    goto ordinary_dispatch;
+                        goto ordinary_dispatch;
                     }
                 }
             if (!(spec->flags &
@@ -5005,29 +5523,22 @@ private:
                 goto ordinary_dispatch;
             {
                 ScatterDispatch scatter_dispatch;
-#if !TOMO_STRICT_BUILD
-                // The strict parser waits for unfinished operations between
-                // frames, so it cannot batch a run of atomic MSETs here.
-                if constexpr (!Strict) scatter_dispatch.buffered_suffix = pos < pass_rlen;
-#endif
-                auto scatter_prepared = xshard_prepare(
-                    *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
-#if !TOMO_STRICT_BUILD
-                if constexpr (!Strict) {
-                    if (scatter_prepared == ScatterPrepare::BatchWait) [[unlikely]] {
-                        // Leave this frame intact. MSET needs no snapshot slot, so
-                        // don't also park it behind script_window_resume's cut gate.
-                        c->hold_batch();
-                        capacity_wait_join(c);
-                        if (c->capacity_wait()) break;
-                        // FIFO allocation failed. No work was published or reserved.
-                        // Fall back once to the ordinary BUGS9 waiver immediately.
-                        scatter_dispatch.buffered_suffix = false;
-                        scatter_prepared = xshard_prepare(
-                            *srv_, *op, scatter_pool_, self_id, c->id(), scatter_dispatch, false, c);
-                    }
+                scatter_dispatch.by_worker = true;
+                ScatterRoom preflight;
+                auto scatter_prepared =
+                    xshard_prepare_head(*srv_, conn, *op, scatter_pool_, self_id, scatter_dispatch,
+                                        consumed, preflight);
+                if (TOMO_TEST_BLOCKED(scatter_commit, !admission.current())) {
+                    if (scatter_prepared == ScatterPrepare::Ready)
+                        xshard_abandon_unpublished(scatter_dispatch.state, scatter_pool_, self_id);
+                    if (preflight.full) self_->task_line().refused = {};
+                    c->discard_parked_head();
+                    break;
                 }
-#endif
+                if (preflight.full) {
+                    capacity_wait_join(c);
+                    break;
+                }
                 pass_read_cut = std::max(pass_read_cut, scatter_pool_.confirmed_snapshot_cut());
                 if (scatter_prepared == ScatterPrepare::Error) [[unlikely]] {
                     conn.advance_parse(consumed);
@@ -5039,11 +5550,25 @@ private:
                                                                     true);
                     continue;
                 }
+                if (scatter_prepared == ScatterPrepare::PrefixWait) [[unlikely]] {
+                    wait_older(wait_executed(
+                        *c));  // a read of several keys needs no more (own_writes_open)
+                    break;
+                }
                 if (scatter_prepared == ScatterPrepare::Backpressure) [[unlikely]] {
-                    // Leave this frame unconsumed and retry it when a window slot retires. TCP framing
+                    // Keep this frame pinned and retry it when a window slot retires. TCP framing
                     // naturally keeps younger frames behind it; no ROB-quiescence barrier is needed.
+#if !TOMO_STRICT_BUILD
+                    // The line alone pins a refused read. The active walk's script and
+                    // group backpressure check would also hold it for a group barrier.
+                    if (scatter_dispatch.read_admission) {
+                        capacity_wait_join(c, false, false, atomic_window::Wait::Read);
+                        break;
+                    }
+#endif
                     c->set_atomic_backpressure(true);
-                    if (!srv_->atomic_can_admit(self_id)) capacity_wait_join(c);  // BUGS9
+                    if (!srv_->atomic_can_admit(self_id, scatter_dispatch.force_admission))
+                        capacity_wait_join(c);
                     break;
                 }
                 if (scatter_prepared == ScatterPrepare::Ready) [[likely]] {
@@ -5055,12 +5580,13 @@ private:
                     // older ordinary op could run after the second wave and answer from after a
                     // store it precedes. Same-connection ordering is required on both sides.
                     //
-                    // Wait for the ROB head before starting the scatter, leave its frame unconsumed while
+                    // Wait for the ROB head before starting the scatter, keep its frame pinned while
                     // waiting, and arm the barrier against younger frames after publication. Plain
                     // single-wave scatters such as MGET, MSET/DEL groups and direct RENAME post every
                     // task from this IO and do not need this barrier.
                     if (scatter_dispatch.barrier && rob.in_flight() != 0) [[unlikely]] {
                         xshard_abandon_unpublished(scatter_dispatch.state, scatter_pool_, self_id);
+                        wait_older(DispatchResult::Waits);
                         break;
                     }
                     // Read-only/plain scatters keep the compact V3 dispatch arm. Constructing route and
@@ -5082,11 +5608,14 @@ private:
                         bool room = true;
                         for (uint32_t p = 0; p < nparticipants; p++) {
                             const uint32_t tid = participants[p];
-                            if (task_free_slots(srv_->thread(tid)) < needed[tid]) {
+                            // The same uninterrupted producer as dispatch_atomic_scatter.
+                            if (!preflight.covers(tid, needed[tid]) &&
+                                task_free_slots(srv_->thread(tid)) < needed[tid]) {
                                 room = false;
                                 break;
                             }
                         }
+                        if (!room) self_->task_line().refused.assign(needed, srv_->nthreads());
                         // Restore the zero-on-entry invariant before EVERY exit from this arm.
                         for (uint32_t p = 0; p < nparticipants; p++) needed[participants[p]] = 0;
                         if (!room) {
@@ -5097,10 +5626,14 @@ private:
                         }
                         const uint64_t op_id = rob.dispatch_id();
                         op->attach_scatter_state(scatter_dispatch.state);
+                        if (spec->flags & CmdFlags::Write) note_write(*c, *op);
 #if TOMO_STRICT_BUILD
-                        if constexpr (Fused) if (scatter_dispatch.barrier) order::mark_barrier(*op);
+                        if constexpr (Fused)
+                            if (scatter_dispatch.barrier) order::mark_barrier(*op);
                         // PFCOUNT's SnapshotWrite is a cache refresh, not an order write.
-                        TOMO_ASSERT(scatter_dispatch.barrier || !(spec->flags & CmdFlags::Write));
+                        /* TOMO_TOOL_R7 salt */ TOMO_ASSERT(
+                            scatter_dispatch.barrier ||
+                            !(spec->flags & CmdFlags::Write)); /* TOMO_TOOL_END salt */
 #endif
                         rob.publish();
                         pass_hold_end = rob.dispatch_id();
@@ -5116,7 +5649,6 @@ private:
                             }
                         }
                         self_->note_command(spec->id);
-                        flip_fingerprint_note(*spec, *op);
                         conn.advance_parse(consumed);
                         sig.ops++;
                         if constexpr (Fused)
@@ -5131,13 +5663,12 @@ private:
                         continue;
                     }
 
-                    if (!dispatch_atomic_scatter(c, *op, scatter_dispatch)) {
+                    if (!dispatch_atomic_scatter(c, *op, scatter_dispatch, preflight)) {
                         capacity_wait_join(c);  // BUGS9: ordered retry (capacity_wait.inc)
                         break;
                     }
                     self_->note_command(
                         spec->id);  // one public command, not one count per shard task
-                    flip_fingerprint_note(*spec, *op);
                     conn.advance_parse(consumed);
                     sig.ops++;
                     head_candidate = false;
@@ -5151,7 +5682,7 @@ private:
             // The ordinary key position is registry metadata. Container children and the other
             // special routes refine it in the CursorShard hook below.
             if (spec->flags & CmdFlags::CursorShard) {
-                if (!command_prepare_scan_route(*srv_, *op, self_->id(), c->id())) {
+                if (!command_prepare_scan_route(*srv_, *op, self_->id(), c->id(), c)) {
                     conn.advance_parse(consumed);
                     finish_prebuilt(c, *op);
                     continue;
@@ -5177,6 +5708,7 @@ private:
             }
 
         ordinary_shard_ready:
+            if (TOMO_TEST_BLOCKED(point_commit, !admission.current())) break;
             if constexpr (Fused) {
                 if (read_local_enabled && read_local_commit_at_ordinary) {
                     // prepare() reserved the selected reads and this operation before any stateful
@@ -5194,69 +5726,84 @@ private:
                         if (head_candidate) {
                             head_candidate = false;
                             if (rob.in_flight() == 0 && c->nothing_to_write()) {
-                                SmallBuf<kWbufInline>& fb = c->fill_buf();
-                                op->direct = fb.data();
-                                op->direct_cap = static_cast<uint32_t>(fb.cap());
+                                auto& fb = c->fill_buf();
+                                op->arm_direct(fb.data(), fb.cap());
                             }
                         }
                         const uint64_t op_id = rob.dispatch_id();
                         if (wb_group_policy()) wblat::route(*c, *op, op_id, self_id);
                         if constexpr (Strict && !kStrictBuild) {
-    #ifdef TOMO_CORE_CONCURRENCY_TEST
-                        if (test_strict_before_inline_) test_strict_before_inline_(*op);
+#ifdef TOMO_CORE_CONCURRENCY_TEST
+                            if (test_strict_before_inline_) test_strict_before_inline_(*op);
 #endif
-                        read_local_fallback_reason = fused_executor_->strict_local_read(*op);
+                            read_local_fallback_reason = fused_executor_->strict_local_read(*op);
                             if (read_local_fallback_reason == ReadLocalFallbackReason::None) {
-                        op->state.store(OpState::Done, std::memory_order_release);
-                        rob.publish();
-                        enqueue_serve(c);
-                        conn.advance_parse(consumed);
-                        sig.ops++;
-                        flip_fingerprint_note(*spec, *op);
-                        mark_active(c);
-                        continue;
+                                op->state.store(OpState::Done, std::memory_order_release);
+                                rob.publish();
+                                enqueue_serve(c);
+                                conn.advance_parse(consumed);
+                                sig.ops++;
+                                mark_active(c);
+                                continue;
                             }
                             read_local_eligible = false;
                         } else {
-                        op->mark_read_local();
-                        // Every hash read_local_command_touches_hash(*op, .) can match must enter
-                        // the pending filter here (GET: op->hash; MGET: the keys hashed above).
-                        // A point read reports exactly one, so it sets that word directly instead
-                        // of merging a summary whose other three words it had just zeroed.
-                        if (read_local_mget_candidate)
-                            rob.mark_current_read_local(op_id, read_local_pending_keys);
-                        else
-                            rob.mark_current_read_local_hash(op_id, op->hash);
-                        if (read_local_mget_candidate) rob.arm_current_local_mget_fence();
-                        rob.publish();
-                        pass_hold_end = rob.dispatch_id();
-                        // Room was proved by local_read_lane_has_room(read_local_lane_demand)
-                        // above for this very op (run extension at the top of the frame, run head
-                        // in the gate chain); nothing between there and here consumes lane room.
-                        fused_executor_->enqueue_local_read(c, op_id, read_local_lane_demand);
-                        conn.advance_parse(consumed);
-                        sig.ops++;
-                        flip_fingerprint_note(*spec, *op);
-                        mark_active(c);
-                        read_local_batch = !read_local_mget_candidate;
-                        // Fill at most the fused IFID quantum; intervening ordinary frames
-                        // simply end this run. MGET holds a one-command cut fence until local
-                        // validation or irrevocable owner demotion, so stop this parse pass now.
-                        if (read_local_mget_candidate) break;
-                        continue;
+                            op->mark_read_local();
+                            // Every hash read_local_command_touches_hash(*op, .) can match must enter
+                            // the pending filter here (GET: op->hash; MGET: the keys hashed above).
+                            // A point read reports exactly one, so it sets that word directly instead
+                            // of merging a summary whose other three words it had just zeroed.
+                            if (read_local_mget_candidate)
+                                rob.mark_current_read_local(op_id, read_local_pending_keys);
+                            else
+                                rob.mark_current_read_local_hash(op_id, op->hash);
+                            if (read_local_mget_candidate) rob.arm_current_local_mget_fence();
+                            rob.publish();
+                            pass_hold_end = rob.dispatch_id();
+                            // Room was proved by local_read_lane_has_room()
+                            // above for this very op (run extension at the top of the frame, run head
+                            // in the gate chain); nothing between there and here consumes lane room.
+                            fused_executor_->enqueue_local_read(c, op_id, read_local_lane_demand);
+                            conn.advance_parse(consumed);
+                            sig.ops++;
+                            mark_active(c);
+                            read_local_batch = !read_local_mget_candidate;
+                            if constexpr (Strict || kStrictBuild)
+                                if (read_local_mget_candidate) break;
+                            continue;
                         }
                     }
                 }
             }
 
-            // Phase 7: publish an ordinary owner task, rolling back a refused queue push.
+            // Phase 7. Reserve before assigning a direct region, prebuilding
+            // an owner value, stamping a strict ticket or publishing the ROB.
             const uint32_t worker_id = srv_->worker_of_shard(op->shard);
             ThreadCtx& worker = srv_->thread(worker_id);
+            bool demotion_reserved = false;
+            if constexpr (Fused)
+                demotion_reserved = read_local_demotion && read_local_demotion->current_reserved();
+            if (!demotion_reserved && !self_->reserve_fresh_task(worker)) {
+                self_->task_line().refused.set(worker_id, 1);
+                op->disarm_direct();
+                if ((pos == pass_rlen || rob.dispatch_id() + 1 == visit.end) &&
+                    worker_id != self_id && !self_->task_line().floor(worker_id) &&
+                    !worker.task_free_slots(self_id) && op->wb_class != wblat::Heavy) {
+                    const auto& slow = srv_->wb_group_thread(worker_id)->slow;
+                    const auto starts = slow.starts.load(std::memory_order_acquire);
+                    const auto cell = cost::shape(*op);
+                    if (!slow.running.load(std::memory_order_acquire) &&
+                        !cost_hints.late(worker_id, cell))
+                        wb_group.room = {worker_id, unsigned(op->shard), cell,
+                                         starts,    srv_->lb_epoch(),    srv_->dispatch_version()};
+                }
+                capacity_wait_join(c);  // BUGS9: ordered retry (capacity_wait.inc)
+                break;
+            }
             if constexpr (Fused) {
-                if (spec->id == g_hot_command_specs.set->id && op->arg(2).n > kEmbedThreshold &&
-                    worker_id != self_id &&
-                    !read_local_enabled)
-                    l4prebuild_prepare_set(*op);
+                if (spec->id == g_hot_command_specs.set->id && !prebuild::routes.empty() &&
+                    worker_id != self_id && !read_local_enabled)
+                    l4prebuild_prepare_set(*op, self_id, worker_id);
             }
 
             // Publish the ROB slot before posting the task. Otherwise an owner could complete
@@ -5268,56 +5815,26 @@ private:
             // a cache line written by reply retirement. The worker may format the eligible reply
             // in the supplied fill-buffer region.
             if (head_candidate) {
-                head_candidate = false;
-                if (rob.in_flight() == 0 && c->nothing_to_write()) {
-                    SmallBuf<kWbufInline>& fb = c->fill_buf();
-                    op->direct = fb.data();
-                    op->direct_cap = static_cast<uint32_t>(fb.cap());
-                }
+                prepare_direct(*op);
             }
-            if (!wb_group_policy())
-            op->wb_latency_sample = wb_config_.policy == 1 && wb_config_.complete_wait_us < 0 &&
-                command_length_class(*spec) != CommandLengthClass::Long;
+            if (!demotion_reserved) wblat::route_first(*op, worker_id);
+            if (spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) note_write(*c, *op);
             Task t{c, rob.dispatch_id(), -1, nullptr};
 #if TOMO_STRICT_BUILD
-            uint64_t strict_saved_nb = order::none;
-            if constexpr (Fused) strict_saved_nb = order::publish_nb(*c, *op, false, srv_->atomic_snapshot());
+            if constexpr (Fused) order::publish_nb(*c, *op, false, srv_->atomic_snapshot());
 #endif
             rob.publish();
-            bool posted = false;
-            if constexpr (Fused) {
-                if (read_local_enabled && read_local_demotion->current_reserved()) {
-                    read_local_demotion->post_current(t, worker_id);
-                    posted = true;
-                }
-            }
-            if (!posted) {
-                // Fresh ordinary dispatch has no earlier owner or formed group.
-                // Reuse the live Op/worker id instead of resolving the ROB again
-                // through the scatter/retry routing wrapper.
-                if (wb_group_policy()) wblat::route_first(*op, worker_id);
-                posted = worker.post_task_quiet(self_id, t, sig);
-            }
-            if (!posted) {
-#if TOMO_STRICT_BUILD
-                if constexpr (Fused) order::rollback_nb(*c, *op, strict_saved_nb);
-#endif
-                rob.unpublish();  // a refused push must leave NO trace -- including in the ROB
-                capacity_wait_join(c);  // BUGS9: ordered retry (capacity_wait.inc)
-                if constexpr (Fused) l4prebuild_discard_set(*op);
-                // A refused push leaves both the ROB publication frontier and parse cursor untouched.
-                // Consuming bytes without queuing an operation would lose its reply. Leave this frame
-                // for a later parse pass after the owner inbox has room.
-                break;
+            if (demotion_reserved) {
+                if constexpr (Fused) read_local_demotion->post_current(t, worker_id);
+            } else {
+                worker.post_task_reserved_quiet(self_id, t, sig);
             }
             pass_hold_end = rob.dispatch_id();
 #ifdef TOMO_CORE_CONCURRENCY_TEST
             if (test_owner_publication_) test_owner_publication_(t);
 #endif
             if constexpr (Fused) {
-                // Count only after the owner task is irrevocably queued. A refused SPSC push
-                // unpublishes and reparses this frame; charging before it would double-count and
-                // could report a fallback for a retry that later takes the local lane.
+                // A retry may still take the local lane. Charge only a committed post.
                 if (read_local_enabled &&
                     read_local_fallback_reason != ReadLocalFallbackReason::None) {
                     self_->read_local_stats().note_fallback(read_local_fallback_reason,
@@ -5328,13 +5845,18 @@ private:
             }
             conn.advance_parse(consumed);
             sig.ops++;
-            flip_fingerprint_note(*spec, *op);
             touch_worker(worker_id);
             mark_active(c);
         }
         {
             // Phase 8: notify each touched owner once and finish the pass fingerprint.
-            if (pass_hold)
+            // A read is refused after it has taken its hold. If nothing was dispatched under a new
+            // hold, the hold goes at once: only the retirement of a command would give it back
+            // later. A FLUSH waits for every hold from before its ticket, and the refused read
+            // may be waiting for that very FLUSH.
+            if (pass_hold_end == pass_hold_begun)
+                scatter_pool_.plain_hold_drop(*srv_, rob.plain_hold(), pass_hold_bucket, self_id);
+            else if (pass_hold)
                 ScatterArenaPool::plain_hold_cover(rob.plain_hold(), pass_hold_bucket,
                                                    static_cast<uint16_t>(pass_hold_end));
             // One notify per worker per parse pass, not per op. The pushes above are already
@@ -5347,7 +5869,14 @@ private:
             }
             ntouched_ = 0;
         }
-        flip_fingerprint_finish_pass();
+        if (bounded_output &&
+            conn.output_turn(rob.dispatch_id() - output_begin, rotated && conn.rpos() < pass_rlen))
+            enqueue_serve(c);
+#if TOMO_STRICT_BUILD
+        // A frame that waits until older commands of its connection are finished or retired. The walk
+        // asks for that (strict_order_still_held), so the connection stays in it.
+        if (conn.strict_order_parked()) wait_older(DispatchResult::WaitsInWalk);
+#endif
         return result;
     }
 
@@ -5364,63 +5893,7 @@ private:
         return posted;
     }
 
-#if TOMO_SPLIT_BUILD
-    // Sampled fingerprint gate: one owner-private word decides whether this pass walks
-    // argv and updates the fingerprint counters. With --flip-auto 0 (including every 1s
-    // boot), the sampling word is never zero and the body is skipped.
-    void flip_fingerprint_note(const CommandSpec& spec, const Op& op) {
-        if (__builtin_expect(self_->flip_fingerprint().pass_sampled(), false))
-            flip_fingerprint_note_sampled(spec, op);
-    }
-
-    // Pass end: the unsampled pass counts down; the sampled pass publishes and draws its gap. The
-    // draw is taken here, once per sampled pass, never eagerly per pass.
-    void flip_fingerprint_finish_pass() {
-        FlipFingerprintWriter& writer = self_->flip_fingerprint();
-        if (__builtin_expect(!writer.enabled(), true)) return;
-        if (writer.finish_parse_pass()) writer.arm(next_random());
-    }
-
-    __attribute__((noinline)) void flip_fingerprint_note_sampled(const CommandSpec& spec,
-                                                                 const Op& op) {
-        FlipFingerprintWriter& writer = self_->flip_fingerprint();
-        uint32_t keys = 0;
-        uint32_t first = 0, last = 0, step = 1;
-        if (spec.first_key > 0 && static_cast<uint32_t>(spec.first_key) < op.argc()) {
-            first = static_cast<uint32_t>(spec.first_key);
-            last = spec.last_key < 0 ? op.argc() - 1
-                                     : std::min<uint32_t>(spec.last_key, op.argc() - 1);
-            step = spec.key_step > 0 ? static_cast<uint32_t>(spec.key_step) : 1;
-            if (last >= first) keys = (last - first) / step + 1;
-        }
-        uint64_t value_bytes = 0;
-        for (uint32_t arg = 1; arg < op.argc(); arg++) {
-            const bool key = keys && arg >= first && arg <= last && (arg - first) % step == 0;
-            if (!key) value_bytes += op.arg(arg).n;
-        }
-        FlipFingerprintClass command_class = FlipFingerprintClass::Other;
-        if (spec.flags & CmdFlags::Blocking) {
-            command_class = FlipFingerprintClass::Blocking;
-        } else if (keys > 1 && srv_->atomic_enabled() && (spec.flags & CmdFlags::MultiShard)) {
-            command_class = FlipFingerprintClass::AtomicGrouped;
-        } else if (keys > 1) {
-            command_class = spec.flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)
-                                ? FlipFingerprintClass::MultiWrite
-                                : FlipFingerprintClass::MultiRead;
-        } else if (spec.flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) {
-            command_class = FlipFingerprintClass::Write;
-        } else if (spec.flags & CmdFlags::Readonly) {
-            command_class = FlipFingerprintClass::Read;
-        }
-        writer.note_command(command_class, keys, value_bytes);
-    }
-
-#else
-    // FLIP workload fingerprints are compiled out (tomokv-split only): no per-frame or per-pass
     // work and no sampling state. The parse paths' calls are empty.
-    void flip_fingerprint_note(const CommandSpec&, const Op&) {}
-    void flip_fingerprint_finish_pass() {}
-#endif
 
     // THE ONE DOOR ONTO THE PARSE BARRIER. Every owner parks a connection through here so the
     // overlap -- two owners holding the barrier at once -- is COUNTED rather than assumed absent.
@@ -5432,13 +5905,17 @@ private:
     // construction: broad/session/scatter waits and publication batches use this door.
     // GET and SET never reach it. Repeated publishes keep their existing single claim.
     void barrier_arm(Client* c, BarrierOwner who) {
-        if (__builtin_expect(c->scatter_barrier() || c->barrier_held_by(BarrierOwner::Publish), false))
+        if (__builtin_expect(c->scatter_barrier() || c->barrier_held_by(BarrierOwner::Publish),
+                             false))
             srv_->note_barrier_overlap();
         c->barrier_acquire(who);
     }
 
+    // Through the sink, like every handler: the Op of a connection with an output limit is bound to
+    // its account, and bytes written past the sink were given back at the send without ever having
+    // been charged (abort in output_limit::Account::give; SUBSCRIBE and one unknown command did it).
     void finish_locally(Client* c, Op& op, const char* err) {
-        reply_err(op.reply, err);
+        reply_err(op.sink(), err);
         finish_prebuilt(c, op);
     }
 
@@ -5461,7 +5938,7 @@ private:
     // Queue a teardown instead of performing it. Used only by the epoll engine's synchronous
     // read/send paths, which run inside flush_ready's walk over the active set. Deliberately does
     // NOT pre-mark the client closing: close_client's first block (deferred-WAIT cancel, blocking
-    // cancel, TLS shutdown, ::shutdown of the socket) is guarded by !closing() and would be skipped.
+    // cancel, TLS shutdown, ::shutdown of the socket) runs once and would be skipped.
     void epoll_request_close(Client* c) {
         if (__builtin_expect(script_busy_active_, false)) {
             close_client(c);
@@ -5491,9 +5968,24 @@ private:
         active_.insert(c);
     }
 
+    // Nobody here visits this connection any more: it moves away or ends.
+    void walk_forget(Client* c) {
+        if (c->in_active()) {
+            c->set_in_active(false);
+            active_.erase(c);
+        }
+        turns_.leave(c);
+    }
+
+    // Commands of this connection have finished. The list of replies serves them. The walk has to look
+    // only if something waits for that, as most connections have nothing that does. TLS has its own ways.
+    void completed(Client* c) {
+        if (c->held_up() || (tls_context_ && c->is_tls())) mark_active(c);
+    }
+
     // ---- inbound: workers telling us a client has completed ops -----------------------------------
     // Inbound from workers: "ops are Done" -- the claimed-post fallback for a conn with no
-    // ready-mask slot. Either way the answer is the same: put the client back in the active set.
+    // ready-mask slot. Either way the answer is the same: it is served, and see completed().
     /* TOMO_TOOL_FUNCTION sweep */
     template <bool HasUnix, bool HasTls, bool kEp, bool Fused = false>
     uint32_t /* TOMO_TOOL_BIND sweep */ sweep() {
@@ -5501,8 +5993,7 @@ private:
         if constexpr (HasUnix) work += flush_handoffs();
         if constexpr (Fused) {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
-                    flush_borrow_releases() +
-                    flush_ready<HasTls, kEp, true, HasUnix, true>();
+                    flush_borrow_releases() + flush_ready<HasTls, kEp, true, HasUnix, true>();
         } else {
             work += service_client_migrations<kEp>() + drain_client_transfers<kEp>(true) +
                     flush_borrow_releases() + collect_retire_work<HasUnix, kEp>(true) +
@@ -5523,8 +6014,13 @@ private:
         uint32_t n = 0;
         while (!pending_releases_.empty()) {
             const BorrowRelease r = pending_releases_.front();
+            // Answered a seal that names it: the borrow is owed here until the shard has settled.
+            if (__builtin_expect(r.shard == srv_->handoff_held(self_->id()), false)) {
+                shard_seal::Stats::note(srv_->handoff_board().stats.debts_held);
+                break;
+            }
             ThreadCtx& owner = srv_->thread(srv_->worker_of_shard(r.shard));
-            if (!owner.post_release(self_->id(), r, ring_, self_->sig())) break;
+            if (owner.post<Door::Release>(*self_, ring_, r) == Posted::Kept) break;
             pending_releases_.pop_front();
             n++;
         }
@@ -5547,14 +6043,13 @@ private:
                     adopt_accept_handoff<kEp>(c);
                     return;
                 }
-            c->retire_queued().store(false, std::memory_order_release);
+            // Take the claim before probing the ROB. A producer that joined the
+            // old claim publishes through this exchange. A later one owes a post.
+            c->retire_queued().exchange(false, std::memory_order_acq_rel);
             if (c->dead()) return;
-            if (wblat::local && !wblat::local->news(*c, wblat::CompletionNews)) {
-                mark_active(c);
-                return;
-            }
+            completed(c);
+            if (wblat::local && !wblat::local->news(*c, wblat::CompletionNews)) return;
             enqueue_serve(c);  // a posted client is a serve request
-            mark_active(c);
         };
         uint32_t busy_posts = 0;
         while (!script_busy_client_posts_.empty()) {
@@ -5574,7 +6069,7 @@ private:
                 bits &= bits - 1;
                 Client* c = self_->wb_slot_client(w * 64 + b);
                 if (c && !c->dead()) {
-                    mark_active(c);
+                    completed(c);
                     if (!wblat::local || wblat::local->news(*c, wblat::CompletionNews)) {
                         enqueue_serve(c);
                     }
@@ -5582,26 +6077,86 @@ private:
                 }
             }
         }
-        if (n) wb_clock_.completed = true;
         return n + pubsub_work;
     }
 
-    // Capped passes use a separate body so their cursor/mutation bookkeeping
-    // cannot change the ordinary traversal's inlining budget. Overload calls
-    // this every pass; it is deliberately neither cold nor unlikely.
+    // The same question for a connection behind a barrier: a blocked command, an EXEC, a scatter
+    // and so on. Its buffered input cannot run before the barrier goes, and what ends the wait
+    // (an answer, the deadline, CLIENT UNBLOCK, a change of the phase, the end of the connection)
+    // comes to this IO as a notice of this connection.
+    [[gnu::cold, gnu::noinline]] static bool held_quietly(Client& c, bool tls) {
+        // These two are released by the walk itself.
+        if (c.barrier_held_by(BarrierOwner::Debug) || c.barrier_held_by(BarrierOwner::BusyEscape))
+            return false;
+        // A dormant reply group is served by the notice of the command it waits for.
+        if (c.parse_backpressure() || (c.serve_pending() && !c.wb_dormant())) return false;
+        // The receive must stay armed, or nobody sees the peer go. Without room it cannot be.
+        if (!c.recv_armed() && (tls || c.receive_room())) return false;
+#if TOMO_STRICT_BUILD
+        if (c.strict_order_parked()) return false;
+#endif
+        if (!c.blocked()) return !c.rob().quiesced();
+        // The next step of a blocked command can be refused (full lanes, for example). It is tried
+        // again in every pass, because no owner will announce anything. A turn in line will.
+        return c.capacity_wait() || !blocking_resume_owed(c);
+    }
+
+    // The walk has nothing to do for this connection until something arrives. A completion, input,
+    // the end of a send, the turn of a frame that waits in line and the end of a pause each bring it
+    // back, so it need not be looked at in every pass until then.
+    [[gnu::always_inline]] static bool only_waits(Client& c, bool more_input, bool unread,
+                                                  DispatchResult result, bool tls) {
+        // Output goes on without the walk: the completion of a send, or the edge of a socket that has
+        // room again, sends the rest. Through TLS some of it moves only with a visit.
+        if (c.closing() || (tls && !c.nothing_to_write())) return false;
+        if (c.blocked() || c.scatter_barrier()) return !unread && held_quietly(c, tls);
+        // The rest of a full window cannot run before a completion, nor can a frame that waits for
+        // the commands before it.
+        const bool paused = result == DispatchResult::Held;
+        const bool held = paused || result == DispatchResult::Waits || c.rob().full();
+        // A pause can last. Its connections go on listening, or nobody sees their peer go.
+        if (!c.recv_armed() && (paused ? c.receive_room() != 0 : !held)) return false;
+        const bool parsed = (!more_input || held) && !c.parse_backpressure();
+        if (c.wb_dormant()) return parsed;
+        // A receive that is not armed can leave decrypted input behind, which only the walk takes. Input
+        // that waits behind replies still to be served, here or in the socket, can go on once they are.
+        // Nobody announces that: all commands of a full window can have finished already.
+        if ((tls && !c.recv_armed()) ||
+            (c.serve_pending() && (tls || c.has_input() || !c.recv_armed())))
+            return false;
+#if TOMO_STRICT_BUILD
+        if (c.strict_order_parked()) return false;
+#endif
+        return c.capacity_wait() || (parsed && (paused || !c.rob().quiesced()));
+    }
+
+    // One round over the connections. A pass bounds what it parses, and whoever comes too late for that
+    // stands in line (turns_): the next round begins there, first refused, first served. So a pass looks
+    // only at those whose turn it is and at those to whom something has happened (active_), however many
+    // are connected. The second kind gets everything but a turn: input, retirement and output go on
+    // beyond the allowance. docs/design/worker-scheduling.md has the table of what a visit does, and what stands for it
+    // while there is none.
+    // A body of its own: its inlining must not change that of flush_ready.
     /* TOMO_TOOL_FUNCTION visit_active_rotating */
     template <bool HasTls, bool kEp, bool Fused>
     __attribute__((noinline)) uint32_t visit_active_rotating() {
         uint32_t work = 0;
-        PassRequestTraversal<true> scan(pass_requests_local, active_.size());
-        for (size_t idx = scan.start(); scan.valid(idx, active_.size());) {
-            const uint64_t charged_before = scan.before(active_.size());
-            Client* c = active_.at(idx);
+        auto* pass = pass_requests_local;
+        if (!active_.size() && !turns_.size()) return work;
+        Server::DispatchPass controls(*srv_, self_->id());
+        // Predictions need no more than one look per walk. Every owner writes into this mailbox.
+        auto& costs = *srv_->reorder_learning();
+        costs.workers[self_->id()].hints.collect(costs.generation());
+        WalkRound<Client> round(active_, turns_);
+        while (Client* c = round.step([pass] { return pass->offer_fresh(); })) {
+            if (pass) ++pass->looks;
+            controls.renew();
+            const auto charged_before = pass ? pass->used : 0;
+            const bool retried = pass && !pass->retried.empty() && pass->retried.contains(c);
             Client& conn = *c;
             DispatchResult dispatch_result = DispatchResult::Progress;
             TlsConn* tls = nullptr;
             if constexpr (HasTls) tls = tls_engine(c);
-            if (backstop_pass_ && !c->serve_pending()) enqueue_serve(c);
 
             if constexpr (HasTls) {
                 if (tls) {
@@ -5630,7 +6185,7 @@ private:
             // re-arm, in that order.
             if (c->scatter_barrier()) {
                 broad_release_busy_escape(*c);
-                if (c->blocked() && blocking_resume_move(*srv_, *self_, ring_, *c, scatter_pool_)) {
+                if (c->blocked() && !retried && capacity_resume_move(c)) {
                     enqueue_serve(c);
                     work++;
                 }
@@ -5644,27 +6199,21 @@ private:
                 // With nothing in flight every production owner has completed by definition, so
                 // this releases all of them at once. It is the backstop for the four owners
                 // (WAIT, EXEC, pub/sub, CLIENT fan-out) that have no owner-scoped release site.
+                if (!c->rob().quiesced()) stage_before_next<kEp>(c);
                 if (c->rob().quiesced()) c->barrier_release_quiesced();
             }
             if (c->atomic_backpressure())
                 script_window_resume(*srv_, scatter_pool_, self_->id(), *c);
             // Success, pre-commit rollback, and synchronous validation refusal all end by publishing
             // Idle. The flag travels with a migrated Client, so this runs on whichever IO owns it
-            // after the FLIP and retries the still-unconsumed frame in the re-parse below.
-            if (c->flip_backpressure() &&
-                (!flip_dispatch_paused() ||
-                 (!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))))
-                c->set_flip_backpressure(false);
-            // Under epoll the second half of this guard is vacuous and would be actively
-            // harmful: recv_armed_ means "an edge is owed", not "the kernel holds a pointer into
-            // this buffer" (nothing ever does under this engine), so testing it would make the
-            // steady state -- armed and quiet -- the one state in which the append-only read
-            // buffer never resets, and a long-lived connection would grow to the soft cap and
-            // stall there. Quiescence alone is the real precondition, and it still holds.
-            // An armed multishot recv (recv_multishot.inc) receives into provided buffers,
-            // never into rbuf, so it does not pin the read buffer either.
-            if (c->rob().quiesced() &&
-                (kEp || !conn.recv_armed() || (__builtin_expect(msr_on_, false) && conn.msr_armed())))
+            if (c->boundary_backpressure() && !srv_->handoff_sealed(self_->id()) &&
+                (!boundary_dispatch_paused() || multidb_dispatch_allowed(*srv_, *c)))
+                c->set_boundary_backpressure(false);
+            // An epoll edge and a provided-buffer request both leave
+            // the private allocation movable. A direct kernel receive
+            // needs its terminal CQE before even a quiescent compaction.
+            if (c->rob().quiesced() && (kEp || !conn.recv_armed() ||
+                                        (__builtin_expect(msr_on_, false) && conn.msr_armed())))
                 conn.reset_rbuf_at_quiescence();
             // Multishot bytes parked while the read buffer was full: deliver what fits now, before
             // the re-parse below, so they are parsed in the pass that freed the room.
@@ -5699,50 +6248,38 @@ private:
                 }
             }
 
-            // Re-parse the buffered remainder. parse_and_dispatch stops when the ROB window fills
-            // and is otherwise only driven by recv completions, so a client that sent a whole
-            // pipeline in ONE write would get `window` replies and then hang. Retiring frees slots,
-            // which is what makes the rest parseable.
-            if (!c->closing() && conn.rpos() < conn.rlen() && !c->scatter_barrier() &&
-                !c->parse_backpressure()) {
-                // CLIENT PAUSE leaves the parsed frame at rpos. Count progress only when the cursor
-                // moves while paused, so a held frame does not spin until its deadline. Select the
-                // parser using c->is_tls(): that transport property survives a kTLS handoff even when
-                // the userspace TLS slot is no longer the active engine.
-                if (__builtin_expect(climon_pause_armed(), false)) {
-                    const uint32_t rpos_before = conn.rpos();
+            // Only crossing the parser boundary spends a connection's turn.
+            bool refused = pass && std::exchange(pass->deferred_move, false);
+            if (!c->closing() && conn.has_input() && !c->scatter_barrier() &&
+                !c->parse_backpressure() && !c->capacity_wait() && !retried && !c->rob().full()) {
+                if (pass && !pass->offer_fresh())
+                    refused = true;
+                else {
                     if constexpr (HasTls) {
                         if (c->is_tls())
-                            dispatch_result = parse_entry< true,
+                            dispatch_result = parse_entry < true,
                             Fused ? kGenthreadIfidBatchOps : 0 > (c);
                         else
-                            dispatch_result = parse_entry< false,
+                            dispatch_result = parse_entry < false,
                             Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     } else {
-                        dispatch_result = parse_entry< false,
+                        dispatch_result = parse_entry < false,
                         Fused ? kGenthreadIfidBatchOps : 0 > (c);
                     }
-                    if (conn.rpos() != rpos_before) work++;
-                } else {
-                    if constexpr (HasTls) {
-                        if (c->is_tls())
-                            dispatch_result = parse_entry< true,
-                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                        else
-                            dispatch_result = parse_entry< false,
-                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                    } else {
-                        dispatch_result = parse_entry< false,
-                        Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                    }
-                    if (__builtin_expect(dispatch_result != DispatchResult::NeedInput, true))
-                        work++;
+                    work += !parse_waits(dispatch_result);
                 }
             }
+            const bool had_turn = pass && !refused && pass->used != charged_before;
+            if (had_turn) {
+                ++pass->fresh_visits;
+                pass->fresh = true;
+                if (dispatch_result != DispatchResult::Held) turns_.leave(c);
+            }
 
+            receive_frontier<kEp>(c, tls);
             if constexpr (!kEp) {
                 if constexpr (HasTls) {
-                    if (tls && tls->memory_bio())
+                    if (tls && !c->closing() && tls->memory_bio())
                         arm_tls_recv<kEp, Fused>(c);
                     else if (!tls)
                         arm_recv<kEp>(c);
@@ -5754,61 +6291,65 @@ private:
             // Progress marker: a full window with unparsed bytes (or an unarmed recv) means this
             // conn must stay active so later passes retry once retiring frees slots. We are our own
             // sender, so no poke protocol is needed -- the flush_ready pass IS the retry.
-            const bool stuck = (conn.rpos() < conn.rlen() && c->rob().full()) ||
-                               (!conn.recv_armed() && !c->closing());
+            const bool stuck =
+                (conn.has_input() && c->rob().full()) || (!conn.recv_armed() && !c->closing());
 
             // NeedInput parks only the read side: the partial bytes stay buffered and a recv is
             // already armed. Unresolved local reads never hold parsing; conflicts reroute them.
-            const bool more_input =
-                conn.rpos() < conn.rlen() && dispatch_result != DispatchResult::NeedInput;
-            const bool tls_output = tls && (tls->output_pending() || c->send_inflight());
-            receive_work_pending_ |= more_input && !c->closing() && !c->rob().full() &&
-                !c->scatter_barrier() && !c->parse_backpressure() &&
-                !climon_pause_armed() && !flip_dispatch_paused();
-            const bool done = c->rob().quiesced() && !more_input && !stuck && !c->serve_pending() &&
-                              c->nothing_to_write() && !tls_output;
-            // Completion/input/output notifications restore active membership.
-            // A full ROB's buffered suffix cannot run until a completion; an
-            // armed quiet receive likewise needs no parser visit each pass.
-            // A blocked/barrier continuation can refuse its first resume (for
-            // example, full task lanes). It still owes an IO retry even when
-            // no additional owner notification will arrive.
-            const bool dormant_idle = c->wb_dormant() && !c->closing() && !tls_output &&
-                c->nothing_to_write() && (conn.recv_armed() || c->rob().full()) &&
-                (!more_input || c->rob().full()) && !c->parse_backpressure() &&
-                !c->blocked() && !c->scatter_barrier();
-            // A close reached from inside the body (drive_tls, and under epoll the read/send
-            // paths) may already have removed this client from the set and swapped an unvisited
-            // one into its slot. Re-check identity before deciding, and do not advance past a slot
-            // whose occupant changed -- the loop bound shrinks with every removal, so this
-            // terminates.
-            const bool still_here = idx < active_.size() && active_.at(idx) == c;
-            scan.charged(idx, charged_before, still_here);
-            if (!still_here) {
-                scan.erased(idx, active_.size());
+            const bool unread =
+                (!kEp && conn.msr_held() && conn.receive_room()) ||
+                (tls && !conn.recv_armed() && tls->input_pending() && conn.receive_room());
+            const bool older = waits_for_older(dispatch_result);
+            const bool more_input = (conn.has_input() && !parse_waits(dispatch_result)) || unread;
+            const bool tls_output = tls && !c->dead() && !c->output_failed() &&
+                                    (tls->output_pending() || c->send_inflight());
+            // Whoever stands in line for a turn is not a reason to stay awake by itself (turn_ready).
+            receive_work_pending_ |= more_input && !refused && !c->capacity_wait() &&
+                                     !c->closing() && !c->rob().full() && !c->scatter_barrier() &&
+                                     !c->parse_backpressure() && !boundary_dispatch_paused();
+            // A credit stop consumes no readiness edge. An incomplete
+            // head has just earned another offer, even without a new CQE.
+            // Not one that waits for its older commands: more bytes would not start it.
+            if (!conn.recv_armed() && !c->closing() && !c->capacity_wait() && !older &&
+                !c->rob().full() && !c->parse_backpressure() && !c->scatter_barrier() &&
+                (conn.receive_partial() || (kEp && !tls && conn.receive_room())))
+                receive_work_pending_ = true;
+            const bool done = c->rob().quiesced() && !more_input && !stuck &&
+                              (!tls || (c->nothing_to_write() && !c->serve_pending())) &&
+                              !tls_output;
+            const bool waits =
+                !tls_output && only_waits(*c, more_input, unread, dispatch_result, tls != nullptr);
+            if (!round.here(c)) continue;
+            if (c->closing()) {
+                if (!tls_output && closing_client_ready(c)) {
+                    // Both teardown fences need other workers to finish their current passes.
+                    // Defer in place: close_client's erase+reinsert retry would revisit this client
+                    // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
+                    // so two closing IOs could each prevent the other's captured epoch from ending.
+                    if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
+                        note_close_fence_wait(c);
+                    } else {
+                        round.leave(c);
+                        close_client(c);
+                    }
+                } else if (!tls_output) {
+                    note_close_fence_wait(c);
+                }
                 continue;
             }
-            if ((done || dormant_idle) && !c->closing()) {
-                c->set_in_active(false);
-                active_.erase_at(idx);
-                scan.erased(idx, active_.size());
-            } else if (c->closing() && !tls_output && closing_client_ready(c)) {
-                // Both teardown fences need other workers to finish their current passes.
-                // Defer in place: close_client's erase+reinsert retry would revisit this client
-                // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
-                // so two closing IOs could each prevent the other's captured epoch from ending.
-                if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
-                    note_close_fence_wait(c);
-                    idx++;
-                } else {
-                    c->set_in_active(false);
-                    active_.erase_at(idx);
-                    scan.erased(idx, active_.size());
-                    close_client(c);
-                }
-            } else {
-                if (c->closing() && !tls_output) note_close_fence_wait(c);
-                idx++;
+            // It stands in line. The visit at its turn finds whatever else is to be done, and what
+            // happens before brings it back here. Only output through TLS cannot wait: some of it
+            // moves on with these visits alone. Without memory for the line it stays here, too.
+            if (refused) {
+                if (!c->turn_due()) ++pass->skipped;
+                if (!turns_.join(c))
+                    receive_work_pending_ = true;
+                else if (!tls || (c->nothing_to_write() && !tls_output))
+                    round.leave(c);
+            } else if (done || waits) {
+                round.leave(c);
+            } else if (had_turn) {
+                round.last(c);
             }
         }
         return work;
@@ -5831,225 +6372,11 @@ private:
         script_busy_replay_ends();
         uint32_t work = 0;
         receive_work_pending_ = false;
-        backstop_pass_ = (++flush_tick_ >= kFlushBackstopEvery);
-        if (backstop_pass_) flush_tick_ = 0;
 
         // Phase 1: rearm and parse active connections before serving their replies.
         // Receive arming precedes send work so reply backlogs do not leave drained sockets
         // without a receive. Indexed traversal tolerates close/retry mutations of active_.
-        if (kEp || !pass_requests_local || !pass_requests_local->rotating) {
-            for (size_t idx = 0; idx < active_.size();) {
-                Client* c = active_.at(idx);
-                Client& conn = *c;
-                DispatchResult dispatch_result = DispatchResult::Progress;
-                TlsConn* tls = nullptr;
-                if constexpr (HasTls) tls = tls_engine(c);
-                if (backstop_pass_ && !c->serve_pending()) enqueue_serve(c);
-
-                if constexpr (HasTls) {
-                    if (tls) {
-                        // BIO_nwrite0 pins the input-ring frontier until the recv CQE commits it.
-                        // SSL_write and opposite-direction BIO reads are proven safe while pinned,
-                        // but SSL_read/SSL_accept consume the same direction and can move that
-                        // frontier. Only the recv completion may drive inbound TLS while armed.
-                        if (!c->closing() && !c->recv_armed())
-                            (void)drive_tls<kEp, Fused>(c);
-                        else if (tls->userspace()) {
-                            // A synchronous transport (socket-userspace SSL_write, epoll memory BIO)
-                            // sends one plaintext unit per call and completes no CQE. Progress is work,
-                            // or the loop parks with units left until the idle timeout.
-                            if (wb_.pump_tls<kEp>(*c, *tls)) work++;
-                            if (tls->socket_userspace() && tls->has_pinned_plain())
-                                arm_tls_socket_poll<kEp>(c, tls->wanted());
-                        }
-                        // A successful fd handshake can switch transport under drive_tls().
-                        tls = tls_engine(c);
-                        if constexpr (kEp)
-                            if (wb_.take_send_failure()) epoll_request_close(c);
-                    }
-                }
-
-                // Reset only when the ROB is quiescent AND no recv is outstanding — see conn.h. Then
-                // re-arm, in that order.
-                if (c->scatter_barrier()) {
-                    broad_release_busy_escape(*c);
-                    if (c->blocked() && blocking_resume_move(*srv_, *self_, ring_, *c, scatter_pool_)) {
-                        enqueue_serve(c);
-                        work++;
-                    }
-                    // TEST HOOK (DEBUG BARRIER-HOLD) release, BEFORE the quiescence backstop so a
-                    // cleared latch and the backstop can both land in the same pass. Guarded on the
-                    // connection's own bit first, so production pays one byte test inside an arm that
-                    // already only runs when a barrier is set -- the server-wide load never happens.
-                    if (__builtin_expect(c->barrier_held_by(BarrierOwner::Debug), false) &&
-                        !srv_->debug_barrier_hold_armed())
-                        c->barrier_release(BarrierOwner::Debug);
-                    // With nothing in flight every production owner has completed by definition, so
-                    // this releases all of them at once. It is the backstop for the four owners
-                    // (WAIT, EXEC, pub/sub, CLIENT fan-out) that have no owner-scoped release site.
-                    if (c->rob().quiesced()) c->barrier_release_quiesced();
-                }
-                if (c->atomic_backpressure())
-                    script_window_resume(*srv_, scatter_pool_, self_->id(), *c);
-                // Success, pre-commit rollback, and synchronous validation refusal all end by publishing
-                // Idle. The flag travels with a migrated Client, so this runs on whichever IO owns it
-                // after the FLIP and retries the still-unconsumed frame in the re-parse below.
-                if (c->flip_backpressure() &&
-                    (!flip_dispatch_paused() ||
-                     (!kSingleDatabase && multidb_dispatch_allowed(*srv_, *c))))
-                    c->set_flip_backpressure(false);
-                // Under epoll the second half of this guard is vacuous and would be actively
-                // harmful: recv_armed_ means "an edge is owed", not "the kernel holds a pointer into
-                // this buffer" (nothing ever does under this engine), so testing it would make the
-                // steady state -- armed and quiet -- the one state in which the append-only read
-                // buffer never resets, and a long-lived connection would grow to the soft cap and
-                // stall there. Quiescence alone is the real precondition, and it still holds.
-                // An armed multishot recv (recv_multishot.inc) receives into provided buffers,
-                // never into rbuf, so it does not pin the read buffer either.
-                if (c->rob().quiesced() &&
-                    (kEp || !conn.recv_armed() || (__builtin_expect(msr_on_, false) && conn.msr_armed())))
-                    conn.reset_rbuf_at_quiescence();
-                // Multishot bytes parked while the read buffer was full: deliver what fits now, before
-                // the re-parse below, so they are parsed in the pass that freed the room.
-                if constexpr (!kEp)
-                    if (__builtin_expect(msr_on_, false) && conn.msr_held() && !c->closing())
-                        msr_deliver_visit(c);
-                // Fill from the socket BEFORE the re-parse below, so bytes that arrived while the ROB
-                // window was full are parsed in the same pass that freed the slots.
-                if constexpr (kEp) {
-                    // A closing epoll connection owes no readiness edge. Clear recv_armed_ here because
-                    // there is no receive CQE to clear it; leaving it set prevents safe_to_release forever.
-                    // CLIENT KILL on itself uses mark_closing() to send its reply before teardown, so it
-                    // also needs this cleanup even when close_client() has not initiated the close.
-                    // io_uring needs no clear: arm_recv refuses closing clients, and the outstanding
-                    // receive CQE clears the flag. Cover: tests/climon.py "KILL self close-after-reply".
-                    if (c->closing()) c->set_recv_armed(false);
-                    if (!c->closing()) {
-                        if constexpr (HasTls) {
-                            if (tls)
-                                arm_tls_recv<kEp, Fused>(c);
-                            else
-                                arm_recv<kEp>(c);
-                        } else {
-                            arm_recv<kEp>(c);
-                        }
-                        if constexpr (HasTls)
-                            if (tls) {
-                                (void)drive_tls<kEp, Fused>(c);
-                                tls = tls_engine(c);
-                            }
-                        if (wb_.take_send_failure()) epoll_request_close(c);
-                    }
-                }
-
-                // Re-parse the buffered remainder. parse_and_dispatch stops when the ROB window fills
-                // and is otherwise only driven by recv completions, so a client that sent a whole
-                // pipeline in ONE write would get `window` replies and then hang. Retiring frees slots,
-                // which is what makes the rest parseable.
-                if (!c->closing() && conn.rpos() < conn.rlen() && !c->scatter_barrier() &&
-                    !c->parse_backpressure()) {
-                    // CLIENT PAUSE leaves the parsed frame at rpos. Count progress only when the cursor
-                    // moves while paused, so a held frame does not spin until its deadline. Select the
-                    // parser using c->is_tls(): that transport property survives a kTLS handoff even when
-                    // the userspace TLS slot is no longer the active engine.
-                    if (__builtin_expect(climon_pause_armed(), false)) {
-                        const uint32_t rpos_before = conn.rpos();
-                        if constexpr (HasTls) {
-                            if (c->is_tls())
-                                dispatch_result = parse_entry< true,
-                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                            else
-                                dispatch_result = parse_entry< false,
-                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                        } else {
-                            dispatch_result = parse_entry< false,
-                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                        }
-                        if (conn.rpos() != rpos_before) work++;
-                    } else {
-                        if constexpr (HasTls) {
-                            if (c->is_tls())
-                                dispatch_result = parse_entry< true,
-                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                            else
-                                dispatch_result = parse_entry< false,
-                                Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                        } else {
-                            dispatch_result = parse_entry< false,
-                            Fused ? kGenthreadIfidBatchOps : 0 > (c);
-                        }
-                        if (__builtin_expect(dispatch_result != DispatchResult::NeedInput, true))
-                            work++;
-                    }
-                }
-
-                if constexpr (!kEp) {
-                    if constexpr (HasTls) {
-                        if (tls && tls->memory_bio())
-                            arm_tls_recv<kEp, Fused>(c);
-                        else if (!tls)
-                            arm_recv<kEp>(c);
-                    } else {
-                        arm_recv<kEp>(c);
-                    }
-                }
-
-                // Progress marker: a full window with unparsed bytes (or an unarmed recv) means this
-                // conn must stay active so later passes retry once retiring frees slots. We are our own
-                // sender, so no poke protocol is needed -- the flush_ready pass IS the retry.
-                const bool stuck = (conn.rpos() < conn.rlen() && c->rob().full()) ||
-                                   (!conn.recv_armed() && !c->closing());
-
-                // NeedInput parks only the read side: the partial bytes stay buffered and a recv is
-                // already armed. Unresolved local reads never hold parsing; conflicts reroute them.
-                const bool more_input =
-                    conn.rpos() < conn.rlen() && dispatch_result != DispatchResult::NeedInput;
-                const bool tls_output = tls && (tls->output_pending() || c->send_inflight());
-                receive_work_pending_ |= more_input && !c->closing() && !c->rob().full() &&
-                    !c->scatter_barrier() && !c->parse_backpressure() &&
-                    !climon_pause_armed() && !flip_dispatch_paused();
-                const bool done = c->rob().quiesced() && !more_input && !stuck && !c->serve_pending() &&
-                                  c->nothing_to_write() && !tls_output;
-                // Completion/input/output notifications restore active membership.
-                // A full ROB's buffered suffix cannot run until a completion; an
-                // armed quiet receive likewise needs no parser visit each pass.
-                // A blocked/barrier continuation can refuse its first resume (for
-                // example, full task lanes). It still owes an IO retry even when
-                // no additional owner notification will arrive.
-                const bool dormant_idle = c->wb_dormant() && !c->closing() && !tls_output &&
-                    c->nothing_to_write() && (conn.recv_armed() || c->rob().full()) &&
-                    (!more_input || c->rob().full()) && !c->parse_backpressure() &&
-                    !c->blocked() && !c->scatter_barrier();
-                // A close reached from inside the body (drive_tls, and under epoll the read/send
-                // paths) may already have removed this client from the set and swapped an unvisited
-                // one into its slot. Re-check identity before deciding, and do not advance past a slot
-                // whose occupant changed -- the loop bound shrinks with every removal, so this
-                // terminates.
-                if (idx >= active_.size() || active_.at(idx) != c) continue;
-                if ((done || dormant_idle) && !c->closing()) {
-                    c->set_in_active(false);
-                    active_.erase_at(idx);
-                } else if (c->closing() && !tls_output && closing_client_ready(c)) {
-                    // Both teardown fences need other workers to finish their current passes.
-                    // Defer in place: close_client's erase+reinsert retry would revisit this client
-                    // forever while this pass holds its own DatabaseWorkScope/ClientWorkScope,
-                    // so two closing IOs could each prevent the other's captured epoch from ending.
-                    if (!pubsub_disconnect_ready(c) || !client_executor_quiesced(c)) {
-                        note_close_fence_wait(c);
-                        idx++;
-                    } else {
-                        c->set_in_active(false);
-                        active_.erase_at(idx);
-                        close_client(c);
-                    }
-                } else {
-                    if (c->closing() && !tls_output) note_close_fence_wait(c);
-                    idx++;
-                }
-            }
-        } else {
-            if constexpr (!kEp) work += visit_active_rotating<HasTls, kEp, Fused>();
-        }
+        work += visit_active_rotating<HasTls, kEp, Fused>();
         // Phase 2: process deferred closes outside the active-set traversal.
         // The epoll engine's deferred closes. A synchronous recv/send discovers a dead peer several
         // frames inside the walk above; closing it THERE would mutate the set under the walk, so
@@ -6082,24 +6409,61 @@ private:
         // predicted branch on a bool; all the machinery is out-of-line and cold.
         if (__builtin_expect(pubsub_pass_pending_, false)) work += pubsub_pass_flush();
 
-        // Phase 5: honor the AOF reply fence, then serve the captured FIFO once.
+        // Phase 5: serve the captured FIFO once.
         if (wblat::local) wb_group_poll();
-        if (!pending_serve_.empty()) {
-            AofManager& aof = srv_->aof();
-            if (__builtin_expect(aof.configured(), false)) {
-                if (!aof_gate_target_) aof_gate_target_ = aof.posted_sequence();
-                if (!aof.reply_gate_ready(aof_gate_target_)) {
-                    aof.register_send_gate_wait(self_->id());
-                    return work;
-                }
-            }
-            aof_gate_target_ = 0;
-        } else {
-            aof_gate_target_ = 0;
-        }
-        if (__builtin_expect(strict_order_, false))
-            return work + strict_serve<HasTls, kEp, Fused>();
+        // Under appendfsync always, and in the strict engine under every policy, a reply that shows
+        // data waits for the log of the workers that own the data. It is held by itself: whatever
+        // shows none, or shows data that the log has, goes. Otherwise no reply waits for the log.
+        if (__builtin_expect(srv_->aof().configured(), false) &&
+            srv_->aof().holds_replies(self_->id()))
+            return work + aof_serve<HasTls, kEp, Fused>();
+        if (strict_order_) return work + strict_serve<HasTls, kEp, Fused>();
         return work + wb_rule::Phase2::serve<HasTls, kEp, IoLoop, Fused>(*this);
+    }
+
+    // The command that kept the next one out is done, and the next one is here already. Its reply is
+    // staged now, which ends the barrier, and leaves together with the replies of what follows. The
+    // connection is in the serving queue, so the send comes in this pass.
+    template <bool kEp>
+    [[gnu::noinline]] void stage_before_next(Client* c) {
+        if (strict_order_ || !c->serve_pending() || c->wb_dormant() || !c->has_input() ||
+            c->blocked() || c->closing() || c->barrier_beyond_command() || c->is_tls() ||
+            climon_armed_cached_ || srv_->aof().configured())
+            return;
+        auto& rob = c->rob();
+        for (auto id = rob.flush_id(); id != rob.dispatch_id(); ++id)
+            if (rob.at(id).state.load(std::memory_order_acquire) != OpState::Done) return;
+        bool submit_allowed;
+        (void)wb_.template prepare<kEp, true>(*c, submit_allowed);
+        c->restart_slots();
+    }
+
+    // A read point is held for the commands that can still read at it. A paused read that owns
+    // its data reads nothing else (Client::paused_reads). When the unfinished commands of the
+    // connection that read at a plain cut are exactly those, the read point is of no use to
+    // anybody. It goes back then, and not when the replies are sent, which can be seconds later:
+    // until then every version made anywhere in the server would stay. A unit has registered its
+    // own cut and a write has none (as in multi_release_idle_reads). The count is read after the
+    // look at the commands: a command that it still counts had not published Done before.
+    bool read_points_passed(Client& client) {
+        auto& rob = client.rob();
+        if (!client.paused_reads().load(std::memory_order_relaxed) || !rob.plain_hold().live())
+            return false;
+        uint32_t reading = 0;
+        for (uint64_t id = rob.flush_id(), end = rob.dispatch_id(); id != end; ++id) {
+            const Op& op = rob.at(id);
+            const OpState state = op.state.load(std::memory_order_acquire);
+            reading += state != OpState::Done && state != OpState::AofWait && op.has_read_cut() &&
+                       !op.has_multi_state() && !op.has_scatter_state();
+        }
+        return reading && reading == client.paused_reads().load();
+    }
+    // A visit that has nothing to send (wb_rule::Phase2): the notice that brought the connection
+    // here can be that of a read that has just paused.
+    void settle_read_point(Client& client) {
+        if (read_points_passed(client))
+            scatter_pool_.plain_hold_retire(*srv_, client.rob().plain_hold(),
+                                            client.rob().flush_id(), true, self_->id());
     }
 
     void enqueue_serve(Client* c) {
@@ -6113,57 +6477,20 @@ private:
         pending_serve_.push_back(c);
     }
 
-    // IO owns both ROB frontiers, so this 100us signal beat can maintain head_since without a
-    // Client field or a per-operation hook. The active set bounds the walk to connections already
-    // carrying work. Entries not seen in this beat are erased, which also makes client teardown and
-    // pointer reuse harmless without touching either lifecycle hot path.
-    void sample_rob_head_age(uint64_t now_us) {
-        LoopSignals& sig = self_->sig();
-        if (++rob_age_generation_ == 0) {
-            rob_head_ages_.clear();
-            rob_age_generation_ = 1;
-        }
-        uint64_t oldest_us = 0;
-        bool observed = false;
-        for (size_t i = 0; i < active_.size(); i++) {
-            Client* client = active_.at(i);
-            if (!client || client->dead()) continue;
-            const uint64_t head = client->rob().flush_id();
-            if (head == client->rob().dispatch_id()) continue;
-            auto [it, inserted] = rob_head_ages_.try_emplace(client);
-            RobHeadAge& age = it->second;
-            if (inserted || age.head_id != head) {
-                age.head_id = head;
-                age.head_since_us = now_us;
-            }
-            age.seen_generation = rob_age_generation_;
-            oldest_us = std::max(oldest_us, now_us - age.head_since_us);
-            observed = true;
-        }
-        for (auto it = rob_head_ages_.begin(); it != rob_head_ages_.end();) {
-            if (it->second.seen_generation != rob_age_generation_)
-                it = rob_head_ages_.erase(it);
-            else
-                ++it;
-        }
-        if (observed)
-            sig.observe_oldest_age(oldest_us);
-        else
-            sig.clear_oldest_age();
-    }
-
     enum class DeferredTimerKind : uint8_t {
         WaitZero,
         DebugSleepOk,
         TrackingOn,
         ReceiveFin,
         ReceiveEof,
-        AcceptRetry
+        AcceptRetry,
+        EventHeld  // no client: the first event that this home holds back has waited long enough
     };
     // IO-owned tagged continuation. Client/ROB references are borrowed until completion
     // or cancellation. Kind selects deadline/ticket and overloaded op_id/slow_started_ns;
-    // AcceptRetry carries a listener generation without a Client. Vector removal owns no
-    // client deletion; completion publishes Done, and close cancels client timers first.
+    // the two EOF kinds use neither, and AcceptRetry carries a listener generation without a
+    // Client. Vector removal owns no client deletion; completion publishes Done, and close
+    // cancels client timers first.
     struct DeferredTimer {
         Client* client = nullptr;
         uint64_t op_id = 0;
@@ -6173,35 +6500,78 @@ private:
         SlowlogArm slowlog_arm{};
         DeferredTimerKind kind = DeferredTimerKind::WaitZero;
     };
+    void append_client_timer(const DeferredTimer& timer) {
+        if (deferred_timers_.capacity() - deferred_timers_.size() <= kListenerKinds)
+            deferred_timers_.reserve((deferred_timers_.size() + kListenerKinds) * 2);
+        deferred_timers_.push_back(timer);
+        timers_due_ms_ = 0;
+    }
+    // When the list must be looked through again; UINT64_MAX: not before something changes in it.
+    // A WAIT ends at its deadline only, and 10,000 of them must not be asked in every pass. The
+    // other kinds are polled. Whoever changes an entry in place resets the time; a list of another
+    // length than at the last look is looked through in any case.
+    uint64_t timers_due_ms_ = 0;
+    size_t timers_seen_ = 0;
+    static uint64_t timer_due_ms(const DeferredTimer& timer) {
+        if (timer.kind == DeferredTimerKind::AcceptRetry ||
+            timer.kind == DeferredTimerKind::EventHeld)
+            return timer.deadline_ms;
+        // WAITAOF also waits for the log.
+        if (timer.kind != DeferredTimerKind::WaitZero ||
+            (timer.client && timer.client->rob().at(timer.op_id).argc() == 4))
+            return 0;
+        return timer.deadline_ms ? timer.deadline_ms : UINT64_MAX;
+    }
+    bool timers_due(uint64_t now_ms) const {
+        return deferred_timers_.size() != timers_seen_ || now_ms >= timers_due_ms_;
+    }
 
     // Cold EOF lifecycle. ReceiveFin keeps retrying an epoll short read until recv(0).
     // ReceiveEof holds recv_armed as an admission fence, with no kernel buffer pin.
-    // For these two kinds op_id/slow_started_ns snapshot flush_id/output bytes.
     void receive_fin(Client* client, bool input_ended);
     void receive_tls_end(Client* client);
     bool receive_tls_draining(Client* client);
     bool receive_eof_pending(const Client* client) const;
-#if TOMO_SPLIT_BUILD
-    bool receive_eof_blocks_flip(const Client* client) const;
-#endif
     void receive_eof_forget(Client* client);
     bool receive_eof_pass(size_t index, uint64_t now_ms);
 
-    [[gnu::cold, gnu::noinline]] void backoff_accept(UrKind kind) {
-        // Stop level-triggered readiness as well as uring rearming. The
-        // owner-local timer service wakes the issuer; no per-command state or
-        // sleeping worker is introduced. Generation checks discard retired roles.
-        const int fd = kind == UrKind::UnixAccept  ? unix_listen_fd_
-                       : kind == UrKind::TlsAccept ? tls_listen_fd_
-                                                   : listen_fd_;
-        if (epoll_) (void)ep_.del(fd);
+    // One idle subscription covers all three kinds. Consume a pending return
+    // before adding a timer so an old notice cannot accelerate a new arm.
+    void advance_accept_retries() {
+        auto& returned = srv_->idle_stats(self_->id()).descriptor_return;
+        if (returned.load(std::memory_order_relaxed) &&
+            returned.exchange(false, std::memory_order_acquire))
+            for (auto& timer : deferred_timers_)
+                if (timer.kind == DeferredTimerKind::AcceptRetry) {
+                    timer.deadline_ms = 0;
+                    timers_due_ms_ = 0;
+                }
+    }
+
+    [[gnu::cold, gnu::noinline]] void backoff_accept(UrKind kind,
+                                                     uint64_t from_ms = now_ns() / 1000000ull) {
+        advance_accept_retries();
+        timers_due_ms_ = 0;
+        const auto generation = accept_generation(kind);
+        const DeferredTimer retry{nullptr,
+                                  uint64_t(kind),
+                                  next_cron_ms(from_ms),
+                                  generation,
+                                  {},
+                                  DeferredTimerKind::AcceptRetry};
+        auto slot = std::find_if(deferred_timers_.begin(), deferred_timers_.end(),
+                                 [kind](const auto& timer) {
+                                     return timer.kind == DeferredTimerKind::AcceptRetry &&
+                                            timer.op_id == uint64_t(kind);
+                                 });
+        if (slot != deferred_timers_.end() && slot->slow_started_ns == generation) return;
+        if (epoll_) (void)ep_.del(listener_fd(kind));
         try {
-            deferred_timers_.push_back(DeferredTimer{nullptr,
-                                                     static_cast<uint64_t>(kind),
-                                                     now_ns() / 1000000ull + 100,
-                                                     accept_generation_,
-                                                     {},
-                                                     DeferredTimerKind::AcceptRetry});
+            if (slot == deferred_timers_.end())
+                deferred_timers_.push_back(retry);
+            else
+                *slot = retry;  // reuse a retired role's slot
+            srv_->accept_wait(self_->id());
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr, "Out of memory scheduling accept retry\n");
             (void)srv_->request_signal_shutdown();
@@ -6213,8 +6583,8 @@ private:
         // Reserve ownership before publishing a pause; an allocation failure must not leave
         // a process-wide action without a corresponding command result.
         try {
-            deferred_timers_.push_back(DeferredTimer{client, op_id, 0, slow_started_ns, arm,
-                                                     DeferredTimerKind::DebugSleepOk});
+            append_client_timer(DeferredTimer{client, op_id, 0, slow_started_ns, arm,
+                                              DeferredTimerKind::DebugSleepOk});
         } catch (const std::bad_alloc&) {
             return -1;
         }
@@ -6224,6 +6594,7 @@ private:
             return 0;
         }
         deferred_timers_.back().deadline_ms = ticket;
+        timers_due_ms_ = 0;
         return 1;
     }
 
@@ -6235,7 +6606,7 @@ private:
                                      : delay_ms > UINT64_MAX - now_ms ? UINT64_MAX
                                                                       : now_ms + delay_ms;
         try {
-            deferred_timers_.push_back(
+            append_client_timer(
                 DeferredTimer{client, op_id, deadline_ms, slow_started_ns, slowlog_arm, kind});
         } catch (const std::bad_alloc&) {
             return false;
@@ -6244,13 +6615,52 @@ private:
         return true;
     }
 
+    void finish_client_timer(size_t i, const DeferredTimer& timer) {
+        Client* client = timer.client;
+        Op& op = client->rob().at(timer.op_id);
+        if (timer.kind == DeferredTimerKind::WaitZero) {
+            const uint64_t started =
+                __builtin_expect(srv_->latency_tracking(), false) ? latency_tracking_start() : 0;
+            server_tail_reply_wait(op, client);
+            if (started) {
+                latency_tracking_part(self_->id(), op, started);
+                latency_tracking_retire(self_->id(), op);
+            }
+        } else {
+            reply_ok(op.sink());
+            if (timer.slowlog_arm.armed()) {
+                timespec wall{};
+                ::clock_gettime(CLOCK_REALTIME, &wall);
+                slowlog_recorder(self_->id(), client->id(), op, now_ns() - timer.slow_started_ns,
+                                 static_cast<int64_t>(wall.tv_sec) * 1000 + wall.tv_nsec / 1000000,
+                                 timer.slowlog_arm, true, timer.slow_started_ns);
+            }
+        }
+        op.state.store(OpState::Done, std::memory_order_release);
+        client->set_blocked(false);
+        client->set_last_interaction_s(cached_now_s_);
+        if (timer.kind == DeferredTimerKind::WaitZero) srv_->blocking_client_unparked();
+        deferred_timers_[i] = deferred_timers_.back();
+        deferred_timers_.pop_back();
+        enqueue_serve(client);
+        mark_active(client);
+    }
+
     // Advance timers on their IO owner using the pass's monotonic millisecond sample.
     // Timer-held clients/ROB slots must remain live until completion/cancellation. Dispatch
     // EOF/accept continuations by kind; release-store completed command replies as Done,
     // remove the timer, and enqueue serving. Unready timers stay pending; stale listener
     // generations are discarded and failed accept registration schedules another retry.
     uint32_t deferred_timer_pass(uint64_t now_ms) {
+        advance_accept_retries();
+        if (!timers_due(now_ms)) return 0;
         uint32_t completed = 0;
+        const auto settle = [&] {
+            uint64_t due = UINT64_MAX;
+            for (const auto& timer : deferred_timers_) due = std::min(due, timer_due_ms(timer));
+            timers_due_ms_ = due;
+            timers_seen_ = deferred_timers_.size();
+        };
         for (size_t i = 0; i < deferred_timers_.size();) {
             const DeferredTimer timer = deferred_timers_[i];
             if (timer.kind == DeferredTimerKind::ReceiveFin ||
@@ -6261,23 +6671,40 @@ private:
                     i++;
                 continue;
             }
-            if (timer.kind == DeferredTimerKind::AcceptRetry) {
-                if (now_ms < timer.deadline_ms) {
+            if (timer.kind == DeferredTimerKind::EventHeld) {
+                const uint64_t next =
+                    now_ms < timer.deadline_ms ? timer.deadline_ms : pubsub_give_up(now_ms);
+                deferred_timers_[i].deadline_ms = next;
+                if ((pubsub_holds_due_ = next)) {
                     ++i;
                     continue;
                 }
                 deferred_timers_[i] = deferred_timers_.back();
                 deferred_timers_.pop_back();
-                if (timer.slow_started_ns != accept_generation_ || self_->role() != Role::Ifid ||
-                    accept_quiescing_)
-                    continue;
+                continue;
+            }
+            if (timer.kind == DeferredTimerKind::AcceptRetry) {
                 const UrKind kind = static_cast<UrKind>(timer.op_id);
+                const bool current = timer.slow_started_ns == accept_generation(kind);
+                if (current && now_ms < timer.deadline_ms) {
+                    ++i;
+                    continue;
+                }
+                deferred_timers_[i] = deferred_timers_.back();
+                deferred_timers_.pop_back();
+                const int fd = listener_fd(kind);
+                if (!current || accept_quiescing_ || fd < 0) continue;
                 if (epoll_) {
-                    const int fd = kind == UrKind::UnixAccept  ? unix_listen_fd_
-                                   : kind == UrKind::TlsAccept ? tls_listen_fd_
-                                                               : listen_fd_;
-                    if (fd >= 0 && !ep_.add(fd, EPOLLIN, ur_tag(kind, nullptr)))
-                        backoff_accept(kind);
+                    if (!ep_.add(fd, EPOLLIN, accept_tag(kind))) backoff_accept(kind, now_ms);
+                } else if (accept_syscall_ & accept_bit(kind)) {
+                    if (set_nonblocking(fd)) {
+                        const int accepted = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+                        if (accepted >= 0)
+                            admit_fd<false, true>(accepted, kind);
+                        else if (errno != EAGAIN && errno != EWOULDBLOCK)
+                            self_->sig().accept_err++;
+                    }
+                    backoff_accept(kind, now_ms);
                 } else {
                     arm_accept(kind);
                 }
@@ -6288,45 +6715,17 @@ private:
                 timer.kind == DeferredTimerKind::DebugSleepOk
                     ? srv_->debug_sleep_complete(timer.deadline_ms)
                 : timer.kind == DeferredTimerKind::TrackingOn
-                    ? srv_->tracking_config_ready(timer.deadline_ms)
+                    ? tracking_ready(timer.deadline_ms)
                     : (timer.deadline_ms && now_ms >= timer.deadline_ms) ||
                           server_tail_wait_ready(timer.client->rob().at(timer.op_id), timer.client);
             if (!ready) {
                 i++;
                 continue;
             }
-            Client* client = timer.client;
-            Op& op = client->rob().at(timer.op_id);
-            if (timer.kind == DeferredTimerKind::WaitZero) {
-                const uint64_t started = __builtin_expect(srv_->latency_tracking(), false)
-                                             ? latency_tracking_start()
-                                             : 0;
-                server_tail_reply_wait(op, client);
-                if (started) {
-                    latency_tracking_part(self_->id(), op, started);
-                    latency_tracking_retire(self_->id(), op);
-                }
-            } else {
-                reply_ok(op.sink());
-                if (timer.slowlog_arm.armed()) {
-                    timespec wall{};
-                    ::clock_gettime(CLOCK_REALTIME, &wall);
-                    slowlog_recorder(
-                        self_->id(), client->id(), op, now_ns() - timer.slow_started_ns,
-                        static_cast<int64_t>(wall.tv_sec) * 1000 + wall.tv_nsec / 1000000,
-                        timer.slowlog_arm, true, timer.slow_started_ns);
-                }
-            }
-            op.state.store(OpState::Done, std::memory_order_release);
-            client->set_blocked(false);
-            client->set_last_interaction_s(cached_now_s_);
-            if (timer.kind == DeferredTimerKind::WaitZero) srv_->blocking_client_unparked();
-            deferred_timers_[i] = deferred_timers_.back();
-            deferred_timers_.pop_back();
-            enqueue_serve(client);
-            mark_active(client);
+            finish_client_timer(i, timer);
             completed++;
         }
+        settle();
         return completed;
     }
 
@@ -6349,33 +6748,94 @@ private:
         return cancelled;
     }
 
+    ClientBufferLimit refresh_output_limit(Client& c) {
+        if (!srv_->client_obuf_class_armed(c.subscriber_mode())) {
+            c.stop_obuf_tracking();
+            return {};
+        }
+        const auto limits = srv_->client_limits_snapshot(self_->id());
+        auto limit = c.subscriber_mode() ? limits.pubsub : limits.normal;
+        // Redis writes a connection's first replies into a buffer of its own that the limits do not
+        // count. Without this a limit of a few bytes closed every connection at its first reply,
+        // the one that could take the limit back included.
+        for (uint64_t* bytes : {&limit.hard_bytes, &limit.soft_bytes})
+            if (*bytes && *bytes < UINT64_MAX - output_limit::kUncounted)
+                *bytes += output_limit::kUncounted;
+        c.start_obuf_tracking();
+        c.configure_output(limit.hard_bytes, limit.soft_bytes);
+        return limit;
+    }
+
+    // A push can be raised during retirement. Latch failure and queue its
+    // owner, never tear down the socket from inside a producer's callback.
+    bool output_admit_push(Client* c, size_t n) {
+        if (c->output_failed()) return false;
+        const uint64_t hard = refresh_output_limit(*c).hard_bytes;
+        if (!hard) return true;
+        const uint64_t used =
+            wb_.retiring(*c) ? c->staged_output_bytes() : c->pending_output_bytes();
+        if (n < hard && used < hard - n) return true;
+        c->output_account().refused.fetch_or(output_limit::Account::kLimit,
+                                             std::memory_order_relaxed);
+        c->fail_output();
+        enqueue_serve(c);
+        mark_active(c);
+        return false;
+    }
+
+    // The policy can put a connection to sleep before normal WB runs.
+    // Sample here so its soft deadline includes the entire hold.
+    void observe_held_output(Client* c) {
+        if (srv_->client_obuf_class_armed(c->subscriber_mode())) client_obuf_check(c, true);
+    }
+
+    // A reply could not be stored: neither limit of the client stopped it, the machine has no
+    // memory to give (output_limit::follow). The command may have run, so no error can take the
+    // place of its reply: the connection closes, and the log says why.
+    [[gnu::cold, gnu::noinline]] void note_reply_memory_close(const Client& c) {
+        if (c.transport_lost() || c.dead()) return;  // said already
+        output_limit::storage.closes.fetch_add(1, std::memory_order_relaxed);
+        const auto used = output_limit::storage.used.load(std::memory_order_relaxed);
+        const auto limit = output_limit::storage.capacity.load(std::memory_order_relaxed);
+        std::fprintf(
+            stderr,
+            "Client id=%llu closed: no memory for its reply. Unsent replies of all clients "
+            "hold %llu bytes, and the system can give %llu more.\n",
+            static_cast<unsigned long long>(c.id()), static_cast<unsigned long long>(used),
+            static_cast<unsigned long long>(limit > used ? limit - used : 0));
+    }
+
     bool client_obuf_check(Client* c, bool async) {
-        if (c->closing() || c->dead()) return false;
-        if (!srv_->client_obuf_class_armed(c->subscriber_mode())) {
-            c->stop_obuf_tracking();
-            return false;
+        if (c->transport_lost() || c->dead()) return false;  // an orderly close still owes output
+        auto& account = c->output_account();
+        if (account.reported) return true;
+        const uint8_t refused = account.refused.load(std::memory_order_acquire);
+        if (refused & output_limit::Account::kBroken) [[unlikely]] {
+            // The line that names the count is above this one (tomokv_accounting::error).
+            account.reported = true;
+            c->fail_output();
+            std::fprintf(stderr, "Client id=%llu closed: accounting error on this connection.\n",
+                         static_cast<unsigned long long>(c->id()));
+            force_close_client(c);
+            return true;
         }
-        c->start_obuf_tracking();
-        const ClientLimitsConfigSnapshot limits = srv_->client_limits_snapshot(self_->id());
-        const ClientBufferLimit& limit = c->subscriber_mode() ? limits.pubsub : limits.normal;
-        if (!limit.hard_bytes && !limit.soft_bytes) {
-            c->set_obuf_soft_since_s(0);
-            return false;
-        }
-        uint64_t used = c->obuf_bytes() + wb_.deferred_output_bytes(*c);
-        const auto pending = pubsub_pending_.find(c->id());
-        if (pending != pubsub_pending_.end()) used += pending->second.deferred.size();
-        bool over = limit.hard_bytes && used >= limit.hard_bytes;
+        bool over = refused;
+        const auto limit = refresh_output_limit(*c);
+        if (!over && !limit.hard_bytes && !limit.soft_bytes) return false;
+        const uint64_t used = c->pending_output_bytes();
+        over |= limit.hard_bytes && used >= limit.hard_bytes;
         if (!over && limit.soft_bytes && used >= limit.soft_bytes) {
-            if (!c->obuf_soft_since_s())
+            if (!account.timing)
                 c->set_obuf_soft_since_s(cached_now_s_);
             else if (cached_now_s_ - c->obuf_soft_since_s() > limit.soft_seconds)
                 over = true;
         } else if (!over) {
-            c->set_obuf_soft_since_s(0);
+            c->reset_soft_clock();
         }
         if (!over) return false;
 
+        account.reported = true;
+        c->fail_output();
         srv_->note_client_output_buffer_limit_disconnect();
         if (async)
             std::fprintf(
@@ -6395,7 +6855,8 @@ private:
         // Userspace TLS pins its BIO/poll, not Client::rbuf. kTLS and plaintext recv pin rbuf;
         // a multishot recv receives into provided buffers and pins nothing here.
         const bool pinned = !epoll_ && c->recv_armed() && !c->msr_armed() && (!tls || tls->ktls());
-        if (!idle_buffers_.visit(*c, cached_now_ms_, pinned, tls && tls->has_pinned_plain()))
+        if (!idle_buffers_.visit(*c, cached_now_ms_, pinned, tls && tls->has_pinned_plain(),
+                                 c->rob().open_writes() ? srv_->atomic_snapshot() : 0))
             return;
         io_uring_sqe* sqe = ring_.sqe();
         if (!sqe) return;  // the next cron visit retries without touching the pinned allocation
@@ -6403,38 +6864,403 @@ private:
         // No Client pointer on the acknowledgement: it can outlive the original Recv CQE.
         sqe->user_data = ur_tag(UrKind::MigrateCancel, nullptr);
     }
+    // This worker's cron visits its own clients, so the rule of dynamic-hz (at most 200 clients per
+    // beat) counts those. The number for the whole server would raise every worker's rate as if
+    // each of them had all the clients.
+    uint32_t worker_hz() const { return srv_->client_hz(self_ ? self_->clients().size() : 0); }
+    uint64_t next_cron_ms(uint64_t ms) const {
+        const uint64_t interval = 1000 / (srv_ ? worker_hz() : ClientHz::kDefault);
+        return ms - ms % interval + interval;
+    }
 
-    unsigned idle_timeout_ms(uint64_t now_us = now_ns() / 1000ull) const {
-        const uint64_t now_ms = now_us / 1000;
-        uint64_t deadline = now_ms + kParkNetMs;  // park_net.h: the missed-wake safety net
+    bool idle_owner_active() const {
+        return fused_executor_ && !(lb_controller_armed_ && srv_->lb_stage() == LbStage::ExDrain);
+    }
+
+    bool idle_lb_pending() const {
+        const auto observed = srv_->lb_observe_executor(self_->id());
+        if (!observed.ready) return true;
+        switch (observed.stage) {
+            case LbStage::ClientDrain: {
+                // A connection moves between two workers, and only they have something to do for it.
+                const auto record = srv_->lb_client_read();
+                if (!record) return lb_pause_id_ != 0;  // it has just been withdrawn
+                const LbClientMove move = srv_->lb_client_move();
+                return observed.ack != observed.tag() &&
+                       (move.source == self_->id() || move.destination == self_->id());
+            }
+            case LbStage::ExDrain:
+            case LbStage::IoDrain:
+                return observed.ack != observed.tag();
+            case LbStage::Idle:
+                return lb_pause_id_ != 0;
+            default:
+                return false;
+        }
+    }
+
+    // Poll, park and timeout accounting use the same non-timer inventory.
+    // Timer-only actions (WAIT, cron, PAUSE, expiry, closes, etc.) are not in it.
+    // Never touch the shard vector during an LB handoff.
+    bool idle_work_pending(wblat::Thread* groups) {
+        if (srv_->multi_retry_lane(self_->id()).head.load(std::memory_order_seq_cst)) {
+            multi_retry_lane_note_pending();
+            return true;
+        }
+        if (self_->stop_flag().load(std::memory_order_acquire) ||
+            srv_->boundary_stage() != boundary_stage_snapshot_ ||
+            srv_->dispatch_version() != notify_config_version_ || climon_refresh_owed() ||
+            !client_cron_started_ || (save_cron_writer_ && srv_->signal_shutdown_pending()) ||
+            receive_work_pending_ || turn_ready() || !script_busy_epoll_.empty() ||
+            (!deferred_timers_.empty() &&
+             srv_->idle_stats(self_->id()).descriptor_return.load(std::memory_order_seq_cst)) ||
+            (lb_controller_armed_ && idle_lb_pending()) || handoff_due() ||
+            (aof_writer_bound() && srv_->aof().writer_runnable()) ||
+            (self_->snapshot_writer_bound() && srv_->snapshot().writer_runnable(self_->id())) ||
+            (groups && groups->busy_changed()) ||
+            // Tasks that an owner will not take while the log has no room are no reason to stay
+            // awake. Asked only when something is inbound: an idle worker pays nothing for it.
+            (self_->any_fused_inbound() &&
+             (!fused_executor_->storage_holds_intake() || self_->any_fused_inbound(false))) ||
+            fused_executor_->ring().buffered_completion_ready())
+            return true;
+        if (idle_owner_active() && fused_executor_->memory_turn_owed()) return true;
+        return idle_owner_active() && srv_->blocking_waiters() &&
+               !fused_executor_->shutdown_snapshot_blocks_tasks() &&
+               blocking_owner_dirty_pending(*self_);
+    }
+
+    // What a message from another worker leaves behind. The acknowledgement of an own message is
+    // counted as a received wake too (uring.h), so it is taken out again.
+    uint64_t idle_messages(uint32_t sent) const {
+        return self_->sig().wakes_recv - (epoll_ ? 0 : uint64_t(sent));
+    }
+    uint64_t idle_arrivals() const {
+        return ring_.completions_taken() + self_->sig().epoll_events + self_->sig().wakes_recv;
+    }
+
+    void idle_timer_return(wblat::Thread* groups, uint64_t timer_due) {
+        auto& stats = srv_->idle_stats(self_->id());
+        IdleStats::note(stats.timer_returns);
+        cron_round_.timer |= now_ns() >= timer_due;
+        if (stats.audit_state() != IdleStats::Off) return;  // the last one is still being checked
+        bool waiting = ring_.buffered_completion_ready();
+        if (!waiting && ring_.wake_fd() >= 0) {
+            pollfd bell{ring_.wake_fd(), POLLIN, 0};
+            waiting = ::poll(&bell, 1, 0) != 0;
+        }
+        if (waiting) return;  // the message came together with the timer
+        if (aof_writer_bound() && srv_->aof().writer_asks()) return;  // the timer was set for the answer
+        const bool up = idle_work_pending(groups) ||
+                        ((self_->atomic_admission_state().credit_wait ||
+                          self_->atomic_admission_state().queued) &&
+                         srv_->atomic_line_ready(self_->id())) ||
+                        (multi_barrier_ && !srv_->txn_retry_held()) ||
+                        fused_executor_->long_yield_park_pending()
+#if TOMO_STRICT_BUILD
+                        || srv_->ord_prepare_park(self_->id())
+#endif
+            ;
+        stats.arrivals = idle_arrivals();
+        stats.messages = idle_messages(self_->sig().wakes_sent);
+        stats.timer_due = timer_due;
+        stats.upkeep = 0;
+        stats.rung = self_->any_door_up();
+        NotifyMask::forget_restored();
+        idle_audit_start(stats, up ? IdleStats::Door : IdleStats::Watch);
+    }
+
+    void idle_audit_start(IdleStats& stats, IdleStats::Audit state) {
+        stats.audit.store(state, std::memory_order_release);
+        if (state == IdleStats::Watch) return;
+        // Whoever handed work over did so in a pass that has not ended yet, or its message is sent.
+        // The fence: whose door was seen up is not seen in the wait that it had left before.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        stats.settling = 0;
+        stats.peer_passes.resize(srv_->nthreads());
+        for (uint32_t tid = 0; tid < srv_->nthreads(); ++tid)
+            stats.peer_passes[tid] = tid == self_->id() || idle_peer_waits(tid)
+                                         ? IdleStats::kPassed
+                                         : uint64_t(srv_->thread(tid).sig().iterations);
+    }
+    // A worker sends its messages before it waits.
+    bool idle_peer_waits(uint32_t tid) const {
+        return srv_->idle_stats(tid).waits.load(std::memory_order_acquire);
+    }
+    // `sleeping`: the look before a sleep ends the check, so the lines stay entered for that sleep.
+    void idle_audit_end(IdleStats& stats, bool sleeping = false) {
+        self_->clear_blocked();
+        stats.audit.store(IdleStats::Off, std::memory_order_release);
+        if (sleeping) return;
+        StepSleep::leave(srv_->step_sleepers(), stats, self_->id());
+        wblat::SlowWait::leave(wblat::local, stats, self_->id());
+    }
+
+    // Once per pass while a check runs, with the work of that pass. `last`: the sweep has run too.
+    [[gnu::cold, gnu::noinline]] void idle_audit_pass(IdleStats& stats, uint32_t work, bool last) {
+        const auto state = stats.audit_state();
+        if (state == IdleStats::Watch) {
+            const uint32_t upkeep = std::exchange(stats.upkeep, 0);
+            if (idle_arrivals() != stats.arrivals || now_ns() >= stats.timer_due) {
+                idle_audit_end(stats,
+                               last);  // a completion, a message or a timer explains the work
+            } else if (work > upkeep) {
+                idle_audit_start(stats, IdleStats::Work);
+            } else if (last) {
+                idle_audit_end(stats, last);
+            }
+            return;
+        }
+        if (last) return;  // one step per pass
+        for (uint32_t tid = 0; tid < stats.peer_passes.size(); ++tid) {
+            auto& passes = stats.peer_passes[tid];
+            if (passes == IdleStats::kPassed) continue;
+            if (passes == srv_->thread(tid).sig().iterations && !idle_peer_waits(tid)) return;
+            passes = IdleStats::kPassed;
+        }
+        // All messages have left. io_uring: fetch them, and the next pass counts them. epoll: that
+        // pass may first see the event, and the one after it reads the message.
+        if (!stats.settling) {
+            stats.sent = self_->sig().wakes_sent;
+            if (!epoll_) ring_.submit_and_reap();
+        }
+        if (++stats.settling <= (epoll_ ? 2 : 1)) return;
+        // Tasks of a batch that had not rung yet: if we put its bit back after a cut visit, its ring
+        // found the door up and had to send nothing.
+        const bool silent =
+            idle_messages(stats.sent) <= stats.messages && (stats.rung || !NotifyMask::restored());
+        if (silent)
+            IdleStats::note(state == IdleStats::Door ? stats.wakes_missing
+                                                     : stats.work_unannounced);
+        idle_audit_end(stats);
+    }
+
+    // What the cron still has to look after, on its beat: memory that goes back when others have moved
+    // on, although nobody waits for it and nobody says when, and connections that the walk cannot let
+    // go. Whoever ends their wait rings, but a frame that found no memory waits for nobody who could.
+    bool upkeep_left() const {
+        const auto* const ring = recv_ring_controls[self_->id()].get();
+        return !active_.v.empty() || !dead_next_.empty() || !dead_ready_.empty() ||
+               !routing_forward_.empty() || multi_upkeep_left(multi_deferred_) ||
+               scatter_pool_.upkeep_left() || !receive_rests_ ||
+               receive_stats[self_->id()].spare.load(std::memory_order_relaxed) ||
+               arena_decay_.left() || (ring && ring->retiring >= 0) ||
+               (idle_owner_active() && fused_executor_->upkeep_left());
+    }
+    // The next beat of the cron. At rest it is the time of the first client whose time runs out.
+    uint64_t cron_deadline_ns() const {
+        if (!client_cron_started_) return UINT64_MAX;
+        const uint64_t at =
+            cron_round_.rests && !upkeep_left() ? cron_round_.due_ms : client_cron_beat_ms_;
+        return at > UINT64_MAX / 1000000 ? UINT64_MAX : at * 1000000;
+    }
+
+    // Every time that this worker sleeps for (docs/design/sleep-and-wakeup.md, "Times"). UINT64_MAX: none, and only a
+    // completion or a message ends the sleep. `timer`: without the beat of the cron, for the check after a
+    // timer return.
+    uint64_t idle_deadline_ns(uint64_t stamp, uint64_t* timer = nullptr) const {
+        constexpr uint64_t ms = 1000000;
+        const uint64_t now = stamp / ms;
+        uint64_t deadline = UINT64_MAX;
+        if (timer) *timer = stamp;  // for the returns below that are due at once
+        auto by = [&](uint64_t at) {
+            if (at <= deadline / ms) deadline = std::min(deadline, at * ms);
+        };
+        for (const auto& move : client_migrations_) {
+            if (move.retry_ns) deadline = std::min(deadline, move.retry_ns);
+            if (!move.rolling_back)
+                if (auto at = srv_->client_move_deadline(move.client->id()))
+                    deadline = std::min(deadline, at);
+        }
+        if (climon_pause_armed()) by(climon_pause_deadline_ms_);
 #ifndef TOMO_CLOSEFENCE_NEGATIVE
         // Epoch progress has no completion/wakeup producer. A fence-only close is deliberately
         // not sweep work (spinning here can pin a peer's epoch). Bound its next audit instead.
+        // A close that waits for a started plain send has a producer: its completion or edge.
         for (const Client* client : active_.v)
-            if (client->closing()) {
-                deadline = std::min(deadline, now_ms + 1);
+            if (client->closing() &&
+                (client->is_tls() || !client->output_owed() || !client->send_inflight())) {
+                by(now + 1);
                 break;
             }
 #endif
-        // The cron beat is a second rescue of a missed wake; the diagnostic build drops it too.
-        if (!kParkNetStretched && client_cron_was_armed_)
-            deadline = std::min(deadline, client_cron_beat_ms_);
-        // Connection timers have no external producer to wake their owner.
-        for (const auto& timer : deferred_timers_)
-            if ((timer.kind == DeferredTimerKind::WaitZero ||
-                 timer.kind == DeferredTimerKind::AcceptRetry) &&
-                timer.deadline_ms)
-                deadline = std::min(deadline, timer.deadline_ms);
-            else if (timer.kind == DeferredTimerKind::TrackingOn)
-                // Owner acknowledgements publish a mailbox word, not an IO
-                // completion. Only this cold control wait needs a short poll.
-                deadline = std::min(deadline, now_ms + 1);
-        return wb_clock_.park_timeout_ms(
-            deadline > now_ms ? static_cast<unsigned>(deadline - now_ms) : 0,
-            now_us - wb_clock_.now_us);
+        if (!timers_due(now) && timers_due_ms_ != UINT64_MAX) by(timers_due_ms_);
+        if (timers_due(now))
+            for (const auto& timer : deferred_timers_) {
+                switch (timer.kind) {
+                    case DeferredTimerKind::WaitZero:
+                        // The frontier that WAITAOF waits for rings (AofManager::await_local_ack).
+                        if (timer.deadline_ms) by(timer.deadline_ms);
+                        break;
+                    case DeferredTimerKind::AcceptRetry:
+                    case DeferredTimerKind::EventHeld:
+                        by(timer.deadline_ms);
+                        break;
+                    case DeferredTimerKind::ReceiveFin:
+                    case DeferredTimerKind::TrackingOn:
+                        by(now + 1);
+                        break;
+                    case DeferredTimerKind::ReceiveEof:
+                        break;  // the peer may take as long as it needs to read the reply
+                    case DeferredTimerKind::DebugSleepOk:
+                        break;  // ticket, serviced by the debug rendezvous
+                }
+            }
+        // An EXEC held for its tracking owners waits for a mailbox word, not an IO completion,
+        // and once the word is there needs one more pass.
+        if (tracking_exec_until_) {
+            if (tracking_ready_soon(tracking_exec_until_)) {
+                tracking_exec_until_ = 0;
+                return stamp;
+            }
+            by(now + 1);
+        }
+        if (self_) {
+            if (lb_controller_armed_ && srv_->lb_stage() != LbStage::Idle) {
+                // It counts until a pass has begun after it, also when it has gone by since the last one.
+                const auto cut = srv_->lb_deadline_ns();
+                if (cut > cached_now_ms_ * ms) deadline = std::min(deadline, cut);
+            }
+            if (const uint64_t cut = handoff_deadline_ns()) deadline = std::min(deadline, cut);
+            deadline = std::min(deadline, srv_->idle_deadlines(self_->id()).next());
+            // Frames wait for room, and what fills the window can hang (atomic_admission.h, W4).
+            if (srv_->window_waits_for_room(self_->id()))
+                deadline = std::min(deadline, std::max(stamp, self_->window_patience().deadline()));
+            // The same for those in line, when what is under way hangs (PassRequests::stands_still).
+            if (turns_.size() && pass_requests_local)
+                deadline =
+                    std::min(deadline, std::max(stamp, pass_requests_local->standstill_ns()));
+            if (aof_writer_bound()) by(srv_->aof().writer_deadline_ms(now));
+            if (fused_executor_ && fused_executor_->held_by_log())
+                by(now + storage::Window::noticeable / ms);
+            if (self_->snapshot_writer_bound() && srv_->snapshot().publishing()) by(now + 1);
+            // Strict order needs no time here. A reply or a write that has to wait enters this worker
+            // among those whom the prefix M wakes, or a predecessor (Server::ord_prepare_park).
+        }
+        int64_t next = INT64_MAX;  // times of the wall clock, in ms
+        int64_t kept = INT64_MAX;  // the same, but whatever is due then may have to wait longer
+        if (idle_owner_active()) {
+            // Sample owner-local fronts after arming.
+            const auto& ex = *fused_executor_;
+            if (ex.read_local_enabled()) {
+                const auto& queue = ex.read_local_impl().deferred;
+                if (!queue.empty() && queue.reclaim_ready(true)) return stamp;
+            }
+            if (srv_->active_expire_enabled() && !ex.snapshot_blocks_tasks()) {
+                const Shard* const leaving = srv_->handoff_frozen(self_->id());
+                for (auto* sh : self_->shards()) {
+                    if (sh == leaving) continue;
+                    next = std::min(next, sh->store().next_expiry_ms());
+                    kept = std::min(kept, sh->store().kept_expiry_ms());
+                }
+            }
+            if (srv_->blocking_waiters()) next = blocking_owner_deadline(*self_, next);
+        }
+        const bool save_soon = save_cron_writer_ && (save_look_.soon || srv_->save_look_wanted());
+        const int64_t save_at =
+            save_cron_writer_ && !save_soon && save_look_.at_s < INT64_MAX / 1000
+                ? save_look_.at_s * 1000
+                : INT64_MAX;
+        if (std::min({next, kept, save_at}) != INT64_MAX) {
+            // The wait is monotonic. Whoever sets the wall clock wakes this worker (Server::wake_for_clock).
+            timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            const int64_t wall = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+            if (next <= wall) return stamp;
+            next = std::min(next, std::max(kept, wall + 1));
+            if (save_at <= wall)
+                by(save_cron_beat_ms_);  // one look a second
+            else
+                next = std::min(next, save_at);
+            if (uint64_t(next - wall) < (UINT64_MAX - stamp) / ms)
+                deadline = std::min(deadline, stamp + (next - wall) * ms - ts.tv_nsec % ms);
+        }
+        if (timer) *timer = deadline;
+        // The beats may not deliver work of anybody else: see idle_audit_pass().
+        if (save_soon) by(save_cron_beat_ms_);
+        deadline = std::min(deadline, cron_deadline_ns());
+        if constexpr (kParkNetMs != 0) deadline = std::min(deadline, stamp + kParkNetMs * ms);
+        return std::max(stamp, deadline);
     }
 
-    uint32_t client_cron_pass(uint32_t hz) {
+    // Legacy inspection API. The two waits above consume nanoseconds directly.
+    unsigned idle_timeout_ms(uint64_t now_us = now_ns() / 1000ull) const {
+        const uint64_t stamp = now_us * 1000, left = idle_deadline_ns(stamp) - stamp;
+        return static_cast<unsigned>(
+            std::min<uint64_t>(UINT_MAX, left / 1000000 + (left % 1000000 != 0)));
+    }
+
+    // Like Redis, `timeout` counts a client's silence, never the server's: a command that still
+    // runs, CLIENT PAUSE and MONITOR are exempt, beside blocked and subscribed clients. A slow
+    // reader is not: its replies are ready, and only its own progress restarts the clock.
+    [[gnu::cold, gnu::noinline]] bool waits_for_server(const Client* c) {
+        if (!c->rob().quiesced()) return true;
+        const ClimonConn* state = climon_conn_find(c->id());
+        return state && (state->monitor || state->pause_blocked);
+    }
+
+    // The cron looks after clients whose time runs, and gives back what the last work has left behind. So
+    // after the last work it goes once round all clients, and then it rests, unless something is left to
+    // do (upkeep_left). Whatever wakes a resting worker starts a new round, in that same pass: the beat is
+    // long due. A client's time (`timeout`, a soft limit of its output) is a deadline of the rest.
+    struct CronRound {
+        uint64_t arrivals = 0, parks = 0;  // of this worker, as the last beat found them
+        uint64_t since_ms = 0;             // the first beat of this round
+        uint64_t due_ms = UINT64_MAX;      // when the time of the first client in it runs out
+        size_t settled = 0;   // clients in a row that no later visit can do anything for
+        bool counts = false;  // not the first beat of the round: work may still have been under way
+        bool timer = false;   // a timer of this worker has given it work since the last beat
+        bool rests = false;
+    };
+    // Has anything happened since the last beat? Work begins with something that arrives or with a timer.
+    // Once this worker has slept after it, it is over, and this beat sees what it has left.
+    void cron_round_begin(bool worked) {
+        const uint64_t arrivals =
+            idle_arrivals() + (fused_executor_ ? fused_executor_->ring().completions_taken() : 0);
+        const uint64_t parks = srv_->idle_stats(self_->id()).parks.load(std::memory_order_relaxed);
+        auto& round = cron_round_;
+        const bool fresh = worked || round.rests || round.timer || arrivals != round.arrivals ||
+                           parks == round.parks;
+        if (fresh) round = {.since_ms = cached_now_ms_};
+        round.counts = !fresh;
+        round.arrivals = arrivals;
+        round.parks = parks;
+    }
+    void cron_visited(Client& c, uint32_t timeout) {
+        auto& round = cron_round_;
+        round.settled =
+            round.counts && IdleBuffers::silent(c, cached_now_s_) ? round.settled + 1 : 0;
+        const auto due = [&](uint64_t s) { round.due_ms = std::min(round.due_ms, (s + 1) * 1000); };
+        if (timeout && !c.blocked() && !c.subscriber_mode() && !c.transport_lost() &&
+            !waits_for_server(&c))
+            due(uint64_t{c.last_interaction_s()} + timeout);
+        if (c.output_account().timing)
+            due(uint64_t{c.obuf_soft_since_s()} + refresh_output_limit(c).soft_seconds);
+    }
+    // A save or a close that a beat begins goes on in the next passes. This beat is their reason, so the
+    // check behind park_work_unannounced ends here.
+    void cron_began() { srv_->idle_stats(self_->id()).timer_due = 0; }
+    // The longest period of what the cron does is a second (the sample of what is kept for reuse).
+    uint32_t cron_round_end(uint32_t work) {
+        auto& round = cron_round_;
+        round.rests =
+            round.settled >= self_->clients().size() && cached_now_ms_ - round.since_ms >= 1000;
+        return work;
+    }
+
+    uint32_t client_cron_pass(uint32_t hz, bool worked = false) {
+        const bool rested = cron_round_.rests;
+        cron_round_begin(worked);
+        srv_->ring_main();
+        if (srv_->save_schedule_armed()) {
+            uint64_t changes = 0;
+            for (const auto* sh : self_->shards()) changes += sh->save_changes();
+            if (changes != std::exchange(save_changes_seen_, changes))
+                srv_->save_changed(*self_, ring_);
+        }
+        output_limit::beat(cached_now_ms_, 1000 / hz, srv_->live_clients());
+        if (idle_owner_active())
+            for (auto* sh : self_->shards()) sh->store().atomic_visit_spares();
         auto& clients = self_->clients();
         // Once per second, on the existing cron wakeup, without touching the
         // command path or reading a live executor's reply heap.
@@ -6449,54 +7275,61 @@ private:
             }
             srv_->sample_retention(self_->id(), TxnCounter::RetainedExecBytes, exec_bytes);
             srv_->sample_retention(self_->id(), TxnCounter::RetainedReplyBytes, reply_bytes);
-            srv_->sample_retention(self_->id(), TxnCounter::RetentionExecReleases, exec_retention_releases);
-            srv_->sample_retention(self_->id(), TxnCounter::RetentionReplyReleases, reply_retention_releases);
+            srv_->sample_retention(self_->id(), TxnCounter::RetentionExecReleases,
+                                   exec_retention_releases);
+            srv_->sample_retention(self_->id(), TxnCounter::RetentionReplyReleases,
+                                   reply_retention_releases);
         }
+        // The receive blocks at hand that no receive needed since the last beat.
+        if (receive_stats[self_->id()].beat())
+            idle_buffers_.purge_on_beat(cached_now_ms_, 1000 / hz);
+        arena_decay_.beat(cached_now_ms_, 1000 / hz);
         const size_t initial = clients.size();
         if (!initial) {
-            idle_buffers_.purge_reclaimed(cached_now_ms_);
             client_cron_cursor_ = 0;
-            return 0;
+            return cron_round_end(0);
         }
         size_t visits = initial / hz;
         if (visits < kClientCronMinVisits)
             visits = std::min(initial, static_cast<size_t>(kClientCronMinVisits));
 
         const uint32_t timeout = srv_->timeout();
+        // A long command on this very thread kept it from hearing anyone, and the replies it
+        // retired carry the time their pass began. Nobody was silent then: give that time back.
+        if (timeout && !rested && client_cron_beat_ms_ &&
+            cached_now_ms_ >= client_cron_beat_ms_ + 1000) {
+            const uint64_t deaf_s = (cached_now_ms_ - client_cron_beat_ms_) / 1000 + 1;
+            for (Client* c : clients)
+                c->set_last_interaction_s(static_cast<uint32_t>(
+                    std::min<uint64_t>(cached_now_s_, c->last_interaction_s() + deaf_s)));
+        }
         uint32_t work = 0;
         for (size_t visited = 0; visited < visits && !clients.empty(); visited++) {
             if (client_cron_cursor_ >= clients.size()) client_cron_cursor_ = 0;
             Client* c = clients[client_cron_cursor_];
             const size_t before = clients.size();
             bool closed = false;
-            if (timeout && !c->blocked() && !c->subscriber_mode() && !c->closing() &&
-                cached_now_s_ - c->last_interaction_s() > timeout) {
+            if (timeout && !c->blocked() && !c->subscriber_mode() && !c->transport_lost() &&
+                cached_now_s_ - c->last_interaction_s() > timeout && !waits_for_server(c)) {
                 force_close_client(c);
                 closed = true;
             } else if (client_obuf_check(c, false)) {
                 closed = true;
             }
-            if (!closed) client_buffer_cron(c);
+            if (!closed) {
+                client_buffer_cron(c);
+                client_budget_refresh(*c);
+                cron_visited(*c, timeout);
+            }
             work++;
+            if (closed) cron_began();
             // close_client removes by swap-with-back. Revisit this index so the swapped-in client
             // is not skipped; if teardown is still pending, advance past the unchanged entry.
             if (!closed || clients.size() == before) client_cron_cursor_++;
         }
-        idle_buffers_.purge_reclaimed(cached_now_ms_);
-        return work;
-    }
-
-    uint32_t lb_client_signal_pass() {
-        lb_client_observations_.clear();
-        if (lb_client_observations_.capacity() < self_->clients().size())
-            lb_client_observations_.reserve(self_->clients().size());
-        for (Client* client : self_->clients()) {
-            if (client->dead()) continue;
-            lb_client_observations_.push_back(
-                {client->id(), client->rob().dispatch_id(), client->rob().in_flight()});
-        }
-        srv_->lb_publish_client_observations(self_->id(), lb_client_observations_);
-        return static_cast<uint32_t>(lb_client_observations_.size());
+        const uint32_t evicted = client_budget_evict(true);
+        if (evicted) cron_began();
+        return cron_round_end(work + evicted);
     }
 
     bool aof_writer_bound() const {
@@ -6514,26 +7347,25 @@ private:
         return false;
     }
 
-    void flip_pass_begin() { flip_stage_snapshot_ = srv_->flip_stage(); }
+    void boundary_pass_begin() { boundary_stage_snapshot_ = srv_->boundary_stage(); }
 
-    __attribute__((noinline)) bool flip_dispatch_paused() const {
+    __attribute__((noinline)) bool boundary_dispatch_paused() const {
         // Standalone/cold callers outside run_loop have no pass snapshot. Use their
         // live fence (including serverless witnesses); every production pass sets this byte.
-        return (flip_stage_snapshot_ == kNoFlipSnapshot ? srv_->flip_stage()
-                                                        : flip_stage_snapshot_) != FlipStage::Idle;
+        return (boundary_stage_snapshot_ == kNoBoundarySnapshot
+                    ? srv_->boundary_stage()
+                    : boundary_stage_snapshot_) != BoundaryStage::Idle;
     }
 
     void refresh_save_cron_writer() {
-        // Boot/CONFIG and the RoleReady acquire are the only election readers. Role stores
-        // precede RoleReady, and another conversion cannot begin before this IO acknowledges.
-        // activate() can run between individual role stores: do not inspect Placement then.
-        const auto stage = srv_->flip_stage();
-        if (stage != FlipStage::Idle && stage != FlipStage::RoleReady) return;
+        const auto stage = srv_->boundary_stage();
+        if (stage != BoundaryStage::Idle) return;
         const auto& owners = srv_->placement().ifid_threads();
         save_cron_writer_ = !owners.empty() && owners.front() == self_->id();
+        if (save_cron_writer_) srv_->elect_save_cron(self_->id());
         // Keep the elected looker even with save "". A signal can set kSignalShutdown after
-        // CONFIG captured its mailbox, without changing the config version. save_cron_pass()
-        // rechecks the live policy on its cold beat, including that signal/CONFIG race.
+        // CONFIG captured its mailbox, without changing the config version. It rings the doorbell,
+        // and save_cron_pass() rechecks the live policy.
     }
 
     void refresh_notify_config() {
@@ -6557,12 +7389,13 @@ private:
         read_local_bookkeeping_ = srv_->read_local_enabled();
         slowlog_armed_ = slowlog_arm_.armed();
         if (srv_->read_local_enabled()) {
-            fused_executor_->set_read_local_point_writes_precise(
-                snapshot.maxmemory == 0 || snapshot.policy == MaxmemoryPolicy::NoEviction);
             fused_executor_->set_read_local_keymiss_notify(
                 (snapshot.notify_events & NOTIFY_KEY_MISS) != 0);
         }
         notify_config_version_ = snapshot.version;
+        // The last client with tracking can go and another one come before this worker looks. The mask is the same
+        // then, but it is a new period (Server::tracking_since).
+        if (srv_->tracking_since() != tracking_none_left_since_) climon_armed_cached_ |= kClimonRefreshPending;
     }
 
     [[gnu::cold]] [[gnu::noinline]] void script_busy_defer_close(Client* c, bool drain_tls_output) {
@@ -6588,8 +7421,10 @@ private:
         close_client(c);
     }
 
-    // Close on the connection's IO owner; c must remain allocated and cannot be migrated
-    // concurrently. Cancel timers/blocking state and stop transport input, but retain TLS
+    // Give up the transport on the connection's IO owner; c must remain allocated and cannot be
+    // migrated concurrently. An orderly close (Client::CloseCause) reaches this only from
+    // closing_client_ready, once its output is gone, or from a failure of that output.
+    // Cancel timers/blocking state and stop transport input, but retain TLS
     // output when requested. Pub/sub, ROB/kernel, and acquired executor-scope fences must
     // all clear before releasing catalogs, the fd, and WB slot. Mark dead once and defer
     // Client deletion across inbox-drain grace passes. Unready fences reinsert active work;
@@ -6616,22 +7451,25 @@ private:
         command_client_closing(c);
         climon_unpark_paused(c);
         if (c->wb_dormant()) enqueue_serve(c);
-        if (!c->closing()) {
+        if (!c->transport_lost()) {
 #ifdef TOMO_CONNRESET_TRACE
             connreset::note(*c, self_->id(), "close_begin", site);
 #endif
-            c->mark_closing();
+            // An orderly close arrives here when nothing is owed any more, or when its last
+            // output cannot be sent. Either way the socket carries nothing further.
+            const bool orderly = c->closing();
+            c->mark_closing(Client::CloseCause::Lost);
             if (deferred_timer_cancel(c)) enqueue_serve(c);
             if (c->blocked() && blocking_cancel_client(*srv_, *self_, ring_, *c)) enqueue_serve(c);
             TlsConn* slot_tls = tls_slot_conn(c);
-            if (slot_tls && slot_tls->ktls() && !c->send_inflight() &&
+            if (!orderly && slot_tls && slot_tls->ktls() && !c->send_inflight() &&
                 !slot_tls->shutdown_started()) {
                 // recv(EIO) is how kTLS reports peer close_notify. The first SSL_shutdown call
                 // emits our close_notify through TLS_TX without entering the application path.
                 (void)slot_tls->shutdown();
             }
             TlsConn* tls = tls_engine(c);
-            if (tls && tls->userspace() && !tls->shutdown_started()) {
+            if (!orderly && tls && tls->userspace() && !tls->shutdown_started()) {
                 (void)tls->shutdown();
                 (void)wb_.pump_tls_any(*c, *tls);
             }
@@ -6649,7 +7487,9 @@ private:
             const bool pending_tls_output = tls && (tls->output_pending() || c->send_inflight());
             if (drain_tls_output && pending_tls_output && tls->input_ended)
                 srv_->note_txn(self_->id(), TxnCounter::TlsShutdownDrains);
-            if (!(drain_tls_output && pending_tls_output)) ::shutdown(c->fd(), SHUT_RDWR);
+            if (!(drain_tls_output && pending_tls_output) &&
+                (!orderly || c->recv_armed() || c->send_inflight()))
+                ::shutdown(c->fd(), SHUT_RDWR);
         }
         // Multishot receive: cancel the request (retried on every attempt) and return parked
         // buffers. Its final completion clears recv_armed for the safe_to_release fence below.
@@ -6669,8 +7509,7 @@ private:
             mark_active(c);
             return;
         }
-        c->set_in_active(false);
-        active_.erase(c);
+        walk_forget(c);
         capacity_wait_forget(c);  // BUGS9
         idle_buffers_.forget(c->id());
         (void)self_->remove_client(c);
@@ -6684,10 +7523,11 @@ private:
         }
         if (c->rob().plain_hold().live()) std::abort();
         finish_close_fence_wait(c);
+        handoff_forget(c);
         client_work_fences_.erase(c);
+        tracking_older_forget(c);
         climon_untrack_client(c);
         command_client_disconnected(c);
-        srv_->aof().forget_client(c->id());
         wb_group_detach(*c);
         self_->release_wb_slot(c->wb_slot());
         c->set_wb_slot(Client::kNoWbSlot);
@@ -6695,6 +7535,7 @@ private:
 #ifdef TOMO_CONNRESET_TRACE
         connreset::note(*c, self_->id(), "fd_release", site);
 #endif
+        if (epoll_) (void)ep_.del(c->fd());  // an unsuccessful ADD has no matching interest
         ::close(c->fd());
         // At this fence the socket is gone and all recv/send/poll references
         // have drained. Count live TLS connections here, independently of the
@@ -6702,7 +7543,6 @@ private:
         // reap_dead's idempotent release remains the cleanup fallback.
         release_tls(c);
         srv_->client_released();
-        srv_->lb_forget_client(c->id());
         // NOT delete. An ex-side claimed post may still sit un-consumed in our inbound channels
         // naming this client. Every such entry was pushed BEFORE this point, and channels are FIFO
         // with their mask bits set -- so ONE full
@@ -6713,7 +7553,7 @@ private:
     }
 
     // IO-owned timestamps live in the existing lifetime-fence sidecar. Telemetry allocation
-    // failure cannot waive a lifetime check or disable the independently bounded park.
+    // failure cannot waive a lifetime check, and a closing connection has a time of its own.
     [[gnu::cold]] [[gnu::noinline]] void note_close_fence_wait(Client* client) {
         try {
             auto& fence = client_work_fences_[client];
@@ -6723,19 +7563,24 @@ private:
                 srv_->note_close_fence_wait(self_->id());
             }
             srv_->note_close_fence_elapsed(self_->id(), (now - fence.close_started_ns) / 1000);
-        } catch (const std::bad_alloc&) {}
+        } catch (const std::bad_alloc&) {
+        }
     }
     [[gnu::cold]] [[gnu::noinline]] void finish_close_fence_wait(Client* client) {
         auto it = client_work_fences_.find(client);
         if (it != client_work_fences_.end() && it->second.close_started_ns)
             srv_->note_close_fence_elapsed(self_->id(),
-                (now_ns() - it->second.close_started_ns) / 1000);
+                                           (now_ns() - it->second.close_started_ns) / 1000);
     }
 
     // Called only after the connection is ROB-quiescent and no longer dispatching. The
     // acquire on Done precedes this snapshot, so every executor that could still hold
     // this Client published its odd scope before we sample. Wait for EACH such scope
     // to end, without requiring all executors to be idle at the same instant.
+    void tracking_older_forget(const Client* client) {
+        std::erase_if(tracking_older_, [&](const auto& older) { return older.first == client; });
+    }
+
     bool client_executor_quiesced(Client* client) const {
         try {
             auto [it, inserted] = client_work_fences_.try_emplace(client);
@@ -6780,7 +7625,10 @@ private:
             wb_.teardown(*c);
             release_tls(c);
             latency_tracking_forget_client(*c);
+            const uint64_t promised = shortage_victims_.empty() ? 0 : client_shortage_victim(c);
             delete c;
+            if (promised) [[unlikely]]
+                client_shortage_returned(promised);
         }
         dead_ready_.resize(keep);
         dead_ready_.insert(dead_ready_.end(), dead_next_.begin(), dead_next_.end());
@@ -6799,49 +7647,135 @@ private:
         if (version == row->seen_routes) return;
         for (Client* c : self_->clients())
             if (!c->dead()) {
-                wblat::remap(*c, self_->id(),
-                [&](Slice key) { return srv_->router().shard_of(FlatStore::hash_key(key)); },
-                [&](unsigned shard) { return srv_->worker_of_shard(shard); });
+                wblat::remap(
+                    *c, self_->id(),
+                    [&](Slice key) { return srv_->router().shard_of(FlatStore::hash_key(key)); },
+                    [&](unsigned shard) { return srv_->worker_of_shard(shard); });
                 if (c->wb_dormant()) row->news(*c, wblat::OtherNews);
             }
         row->seen_routes = version;
     }
     void wb_group_bind() {
         if (auto* row = srv_->wb_group_thread(self_->id())) {
+            row->room.bind(
+                srv_->idle_deadlines(self_->id()), this,
+                [](void* context) {
+                    auto& loop = *static_cast<IoLoop*>(context);
+                    loop.srv_->interrupt_parked(loop.self_->id());
+                },
+                &row->counters[wblat::DeadlineLateNs]);
             row->notify_context = this;
             row->notify = [](void* context, Client* c) {
                 auto& loop = *static_cast<IoLoop*>(context);
                 loop.enqueue_serve(c);
-                loop.mark_active(c);
+                loop.completed(c);
             };
         }
     }
     void wb_group_attach(Client& c) {
         if (auto* row = srv_->wb_group_thread(self_->id())) row->attach(c, ReadyMask::kSlots);
     }
+    // The connection closes or moves to another worker: this one counts it no more.
     void wb_group_detach(Client& c) {
+        if (pass_requests_local) pass_requests_local->forget(c);
         if (auto* row = srv_->wb_group_thread(self_->id())) row->detach(c);
     }
     void wb_group_poll() {
         wb_group_routes();
         if (wblat::local) wblat::local->poll();
     }
-    void wb_group_begin(Client& c) { if (wblat::local && !c.dead()) wblat::local->begin_visit(c); }
-    void wb_group_end(Client& c) { if (wblat::local && !c.dead()) wblat::local->end_visit(c); }
-    void wb_group_hold(Client& c) { wblat::local->hold(c); }
-    wblat::SlowScope wb_slow_scope(bool heavy) {
-        return wblat::SlowScope(heavy && wb_group_policy() ? srv_->wb_group_thread(self_->id()) : nullptr, heavy, [&] {
-            for (unsigned i = 0; i < srv_->nthreads(); ++i)
-                if (i != self_->id()) srv_->thread(i).wake_if_parked(ring_, self_->sig());
+    void wb_group_begin(Client& c) {
+        if (wblat::local && !c.dead()) wblat::local->begin_visit(c);
+    }
+    void wb_group_end(Client& c) {
+        if (wblat::local && !c.dead()) wblat::local->end_visit(c);
+    }
+    void wb_group_hold(Client& c) {
+        if (wblat::local)
+            wblat::local->hold(c);
+        else
+            pending_serve_.push_back(&c);
+    }
+    // Never wait on a previously released group or on an earlier whole
+    // group. If any member has not reached Done the ordinary cut wins.
+    [[gnu::cold, gnu::noinline]] bool wb_room_hold(Client& c, bool previous) {
+        auto* pass = pass_requests_local;
+        if (!pass || !wblat::local || !c.capacity_wait() || c.rob().full() || c.rob().quiesced() ||
+            wblat::send_end != c.rob().dispatch_id() || c.dead() || c.closing() ||
+            c.output_failed() || c.blocked() || c.scatter_barrier() || c.parse_backpressure() ||
+            c.has_atomic_group_io() ||
+#if TOMO_STRICT_BUILD
+            c.strict_order_parked() ||
+#endif
+            c.send_inflight() || !c.nothing_to_write() || wb_.deferred_output_bytes(c) ||
+            receive_eof_pending(&c) || (c.msr_flags() & Client::kMsrEof) || climon_pause_armed() ||
+            srv_->placement_transition_active() || find_client_migration(&c) ||
+            pubsub_sealed_ == c.id() || srv_->txn_retry_held() || self_->task_room_changed())
+            return false;
+        auto it = pass->paused.find(&c);
+        if (it == pass->paused.end()) return false;
+        const auto& gate = it->second;
+        const auto& r = gate.room;
+        if (gate.client_id != c.id() || gate.group_begin != c.rob().flush_id() ||
+            gate.dispatch != c.rob().dispatch_id() || r.owner >= srv_->nthreads() ||
+            r.shard >= srv_->nshards() || r.route != srv_->lb_epoch() ||
+            r.controls != srv_->dispatch_version())
+            return false;
+        const auto& last = c.rob().at(gate.dispatch - 1);
+        if (!last.wb_group_valid || last.wb_group.slow) return false;
+        auto& q = wblat::local->room;
+        if (previous && !q.contains(c)) return false;  // invalidation latched across retry
+        const auto io = self_->id();
+        const auto& slow = srv_->wb_group_thread(r.owner)->slow;
+        const auto stamp = slow.visit.stamp();
+        if (!stamp || slow.running.load(std::memory_order_acquire)) return false;
+        // A hint can have been trained by another IO. Require an actual
+        // ordinary owner observation as well as the cached prediction.
+        auto& costs = *srv_->reorder_learning();
+        auto& hints = costs.workers[io].hints;
+        hints.collect(costs.generation());
+        auto ordinary = [&] {
+            return (costs.workers[r.owner].snapshot.cells[r.cell].load(std::memory_order_acquire) &
+                    3) == unsigned(cost::State::Ordinary);
+        };
+        if (hints.late(r.owner, r.cell) || !ordinary()) return false;
+        auto& dst = srv_->thread(r.owner);
+        if (self_->await_task_room(dst, 1)) return false;
+        if (!q.keep(c, r.owner, slow.visit, io, now_ns())) return false;
+        // Publish, then recheck space, class and the frozen end. The park
+        // protocol publishes the long-step mask and rechecks once more.
+        if (dst.task_free_slots(io) || self_->task_room_changed() ||
+            !dst.task_line().interests[io].wanted.load(std::memory_order_acquire) ||
+            slow.starts.load(std::memory_order_acquire) != r.starts || q.changed() ||
+            slow.visit.stamp() != stamp || !ordinary() || srv_->placement_transition_active() ||
+            srv_->dispatch_version() != r.controls || now_ns() >= q.cutoff(c))
+            return false;
+        c.wb_wait_set(true);
+        if (!previous) ++wblat::local->counters[wblat::Holds];
+        wblat::local->held(c.rob().in_flight());
+        return true;
+    }
+    void wb_group_release(Client& c, bool previous) {
+        auto* row = wblat::local;
+        if (!row) return;
+        if (!row->room.empty() && row->room.contains(c)) row->room.cancel(c, now_ns());
+        if (previous) ++row->counters[wblat::RoomReleases];
+        c.wb_wait_clear();
+    }
+    void wb_submit_prefix() {
+        if (ring_.sq_ready()) {
+            if (wblat::local) ++wblat::local->counters[wblat::EarlySubmits];
             ring_.submit_and_reap();
-        });
+        }
     }
-    bool wb_group_policy() const { return wb_config_.policy == 2; }
-    void cache_writeback_config() {
-        wb_config_ = {static_cast<uint8_t>(srv_->cfg().wb_policy),
-                      static_cast<uint8_t>(srv_->cfg().wb_small_pipe),
-                      srv_->cfg().wb_complete_wait_us};
+    wblat::SlowScope wb_slow_scope(bool heavy) {
+        return wblat::SlowScope(
+            heavy && wb_group_policy() ? srv_->wb_group_thread(self_->id()) : nullptr, heavy, [&] {
+                wblat::wake_slow_waiters(*srv_, *self_, ring_);
+                if (ring_.sq_ready()) ring_.submit_and_reap();
+            });
     }
+    static constexpr bool wb_group_policy() { return true; }
 
     Server* srv_ = nullptr;
     // IO-private snapshot of executor scopes for a non-dispatching, ROB-quiescent client.
@@ -6853,78 +7787,61 @@ private:
         uint64_t epochs[kMaxThreads] = {};
     };
     ThreadCtx* self_ = nullptr;
-    static constexpr uint32_t kFlushBackstopEvery = 64;
     // IO-owned writeback FIFO. Each composite pass visits its captured entries once;
     // deferred entries retain serve_pending as a lifetime/deduplication pin.
     std::deque<Client*> pending_serve_;
-    std::deque<BorrowRelease> pending_releases_;
-    std::deque<Client*> pending_handoffs_;
+    ReleaseBacklog pending_releases_;
+    std::map<uint32_t, std::deque<Client*>> pending_handoffs_;  // by the worker they go to
     std::vector<ClientMigration> client_migrations_;  // source-owned until old-ring fence completes
     uint64_t client_transfer_failures_ = 0;
-#if TOMO_SPLIT_BUILD
-    Client* flip_client_ = nullptr;  // coordinator's sole unfinished FLIP ROB slot
-    uint64_t flip_op_id_ = 0;
-    uint64_t flip_epoch_local_ = 0;
-    uint64_t flip_prepare_epoch_ = 0;
-    uint64_t flip_pubsub_rehome_epoch_ = 0;
-#else
-    // splitout: FLIP-only IoLoop members are compiled out of the default build; inert padding of
     // the same size keeps every other member's offset (I-2 compares IoLoop offsets too).
-    alignas(8) unsigned char flip_command_storage_[40];
-#endif
-    // Allocates only for an unsatisfied WAIT or positive DEBUG SLEEP; never on ordinary commands.
+    alignas(8) unsigned char boundary_command_storage_[40];
+    // One entry per DeferredTimerKind continuation: a parked WAIT, DEBUG SLEEP or CLIENT TRACKING
+    // ON, a connection whose peer sent FIN, an accept retry. Ordinary commands never use it.
     std::vector<DeferredTimer> deferred_timers_;
     ScatterArenaPool scatter_pool_;  // touched only by this connection-owning IO thread
-    uint32_t flush_tick_ = 0;
-    bool backstop_pass_ = false;
-    bool receive_work_pending_ = false;  // existing padding before wb_config_
-    wb_rule::Settings wb_config_;  // fixed for this IO lifetime
-    wb_rule::PassClock wb_clock_;  // existing pass-clock cut; no per-connection clock reads
+    uint32_t reserved_flush_tick_ = 0;
+    bool receive_work_pending_ = false;
+    alignas(int32_t) unsigned char reserved_writeback_[8]{};
+    alignas(uint64_t) unsigned char reserved_pass_clock_[24]{};  // keep subsequent offsets
     static constexpr uint32_t kClientCronMinVisits = 5;
     uint64_t client_cron_beat_ms_ = 0;
-    uint64_t lb_client_signal_beat_ms_ = 0;
+    // Who waits here for another worker (AwakeSpell): the tasks in line at this owner, and commands of our
+    // connections whose parts are elsewhere. Those come back one by one, so together they count once.
+    uint64_t waiting_here() const {
+        return fused_executor_->waiting_for_steps() +
+               (scatter_pool_.under_way() ||
+                self_->atomic_admission_state().active.load(std::memory_order_relaxed) != 0);
+    }
+    uint32_t waits_ended() const {
+        return fused_executor_->waits_ended() + scatter_pool_.ended() + self_->window_patience().back;
+    }
+    AwakeSpell awake_;
+    uint64_t next_cancel_token_ = 0;
+    std::array<double, kMaxThreads> accept_burdens_{};  // see accept_burdens()
+    uint64_t accept_burdens_pass_ = UINT64_MAX;
     uint64_t lb_pause_id_ =
         0;  // IO-private pass-start snapshot: 0=open, UINT64_MAX=all, else selected id
     uint64_t save_cron_beat_ms_ = 0;
+    Server::SaveLook
+        save_look_;  // of the elected worker: when it has to look at the schedule again
+    uint64_t save_changes_seen_ = 0;  // of the shards here, as of the last beat
+    CronRound cron_round_;
     size_t client_cron_cursor_ = 0;
     uint64_t cached_now_ms_ = 0;
     uint32_t cached_now_s_ = 0;
-    bool client_cron_was_armed_ = false;
-    bool client_lb_signal_armed_ = false;
+    bool client_cron_started_ = false;
     bool lb_controller_armed_ = false;
-    bool lb_client_wake_pending_ = false;
-    bool age_signals_armed_ = false;
+    bool lb_wake_all_ = false;       // a step of a drain has news for everybody (lb_wake_all_pass)
     bool save_cron_writer_ = false;  // elected owner, independent of live save/shutdown policy
-    static constexpr FlipStage kNoFlipSnapshot = static_cast<FlipStage>(UINT8_MAX);
-    FlipStage flip_stage_snapshot_ = kNoFlipSnapshot;
-    // FLIP connection-set pin. Set at this IO's IoDrain acknowledgement (or at an
-    // IO tenure activated inside a live FLIP); close_client then stops BEFORE the connection
-    // leaves ThreadCtx::clients until the FLIP retires. Counts stay equal to the plan's quotas,
+    static constexpr BoundaryStage kNoBoundarySnapshot = static_cast<BoundaryStage>(UINT8_MAX);
+    BoundaryStage boundary_stage_snapshot_ = kNoBoundarySnapshot;
     // planned Client* stay allocated, and no close reads Placement while roles are stored. A
     // converting IO releases it once its ClientPrepare is decided. Uses padding without shifting hot members.
-#if TOMO_SPLIT_BUILD
-    bool flip_close_pin_ = false;
-#else
-    unsigned char flip_close_pin_storage_;
-#endif
-    uint32_t age_sample_rate_cached_ = 0;
-    uint32_t lb_wake_cursor_ = UINT32_MAX;
-    // Planned connections this source dropped (closing at ClientPrepare) in flip_prepare_epoch_.
-    // Owner-private; occupies padding before lb_client_observations_.
-#if TOMO_SPLIT_BUILD
-    uint32_t flip_dropped_local_ = 0;
-#else
-    uint32_t flip_dropped_local_storage_;
-#endif
-    std::vector<LbClientObservation> lb_client_observations_;
-    struct RobHeadAge {
-        uint64_t head_id = 0;
-        uint64_t head_since_us = 0;
-        uint64_t seen_generation = 0;
-    };
-    // Empty and allocation-free while controller age sampling is disarmed.
-    std::unordered_map<Client*, RobHeadAge> rob_head_ages_;
-    uint64_t rob_age_generation_ = 0;
+    unsigned char boundary_close_pin_storage_;
+    // Planned connections this source dropped (closing at ClientPrepare) in boundary_prepare_epoch_.
+    // Owner-private.
+    uint32_t boundary_dropped_local_storage_;
     bool touched_[kMaxThreads] = {};           // dedupe flags for the current parse pass
     uint32_t touched_list_[kMaxThreads] = {};  // the workers actually fed, dense
     uint32_t ntouched_ = 0;
@@ -6941,10 +7858,9 @@ private:
     int unix_listen_fd_ = -1;
     uint16_t configured_port_ = 0;
     uint64_t accept_generation_ = 0;
-    uint64_t accept_cancel_generation_ = 0;
+    uint64_t tls_accept_generation_ = 0;
     bool initialized_ = false;
-    bool active_role_ = false;
-    bool prepared_role_ = false;
+    uint8_t accept_single_ = 0, accept_syscall_ = 0;
     bool aof_bound_ = false;
     Ring ring_;
     // The second engine's state. `epoll_` is boot-latched and read only by run() (to pick the
@@ -6964,35 +7880,13 @@ private:
     bool accept_quiescing_ = false;
     bool accept_cancel_submitted_ = false;
     bool tls_accept_cancel_submitted_ = false;
-    uint64_t unix_rr_ = 0;
+    uint64_t reserved_accept_cursor_ = 0;
     uint64_t random_state_ = 0x9e3779b97f4a7c15ULL;
-    uint64_t aof_gate_target_ = 0;
 
-    // Owner-private active clients, borrowed until deferred reclamation; membership is guarded
-    // by Client::in_active. Dispatch and retirement add work without scanning idle clients.
-    // Walk by index: close/retry paths can append and reallocate the vector, invalidating
-    // iterators. Erase swaps the last client into the gap, so callers must recheck the occupant.
-    // This container publishes nothing across threads. Allocation failure is not handled here.
-    struct PtrSet {
-        std::vector<Client*> v;
-        void insert(Client* c) { v.push_back(c); }
-        size_t size() const { return v.size(); }
-        Client* at(size_t i) { return v[i]; }
-        // Swap-with-back rather than vector::erase: order in the active set carries no meaning, and
-        // erase() shifts every element after the removed one.
-        void erase_at(size_t i) {
-            v[i] = v.back();
-            v.pop_back();
-        }
-        void erase(Client* c) {
-            for (size_t i = 0; i < v.size(); i++)
-                if (v[i] == c) {
-                    v[i] = v.back();
-                    v.pop_back();
-                    return;
-                }
-        }
-    } active_;
+    // Owner-private, borrowed until deferred reclamation; membership is guarded by Client::in_active.
+    // A connection whose close has begun is always in here (close_client has taken it out of
+    // clients()). Callbacks during the walk can add to it, close and move.
+    WalkList<Client> active_;
     std::vector<MultiExecState*> multi_deferred_;
     std::deque<MultiExecState*> pending_multi_cleanups_;
     // Cold live-config cache; keep this tail placement to preserve hot member offsets.
@@ -7000,7 +7894,13 @@ private:
     bool notify_armed_ = false;
     bool notify_config_armed_ = false;  // keyspace-notification half of notify_armed_
     bool save_config_armed_ = false;
-    bool strict_order_ = false;  // existing padding before proto_max_bulk_len_
+    // The boot wrapper dispatches to a separately compiled engine. Only the
+    // instrumented schedule tests run both policies in the same engine.
+#ifdef TOMO_MDBQSBR_TEST
+    bool strict_order_ = false;
+#else
+    static constexpr bool strict_order_ = kStrictBuild;
+#endif
     uint64_t proto_max_bulk_len_ = 512ull * 1024 * 1024;
     // Boot-latched read-local enable for the fused parser (all frames), plus the slow-log arm
     // for connection-local commands. Cold-tail placement preserves earlier member offsets.
@@ -7008,9 +7908,15 @@ private:
     bool read_local_bookkeeping_ = false;  // boot-latched; runtime timing never disables ordering
     bool slowlog_armed_ = false;
     SlowlogArm slowlog_arm_{};
-    // Notification publications are sequenced through one coordinator IO. Cold-tail
-    // placement keeps earlier IoLoop member offsets fixed.
-    std::deque<std::shared_ptr<PubSubNotificationChain>> pubsub_notification_chains_;
+    // Chains of keyspace events that may look again whether they can go on. Cold-tail placement and the
+    // spare bytes keep the member offsets around it fixed.
+    PubSubChainList pubsub_chains_released_;
+    std::vector<uint64_t> pubsub_passes_;  // of each worker, see pubsub_worker_stands
+    [[maybe_unused]] char
+        pubsub_chains_spare_[80 - sizeof(PubSubChainList) - sizeof(std::vector<uint64_t>)];
+    // The input counter at the last look for quiet receives, and when the next look is due.
+    uint64_t quiet_input_ = 0, quiet_beat_ms_ = 0;
+    bool receive_rests_ = false;  // receive_idle has run since the last input
     // Retired connection-fence telemetry slots preserve all following member offsets.
     [[maybe_unused]] const Client* reserved_order_client_ = nullptr;
     [[maybe_unused]] uint64_t reserved_order_id_ = 0;
@@ -7020,24 +7926,24 @@ private:
     std::vector<std::unique_ptr<TlsConn>> tls_slots_;
     std::vector<uint32_t> tls_free_slots_;
 #include "../cmd/climon.inc"
-    // Source-IO forwarding receipt, erased by client_routing_cleanup_pass only after
-    // destination installation is acknowledged and srv_->pubsub_inflight() is zero, so
-    // stale MONITOR/tracking events addressed to this source can still be forwarded.
-    // Contains feature flags, never a Client pointer; stale events resolve the live owner.
-    // The routing mailbox/ownership commit supplies ordering, not atomics in this record.
+    // Where a connection that left this IO went. Another IO may have looked it up just before and
+    // still post here for it. So the new owner installs it, publishes itself, and then asks every
+    // IO for a fence. Each answers here, behind the last event it posted under the old address.
+    // After the last answer this route is closed, whatever else is in flight.
     struct ClientForwardRoute {
-        bool installed = false;
-        bool monitor = false;
+        uint32_t destination = 0;
+        uint32_t unanswered = 0;  // IOs that may still post here
         bool tracking = false;
+        // Its tracked keys. This IO stays entered for them while the route is open, because the
+        // new owner enters itself only when it installs the connection.
+        std::vector<std::string> keys;
     };
 
     // Heap-allocated, non-copyable, non-movable catalog payload. A raw pointer owns it from
     // source-IO preparation through ClientMigration::routing -> ClientTransfer::routing
-    // until destination-IO installation or discard.
-    // Owns extracted map nodes and unposted rebind/installation events; posted events must
-    // be removed/nullified so destruction frees only untransferred objects. Client IDs are
-    // values. Ownership publication and transfer-queue ordering bracket the install;
-    // preparation may fail while rollback still owns the source catalogs.
+    // until destination-IO installation or discard. Owns extracted map nodes and unposted events.
+    // Client IDs are values. Ownership publication and transfer-queue ordering bracket the
+    // install; preparation may fail while rollback still owns the source catalogs.
     struct ClientRoutingMigration {
         using PubSubNode = std::unordered_map<uint64_t, PubSubLocalConn>::node_type;
         using ClimonNode = std::unordered_map<uint64_t, ClimonConn>::node_type;
@@ -7046,19 +7952,17 @@ private:
         PubSubNode pubsub;
         ClimonNode climon;
         ForwardNode forward;
-        std::vector<std::string> tracking_keys;
-        // Allocated during reversible preparation, but counted and posted only after commit.
-        std::vector<PubSubEvent*> rebind_events;
-        PubSubEvent* installed_event = nullptr;
+        decltype(PassRequests::paused)::node_type gate;
+        std::unordered_set<uint64_t>::node_type arrived;
+        // Allocated during reversible preparation, but counted and posted by the destination:
+        // the new address for each subscription, the end of the hold, then the fences.
+        std::vector<PubSubEvent*> events;
         uint64_t client_id = 0;
         uint32_t source = 0;
         uint32_t destination = 0;
-        bool monitor = false;
-        bool tracking = false;
 
         ~ClientRoutingMigration() {
-            for (PubSubEvent* event : rebind_events) delete event;
-            delete installed_event;
+            for (PubSubEvent* event : events) delete event;
         }
     };
     std::unordered_map<uint64_t, ClientForwardRoute> routing_forward_;
@@ -7068,6 +7972,12 @@ private:
     // bounded residual rotation; teardown and migration defer while either context owns a Client.
     // Cold teardown/migration state; leave all established hot member offsets intact.
     mutable std::unordered_map<Client*, ClientWorkFence> client_work_fences_;
+    // For the first client with tracking (Server::tracking_fence): the connections that had a write under way,
+    // with the end of what they had posted, the period, and what has to be shown besides.
+    std::vector<std::pair<Client*, uint64_t>> tracking_older_;
+    uint64_t tracking_older_since_ = 0;
+    uint64_t tracking_older_ticket_ = 0;
+    uint64_t tracking_none_left_since_ = 0;  // said for this period
 
 public:
     // R7 bodies are isolated from the FIFO translation units.
@@ -7098,7 +8008,7 @@ public:
     template <bool kEp, bool Fused = false>
         uint32_t  r7_epoll_accept(UrKind kind);
     template <bool HasUnix, bool HasTls, bool Fused = false>
-        uint32_t  r7_epoll_pass(int timeout_ms);
+        uint32_t  r7_epoll_pass(int received);
     template <bool kEp, bool Fused = false>
         void  r7_on_accept(io_uring_cqe* cqe, UrKind kind);
     template <bool HasTls, bool kEp, bool Fused = false>
@@ -7121,50 +8031,23 @@ public:
     // clang-format on
     void run_fused_reordered();
 
-    // Listener lifecycle: accepted-fd retention, borrowed listeners and CONFIG port/bind rebinds
-    // (both builds); definitions stay out of hot translation units (fliplisten.cc).
-    void fliplisten_shutdown();
-    void fliplisten_release_files();
-    void fliplisten_retain(int fd, UrKind kind);
-    void fliplisten_stale(io_uring_cqe*, UrKind);
-    void fliplisten_cqe(io_uring_cqe*);
-    uint32_t fliplisten_epoll(uint64_t);
-    bool script_busy_listener_epoll(uint64_t);
-    bool script_busy_listener_cqe(io_uring_cqe*);
-    void fliplisten_quiesce();
-    void fliplisten_install();
-    void fliplisten_retry_accept(UrKind);
-#if TOMO_SPLIT_BUILD
-    // FLIP-stage listener hand-off (tomokv-split only).
-    bool fliplisten_quiet() const;
-    bool fliplisten_plan();
-    bool fliplisten_prepare();
-    bool fliplisten_prepare_activation();
-    void fliplisten_cancel_activation();
-    void fliplisten_commit();
-    bool fliplisten_finish(bool rollback);
-    void fliplisten_resume();
-#endif
+    // Native listeners and CONFIG rebinds in listener.cc.
+    void listener_shutdown();
+    void listener_admit(int fd, UrKind kind);
+    void listener_stale(io_uring_cqe*, UrKind);
+    void listener_install();
+    void listener_retry_accept(UrKind);
 
     // Cold config cache at the tail: established IO members retain their offsets.
     uint64_t client_query_buffer_limit_ = 1024ull * 1024 * 1024;
     IdleBuffers idle_buffers_;
+    ArenaDecay arena_decay_;
     // Cold deferred-serve queue. serve_pending supplies both its lifetime pin and its
     // deduplication state, shared with ordinary command/send paths.
-#if TOMO_SPLIT_BUILD
-    std::vector<Client*> flip_held_output_;
-    std::vector<Client*> flip_stayers_;
-    std::vector<BorrowRelease> flip_borrow_releases_;
-    uint64_t flip_stay_epoch_ = UINT64_MAX;
-    bool flip_borrow_held_ = false;
-    uint64_t flip_skip_epoch_ = UINT64_MAX;
-    uint32_t flip_skipped_local_ = 0;
-#else
-    alignas(8) unsigned char flip_hold_storage_[100];
-#endif
+    alignas(8) unsigned char boundary_hold_storage_[100];
     // Accept-only state appended so existing request-path offsets stay fixed.
     uint32_t accept_scan_ = 0;
-    uint16_t accept_balance_ = 0;
+    uint16_t reserved_accept_ = 0;
     // Multishot receive (recv_multishot.inc), appended so existing offsets stay fixed.
     // msr_on_ is boot-latched on the issuer: the engine is io_uring, the probe passed and this
     // ring registered its provided buffers. msr_held_ counts buffers parked by its connections.
@@ -7172,25 +8055,51 @@ public:
     uint32_t msr_held_ = 0;
     RecvMultishotCounters* msr_stats_ = nullptr;
     RecvBufferRing msr_ring_;
+    // An admitted retry can wait on a deadline, barrier or room. Only this
+    // IO touches the waiting list. Remote producers still use the MPSC head.
+    MultiRetryNode* multi_wait_ = nullptr;
+    bool multi_barrier_ = false;
 #include "capacity_wait.inc"
+    void limit_wait_visit(Client* c, PassVisit<Client>& visit) {
+        visit.enter(self_->atomic_admission_state().visit);
+        if (!c->capacity_wait() || !capacity_turn_ || capacity_turn_->client != c) return;
+        auto& turn = *capacity_turn_;
+        turn.bytes = std::min(turn.bytes, visit.limit - c->rpos());
+        visit.limit = c->rpos() + turn.bytes;
+        if (id_before(visit.end, turn.end))
+            turn.end = visit.end;
+        else
+            visit.end = turn.end;
+    }
+    size_t client_budget_cursor_ = 0;
+    uint64_t shortage_reported_ = 0;
+    // Chosen for the shortage and not freed yet, with what their memory was counted for.
+    std::vector<std::pair<const Client*, uint64_t>> shortage_victims_;
+    TurnLine<Client> turns_;  // refused by the allowance of a pass (visit_active_rotating)
+    void client_budget_refresh(Client& c);
+    uint32_t client_budget_evict(bool beat = false);
+    uint32_t client_budget_pass(uint32_t work);
+    bool client_shortage_due() const {
+        // Under a busy script nobody is disconnected; the worker takes its part once that is over.
+        return output_limit::shortage.due(self_->id(), shortage_reported_) && !script_busy_active_;
+    }
+    uint32_t client_shortage_pass();
+    uint64_t client_shortage_victim(const Client* c);
+    void client_shortage_returned(uint64_t promised);
 };
-// Emit strict parsers only in strict_order.cc. Their code must not compete
-// with the default parsers for main/genthread/reorder inline budgets.
+// strict_order.cc owns these parser instantiations.
 extern template IoLoop::DispatchResult IoLoop::parse_and_dispatch<false, 0, true>(Client*);
 extern template IoLoop::DispatchResult IoLoop::parse_and_dispatch<true, 0, true>(Client*);
 extern template IoLoop::DispatchResult IoLoop::parse_and_dispatch<false, 32, true>(Client*);
 extern template IoLoop::DispatchResult IoLoop::parse_and_dispatch<true, 32, true>(Client*);
 extern template IoLoop::DispatchResult IoLoop::r7_parse_and_dispatch<false, 32, true>(Client*);
 extern template IoLoop::DispatchResult IoLoop::r7_parse_and_dispatch<true, 32, true>(Client*);
-// Emit capped walks outside the ordinary IO compilation units. The split
-// emission links with main.cc; serverless units only need the fused emission.
-extern template uint32_t IoLoop::visit_active_rotating<false, false, false>();
-extern template uint32_t IoLoop::visit_active_rotating<true, false, false>();
+// Emit both transports outside the ordinary IO compilation units.
+extern template uint32_t IoLoop::visit_active_rotating<false, true, true>();
+extern template uint32_t IoLoop::visit_active_rotating<true, true, true>();
 extern template uint32_t IoLoop::visit_active_rotating<false, false, true>();
 extern template uint32_t IoLoop::visit_active_rotating<true, false, true>();
-// The restricted Lua pass has its own template emission site. Keeping its
-// transport/serve instantiations out of main and genthread prevents this cold
-// call graph from competing with ordinary dispatch for their inline budgets.
+// The restricted Lua pass has its own template emission site.
 // Deletion-control fixtures rename this member and must instantiate that copy.
 #ifndef SCRIPTBUSY_CONTROL_HEADER
 extern template void IoLoop::script_busy_connections<false>(Op*, bool, uint64_t);

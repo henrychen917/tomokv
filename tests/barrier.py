@@ -3,8 +3,7 @@
 
 Required boot geometry:
 
-  --enable-debug-command yes, at least two executors, and --shards equal to the
-  executor count (with the default round-robin shard placement).
+  --enable-debug-command yes, at least two fused workers and shards on two owners.
 
 The armed probes deliberately manufacture the otherwise-unreachable overlap between
 BarrierOwner::Blocking and BarrierOwner::Debug.  Each blocking command and its ECHO probe are
@@ -210,52 +209,37 @@ def memory_shards(conn):
 
 def placement(conn):
     fields = info_fields(conn, "LB")
-    if "lb_io_threads" not in fields or "lb_ex_threads" not in fields:
-        raise AssertionError("INFO LB omitted I/O/executor thread counts")
-    return fields["lb_io_threads"], fields["lb_ex_threads"]
-
-
-def shard_of(conn, key):
-    shard = conn.command("DEBUG", "SHARD", key)
-    if not isinstance(shard, int):
-        raise AssertionError(
-            "DEBUG SHARD refused (%r); boot with --enable-debug-command yes" % (shard,))
-    return shard
+    count = fields.get("lb_fused_threads")
+    if not isinstance(count, int) or count < 2 or fields.get("lb_owner_threads") != count:
+        raise AssertionError("INFO LB must show at least two fused owners")
+    return count
 
 
 def find_cross_owner_pair(conn, stem):
-    """Walk and bucket candidates; distinct shards are owners in the required N-shard/N-EX boot."""
-    by_shard = {}
-    for candidate in range(4096):
-        key = "%s:candidate:%04d" % (stem, candidate)
-        shard = shard_of(conn, key)
-        by_shard.setdefault(shard, key)
-        if len(by_shard) >= 2:
-            first, second = sorted(by_shard)[:2]
-            return by_shard[first], by_shard[second], first, second
-    raise AssertionError(
-        "DEBUG SHARD found fewer than two distinct owners after 4096 candidates; observed=%r" %
-        sorted(by_shard))
+    first = "%s:candidate:0000" % stem
+    for candidate in range(1, 4096):
+        second = "%s:candidate:%04d" % (stem, candidate)
+        rows = conn.command("DEBUG", "SHARDS", first, second)
+        if not (isinstance(rows, list) and len(rows) == 2 and
+                all(isinstance(row, list) and len(row) == 2 and
+                    all(isinstance(value, int) and value >= 0 for value in row) for row in rows)):
+            raise AssertionError("DEBUG SHARDS returned %r" % (rows,))
+        (left, source), (right, destination) = rows
+        if source != destination and left != right:
+            return first, second, left, right
+    raise AssertionError("DEBUG SHARDS found no second owner in 4096 candidates")
 
 
 def preflight(conn, stem):
     want("DEBUG BARRIER-HOLD 0", conn.command("DEBUG", "BARRIER-HOLD", "0"), b"OK")
     barrier_stats(conn)
-    io_threads, ex_threads = placement(conn)
+    workers = placement(conn)
     shard_count = memory_shards(conn)
-    if ex_threads < 2:
-        raise AssertionError("geometry requires at least 2 executors; INFO LB reports %d" %
-                             ex_threads)
-    if shard_count != ex_threads:
-        raise AssertionError(
-            "geometry requires --shards == executor count; MEMORY STATS/INFO LB report %d/%d" %
-            (shard_count, ex_threads))
     source, destination, source_shard, destination_shard = find_cross_owner_pair(conn, stem)
     if source_shard == destination_shard:
         raise AssertionError("cross-owner BLMOVE geometry collapsed onto shard %d" % source_shard)
     return {
-        "io_threads": io_threads,
-        "ex_threads": ex_threads,
+        "fused_threads": workers,
         "shards": shard_count,
         "source": source,
         "destination": destination,

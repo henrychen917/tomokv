@@ -12,16 +12,19 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLS = {
-    'f2': [('src/core/' + name, '(Strict || loop.wb_config_.policy == 2)', '(false || loop.wb_config_.policy == 2)')
-           for name in ('wb_rule.h', 'reorder.cc', 'strict_order_r7.inc')],
+    # Both strict paths now call the same Phase2::serve template.
+    'f2': [('src/core/wb_rule.h',
+            'if (!client->dead() && !client->rob().quiesced() && !client->serve_pending())',
+            'if (!Strict && !client->dead() && !client->rob().quiesced() && !client->serve_pending())')],
     'f3': [('src/core/pubsub.inc', '!local.cleanup_done || local.pending', '!local.cleanup_done')],
-    'f4-prefix': [('src/core/' + name, 'if (op->cmd_name().eq_icase("exec") && !rob.quiesced() &&',
-                  'if (false && op->cmd_name().eq_icase("exec") && !rob.quiesced() &&')
+    # The parser identifies EXEC by its registered verb in each dispatch body.
+    'f4-prefix': [('src/core/' + name, 'if (spec->verb() == CommandVerb::Exec && !rob.quiesced() &&',
+                  'if (false && spec->verb() == CommandVerb::Exec && !rob.quiesced() &&')
                   for name in ('io_loop.h', 'reorder.cc', 'strict_order_r7.inc')],
     'f4-children': [('src/cmd/multi.inc', 'previous->has_subscription || loop.srv_->cfg().strict_order',
                      'previous->has_subscription')],
-    'f4-tracking': [('src/core/strict_order.cc', 'if (!batch || !batch->tracking_stamp) return {};',
-                     'if (true || !batch || !batch->tracking_stamp) return {};')],
+    'f4-tracking': [('src/core/strict_order.cc', 'if (!batch || !batch->tracking_stamp || batch->tracking_lost) return {};',
+                     'if (true || !batch || !batch->tracking_stamp || batch->tracking_lost) return {};')],
     'f5': [('src/core/script_busy.inc',
             'if (srv_->cfg().strict_order && strict_retire_limit(*c) != rob.dispatch_id()) return false;',
             '/* negative-control: busy script bypasses the strict ack ceiling */')],
@@ -40,9 +43,8 @@ CONTROLS = {
 
 def recipes(flavor):
     target = 'build/strictorder-unit' if flavor == 'release' else 'build/core-concurrency-mdbqsbr-asan'
-    # Every mutant still runs the split parser witness as well as fused ones.
-    text = subprocess.check_output(['make', '-C', str(ROOT), 'TOMO_SPLIT_BUILD=1',
-                                    'TOMO_SPLIT_TREE=1', 'BUILD_ROOT=build', '-Bn', target], text=True)
+    text = subprocess.check_output(['make', '-C', str(ROOT),
+                                     'BUILD_ROOT=build', '-Bn', target], text=True)
     commands = [shlex.split(line) for line in text.splitlines()
                 if line.startswith(('g++ ', 'cc ', 'gcc ')) and ' -o ' in line]
     # All nine images retain complete sanitizer/debug information on a bounded
@@ -74,8 +76,8 @@ def build(kind, cores='0-111', jobs=32, flavor='release', cached_only=False):
             return binary
     if cached_only:
         raise RuntimeError('fresh negative-control build required: ' + kind)
-    if shutil.disk_usage('/').free < 45 * 1024**3:
-        raise RuntimeError('build refused: keep root above 40 GB free')
+    if shutil.disk_usage(out).free < 4 * 1024**3:  # one writes 0.5 GB, all seven together 3.5 GB
+        raise RuntimeError(f'build refused: less than 4 GB free for {out}')
     # Freeze every definition, including fixture copies and generated R7 bodies.
     # The same source snapshot supplies every object; no mixed-inline-definition link.
     for directory in ('src', 'tests'):

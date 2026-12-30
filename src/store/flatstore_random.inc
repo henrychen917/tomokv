@@ -9,10 +9,64 @@ struct RandomKeyCursor {
     uint64_t seen = 0;
     std::string key;
     bool started = false;
+    int64_t instant = 0;
+    uint64_t cut = 0;
 };
 
+// xorshift64* covers the nonzero words. Reject the incomplete residue
+// class at the top before mapping to [0,bound).
+uint64_t random_index(uint64_t bound) {
+    const auto limit = UINT64_MAX - UINT64_MAX % bound;
+    uint64_t draw;
+    do {
+        draw = next_random();
+    } while (draw > limit);
+    return (draw - 1) % bound;
+}
+
+// Random slots are the cheap way to one key: a table in use shows one after a few. The search ends
+// where a walk would do as well: after as many slots as the table has, or after the time a page of
+// a scan takes (slice_target.h).
+struct RandomTries {
+    uint64_t left;
+    uint64_t started = slices::clock_ns();
+    bool next() {
+        if (!left--) return false;
+        return left % 16 || !slices::threshold ||
+               slices::clock_ns() - started < slices::Pace::kPage * slices::threshold;
+    }
+};
+
+// One draw: a random key of the database by its index, else a random slot: a database without a
+// complete index has at least a key per 20 slots (index_key). Null: not a key of it.
+KvObj* random_slot(uint8_t physical, int& table, uint32_t& slot) {
+    if constexpr (!kSingleDatabase) {
+        const DbIndex* index = database_index(physical);
+        if (index && index->complete()) {
+            const uint32_t position =
+                index->draw([this](uint64_t bound) { return random_index(bound); });
+            // Almost always one key has this position. Of several, each has an entry, so each
+            // must be as likely.
+            KvObj* found = nullptr;
+            uint64_t twins = 0;
+            for_each_at(position, [&](int t, uint32_t i, uint64_t, KvObj* object) {
+                if (object->key_namespace() != physical || random_index(++twins) != 0) return;
+                found = object;
+                table = t;
+                slot = i;
+            });
+            return found;
+        }
+    }
+    const uint64_t pos = random_index(capacity());
+    table = pos < cap_[0] ? 0 : 1;
+    slot = static_cast<uint32_t>(pos - (table ? cap_[0] : 0));
+    KvObj* object = visible_ptr(table, slot, tab_[table][slot]);
+    return object && object->key_namespace() == physical ? object : nullptr;
+}
+
 // Owner-turn sampling for the request's physical namespace at atomic_read_epoch_. Fresh
-// non-census requests without records try up to 64 random physical slots; fallback resumes
+// non-census requests try random physical slots first; fallback resumes
 // SCAN and includes pending-only predecessors in the same reservoir. SCAN budgets limit
 // additional home visits, not a long probe chain or the final MVCC side-key walk.
 // True completes the sample (seen == 0 means empty); false asks the caller to reschedule.
@@ -26,75 +80,60 @@ struct RandomKeyCursor {
         int64_t saved;
         ~ClockGuard() { clock = saved; }
     } clock_guard{cached_now_ms_, cached_now_ms_};
-    if (expiry_paused) cached_now_ms_ = -1;
+    if (!sample.started) {
+        sample.instant = expiry_paused ? -1 : cached_now_ms_;
+        sample.cut = atomic_read_epoch_;
+    }
+    cached_now_ms_ = sample.instant;
     if (!sample.started) {
         sample.started = true;
-        // Pending-only predecessors need the same reservoir as physical keys.
-        // Sampling only the table would give those predecessors probability zero.
-        if (!census && !atomic_has_records()) {
-            for (unsigned attempt = 0; attempt < 64 && size(); ++attempt) {
-                const uint64_t pos = next_random() % capacity();
-                const int table = pos < cap_[0] ? 0 : 1;
-                const uint32_t slot = pos - (table ? cap_[0] : 0);
-                KvObj* object = ptr_of(tab_[table][slot]);
-                if (!object || object->key_namespace() != physical) continue;
+        if (!database_keys(physical) && !atomic_has_records()) return true;
+        if (!census && atomic_has_records()) {
+            // Resolve at the read cut and reap nothing. A key that only a version record still
+            // holds has no slot and no chance here; the walk below knows it.
+            if (random_probe(sample, physical)) return true;
+        } else if (!census) {
+            for (RandomTries tries{capacity()}; database_keys(physical) && tries.next();) {
+                int table;
+                uint32_t slot;
+                KvObj* object = random_slot(physical, table, slot);
+                if (!object) continue;
                 const Slice key = object->key();
                 const uint64_t hash = hash_key(key);
                 if (!expiry_paused) {
                     if (deadline_elapsed(hash, object, cached_now_ms_) &&
-                        !(snapshot_active_ && table == 1) && read_retirement_available())
+                        !(snapshot_active_ && table == 1) && read_retirement_available(object) &&
+                        !expiry_held(deadline(hash, object)))
                         notify_flat_store_emit(this, NOTIFY_EXPIRED, NotifyEventId::Expired, key);
+                    // Reported above, as a walk's reap: no command named this key.
+                    const uint16_t binding = std::exchange(notify_binding_, uint16_t{0});
                     object = live_or_expire(table, hash, key, object);
+                    notify_binding_ = binding;
                 }
                 if (!object) continue;
                 sample.key.assign(key.p, key.n);
                 sample.seen = 1;
                 return true;
             }
-            if (!size()) return true;
+            if (!database_keys(physical)) return true;
         }
-#if !TOMO_STRICT_BUILD
-        // FIN18: with version records present (an atomic write load) a fresh standalone request no
-        // longer walks the shard at once: up to 64 random physical slots, each resolved at the bound
-        // read cut, in this one owner invocation (random_probe; observational). Only a miss, or a
-        // table without a visible key, falls back to the walk below (which also answers nil). The
-        // strict engine's standalone RANDOMKEY probes through its own attempts (bugs15).
-        else if (!census && random_probe(sample, physical, kRandomProbeTries)) {
-            return true;
-        }
-#endif
     }
-    const auto consider_key = [&](Slice key) {
-        if (key.ns == physical && next_random() % ++sample.seen == 0)
-            sample.key.assign(key.p, key.n);
-    };
-#if TOMO_STRICT_BUILD
-    // STRICT11INFO: as KEYS (scatter_engine.inc), 4096 home slots per owner step under claims.
-    constexpr uint32_t kRandomStep = 4096;
-#else
-    constexpr uint32_t kRandomStep = 256;
-#endif
-    sample.cursor = scan(sample.cursor, kRandomStep, [&](KvObj* object) {
-        const Slice key = object->key();
-        if (key.ns == physical &&
-            atomic_physical_key_visible(hash_key(key), key, atomic_read_epoch_))
-            consider_key(key);
-    });
-    if (sample.cursor) return false;
-    atomic_for_each_side_key(atomic_read_epoch_, consider_key);
-    return true;
+    const auto started = slices::clock_ns();
+    auto& target = slices::targets[slices::Census];
+    const auto n = target.issue(capacity(), slices::grant);
+    uint64_t progress[2]{};
+    sample.cursor =
+        atomic_name_keys(physical, sample.cursor, n, sample.cut, progress, [&](Slice key) {
+            if (random_index(++sample.seen) == 0) sample.key.assign(key.p, key.n);
+        });
+    slices::Measurement{slices::Census, progress[0]}.finish(started, slices::clock_ns());
+    return !sample.cursor;
 }
 
-// BUGS15: strict RANDOMKEY's single-owner sample (FIN18: also the default engine's first try under
-// version records, random_live). Up to `tries` uniformly random physical slots of
-// the request's namespace, each checked at the bound read cut (atomic_read_epoch_: a version
-// record resolves there; otherwise the object itself, live at the pinned read instant), all in
-// this one owner invocation: a key found is visible at that owner event's instant. Observational
-// (reaps nothing). A miss is not emptiness: the caller fails its attempt (strict) or walks
-// (default). Keys present only as a pending predecessor (no physical slot) are not sampled here;
-// the census walk includes them.
-static constexpr uint32_t kRandomProbeTries = 64;
-[[gnu::noinline]] bool random_probe(RandomKeyCursor& sample, uint8_t physical, uint32_t tries) {
+// One random visible key in one owner invocation, resolved at the bound read cut, so it was visible
+// at that instant. Observational: reaps nothing. A miss does not prove the table empty: the caller
+// fails its attempt (strict) or walks (random_live).
+[[gnu::noinline]] bool random_probe(RandomKeyCursor& sample, uint8_t physical) {
     const bool expiry_paused = client_pause_expiry_held();
     struct ClockGuard {
         int64_t& clock;
@@ -103,12 +142,11 @@ static constexpr uint32_t kRandomProbeTries = 64;
     } clock_guard{cached_now_ms_, cached_now_ms_};
     if (expiry_paused) cached_now_ms_ = -1;
     sample.started = true;
-    for (uint32_t attempt = 0; attempt < tries && size(); ++attempt) {
-        const uint64_t pos = next_random() % capacity();
-        const int table = pos < cap_[0] ? 0 : 1;
-        const uint32_t slot = static_cast<uint32_t>(pos - (table ? cap_[0] : 0));
-        KvObj* object = ptr_of(tab_[table][slot]);
-        if (!object || object->key_namespace() != physical) continue;
+    for (RandomTries tries{capacity()}; database_keys(physical) && tries.next();) {
+        int table;
+        uint32_t slot;
+        KvObj* object = random_slot(physical, table, slot);
+        if (!object) continue;
         const Slice key = object->key();
         const uint64_t hash = hash_key(key);
         const KvObj* visible = atomic_key_pending(hash, key)

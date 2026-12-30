@@ -6,20 +6,14 @@ into production. Rebuild only tracking.cc and climon.cc in the selected arm's tw
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import io
 import json
 import os
 from pathlib import Path
 import source_tokens as cpp
 import shlex
-import shutil
 import subprocess
-import tarfile
+from witness_tree import stage
 
-
-MAKEFILE_TOOLS = ('tools/assert_map.py', 'tools/strictorder_tools.mk',
-                  'tools/strict_engine_ldscript.py', 'tools/strict_engine_layout.py',
-                  'tools/strict_boot_link.py', 'tools/lbstall_artifacts.py')
 
 STATE = r"""
 namespace {
@@ -71,26 +65,13 @@ def main():
     parser.add_argument('--objects', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--ref')
-    parser.add_argument('--split', action='store_true', help='instrument the split test image')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     output, objects = args.output.resolve(), args.objects.resolve()
     assert output.is_relative_to(root / 'build') and objects.is_relative_to(root / 'build')
     source = output / 'source'
     source.mkdir(parents=True, exist_ok=True)
-    if args.ref:
-        extras = subprocess.check_output(['git', 'ls-tree', '--name-only', args.ref,
-                                          *MAKEFILE_TOOLS], cwd=root, text=True).splitlines()
-        archive = subprocess.check_output(['git', 'archive', args.ref, 'src', 'third_party', 'Makefile', *extras], cwd=root)
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(source, filter='data')
-    else:
-        for name in ('src', 'third_party'):
-            shutil.copytree(root / name, source / name, dirs_exist_ok=True)
-        shutil.copy2(root / 'Makefile', source / 'Makefile')
-        (source / 'tools').mkdir(exist_ok=True)
-        for name in MAKEFILE_TOOLS:
-            shutil.copy2(root / name, source / name)
+    stage(root, source, args.ref)
     path = source / 'src/cmd/tracking.cc'
     text = cpp.read(path)
     anchor = 'namespace tomo {'
@@ -109,9 +90,9 @@ def main():
     if args.prepare_only:
         print('source hooks prepared:', source)
         return
-    image = objects / ('tomokv-split' if args.split else 'tomokv')
+    image = objects / 'tomokv'
     dry = subprocess.check_output(['make', '-n', '-B', f'BUILD_ROOT={objects}',
-                                   f'TOMO_SPLIT_BUILD={int(args.split)}', str(image)],
+                                   str(image)],
                                   cwd=source, text=True)
     commands = [shlex.split(line) for line in dry.splitlines() if line.startswith(('g++ ', 'c++ ', 'clang++ '))]
     # These legs exercise the default engine. Keep the linked strict engine
@@ -138,7 +119,7 @@ def main():
     with (output / 'link.log').open('w') as log:
         subprocess.run(link, cwd=source, stdout=log, stderr=subprocess.STDOUT, check=True)
     (output / 'commands.json').write_text(json.dumps(dict(
-        ref=args.ref, split=args.split, image=str(image), affinity=sorted(os.sched_getaffinity(0)), compile=compiles, link=link), indent=2) + '\n')
+        ref=args.ref, image=str(image), affinity=sorted(os.sched_getaffinity(0)), compile=compiles, link=link), indent=2) + '\n')
 
 
 if __name__ == '__main__':

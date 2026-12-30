@@ -25,17 +25,17 @@ struct CoreConcurrencyTest {
         cfg.read_local = read_local;
         cfg.databases = kSingleDatabase ? 1 : 16;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.thread_mode = ThreadMode::Fused;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         Server server;
         need(server.prepare_boot(cfg) && server.init(cfg), "gate geometry");
-        need(server.thread_mode() == cfg.thread_mode, "requested mode must be compiled into fixture");
+        need(server.thread_mode() == cfg.thread_mode,
+             "requested mode must be compiled into fixture");
         command_bind_server(&server);
         const auto owner = server.worker_of_shard(0);
-        auto loop = std::make_unique<ExLoopT<Fused>>();
+        auto loop = std::make_unique<ExLoop>();
         loop->srv_ = &server;
         loop->self_ = &server.thread(owner);
         loop->cached_now_ms_ = 1000;
@@ -117,7 +117,9 @@ struct CoreConcurrencyTest {
             "atomfix6 park mode=%s namespace=%s read-local=%u tasks=%u passes=%u polls=%llu scans=%llu\n",
             Fused ? "1s" : "2s", kSingleDatabase ? "db0" : "normal", read_local,
             connections * depth, passes, (unsigned long long)polls, (unsigned long long)visits);
-        return polls == connections * passes && visits == 0;
+        // Each blocked head gets one younger probe per turn. Every younger MSET
+        // shares the head's first key, so the predecessor walk stops at that entry.
+        return polls == connections * passes && visits == (ExLoop::kParkedPass ? polls : 0);
     }
 };
 }

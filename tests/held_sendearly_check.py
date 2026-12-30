@@ -15,8 +15,7 @@ def check(source):
     assert '(void)prepared;' in body
     assert body.index('if (!pending())') < body.index('long_yield_freeze(') < body.index('const auto service = long_yield_service(')
     assert 'return held.size || (long_yield_pending_ && !long_yield_pending_->empty());' in body
-    assert 'deep ? 0 : scale(now - held.service_end)' in body
-    assert 'scale(long_yield_quantum_ns_)' in body
+    assert 'long_yield_turn(now, held.service_end, competing)' in body
 
 
 source = cpp.read(root / 'src/core/reorder.cc')
@@ -32,4 +31,4 @@ for restored in (
     except (AssertionError, ValueError):
         continue
     raise SystemExit('FAIL armed early-entry restoration accepted: ' + restored)
-print('PASS armed service: no kernel entry for held/continuation; unchanged S/Q; four restoration controls rejected')
+print('PASS armed service: no kernel entry for held/continuation; turns of equal length; four restoration controls rejected')

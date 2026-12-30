@@ -18,18 +18,13 @@ with patch.object(sys, "argv", ["hexpire.py", "unused", "0"]):
     import hexpire
 
 
-FLIP_ERROR = "ERR loading is not allowed while FLIP is in progress"
+PLACEMENT_ERROR = "ERR loading is not allowed during a placement transition"
 INFO = ("INFO", "SERVER", "LB")
 RELOAD = ("DEBUG", "RELOAD")
 
 
-def status(flip="0", lb="0", fused=False):
-    topology = ("thread_mode:1s\r\nflip_available:0\r\n" if fused else
-                "thread_mode:2s\r\nflip_in_progress:%s\r\n" % flip)
-    # flip-auto=0 does not rule out a placement transition. The controller's phase likewise
-    # says nothing about the actual FlipStage/LbStage sampled by loading_begin().
-    return (topology + "flip_auto:0\r\nflipctl_phase:measuring\r\n"
-            "tomokv_keylb_stage:%s\r\n" % lb).encode()
+def status(lb="0"):
+    return ("thread_mode:1s\r\ntomokv_keylb_stage:%s\r\n" % lb).encode()
 
 
 class Clock:
@@ -105,10 +100,10 @@ class DebugLoadTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_refusal_once_then_accepts_after_both_idle_waits(self):
-        for error in (RuntimeError(FLIP_ERROR), _lib.RespError(FLIP_ERROR), Exception(FLIP_ERROR)):
+        for error in (RuntimeError(PLACEMENT_ERROR), _lib.RespError(PLACEMENT_ERROR), Exception(PLACEMENT_ERROR)):
             with self.subTest(error=type(error).__name__):
                 server = FakeServer([
-                    (INFO, status(flip="1")), (INFO, status()), (RELOAD, error),
+                    (INFO, status(lb="1")), (INFO, status()), (RELOAD, error),
                     (INFO, status(lb="3")), (INFO, status()), (RELOAD, "OK"),
                 ])
                 self.assertEqual(_lib.debug_load(server), "OK")
@@ -126,9 +121,9 @@ class DebugLoadTest(unittest.TestCase):
                     self.assertEqual(server.commands, [INFO, command])
 
     def test_second_exact_refusal_fails_without_a_third_load(self):
-        error = RuntimeError(FLIP_ERROR)
+        error = RuntimeError(PLACEMENT_ERROR)
         server = FakeServer([(INFO, status()), (RELOAD, error)] * 2)
-        with self.assertRaisesRegex(AssertionError, FLIP_ERROR):
+        with self.assertRaisesRegex(AssertionError, PLACEMENT_ERROR):
             _lib.debug_load(server)
         self.assertEqual(server.commands, [INFO, RELOAD, INFO, RELOAD])
 
@@ -136,17 +131,17 @@ class DebugLoadTest(unittest.TestCase):
         for reply in (RuntimeError("ERR Background save already in progress"),
                       RuntimeError("ERR DEBUG command not allowed"),
                       RuntimeError("ERR snapshot I/O failed"),
-                      RuntimeError(FLIP_ERROR + "!"), RuntimeError(FLIP_ERROR + "\n"),
-                      RuntimeError(FLIP_ERROR.removeprefix("ERR ")),
-                      FLIP_ERROR, FLIP_ERROR.encode(), b"QUEUED", None, 1):
+                      RuntimeError(PLACEMENT_ERROR + "!"), RuntimeError(PLACEMENT_ERROR + "\n"),
+                      RuntimeError(PLACEMENT_ERROR.removeprefix("ERR ")),
+                      PLACEMENT_ERROR, PLACEMENT_ERROR.encode(), b"QUEUED", None, 1):
             with self.subTest(reply=reply):
                 server = FakeServer([(INFO, status()), (RELOAD, reply)])
                 with self.assertRaisesRegex(AssertionError, "DEBUG RELOAD required"):
                     _lib.debug_load(server)
                 self.assertEqual(server.commands, [INFO, RELOAD])
 
-    def test_permanent_flip_or_lb_times_out_without_loading(self):
-        for body in (status(flip="1"), status(lb="1"), status(lb="4", fused=True)):
+    def test_permanent_lb_times_out_without_loading(self):
+        for body in (status(lb="1"), status(lb="4")):
             with self.subTest(body=body):
                 self.clock.now = 0.0
                 server = FakeServer(repeated_info=body)
@@ -163,8 +158,8 @@ class DebugLoadTest(unittest.TestCase):
             self.clock.sleep(20.0)
             return status()
 
-        server = FakeServer([(INFO, late_idle), (RELOAD, RuntimeError(FLIP_ERROR))],
-                            repeated_info=status(flip="1"))
+        server = FakeServer([(INFO, late_idle), (RELOAD, RuntimeError(PLACEMENT_ERROR))],
+                            repeated_info=status(lb="1"))
         with self.assertRaisesRegex(AssertionError, "did not become idle"):
             _lib.debug_load(server)
         self.assertAlmostEqual(self.clock.now, 30.0)
@@ -181,18 +176,15 @@ class DebugLoadTest(unittest.TestCase):
         self.assertEqual(server.commands, [INFO])
         self.assertEqual(server.timeout, 60.0)
 
-    def test_fused_still_waits_for_key_lb(self):
-        server = FakeServer([(INFO, status(lb="2", fused=True)),
-                             (INFO, status(fused=True)), (RELOAD, b"OK")])
+    def test_waits_for_key_lb(self):
+        server = FakeServer([(INFO, status(lb="2")), (INFO, status()), (RELOAD, b"OK")])
         self.assertEqual(_lib.debug_load(server), b"OK")
         self.assertEqual(server.commands, [INFO, INFO, RELOAD])
 
     def test_missing_or_malformed_witness_is_never_idle(self):
-        for body in (b"", b"redis_version:7.4.10\r\n", status(flip="idle"), status(lb="idle"),
-                     status().replace(b"flip_in_progress:0\r\n", b""),
+        for body in (b"", b"redis_version:7.4.10\r\n", status(lb="idle"),
                      status().replace(b"tomokv_keylb_stage:0\r\n", b""),
-                     status(fused=True).replace(b"flip_available:0", b"flip_available:1"),
-                     status().replace(b"thread_mode:2s", b"thread_mode:unknown"),
+                     status().replace(b"thread_mode:1s", b"thread_mode:unknown"),
                      RuntimeError("ERR INFO failed")):
             with self.subTest(body=body):
                 server = FakeServer([(INFO, body)])

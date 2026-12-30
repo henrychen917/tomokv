@@ -107,6 +107,63 @@ struct NetcmdRegression {
             f.io.wb_.on_tls_send_complete(client, *engine, send.len);
             f.io.close_client(&client, true);
             ring->sq = {};
+        } else if (scenario == "reset") {
+            // An orderly close on the memory BIO (QUIT behind replies) whose peer resets while a
+            // record is in flight. The failed send was taken for the last flight of a close that
+            // had already given up the transport: the record was dropped, its hold stayed, and the
+            // next record aborted the server in Client::hold_tls (audit finding NET.2).
+            std::string error;
+            T::require(engine->install_memory_bio(error), "memory BIO egress");
+            engine->state_ = TlsConn::State::MemoryUserspace;
+            unsigned head = 0;
+            std::array<io_uring_sqe, 8> entries{};
+            auto* ring = f.io.ring_.raw();
+            ring->sq.khead = &head;
+            ring->sq.ring_entries = entries.size();
+            ring->sq.ring_mask = entries.size() - 1;
+            ring->sq.sqes = entries.data();
+            std::atomic<uint8_t> armed{0};
+            f.io.wb_.bind(&f.io.ring_, nullptr, [](void*, int32_t, const char*) {},
+                         nullptr, [](void*, Client&, Op&) {}, &armed, nullptr,
+                         [](void*, Client&) { return false; }, &f.io.cached_now_s_,
+                         &f.server.thread(f.io_id).sig());
+            auto& wb = f.io.wb_;
+            const std::string replies(3 * SSL3_RT_MAX_PLAIN_LENGTH, 'r');  // three records
+            client.append_buf_segment(replies.data(), replies.size());
+            client.mark_closing();  // after its replies: every byte is still owed
+            T::require(wb.template pump_tls<false>(client, *engine) && client.send_inflight() &&
+                           ring->sq.sqe_tail == 1 && entries[0].opcode == IORING_OP_SEND,
+                       "the first record is in flight");
+            T::require(engine->output_pending() && client.staged_output_bytes() == replies.size(),
+                       "a record in the BIO still counts as output");
+            const auto aborts = wb.stats().peer_aborts;
+            T::require(!wb.on_tls_send_complete(client, *engine, -ECONNRESET),
+                       "a reset ends an orderly close that still owes replies");
+            T::require(wb.stats().peer_aborts == aborts + 1 && !wb.stats().send_errors,
+                       "the lost replies are one peer abort, no send error");
+            // The caller closes on that answer, and the close makes the transport a lost one. The
+            // record is still in the BIO, so the next visit offers it once more.
+            client.mark_closing(Client::CloseCause::Lost);
+            T::require(wb.template pump_tls<false>(client, *engine) && client.send_inflight() &&
+                           ring->sq.sqe_tail == 2, "the record of a lost transport is offered again");
+            T::require(wb.on_tls_send_complete(client, *engine, -EPIPE) &&
+                           wb.stats().peer_aborts == aborts + 1 && !wb.stats().send_errors,
+                       "a lost transport drops the record without a second error");
+            T::require(!engine->output_pending() &&
+                           client.staged_output_bytes() == client.buffered_output_bytes(),
+                       "dropping a record ends its hold");
+            T::require(!wb.template pump_tls<false>(client, *engine) && !client.send_inflight() &&
+                           !engine->output_pending() && ring->sq.sqe_tail == 2,
+                       "a lost transport takes no further plaintext");
+            // A hold that some drain left behind is replaced by the next record's, never fatal.
+            client.hold_tls(7);
+            client.hold_tls(9);
+            T::require(client.staged_output_bytes() == client.buffered_output_bytes() + 9,
+                       "a new hold replaces a stale one");
+            client.finish_tls();
+            wb.teardown(client);
+            T::require(client.nothing_to_write(), "teardown returns the unsent replies");
+            ring->sq = {};
         } else {
             const std::string wire = scenario == "query"
                 ? "*2\r\n$4\r\nECHO\r\n$1048577\r\n" + std::string(1048577, 'x') + "\r\nPING\r\n"
@@ -122,7 +179,8 @@ struct NetcmdRegression {
                 ClientOutputBufferLimits limits{};
                 limits.normal.hard_bytes = 8;
                 f.server.set_client_output_buffer_limits(limits);
-                client.append_fill("012345678", 9);
+                const std::string output(output_limit::kUncounted + 9, 'x');  // the first 16 KB are free
+                client.append_fill(output.data(), output.size());
                 T::require(f.io.client_obuf_check(&client, true), "hard limit fires");
                 f.io.client_obuf_check(&client, true);
                 T::require(f.server.client_output_buffer_limit_disconnections() == 1,
@@ -139,7 +197,7 @@ struct NetcmdRegression {
                 (void)f.io.receive_eof_pass(0, 2000);
                 T::require(!client.closing(), "empty frame cannot hide complete suffix");
                 T::require(f.server.txn_counter(TxnCounter::TlsEmptyDrainGuards) > 0,
-                           "empty-frame guard mechanism fired");
+                           "empty frame cannot hide complete suffix: require the drain guard");
             } else {
                 f.server.thread(f.io_id).add_client(&client);
                 if (scenario == "kill") {
@@ -147,7 +205,8 @@ struct NetcmdRegression {
                     f.server.climon_set_pause(f.io.cached_now_ms_ + 60000, Server::kPauseWrite);
                     f.io.climon_refresh_armed();
                     f.io.template parse_and_dispatch<true, Fused ? kGenthreadIfidBatchOps : 0>(&client);
-                    T::require(client.rpos() == 0 && client.rob().quiesced(),
+                    T::require(client.has_frame() && client.frame_size() == client.rpos() &&
+                               client.rob().quiesced(),
                                "WRITE pause holds complete input before issue in both modes");
                     T::require(!f.io.receive_eof_pass(0, 1) && !client.closing(),
                                "paused complete input retains TLS drain");
@@ -170,7 +229,7 @@ struct NetcmdRegression {
                 f.server.thread(f.io_id).remove_client(&client);
             }
         }
-        if (scenario != "alert" && scenario != "empty")
+        if (scenario != "alert" && scenario != "empty" && scenario != "reset")
             T::require(f.server.txn_counter(TxnCounter::TlsForcedCloses) == 1,
                        "forced TLS close counted once");
         if (scenario == "kill") command_client_disconnected(&client);
@@ -187,7 +246,5 @@ struct NetcmdRegression {
 int main(int argc, char** argv) {
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(true), "registry");
     const std::string scenario = argc > 1 ? argv[1] : "alert";
-    tomo::NetcmdRegression::run<false>(scenario);
-    socket_shutdown = false;
     tomo::NetcmdRegression::run<true>(scenario);
 }

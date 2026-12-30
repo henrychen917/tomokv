@@ -1,0 +1,113 @@
+/* TOMO_TOOL_R7 db_hook */
+DatabaseMapTestHooks::loop_pass(*srv_, *self_, 1);
+/* TOMO_TOOL_END db_hook */
+/* TOMO_TOOL_R7 bind */
+/* TOMO_TOOL_ORIGINAL */
+    // Bind once at armed fused IO role entry.
+    if constexpr (Fused) if (fused_executor_ && srv_->read_local_enabled() && r7::shadow_available())
+        fused_executor_->bind_read_local_demotion(this,
+            [](void* p, Client* client, const uint64_t* probed,
+               const ReadLocalFallbackReason* fallbacks, uint32_t count, uint32_t& demoted) {
+                return static_cast<IoLoop*>(p)->r7_fused_demote_local_read_batch(
+                    client, probed, fallbacks, count, demoted);
+            });
+
+/* TOMO_TOOL_END bind */
+/* TOMO_TOOL_R7 fused_demote_local_read_batch */
+
+    if (!r7::shadow_available())
+        return fused_demote_local_read_batch(client, probed, fallbacks, probed_count, demoted);
+
+/* TOMO_TOOL_END fused_demote_local_read_batch */
+/* TOMO_TOOL_R7 busy_pos */
+/* TOMO_TOOL_ORIGINAL */
+        const auto pass_rpos = c->rpos();
+/* TOMO_TOOL_END busy_pos */
+/* TOMO_TOOL_R7 busy_check */
+/* TOMO_TOOL_ORIGINAL */
+            if (!busy_escape) {
+#ifndef TOMO_STRICT_NC_FENCE
+                if (!broad_all_finished(rob)) {
+                    note_strict_wait(StrictOrderEvent::Unfinished);
+                    return c->rpos() == pass_rpos ? DispatchResult::NeedInput : DispatchResult::Progress;
+                }
+#endif
+                if (!strict_commits_visible()) {
+                    note_strict_wait(StrictOrderEvent::Watermark);
+                    return DispatchResult::Progress;
+                }
+            }
+/* TOMO_TOOL_END busy_check */
+/* TOMO_TOOL_R7 reader */
+if constexpr (Strict) {
+                if (strict_read_dispatch_entry(*this, conn, *op, consumed)) {
+                    if (conn.atomic_backpressure()) break;
+                    continue;
+                }
+            }
+/* TOMO_TOOL_END reader */
+/* TOMO_TOOL_R7 salt */
+TOMO_ASSERT_SALT(scatter_dispatch.barrier || !(spec->flags & CmdFlags::Write), 1);
+/* TOMO_TOOL_END salt */
+/* TOMO_TOOL_R7 bell_before */
+if (fused_executor_ && owner_bell->runnable.load(std::memory_order_relaxed))
+/* TOMO_TOOL_END bell_before */
+/* TOMO_TOOL_R7 turn_before */
+fused_executor_->fused_owner_turn<true>()
+/* TOMO_TOOL_END turn_before */
+/* TOMO_TOOL_R7 bell_after */
+if (fused_executor_ && owner_bell->runnable.load(std::memory_order_relaxed))
+/* TOMO_TOOL_END bell_after */
+/* TOMO_TOOL_R7 turn_after */
+fused_executor_->fused_owner_turn<true>()
+/* TOMO_TOOL_END turn_after */
+/* TOMO_TOOL_R7 learn_decl */
+template <bool IofusedPrivateQueue = false> void learn_exec_batch_prefetched(const Task* batch, uint32_t n);
+/* TOMO_TOOL_END learn_decl */
+/* TOMO_TOOL_R7 learn_body */
+ template <bool IofusedPrivateQueue>
+ void ExLoop::learn_exec_batch_prefetched(const Task* batch, uint32_t n) {
+    // Held work also runs outside of a pass, which would hold this scope.
+    Server::ClientWorkScope client_work(*srv_, self_->id());
+    if (!ordered_deferred_.empty()) {
+#ifdef TOMO_HELD_UNIT
+        if (held_test_control_ != 30)
+#endif
+        {
+            for (unsigned i = 0; i < n; ++i) ordered_deferred_.push_back(batch[i]);
+            if (auto* held = srv_->held_owner(self_->id()))
+                held->counts[r7::OrderedAdmissions] += n;
+            return;
+        }
+    }
+#ifdef TOMO_HELD_UNIT
+    ++held_test_exec_spans_;
+#endif
+    // The common owner executor samples actual starts. Splitting this batch
+    // around a selected item would change weave eligibility and service.
+    exec_batch_prefetched<IofusedPrivateQueue>(batch,n);
+ }
+ template void ExLoop::learn_exec_batch_prefetched<false>(const Task*, uint32_t);
+
+/* TOMO_TOOL_END learn_body */
+/* TOMO_TOOL_R7 start */
+/* TOMO_TOOL_ORIGINAL */
+/* TOMO_TOOL_END start */
+/* TOMO_TOOL_R7 finish */
+/* TOMO_TOOL_ORIGINAL */
+/* TOMO_TOOL_END finish */
+/* TOMO_TOOL_R7 parse_and_dispatch */
+
+    // PAD A delegates to the inherited parser before any shadow scratch or scan.
+    if (!r7::shadow_available())
+        return parse_and_dispatch<NoBorrow, BatchOps, Strict>(c);
+/* TOMO_TOOL_END parse_and_dispatch */
+/* TOMO_TOOL_R7 begin */
+if constexpr (Fused) if (fused_executor_) fused_executor_->long_yield_begin_rotation();
+/* TOMO_TOOL_END begin */
+/* TOMO_TOOL_R7 park_before */
+(!fused_executor_ || /* TOMO_TOOL_ORIGINAL */)
+/* TOMO_TOOL_END park_before */
+/* TOMO_TOOL_R7 service */
+if (fused_executor_) did += fused_executor_->r7_learning_owner_service(
+/* TOMO_TOOL_END service */

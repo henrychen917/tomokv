@@ -3,6 +3,7 @@ struct RlHashFixture {
     Fixture<true> f{false, 8, 16, 1, 6, true};
     RlHashFixture() {
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
+            f.server.thread(tid).publish_read_local_parked(f.server.read_local_epoch());
             auto& loop = f.loops[tid];
             loop.read_local_.impl = std::make_unique<ReadLocalExImpl>();
             auto& lane = loop.read_local_impl();
@@ -94,6 +95,19 @@ static void rlhash_retire() {
             require(store.atomic_flush_erase(*range), "rlhash range erase fired");
             store.atomic_flush_release(range);
             require(refs.load() == 1, "rlhash range references balanced");
+            // FLUSH detaches a generation before the owner withdraws
+            // its slots. The view must be unusable throughout the gap.
+            require(!store.size() && !store.find_no_touch(hash, slice(key)) &&
+                    store.reclaimable_slots() == 1 && h.view(key) && h.view(key)->source == source,
+                    "rlhash one hidden source awaiting physical FLUSH retirement");
+            for (auto budget = store.capacity(); budget && store.reclaimable_slots(); --budget) {
+                uint64_t state, epoch;
+                require(store.read_local_sample(hash, state, epoch) != FlatStore::ReadLocalCheck::Safe,
+                        "rlhash detached source cannot be captured");
+                require(store.reclaim_step(), "rlhash owner visits detached slot");
+            }
+            require(!store.reclaimable_slots() && !store.foreign_read_key_unsafe(hash),
+                    "rlhash last source withdrawn before reopening reads");
         }
         const auto* view = h.view(key);
         require(!view || view->source != source, "rlhash H1/H3 cannot retain a retired source");
@@ -185,42 +199,57 @@ static void rlhash_copy_window() {
     auto& loop = h.f.loops[h.f.io_id];
     auto& store = h.store(key);
     const auto old_reply = h.command({"HGETALL", key});
+    ReadLocalScope pin(*loop.self_, h.f.server);
+    auto* old = h.view(key);
+    require(old, "rlhash original view armed");
+    auto& cache = *store.hash_view_cache_owner();
+    const auto index = cache.index(old->key_hash);
+    cache.mark_used(index, false);
+    auto& server = h.f.server;
+    auto* log = server.local_access_log(h.f.io_id, SIZE_MAX);
+    require(log && !server.local_access_pending(h.f.source), "rlhash empty access log");
+    const auto first = log->committed.next.load();
     Op op;
     require(op.push_arg(Slice("HGETALL")) && op.push_arg(slice(key)), "rlhash local request");
     op.spec = command_lookup(Slice("HGETALL"));
     op.hash = FlatStore::hash_key(slice(key)); op.shard = h.f.server.router().shard_of(op.hash);
     rlhash_copy_fixture = &h; rlhash_copy_key = key; rlhash_copy_fired = 0;
-    ExLoopT<true>::test_local_read_copied_ = rlhash_copy_write;
-    const auto result = loop.prepare_local_hash_read(op);
-    ExLoopT<true>::test_local_read_copied_ = nullptr;
+    ExLoop::test_local_read_copied_ = rlhash_copy_write;
+    // No memory limit: the drain reserves no report, the reader marks the view itself.
+    auto probe = [&] { return loop.prepare_local_hash_read(op); };
+    const auto result = probe();
+    ExLoop::test_local_read_copied_ = nullptr;
     require(rlhash_copy_fired == 1, "rlhash copy window must fire exactly once");
-    require(result.fallback == ReadLocalFallbackReason::None &&
-                std::string(op.reply.data(), op.reply.size()) == old_reply,
-            "rlhash copy holds one complete old view across the owner write");
+    require(result.fallback != ReadLocalFallbackReason::None && !op.replied() &&
+                h.view(key) != old && !cache.used(index) &&
+                log->committed.next.load() == first && !server.local_access_pending(h.f.source),
+            "rlhash rejects the replaced view before accounting or exposing bytes");
     // Embedded capacity checks may replace the source even for same-size HSET.
     // H1 drops that view before the post-step can see its used bit; re-admit on
     // owner reads, then require a local reply from the current source.
     h.warm(key);
-    const auto next = loop.prepare_local_hash_read(op);
+    const auto next = probe();
     const std::string next_reply(op.reply.data(), op.reply.size());
-    require(next.fallback == ReadLocalFallbackReason::None && next_reply == h.command({"HGETALL", key}),
+    require(next.fallback == ReadLocalFallbackReason::None && next_reply != old_reply &&
+                log->committed.next.load() == first && !server.local_access_pending(h.f.source) &&
+                cache.used(index) && next_reply == h.command({"HGETALL", key}),
             "rlhash next admitted read observes the replacement view");
     require(store.hash_view_present(op.hash), "rlhash parse peek armed");
     store.hash_view_drop(op.hash, HashViewDrop::Write);
-    require(loop.prepare_local_hash_read(op).fallback == ReadLocalFallbackReason::HashView && !op.replied(),
+    require(probe().fallback == ReadLocalFallbackReason::HashView && !op.replied(),
             "rlhash drop between peek and drain demotes without partial reply");
     h.warm(key);
     auto* matching = store.hash_view_acquire(op.hash);
     require(matching->source == store.find_no_touch(op.hash, slice(key)),
             "rlhash key mismatch schedule retains the exact object pointer");
     matching->key_hash ^= 1;  // simulate a stale slot naming the same recycled address
-    require(loop.prepare_local_hash_read(op).fallback == ReadLocalFallbackReason::HashView && !op.replied(),
+    require(probe().fallback == ReadLocalFallbackReason::HashView && !op.replied(),
             "rlhash same source with a different key hash is never accepted");
     matching->key_hash = op.hash;
-    require(loop.prepare_local_hash_read(op).fallback == ReadLocalFallbackReason::None,
+    require(probe().fallback == ReadLocalFallbackReason::None,
             "rlhash restoring both identities admits the same view");
     store.hash_view_acquire(op.hash)->source = nullptr;  // unpublished schedule's deliberate identity fault
-    require(loop.prepare_local_hash_read(op).fallback == ReadLocalFallbackReason::HashView && !op.replied(),
+    require(probe().fallback == ReadLocalFallbackReason::HashView && !op.replied(),
             "rlhash source mismatch is never accepted");
     std::puts("ARMED rlhash copy-window and peek-to-drain drop");
 }

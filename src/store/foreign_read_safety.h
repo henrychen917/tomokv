@@ -5,7 +5,7 @@
 // queried key and never follow a pointer into owner state. Fingerprint collisions are deliberately
 // false-positive: a wildcard cell sends the read to the owner until the complete bucket drains.
 //
-// Beside the counting cells sits one wrapping 32-bit touch epoch per cell. The count gates a read;
+// Beside the counting cells sits one saturating 64-bit touch epoch per cell. The count gates a read;
 // the epoch validates a multi-key read window: it advances after every cell transition the owner
 // publishes (add, close, poison, rebuild), so a bucket that went 0 -> 1 -> 0 inside one MGET window
 // still reads +2. Owner order is cell store first, epoch store second, both release.
@@ -24,8 +24,7 @@ namespace tomo {
 // owner lists. Open all relevant cells before unsafe mutation, and close after raw state is safe.
 // Cell stores precede epoch stores, both release. Counts saturate positive until a full drain;
 // total/nesting overflow poisons permanently, and detected close underflows abort. No allocation or wait
-// occurs here. Equal epoch samples alone cannot exclude a complete wrap in their window;
-// this class does not enforce a bound on reader suspension.
+// occurs here. A saturated epoch is never accepted by a pending reader.
 class alignas(64) ForeignReadSafety {
 public:
     static constexpr uint32_t kCellCount = 4096;
@@ -61,13 +60,9 @@ public:
         return (cell & kWildcardBit) != 0 || cell_fingerprint(cell) == fingerprint(hash);
     }
 
-    // Reader-side touch epoch of the cell `hash` maps to. Two equal loads bracketing a copy window
-    // detect completed owner add/close/poison transitions unless the counter wraps completely.
-    // Equal loads alone do not exclude a transition still in progress; caller validation also
-    // checks the store's publication sequence. A reader whose first
-    // load already contains a bump synchronizes with the epoch store, which is sequenced after the
-    // cell store, so its cell probe cannot miss the positive bucket.
-    uint32_t cell_epoch(uint64_t hash) const {
+    // Sample before checking safety. An acquire that sees a new epoch must
+    // also see its preceding cell publication. Recheck both after the copy.
+    uint64_t cell_epoch(uint64_t hash) const {
         return epochs_[cell_index(hash)].load(std::memory_order_acquire);
     }
 
@@ -162,10 +157,10 @@ public:
     uint64_t test_cell(uint64_t hash) const {
         return cells_[cell_index(hash)].load(std::memory_order_relaxed);
     }
-    uint32_t test_cell_epoch(uint64_t hash) const {
+    uint64_t test_cell_epoch(uint64_t hash) const {
         return epochs_[cell_index(hash)].load(std::memory_order_relaxed);
     }
-    void test_set_cell_epoch(uint64_t hash, uint32_t epoch) {
+    void test_set_cell_epoch(uint64_t hash, uint64_t epoch) {
         epochs_[cell_index(hash)].store(epoch, std::memory_order_relaxed);
     }
 #endif
@@ -224,12 +219,10 @@ private:
         replace_cell(index, old, pack(next, cell_fingerprint(old), wildcard));
     }
 
-    // Owner-only. The cell transition is already release-published; a reader that acquires this
-    // newer epoch therefore also sees that transition. Equality-based validation assumes fewer
-    // than 2^32 touches of one bucket during its window; a scheduling bound is not established here.
+    // Never let a suspended reader mistake a complete wrap for no change.
     void touch_epoch(uint32_t index) {
-        epochs_[index].store(epochs_[index].load(std::memory_order_relaxed) + 1,
-                             std::memory_order_release);
+        const uint64_t epoch = epochs_[index].load(std::memory_order_relaxed);
+        if (epoch != UINT64_MAX) epochs_[index].store(epoch + 1, std::memory_order_release);
     }
 
     void touch_all_epochs() {
@@ -280,7 +273,7 @@ private:
     std::array<std::atomic<uint64_t>, kCellCount> cells_{};
     // Per-cell touch epochs, read only for keys whose shard word carries the pending bit. Kept as
     // a separate array from the 64-bit packed cells.
-    std::array<std::atomic<uint32_t>, kCellCount> epochs_{};
+    std::array<std::atomic<uint64_t>, kCellCount> epochs_{};
     // These are exact owner-side lifecycle witnesses. They are atomic only so INFO may sample them
     // from another fused thread without creating a data race; updates remain sole-writer stores.
     std::atomic<uint64_t> unsafe_total_refs_{0};
@@ -292,13 +285,10 @@ private:
 
 static_assert(ForeignReadSafety::kCellCount == 4096);
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t));
-static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
-              "foreign-read filter cells must remain read-pure lock-free loads");
-static_assert(std::atomic<uint32_t>::is_always_lock_free,
-              "foreign-read cell epochs must remain read-pure lock-free loads");
-// 32 KiB cells + 16 KiB epochs + five owner witnesses, cacheline rounded. Heap-allocated inside
-// ReadLocalStoreState, so no locked FlatStore/Shard footprint moves.
-static_assert(sizeof(ForeignReadSafety) == 49216);
+              "foreign-read cells and epochs must remain read-pure lock-free loads");
+// Two words per cell, plus the owner witnesses rounded up to one line.
+static_assert(sizeof(ForeignReadSafety) ==
+              2 * ForeignReadSafety::kCellCount * sizeof(uint64_t) + alignof(ForeignReadSafety));
 
 }  // namespace tomo

@@ -1,0 +1,11 @@
+# PFCOUNT keeps the count that it found in its key, so it needs a version of the key; at the memory limit it got none and was refused,
+# which Redis never does.
+# modes: default strict readlocal
+# tries: 300
+place 0:0 1:0
+side +0 CONFIG SET maxmemory 1
+side +400 CONFIG SET maxmemory 0
+start PFADD k0 a b c ; PFADD k1 a d
+c1 +0 PFCOUNT k0 ; RENAME k0 k1 ; PFCOUNT k1 ; PFCOUNT k0 k1 ; RENAME k1 k0
+c2 +20 PFCOUNT k1 ; RENAME k1 k0 ; PFCOUNT k0 ; PFCOUNT k1 k0 ; RENAME k0 k1
+c3 +50 MULTI ; PFCOUNT k0 ; PFCOUNT k1 ; EXEC ; PFCOUNT k0 ; PFCOUNT k1

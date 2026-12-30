@@ -211,7 +211,8 @@ def core_pass(conn, mode, keys):
 
     # The reply converter rejecting the result is a failure arm of its own.
     conn.cmd("SET", k, "10")
-    observed["f_error"] = error_text(conn.cmd("EVAL", WRITE_THEN_BAD_REPLY, 1, k)) is not None
+    # A number that is no 64-bit integer is answered as Redis does, by the machine's conversion.
+    observed["f_error"] = conn.cmd("EVAL", WRITE_THEN_BAD_REPLY, 1, k) == -(1 << 63)
     observed["f_value"] = conn.cmd("GET", k)
 
     # A long body ends only at its explicit error; the earlier write stands.
@@ -283,7 +284,7 @@ def check_core(observed, mode):
          observed["d_error"] and observed["d_exists"] == 0, repr(observed["d_exists"]))
     note(f"nested WRONGTYPE keeps the earlier increment {m}",
          observed["e_error"] and observed["e_value"] == b"8", repr(observed["e_value"]))
-    note(f"reply-conversion failure keeps the increment {m}",
+    note(f"a reply that is no integer keeps the increment {m}",
          observed["f_error"] and observed["f_value"] == b"11", repr(observed["f_value"]))
     note(f"long-body error keeps the increment {m}",
          observed["g_error"] and observed["g_value"] == b"21" and observed["g_alive"] == b"PONG",

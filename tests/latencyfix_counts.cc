@@ -13,9 +13,9 @@
 
 using namespace tomo;
 extern "C" void batch_split(void*, const Task*, uint32_t) asm(
-    "_ZN4tomo7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN4tomo6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void batch_fused(void*, const Task*, uint32_t) asm(
-    "_ZN4tomo7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN4tomo6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 
 namespace tomo {
 struct CoreConcurrencyTest {
@@ -73,20 +73,20 @@ struct CoreConcurrencyTest {
         if constexpr (Fused)
             need(server.placement_.build_fused(server.topo_, placement.c_str()), "fused fixture");
         else
-            need(server.placement_.build_even(server.topo_, 6, 2), "split 6:2 fixture");
-        need(server.placement_.reserve_runtime_roles(8), "roles");
+            need(server.placement_.build_fused(server.topo_, nullptr), "split 6:2 fixture");
+        need(server.placement_.total_threads() == 8, "roles");
         Config config;
         config.databases = 1;
         config.shards = 16;
         config.save.clear();
-        config.key_lb = config.client_lb = config.flip_auto = 0;
-        config.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        config.key_lb = config.client_lb = 0;
+        config.thread_mode = ThreadMode::Fused;
         config.slowlog_log_slower_than = threshold;
         config.slowlog_max_len = 0;
         need(server.init(config), "memory-only server");
         command_bind_server(&server);
         const uint32_t source = Fused ? 0 : 6, io = Fused ? 7 : 0;
-        auto owner = std::make_unique<ExLoopT<Fused>>();
+        auto owner = std::make_unique<ExLoop>();
         owner->srv_ = &server;
         owner->self_ = &server.thread(source);
         owner->cached_now_ms_ = now_realtime_ms();

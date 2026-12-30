@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
-"""WB4.7/14: mixed reply paths and witnessed nondefault small-pipe hold/release."""
+"""WB4.7/14: mixed reply paths, and a held group behind a finished reply."""
 import argparse
 from contextlib import closing
-import select
 import time
 import _lib
-from wb_policy import check_replies
 
 
-def check_settings(admin, settings):
-    info = _lib.info(admin, "WRITEBACK")
-    for knob, value in settings.items():
-        check_replies(admin.must("CONFIG", "GET", knob), [knob.encode(), str(value).encode()], knob)
-        assert info[knob.replace("-", "_")] == str(value), knob
-
-
-def retained_head(ready):
-    assert not ready, "small complete pipe did not hold"
+def check_replies(actual, expected, label):
+    if actual != expected:
+        raise AssertionError('writeback reply parity: ' + label)
 
 
 def self_test():
@@ -25,24 +17,15 @@ def self_test():
     controls = [("leaked SKIP reply", lambda: check_replies([b"value", b"leak", b"end"],
                                                           [b"value", b"end"], "SKIP")),
                 ("corrupted borrowed bytes", lambda: check_replies([b"bad", b"end"],
-                                                                  [b"value", b"end"], "borrow")),
-                ("ignored complete-pipe hold", lambda: retained_head(True))]
+                                                                  [b"value", b"end"], "borrow"))]
     for name, control in controls:
         try: control()
         except AssertionError as exc: print(f"CONTROL FAIL WB: {name}: {exc}")
         else: raise AssertionError(f"negative control passed: {name}")
-    admin = SimpleNamespace(must=lambda *args: [args[2].encode(), b"16"])
-    with patch.object(_lib, "info", return_value={"wb_small_pipe": "16"}):
-        try: check_settings(admin, {"wb-small-pipe": 2})
-        except AssertionError as exc: print(f"CONTROL FAIL WB: ignored boot knob: {exc}")
-        else: raise AssertionError("ignored boot knob passed")
 
 
 def run(args):
     with closing(_lib.Conn("127.0.0.1", args.port, timeout=5)) as admin:
-        settings = {"wb-policy": args.policy, "wb-small-pipe": args.small,
-                    "wb-complete-visits": args.visits}
-        check_settings(admin, settings)
         key, blocked = "wb-mixed:value", "wb-mixed:block"
         old, new = b"old:" + bytes(range(256)) * 32, b"new:" + bytes(range(256)) * 32
         admin.must("SET", key, old)
@@ -70,43 +53,25 @@ def run(args):
         # commands are parser barriers and cannot establish a two-slot WB window.
         admin.must("SET", key, "tiny")
         admin.must("CONFIG", "SET", "atomic", "1")
-        if args.policy == 2:
-            # Unlike policy 1, TCP co-delivery alone does not prove that both
-            # requests joined one IF/ID group. Use the witnessed, bounded
-            # fresh-group arming before testing the continuation regressions.
-            from wblat_groups import normal_tail, continuation_wakes
-            normal_tail(admin, args.port)
-            continuation_wakes(admin, args.port)
-            print("PASS WB mixed policy=2; borrowed sends, SKIP, held groups and continuations")
-            return
         left, right, _, _ = _lib.cross_owner_pair(admin, "wb-mixed:hold")
         with closing(_lib.Conn("127.0.0.1", args.port, timeout=5)) as conn:
             assert admin.must("DEBUG", "ATOMIC-COMMIT-HOLD", "1") == b"OK"
-            held = args.policy == 1 and args.small >= 2 and args.visits == 0
             try:
                 conn.raw(_lib.encode("GET", key) + _lib.encode("MSET", left, "a", right, "b"))
                 deadline = time.monotonic() + 5
                 while int(_lib.info(admin, "stats")["atomic_inflight"]) == 0:
                     assert time.monotonic() < deadline, "held group never admitted"
                     time.sleep(.001)
-                if held:
-                    retained_head(bool(select.select([conn.sock], [], [], .03)[0]))
-                else:
-                    check_replies(conn.read(), b"tiny", "bounded/half head must progress")
+                check_replies(conn.read(), b"tiny", "the finished head goes out ahead of its held neighbour")
             finally:
                 assert admin.must("DEBUG", "ATOMIC-COMMIT-HOLD", "0") == b"OK"
-            if held:
-                check_replies(conn.read(), b"tiny", "unbounded head resumes")
             check_replies(conn.read(), b"OK", "held atomic tail resumes")
-        print(f"PASS WB mixed policy={args.policy} S={args.small} D={args.visits}; borrowed sends, SKIP and hold/resume")
+        print("PASS WB mixed: borrowed sends, SKIP and hold/resume")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--port", type=int)
-    parser.add_argument("--policy", type=int)
-    parser.add_argument("--small", type=int)
-    parser.add_argument("--visits", type=int)
     args = parser.parse_args()
     self_test() if args.self_test else run(args)

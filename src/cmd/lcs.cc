@@ -1,14 +1,19 @@
 // lcs.cc — the LCS dynamic program, its option grammar, and its reply shapes.
 //
 // Reply shapes were established by byte-probing a vanilla Redis 7.4 binary.
-// Allocation guards follow Redis 7.4 t_string.c (CD2). Note the reply details:
+// Allocation guards follow Redis 7.4 t_string.c. Note the reply details:
 //   - matches are emitted from the END of both strings backwards, not in reading order;
 //   - MINMATCHLEN filters the emitted runs but does NOT change the reported `len`.
 //
 // The complete table must fit the configured proto-max-bulk-len before allocation.
 #include "lcs.h"
 
+#include <algorithm>
+#include <memory>
+#include <new>
+
 #include "command.h"
+#include "../base/numeric.h"
 #include "../base/slice.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
@@ -17,45 +22,23 @@
 #include <new>
 
 namespace tomo {
-namespace {
+namespace {}  // namespace
 
-bool parse_u64(Slice s, uint64_t& out) {
-    if (!s.n) return false;
-    // Canonical decimal, as redis's string2ll: a leading zero is only legal as the whole number,
-    // so "MINMATCHLEN 05" is an integer error rather than a filter of 5.
-    if (s.p[0] == '0' && s.n != 1) return false;
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < s.n; i++) {
-        const char ch = s.p[i];
-        if (ch < '0' || ch > '9') return false;
-        const uint64_t digit = static_cast<uint64_t>(ch - '0');
-        // Bound at INT64_MAX, not UINT64_MAX: redis parses this argument as a signed long long.
-        if (value > (static_cast<uint64_t>(INT64_MAX) - digit) / 10) return false;
-        value = value * 10 + digit;
+const char* LcsOptions::error() const {
+    switch (wrong) {
+        case Wrong::Nothing:
+            return nullptr;
+        case Wrong::Number:
+            return "ERR value is not an integer or out of range";
+        case Wrong::Syntax:
+            return "ERR syntax error";
+        case Wrong::BothForms:
+            return "ERR If you want both the length and indexes, please just use IDX.";
     }
-    out = value;
-    return true;
+    return nullptr;
 }
 
-// MINMATCHLEN accepts a negative value and treats it as no filter, exactly as redis does. The
-// magnitude still has to be a canonical decimal, and "-0" is not one.
-bool parse_minmatchlen(Slice s, uint64_t& out) {
-    // The magnitude is a signed 64-bit integer on redis, so anything past INT64_MAX is an integer
-    // error rather than a very large filter.
-    if (s.n > 19) return false;
-    if (s.n && s.p[0] == '-') {
-        uint64_t ignored = 0;
-        if (s.n == 2 && s.p[1] == '0') return false;
-        if (!parse_u64(Slice(s.p + 1, s.n - 1), ignored)) return false;
-        out = 0;
-        return true;
-    }
-    return parse_u64(s, out);
-}
-
-}  // namespace
-
-bool lcs_parse_options(Op& op, LcsOptions& out) {
+void lcs_parse_options(const Op& op, LcsOptions& out) {
     out = LcsOptions{};
     for (uint32_t i = 3; i < op.argc(); i++) {
         if (op.arg(i).eq_icase("len")) {
@@ -64,36 +47,70 @@ bool lcs_parse_options(Op& op, LcsOptions& out) {
             out.idx = true;
         } else if (op.arg(i).eq_icase("withmatchlen")) {
             out.withmatchlen = true;
-        } else if (op.arg(i).eq_icase("minmatchlen")) {
-            if (i + 1 >= op.argc()) {
-                reply_syntax(op.sink());
-                return false;
+        } else if (op.arg(i).eq_icase("minmatchlen") && i + 1 < op.argc()) {
+            // A signed 64-bit integer, as in Redis; a negative one filters nothing.
+            int64_t length = 0;
+            if (!parse_canonical_i64(op.arg(++i), length)) {
+                out.wrong = LcsOptions::Wrong::Number;
+                return;
             }
-            if (!parse_minmatchlen(op.arg(i + 1), out.minmatchlen)) {
-                reply_err(op.sink(), "ERR value is not an integer or out of range");
-                return false;
-            }
-            i++;
+            out.minmatchlen = length < 0 ? 0 : static_cast<uint64_t>(length);
         } else {
-            reply_syntax(op.sink());
-            return false;
+            out.wrong = LcsOptions::Wrong::Syntax;
+            return;
         }
     }
-    if (out.len && out.idx) {
-        reply_err(op.sink(), "ERR If you want both the length and indexes, please just use IDX.");
-        return false;
-    }
-    return true;
+    if (out.len && out.idx) out.wrong = LcsOptions::Wrong::BothForms;
 }
 
-bool lcs_compute(const std::string& a, const std::string& b, const LcsOptions& options,
-                 LcsResult& out, const char*& error) {
+namespace {
+
+// The table and where its two passes stand.
+struct LcsTable {
+    const std::string& a;
+    const std::string& b;
+    const size_t n = a.size(), m = b.size(), cols = m + 1;
+    std::unique_ptr<uint32_t[]> cells;  // not zeroed at once: up to half a gigabyte
+    size_t i = 0, j = 0;
+    uint32_t& at(size_t row, size_t col) { return cells[row * cols + col]; }
+
+    // Up to `limit` cells more, row by row; answers how many.
+    uint64_t fill(uint64_t limit) {
+        uint64_t done = 0;
+        while (done < limit && i <= n) {
+            const size_t end = j + std::min<uint64_t>(limit - done, cols - j);
+            done += end - j;
+            if (!i) {
+                std::fill(&at(0, j), &at(0, 0) + end, 0u);
+            } else {
+                uint32_t* const row = &at(i, 0);
+                const uint32_t* const above = &at(i - 1, 0);
+                const char ch = a[i - 1];
+                if (!j) row[j++] = 0;
+                for (; j < end; ++j)
+                    row[j] = ch == b[j - 1] ? above[j - 1] + 1 : std::max(above[j], row[j - 1]);
+            }
+            j = end;
+            if (j == cols) {
+                j = 0;
+                ++i;
+            }
+        }
+        return done;
+    }
+};
+
+}  // namespace
+
+LongWork lcs_compute(const std::string& a, const std::string& b, const LcsOptions& options,
+                     LcsResult& out, const char*& error) {
     out = LcsResult{};
     error = nullptr;
-    const size_t n = a.size(), m = b.size();
+    LcsTable table{a, b};
+    const size_t n = table.n, m = table.m;
     if (n >= UINT32_MAX - 1 || m >= UINT32_MAX - 1) {
         error = "ERR String too long for LCS";
-        return false;
+        co_return;
     }
 
     // (n+1) x (m+1) of uint32_t. The traceback needs the whole table, so there is no two-row trick
@@ -102,29 +119,25 @@ bool lcs_compute(const std::string& a, const std::string& b, const LcsOptions& o
     const size_t rows = n + 1, cols = m + 1;
     if (rows > SIZE_MAX / cols || rows * cols >= SIZE_MAX / sizeof(uint32_t)) {
         error = "ERR Insufficient memory, failed allocating transient memory for LCS";
-        return false;
+        co_return;
     }
     if (rows * cols * sizeof(uint32_t) > command_proto_max_bulk_len_configured()) {
         error = "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len";
-        return false;
+        co_return;
     }
-    if (n == 0 || m == 0) return true;
-    uint32_t* table = nullptr;
-    try {
-        table = new uint32_t[rows * cols]();
-    } catch (const std::bad_alloc&) {
+    if (n == 0 || m == 0) co_return;
+    table.cells.reset(new (std::nothrow) uint32_t[rows * cols]);
+    if (!table.cells) {
         error = "ERR Insufficient memory, failed allocating transient memory for LCS";
-        return false;
+        co_return;
     }
-    auto at = [&](size_t i, size_t j) -> uint32_t& { return table[i * cols + j]; };
+    uint64_t left = co_await slices::LcsCell;
+    while (table.i <= n) {
+        const uint64_t done = table.fill(left);
+        left = co_await Units{done};
+    }
 
-    for (size_t i = 1; i <= n; i++)
-        for (size_t j = 1; j <= m; j++)
-            at(i, j) = (a[i - 1] == b[j - 1])
-                           ? at(i - 1, j - 1) + 1
-                           : (at(i - 1, j) >= at(i, j - 1) ? at(i - 1, j) : at(i, j - 1));
-
-    out.length = at(n, m);
+    out.length = table.at(n, m);
 
     // Traceback from the bottom-right corner. Emitting as we walk gives redis's ordering for free:
     // the first reported match is the one nearest the end of both strings.
@@ -146,31 +159,38 @@ bool lcs_compute(const std::string& a, const std::string& b, const LcsOptions& o
         }
         run = 0;
     };
-    while (i > 0 && j > 0) {
-        if (a[i - 1] == b[j - 1]) {
-            if (want_value) reversed.push_back(a[i - 1]);
-            if (!run) {
-                run_end_a = static_cast<uint32_t>(i - 1);
-                run_end_b = static_cast<uint32_t>(j - 1);
+    const auto walk = [&](uint64_t limit) {
+        uint64_t steps = 0;
+        for (; steps < limit && i > 0 && j > 0; ++steps) {
+            if (a[i - 1] == b[j - 1]) {
+                if (want_value) reversed.push_back(a[i - 1]);
+                if (!run) {
+                    run_end_a = static_cast<uint32_t>(i - 1);
+                    run_end_b = static_cast<uint32_t>(j - 1);
+                }
+                run++;
+                i--;
+                j--;
+                continue;
             }
-            run++;
-            i--;
-            j--;
-            continue;
+            flush_run();
+            if (table.at(i - 1, j) > table.at(i, j - 1))
+                i--;
+            else
+                j--;
         }
-        flush_run();
-        if (at(i - 1, j) > at(i, j - 1))
-            i--;
-        else
-            j--;
+        return steps;
+    };
+    left = co_await slices::Merge;
+    while (i > 0 && j > 0) {
+        const uint64_t steps = walk(left);
+        left = co_await Units{steps};
     }
     flush_run();
-    delete[] table;
 
     if (want_value) {
         out.value.assign(reversed.rbegin(), reversed.rend());
     }
-    return true;
 }
 
 void lcs_reply(Op& op, const LcsOptions& options, const LcsResult& result) {
@@ -204,7 +224,8 @@ namespace {
 static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     // Two string keys, read-only, lowered by the scatter engine exactly like the other two-key
     // reads. min_arity 3 is `LCS k1 k2`; the trailing options are unbounded.
-    {"LCS", 3, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, 2, 1},
+    {"LCS", 3, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard, cmd_xshard_only,
+     1, 2, 1},
 };
 }  // namespace
 

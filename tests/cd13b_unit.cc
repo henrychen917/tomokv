@@ -29,12 +29,11 @@ struct Fixture {
         : resp3(protocol), notify(notifications), late(late_copy) {
         Config cfg;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.atomic = atomic;
         cfg.databases = kSingleDatabase ? 1 : 16;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.maxmemory = 1ull << 30;
         cfg.maxmemory_policy = MaxmemoryPolicy::AllKeysLfu;
         cfg.save.clear();
@@ -71,7 +70,7 @@ struct Fixture {
             const int sid = state.groups[i].shard;
             const auto tid = server.worker_of_shard(sid);
             configure(server.shard(sid));
-            server.shard(sid).set_cached_now_ms(now_realtime_ms(), 0);
+            server.shard(sid).set_cached_now_ms(now_realtime_ms());
             require(xshard_execute(Task{&client, 0, sid, &state}, server.shard(sid), op, tid) ==
                         ScatterTaskResult::Complete,
                     "owner phase completed without retries");
@@ -151,7 +150,7 @@ struct Fixture {
             const auto sid = first > 0 ? server.router().shard_of(op.hash) : 0;
             auto& shard = server.shard(sid);
             configure(shard);
-            shard.set_cached_now_ms(now_realtime_ms(), 0);
+            shard.set_cached_now_ms(now_realtime_ms());
             op.shard = sid;
             op.spec->handler(shard, op);
         }

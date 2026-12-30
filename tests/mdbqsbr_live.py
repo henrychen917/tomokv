@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import source_tokens as cpp
 import resource
 import signal
 import socket
@@ -27,8 +26,7 @@ from _lib import Conn, info, lbsignals, wait_ready
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = 8
-TICK = int(cpp.search(r'kWaitTimeoutMs = (\d+)',
-                    cpp.read(ROOT / 'src/net/uring.h')).group(1)) / 1000
+TICK = 1 / 10  # an idle worker looks up at least hz times a second (default 10)
 GRACE = 2 * TICK * (WORKERS + 1)
 SHUTDOWN = 3 * GRACE
 
@@ -94,12 +92,10 @@ def no_core_dump():
 
 
 def build_command(binary, args):
-    """Match gate boot_fused: role ratios apply only to split mode."""
+    """Match the fused geometry of the gate."""
     command = ['taskset', '-c', args.cores, str(binary), '--bind', '127.0.0.1',
                '--port', str(args.port), '--thread-mode', args.mode,
                '--shards', '16']
-    if args.mode == '2s':
-        command += ['--ratio', '6:2']
     command += ['--databases', '16', '--read-local', str(args.read_local),
                 '--atomic', str(args.atomic), '--enable-debug-command', 'yes',
                 '--save', '', '--protected-mode', 'no']
@@ -201,17 +197,16 @@ def run_case(binary, args, case, arm, attempt):
         require(len(topology.threads) == WORKERS and len(topology.shards) == 16,
                 'boot did not preserve gate geometry')
         roles = [thread.role for thread in topology.threads]
-        require((roles.count('io') == 6 and roles.count('ex') == 2) if args.mode == '2s'
-                else roles.count('fused') == WORKERS, 'boot did not preserve the requested ratio')
+        require(roles.count('fused') == WORKERS, 'boot did not preserve the requested ratio')
         require(admin.cmd('CONFIG', 'GET', 'databases') == [b'databases', b'16'],
                 'boot did not enable sixteen databases')
         if arm != 'production':
-            markers = re.findall(r'mdbqsbr worker=t(\d+) os_tid=(\d+) tick_ms=(\d+) grace_ms=(\d+)',
+            markers = re.findall(r'mdbqsbr worker=t(\d+) os_tid=(\d+) tick_ms=(\d+)',
                                  (directory / 'server.log').read_text(errors='replace'))
             require(sorted(int(row[0]) for row in markers) == list(range(WORKERS)),
                     'the positive/negative twin did not arm its long-park schedule')
-            require(all(int(row[2]) == round(TICK * 1000) and int(row[3]) == round(GRACE * 1000)
-                        for row in markers), 'binary/test cadence mismatch')
+            require(all(int(row[2]) == round(TICK * 1000) for row in markers),
+                    'binary/test cadence mismatch')
             result['participants'] = {row[1]: f't{row[0]}' for row in markers}
         booting = False
         if case == 'disconnect':
@@ -262,22 +257,15 @@ def run_case(binary, args, case, arm, attempt):
             if index:
                 result[f'parked_before_{index}'] = wait_parked(proc)
             begin = time.monotonic()
-            try:
-                reply = admin.cmd('SWAPDB', 0, 1)
-            except socket.timeout:
-                require(arm == 'no-wake' and proc.poll() is None,
-                        'SWAPDB timed out without the intended live negative')
-                result['expected_timeout'] = True
-                result['timeout_at_swap'] = index
-                result['parked_at_timeout'] = park_snapshot(proc.pid)
-                require(set(result['parked']) & set(result['parked_at_timeout']),
-                        'no original parked participant remained at the negative timeout')
-                break
+            reply = admin.cmd('SWAPDB', 0, 1)
             require(reply == b'OK' and time.monotonic() - begin <= GRACE,
                     'SWAPDB missed its reply deadline')
             replies.append(time.monotonic() - begin)
         else:
-            require(arm != 'no-wake', 'no-wake control answered: missing wake was not detected')
+            # Every worker looks up by itself some 30 times a second, so without the wakes a swap
+            # still ends, but it waits for the last of the eight: 20 to 100 ms.
+            require((max(replies) >= TICK / 10) == (arm == 'no-wake'),
+                    f'{arm}: swaps took {[round(1000 * r) for r in replies]} ms')
             if case == 'load':
                 deadline = time.monotonic() + GRACE
                 while counts[0] <= baseline and not failures:
@@ -333,7 +321,7 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--parked-binary', type=Path, required=True)
     parser.add_argument('--no-wake-binary', type=Path, required=True)
-    parser.add_argument('--mode', choices=['1s', '2s'], required=True)
+    parser.add_argument('--mode', choices=['1s'], required=True)
     parser.add_argument('--read-local', type=int, choices=[0, 1], required=True)
     parser.add_argument('--atomic', type=int, choices=[0, 1], required=True)
     parser.add_argument('--cores', type=cpus, required=True)

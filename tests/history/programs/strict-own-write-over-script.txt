@@ -1,0 +1,18 @@
+# A script changes k0 and k1. Before everybody can see it, another connection changes k0 as well and reads both: k0 with the script, k1
+# without it.
+# modes: strict strict-reorder strict-readlocal strict-epoll
+# tries: 300
+place 0:0 1:0 0:0 1:0
+hook ATOMIC-COMMIT-DELAY 369
+hook SCRIPT-STAGE-DEFER 214
+databases 2
+c1 +181 COPY k3 k2 REPLACE ; EVAL @incr 2 k1 k0 1
+c1 +0 EVAL @some 1 k0 0 ; MSETNX k3 814 k2 814 ; EVAL @incr 1 k0 1
+c2 +193 COPY k1 k0 ; MSETNX k2 817 k3 817 ; EVAL @append 2 k3 k2 18
+c2 +0 EVAL @set 1 k0 919 ; COPY k3 k2
+c3 +95 EVAL @append 2 k1 k0 21
+c3 +0 EVAL @incr 1 k2 1 ; COPY k0 k1 REPLACE ; COPY k2 k3 REPLACE ; EVAL @set 2 k0 k1 925
+c4 +0 COPY k1 k0 ; EVAL @last 1 k0 27 ; MSETNX k2 828 k3 828 ; EVAL @append 2 k2 k3 29 ; COPY k1 k0 REPLACE
+c5 +0 EVAL @incr 1 k0 1 ; MGET k0 k1 ; MGET k1 k0 ; COPY k0 k1 ; EVAL @append 2 k3 k2 35
+c6 +175 COPY k1 k0 REPLACE ; EXISTS k0 k1 ; MSETNX k2 838 k3 838 ; MSETNX k3 839 k2 839 ; EVAL @set 2 k2 k3 940
+end

@@ -9,10 +9,17 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "../base/slice.h"
+#include "../core/climon_mask.h"
+#include "../core/pubsub_event.h"
 
 namespace tomo {
 
@@ -25,8 +32,27 @@ class Shard;
 class ThreadCtx;
 class Ring;
 class LoopSignals;
+struct KvObj;
 struct ScatterState;
+struct NotifyPlace;
 struct PubSubNotificationChain;
+
+inline constexpr std::string_view kEventHeads[] = {"__keyspace@", "__keyevent@"};  // by route
+
+// Every key in a database can produce every event kind. Hash their common part so the two
+// publications of a change can go through one home, even when a subscriber listens to both.
+// Subscription, explicit PUBLISH, NUMSUB and moves must all use the same choice.
+inline Slice notify_home_key(Slice channel) {
+    const auto name = channel.sv();
+    static_assert(kEventHeads[0].size() == kEventHeads[1].size());
+    if (name.starts_with(kEventHeads[0]) || name.starts_with(kEventHeads[1])) {
+        const auto db = name.substr(kEventHeads[0].size());
+        size_t n = 0;
+        while (n < db.size() && db[n] >= '0' && db[n] <= '9') ++n;
+        if (n && db.substr(n).starts_with("__:")) return Slice(db.data(), n);
+    }
+    return channel;
+}
 
 inline constexpr uint32_t NOTIFY_KEYSPACE = 1u << 0;
 inline constexpr uint32_t NOTIFY_KEYEVENT = 1u << 1;
@@ -219,6 +245,15 @@ enum class NotifyEventId : uint8_t {
 // Independent of pub/sub configuration; only armed handlers call this observer.
 void watch_record_modified(Shard&, Slice);
 bool watch_notification_mutates(NotifyEventId);
+void log_record_effect();  // watch_modified.h
+bool log_effect_wanted();
+// A change that WATCH does not see: what belongs to a stream and is none of its entries.
+constexpr bool notify_group_change(NotifyEventId event) {
+    return event == NotifyEventId::XgroupCreate || event == NotifyEventId::XgroupDestroy ||
+           event == NotifyEventId::XgroupCreateconsumer ||
+           event == NotifyEventId::XgroupDelconsumer || event == NotifyEventId::XgroupSetid ||
+           event == NotifyEventId::Xsetid;
+}
 void watch_record_notification(Shard&, NotifyEventId, Slice);
 
 struct FlatNotifySink {
@@ -231,10 +266,10 @@ struct NotifyRecord;
 struct NotifyBatch;
 std::string climon_monitor_script_format(Op& op);
 struct MonitorScriptLine {
-    uint32_t multi_order;
+    uint64_t multi_order;
     std::string line;
 };
-void notify_monitor_script(Shard& shard, Op& parent, Op& nested, uint32_t multi_order);
+void notify_monitor_script(Shard& shard, Op& parent, Op& nested, uint64_t multi_order);
 
 struct NotifyOut {
     uint32_t routes = 0;
@@ -242,44 +277,52 @@ struct NotifyOut {
     uint8_t db = 0;
     std::string key;
     uint64_t tracking_stamp = 0;
-    std::shared_ptr<std::atomic<bool>> after_set;
-};
-
-struct NotifyPendingExpiry {
-    std::string key;
-    uint8_t ns = 0;
-    std::shared_ptr<std::atomic<bool>> after_set;
+    NotifyTurn turn;  // none for an invalidation without an event
 };
 
 struct NotifyShardState {
+    // Armed script context survives the nested handler's notify wrapper.
+    Op* call_source = nullptr;
+    uint64_t call = 0;
+    uint64_t extended_unit = 0;
+    // Where the last key of the current source matched. A new context starts over.
+    const Op* arg_source = nullptr;
+    uint32_t arg_hint = 1;
     std::deque<NotifyOut> keyless;
-    std::deque<NotifyPendingExpiry> elapsed_sets;
-    // Travels with the shard's existing owner state during migration.
-    bool tracking_flush_pending = false;
+    // The last event of `keyless`: what the owner does by itself keeps its order, as the commands of
+    // one connection do.
+    std::shared_ptr<NotifyPlace> last;
 };
 
-class NotifyExecutionScope {
+// Does anybody listen to keyspace events at all?
+bool notify_any_interest();
+
+// An MSET keeps nobody from its keys. Whether it comes before or after a command that changes one of them
+// is a matter of their tickets, and the events have to follow (docs/design/keyspace-events.md). So each takes its
+// places in one step with its ticket: the MSET under the locks of all its lines, the command under this
+// one. As long as it is held no MSET that somebody hears and that has a key in this shard gets its ticket.
+// The command waits under it for the decisions that are under way (Server::Deciding): none of them may
+// record an event.
+class NotifyHold {
 public:
-    // Pointer form: an internal fragment with no client carries no Op at all (the connection-close
-    // watch release posts exactly that). Such a fragment is always disarmed, and a disarmed scope
-    // never reads its Op, so it must not be forced to invent a reference.
-    NotifyExecutionScope(Shard& shard, Op* op, bool active, uint32_t order_base = 0);
-    NotifyExecutionScope(Shard& shard, Op& op, bool active, uint32_t order_base = 0)
-        : NotifyExecutionScope(shard, &op, active, order_base) {}
-    ~NotifyExecutionScope();
-    NotifyExecutionScope(const NotifyExecutionScope&) = delete;
-    NotifyExecutionScope& operator=(const NotifyExecutionScope&) = delete;
+    NotifyHold(Shard& shard, Op& carrier);
+    void place(uint64_t hash);
 
 private:
-    Shard* shard_ = nullptr;
-    Op* carrier_ = nullptr;
-    Op* source_ = nullptr;
-    uint32_t order_base_ = 0;
+    std::unique_lock<std::mutex> recording_, line_;
+    Server& server_;
+    std::shared_ptr<NotifyPlace> unit_;
 };
+// For the finalizer of a scattered write. If it is an MSET that somebody hears: takes its places, and
+// keeps the lines closed until the locks are dropped.
+std::vector<std::unique_lock<std::mutex>> notify_place_mset(Server& server, ScatterState& state);
+// For a script over several shards that has installed all its changes: takes its places. Until it is
+// decided nobody else changes those keys without refusing it, and no lapsed value of them is taken away.
+void notify_place_script(Server& server, ScatterState& state);
 
 // EX side.  The current carrier/source context is installed only while notifications are live.
-void notify_execute_enter(Shard& shard, Op& carrier, Op& source, uint32_t order_base = 0);
-void notify_execute_source(Shard& shard, Op& source, uint32_t order_base = 0);
+void notify_execute_enter(Shard& shard, Op& carrier, Op& source, uint64_t order_base = 0);
+void notify_execute_source(Shard& shard, Op& source, uint64_t order_base = 0);
 void notify_execute_leave(Shard& shard);
 void notify_execute_handler(Shard& shard, Op& op, void (*handler)(Shard&, Op&));
 bool notify_record_slow(Shard& shard, Op& source, uint32_t mask, uint32_t cls, NotifyEventId event,
@@ -292,9 +335,12 @@ bool notify_record_keyless_slow(Shard& shard, uint32_t mask, uint32_t cls, Notif
 template <typename ShardLike>
 inline bool notify_record(ShardLike& shard, Op& source, uint32_t cls, NotifyEventId event,
                           Slice key, bool report_watch = true) {
-    if constexpr (requires { shard.has_watches(); })
+    if constexpr (requires { shard.has_watches(); }) {
         if (report_watch && watch_notification_mutates(event))
             watch_record_notification(shard, event, key);
+        else if (notify_group_change(event))
+            log_record_effect();
+    }
     const uint32_t mask = shard.notify_mask();
     const bool observed = (mask & NOTIFY_OBSERVERS) && (NOTIFY_ALL & cls);
     if (__builtin_expect((mask & cls) == 0 && !observed, true)) return false;
@@ -318,16 +364,29 @@ inline bool notify_record_keyless(ShardLike& shard, uint32_t cls, NotifyEventId 
     if (!routes) return save_observed;
     return notify_record_keyless_slow(shard, routes, cls, event, key);
 }
+// A channel or pattern got its first subscriber at one of its homes, or lost the last one there.
+// Names no event can reach are ignored.
+void notify_subscription(const std::string& name, bool pattern, bool added);
 // A NotPossible overwrite probe can reap before insert_notify sees the old key.
 void notify_overwrite_expiry(Shard& shard, uint64_t expired_before, Slice key);
 // Empty image application distinguishes explicit STORE deletion from expiry.
 void notify_erase_image(Shard& shard, uint64_t hash, Slice key, bool suppress_del);
-// An elapsed SET's active-expiry chain follows its set/expire publication chain.
-void notify_elapsed_set(Shard& shard, Op& op, Slice key);
 bool notify_flat_enabled(void* shard, uint32_t cls);
 void notify_flat_emit(void* shard, uint32_t cls, NotifyEventId event, Slice key);
-void notify_bind_flat_store(const FlatStore* store, FlatNotifySink* sink);
+void notify_bind_flat_store(FlatStore* store, FlatNotifySink* sink);
 void notify_flat_store_emit(const FlatStore* store, uint32_t cls, NotifyEventId event, Slice key);
+// A lookup is about to delete this elapsed key. Every such delete passes here, whichever lookup
+// it is, so each reports exactly one Expired.
+void notify_flat_store_reap(uint16_t binding, Slice key);
+// While version records live, a lookup leaves an elapsed value in place. The version installed
+// over it is then its expiry, if that version's unit commits. `state`: what the key held before it
+// (FlatStore::atomic_state_before), which is not always what the write has found in the table.
+void notify_state_over(Shard& shard, Op* source, uint64_t hash, Slice key, const KvObj* state);
+// The same for a write that has no record yet and has displaced `in_table`.
+void notify_displaced(Shard& shard, Op* source, uint64_t hash, Slice key, KvObj* in_table);
+// The same for an MSET that no claims protect, with the record that it is preparing. It has not looked at the
+// key and asks for its state only if the lifetime of `in_table` is over.
+void notify_mset_displaced(Shard& shard, void* prepared, uint64_t hash, Slice key, KvObj* in_table);
 
 // The registry points at this wrapper only in its armed shadow row. Context setup, mask reads, and
 // recording therefore have no representation in the clean handler specialization or ExLoop.
@@ -338,32 +397,55 @@ void notify_handler(Shard& shard, Op& op) {
 
 // Lane B: one bounded executor pass, using a non-blocking marker post to the nearest/home IO.
 uint32_t notify_ex_pass_entry(Server& server, Shard& shard, uint32_t producer, ThreadCtx& thread,
-                              Ring& ring, LoopSignals& signals);
+                              Ring& ring, LoopSignals& signals, uint32_t limit = UINT32_MAX);
+// Fix the byte limit of this EXEC before a child can change it.
+void notify_open_root(Shard& shard);
 
 // Tracking-only certificates. No locked structure carries this state.
 uint64_t tracking_clock_observe();
 uint64_t tracking_clock_commit();
+// The IOs that hold this key, or a BCAST prefix. Call it after the change is visible.
+ClimonIoMask tracking_route(Slice key);
 void tracking_observe_read(Shard& shard, Op& op);
 void tracking_execute_read(Shard& shard, Op& op);
-void tracking_observe_local(Server& server, Op& op);
+void tracking_observe_local(Server& server, Op& op, uint64_t stamp);
 // A parked XREAD's owner found it ready and captured its reply: that capture's certificate.
 void tracking_observe_wake(Shard& shard, Op& op);
 // A script's read-only command read this declared key; it enrolls at the script's retirement.
-void tracking_note_script_read(Op& parent, Slice key);
+void tracking_note_script_read(Op& parent, Slice key, uint64_t call);
 void notify_tracking_commit(Op& op);
 
 // IO retirement.  Special states surrender their batch before their existing destructor runs.
 NotifyBatch* notify_take_batch(Op& op);
+// Nobody is told of a change that the next read cannot find yet. The default order acknowledges a write
+// before the watermark has passed its ticket. Who dropped a copy in that moment would read the old value
+// again, and no second word comes. It waits for a few instructions of other commits (atomic_commit_reach).
+// Strict order replies behind the watermark.
+void notify_shown_first(Server& server, const Client& client, const Op& op);
+// The events of a command that is over, once its changes are shown.
+NotifyBatch* notify_take_shown(Server& server, const Client& client, Op& op);
 void notify_tracking_multi_writes(IoLoop& loop, NotifyBatch* batch, uint64_t writer,
-                                  uint32_t order);
-std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_chain(
-    NotifyBatch* batch, uint64_t writer, uint32_t order);
-uint64_t notify_tracking_read_stamp(NotifyBatch* batch, Slice key, uint32_t order);
-std::shared_ptr<PubSubNotificationChain> notify_multi_before(Server& server, NotifyBatch* batch,
-                                                             uint32_t order);
-void notify_retire_batch_entry(IoLoop& loop, NotifyBatch* batch, uint64_t writer_id = 0);
+                                  uint64_t order);
+std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_chain(NotifyBatch* batch,
+                                                                     uint64_t writer,
+                                                                     uint64_t order);
+std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_stage(
+    std::atomic<NotifyBatch*>& slot, uint64_t writer, uint64_t order);
+struct MultiExecState;
+using MultiTrackingVisitor = void (*)(void*, Op&, bool, bool, bool, bool&, uint64_t);
+void multi_tracking_visit(MultiExecState&, void*, MultiTrackingVisitor);
+uint64_t notify_tracking_read_stamp(NotifyBatch* batch, Slice key, uint64_t unit,
+                                    uint64_t call = 0);
+uint64_t notify_tracking_plain_stamp(Op& op, Slice key, uint64_t call);
+std::shared_ptr<PubSubNotificationChain> notify_multi_before(Client& client, Server& server,
+                                                             NotifyBatch* batch, uint64_t order);
+// A message or a stage that a command of this connection sends comes behind the connection's events.
+void notify_behind_connection(Client& client, PubSubNotificationChain& chain);
+// `client`: the connection that got to these events, if they come from one.
+void notify_retire_batch_entry(IoLoop& loop, NotifyBatch* batch, uint64_t writer_id = 0,
+                               Client* client = nullptr);
 void notify_discard_batch(NotifyBatch* batch);
-void notify_discard_speculative(std::atomic<NotifyBatch*>& slot);
+void notify_discard_speculative(std::atomic<NotifyBatch*>& slot, uint64_t writer_id);
 void notify_abort_op(Op& op);
 void notify_xshard_finished(Shard& shard, Op& op, ScatterState& state);
 

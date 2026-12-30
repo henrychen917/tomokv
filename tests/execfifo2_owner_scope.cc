@@ -12,13 +12,13 @@ using namespace tomo;
 #define EXEC1S_NSM "4tomo"
 #endif
 extern "C" void production_split(void*, const Task*, unsigned) asm(
-    "_ZN" EXEC1S_NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" EXEC1S_NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void production_fused(void*, const Task*, unsigned) asm(
-    "_ZN" EXEC1S_NSM "7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" EXEC1S_NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" unsigned retry_split(void*) asm("_ZN" EXEC1S_NSM
-                                           "7ExLoopTILb0EE21service_multi_retriesILb0EEEjv");
+                                           "6ExLoop21service_multi_retriesILb0EEEjv");
 extern "C" unsigned retry_fused(void*) asm("_ZN" EXEC1S_NSM
-                                           "7ExLoopTILb1EE21service_multi_retriesILb0EEEjv");
+                                           "6ExLoop21service_multi_retriesILb0EEEjv");
 [[gnu::noinline]] void scope_begin() { asm volatile("" ::: "memory"); }
 [[gnu::noinline]] void scope_end() { asm volatile("" ::: "memory"); }
 namespace tomo {
@@ -51,17 +51,16 @@ struct CoreConcurrencyTest {
         if constexpr (Fused)
             need(server.placement_.build_fused(server.topo_, place.c_str()));
         else
-            need(server.placement_.build_even(server.topo_, 6, 2));
-        need(server.placement_.reserve_runtime_roles(8));
+            need(server.placement_.build_fused(server.topo_, nullptr));
+        need(server.placement_.total_threads() == 8);
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = 16;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = 0;
         cfg.atomic = atomic;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         cfg.slowlog_log_slower_than = -1;
         cfg.latency_monitor_threshold = 0;
@@ -69,7 +68,7 @@ struct CoreConcurrencyTest {
         command_bind_server(&server);
         std::string error;
         need(acl_initialize(server, cfg, error));
-        auto owners = std::make_unique<ExLoopT<Fused>[]>(8);
+        auto owners = std::make_unique<ExLoop[]>(8);
         for (unsigned tid = 0; tid < 8; ++tid) {
             auto& thread = server.thread(tid);
             need(Fused ? thread.init_task_inbox_local_fused()

@@ -94,13 +94,15 @@ void buffers() {
     Client c(-1);
     size_t avail = 0;
     char* dst = c.read_space(2 * 1024 * 1024, avail, true, 512ull << 20, 1 << 20);
-    check(dst && avail == (1 << 20) + 1 && c.rcap() == avail,
-          "NET1: query cap bounds allocation including one overflow byte");
+    check(dst && avail == (1 << 20) && c.rcap() == avail, "NET1: query cap bounds allocation");
     dst[0] = '*';
     c.commit_read(1 << 20);
     check(!c.query_buffer_exceeded(1 << 20), "query limit equality is legal");
-    check(c.read_space(16384, avail, false, 512ull << 20, 1 << 20) && avail == 1,
-          "last overflow byte offered without growth");
+    check(!c.read_space(16384, avail, true, 512ull << 20, 1 << 20) && !avail,
+          "NET1: what may be complete commands stops at the limit");
+    c.note_partial(c.rlen());
+    check(c.read_space(16384, avail, true, 512ull << 20, 1 << 20) && avail == 1,
+          "NET1: an incomplete command at the limit is offered one overflow byte");
     c.commit_read(1);
     check(c.query_buffer_exceeded(1 << 20), "NET1: query limit overflow detected");
     check(!c.read_space(16384, avail, true, 512ull << 20, 1 << 20) && !avail,
@@ -182,10 +184,14 @@ void frontier() {
           "N4: payload fixture suspends after decoded header");
     payload.suspend_multibulk();
     char* dst = payload.read_space(limit + 1, avail, true, 512ull << 20, limit);
-    check(dst && avail == limit + 1, "N4: payload cap allows exactly one overflow byte");
-    std::memset(dst, 'x', limit + 1);
+    check(dst && avail == limit, "N4: a payload is offered the limit first");
+    std::memset(dst, 'x', limit);
     payload.commit_read(limit);
     check(!payload.query_buffer_exceeded(limit), "N4: unparsed payload equality is legal");
+    payload.note_partial(payload.rlen());
+    dst = payload.read_space(limit + 1, avail, true, 512ull << 20, limit);
+    check(dst && avail == 1, "N4: payload cap allows exactly one overflow byte");
+    *dst = 'x';
     payload.commit_read(1);
     check(payload.query_buffer_exceeded(limit), "N4: unparsed payload overflow closes");
 
@@ -213,11 +219,11 @@ void frontier() {
         edge.suspend_multibulk();
         check(edge.multibulk_frontier().next == header.size(),
               "N4: cap-equality fixture has a real saved prefix");
-        const size_t tail = Client::kMinRecv / 2;
+        const size_t tail = 1024;
         const size_t fill = initial - tail - edge.rlen();
         std::memset(edge.rbuf() + edge.rlen(), 'x', fill);
         edge.commit_read(fill);
-        dst = edge.read_space(initial, avail, may_grow, 512ull << 20, initial - 1);
+        dst = edge.read_space(initial, avail, may_grow, 512ull << 20, initial);
         if (may_grow) {
             check(dst && edge.rcap() == initial + header.size() && avail == tail + header.size(),
                   "N4: cap equality restores frontier growth and exact-limit short receive");
@@ -318,14 +324,20 @@ struct NetcmdRegression {
         op.spec->handler(shard, op);
         return std::string(op.reply.data(), op.reply.size());
     }
-    static void config() {
-        Server server;
-        ThreadCtx self;
-        IoLoop loop;
+    static void init_config(Server& server) {
         server.live_config_version_.store(2);
         server.live_config_committed_ = server.capture_live_config(2);
         server.live_config_mailboxes_ = std::make_unique<LiveConfigMailbox[]>(1);
         server.live_config_mailboxes_[0].init(server.live_config_committed_);
+        server.script_time_state_ = std::make_unique<ScriptTimeState>();
+        server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(1);
+        check(server.init_dispatch(), "initialize the parser dispatch image");
+    }
+    static void config() {
+        Server server;
+        ThreadCtx self;
+        IoLoop loop;
+        init_config(server);
         server.shards_.push_back(std::make_unique<Shard>());
         Shard& shard = *server.shards_[0];
         shard.init_private(&server, 0, TypeLimits{}, StreamLimits{});
@@ -372,6 +384,7 @@ struct NetcmdRegression {
     }
     static void inline_close() {
         Server server;
+        init_config(server);
         ThreadCtx self;
         IoLoop loop;
         loop.srv_ = &server;

@@ -66,13 +66,15 @@ def inline_attack(admin, host, port):
     require(admin.must("CONFIG", "GET", "requirepass") == [b"requirepass", b""],
             "NET1 witness requires a disposable server without a password")
     owner = admin.must("DEBUG", "IO-THREAD")
-    victim = None
+    victim, others = None, []  # stay open: the worker with the fewest connections gets the next
     for _ in range(128):
         candidate = _lib.Conn(host, port, timeout=3)
         if candidate.must("DEBUG", "IO-THREAD") == owner:
             victim = candidate
             break
-        candidate.close()
+        others.append(candidate)
+    for other in others:
+        other.close()
     require(victim is not None, "NET1: bounded discovery found no same-owner connection")
     ident = victim.must("CLIENT", "ID")
     baseline = statistics.median(ping_samples(admin, 32))

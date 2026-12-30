@@ -56,14 +56,14 @@ def main():
     control = ROOT/'build/rl12pub/negative-control-kill-release'
     receipt = json.loads((control/'build.json').read_text())
     assert hashlib.sha256(Path(receipt['binary']).read_bytes()).hexdigest() == receipt['sha256']
-    candidate = ROOT/'build/split-units'
-    subprocess.run(['make', '-C', str(candidate), 'TOMO_SPLIT_BUILD=1', 'TOMO_SPLIT_TREE=1',
+    candidate = ROOT
+    subprocess.run(['make', '-C', str(candidate),
                     'BUILD_ROOT=build', '-q', 'build/strictorder-unit'], check=True)
     rows = []
     for kind, source in [('candidate', candidate), ('negative-control', control/'source')]:
         trial = out/kind; trial.mkdir(exist_ok=True)
         binary = build(source, receipt['commands'], trial, a.build_cores)
-        for mode in ('1s', 'read-local', 'reorder', 'combined', '2s'):
+        for mode in ('1s', 'read-local', 'reorder', 'combined'):
             for script in ('eval', 'function'):
                 logfile = trial/(mode+'-'+script+'.log')
                 with logfile.open('w') as log:

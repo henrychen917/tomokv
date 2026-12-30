@@ -182,11 +182,10 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.read_local = cfg.thread_mode == ThreadMode::Fused;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.atomic = argc == 4 ? std::atoi(argv[3]) : 1;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "owner geometry");

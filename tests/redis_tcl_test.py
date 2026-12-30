@@ -7,10 +7,69 @@ import subprocess
 import tempfile
 import unittest
 import json
+import redis_tcl
 from redis_tcl import counts, load_manifest, sha, validate_passing, ROOT
+UPSTREAM = next((root for root in (Path(os.environ.get('REDIS74_ROOT', 'unused')), Path('/opt/redis74'))
+                 if (root/'tests/unit/tracking.tcl').exists()), None)
+NEEDS_UPSTREAM = unittest.skipUnless(UPSTREAM, 'no Redis 7.4.10 source tree')
 
 
 class Controls(unittest.TestCase):
+    @NEEDS_UPSTREAM
+    def test_info_still_requires_replication_in_all_and_default_only(self):
+        source = (UPSTREAM/'tests/unit/info-command.tcl').read_text()
+        changed = redis_tcl.info_replication_section(source)
+        self.assertEqual(changed.replace('master_replid:', 'master_repl_offset'), source)
+        with self.assertRaises(ValueError):
+            redis_tcl.info_replication_section(source.replace('master_repl_offset', 'missing', 1))
+        # Execute the edited assertions in order with wrong and right replies.
+        checks = [line.strip() for line in changed.splitlines() if 'master_replid:' in line]
+        self.assertEqual(len(checks), 3)
+        for i, check in enumerate(checks):
+            for field in ('role:master', 'master_replid2:0', 'master_replid:abc'):
+                script = 'proc assert {e} {puts [uplevel 1 [list expr $e]]}\nset info {'+field+'}\n'+check+'\n'
+                result = subprocess.run(['tclsh'], input=script, text=True, capture_output=True, check=True)
+                self.assertEqual(result.stdout.strip(), str(int((i != 0) == (field == 'master_replid:abc'))))
+
+    def test_only_xread_odd_tail_changes(self):
+        from redis_tcl import stream_errors
+        group = """assert_error "ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be specified." {r XREADGROUP GROUP mygroup Alice COUNT 1 STREAMS mystream }"""
+        read = """assert_error "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified." {r XREAD COUNT 1 STREAMS mystream }"""
+        original = group+'\n'+read
+        modern = stream_errors(original, True)
+        self.assertEqual(modern, group+'\n'+read.replace("ID or", "ID, '+', or"))
+        self.assertEqual(stream_errors(modern, False), original)
+        self.assertEqual(stream_errors(original, False), original)
+        for invalid in (group, original+read):
+            with self.assertRaises(ValueError):
+                stream_errors(invalid, True)
+
+    @NEEDS_UPSTREAM
+    def test_admitted_lines_lose_only_the_external_tag(self):
+        manifest = json.loads((ROOT/'tests/redis_tcl_passing.json').read_text())
+        admitted = {unit: spec['external_lines'] for unit, spec in manifest['files'].items() if spec.get('external_lines')}
+        self.assertTrue(admitted)
+        for unit, lines in admitted.items():
+            source = (UPSTREAM/'tests'/(unit + '.tcl')).read_text()
+            before, after = source.split('\n'), redis_tcl.admit_external(source, lines).split('\n')
+            changed = [i + 1 for i, (x, y) in enumerate(zip(before, after)) if x != y]
+            self.assertEqual((len(before), lines), (len(after), changed))
+            for number in changed:
+                self.assertEqual(before[number - 1].replace('external:skip', ''), after[number - 1])
+                # A block that needs a second server stays out.
+                self.assertNotRegex(before[number - 1], r'needs:repl|start_cluster|aclfile')
+        for lines in ([0], [2], [9]):
+            with self.assertRaises(ValueError): redis_tcl.admit_external('tags {external:skip}\nplain', lines)
+
+    @NEEDS_UPSTREAM
+    def test_tracking_loses_only_the_reset_to_the_default(self):
+        source = (UPSTREAM/'tests/unit/tracking.tcl').read_text()
+        changed = redis_tcl.tracking_default(source)
+        self.assertEqual(1, source.count('\n') - changed.count('\n'))
+        self.assertEqual(source.count('config set tracking-table-max-keys') - 1,
+                         changed.count('config set tracking-table-max-keys'))
+        with self.assertRaises(ValueError): redis_tcl.tracking_default(changed)
+
     def test_external_port_probe_stays_in_slot_and_still_refuses_busy_port(self):
         from redis_tcl import slot_port_probe
         upstream = r'''
@@ -49,28 +108,29 @@ if {{$failed != {int(not success)} || $::probes ne "{probes}"}} {{exit 1}}
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_pubsub_assertion_cannot_pass_without_its_fence_receipt(self):
-        name = 'PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl'
-        row = dict(file='unit/pubsub', events=[dict(status='ok', test=name)],
-                   failed=0, error=None, complete=True, exit_code=0, pubsub_fences=1)
-        validate_passing(row, [name])
-        for count in (0, 2, None):
-            with self.subTest(count=count), self.assertRaises(ValueError):
-                validate_passing(dict(row, pubsub_fences=count), [name])
-
+        for unit, names in redis_tcl.PUBSUB_FENCED.items():
+            row = dict(file=unit, events=[dict(status='ok', test=name) for name in names],
+                       failed=0, error=None, complete=True, exit_code=0, pubsub_fences=len(names))
+            validate_passing(row, names)
+            for count in (0, len(names) - 1, len(names) + 1, None):
+                with self.subTest(unit=unit, count=count), self.assertRaises(ValueError):
+                    validate_passing(dict(row, pubsub_fences=count), names)
 
     def test_pubsub_fence_requires_the_actual_zero_count_acknowledgment(self):
         from redis_tcl import HOOK
         setup = r'''
-set ::cur_test "PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl"
+set ::cur_test "@TEST"
 set ::reads 0
 set ::last_count 0
 proc send_data_packet {args} {}
-proc punsubscribe {client {channels {}}} {return original}
+foreach name {unsubscribe punsubscribe sunsubscribe} {
+    proc $name {client {channels {}}} {return original}
+}
 proc assert_equal {expected actual} {
     if {$expected ne $actual} {error "acknowledgment count mismatch"}
 }
 proc consume_subscribe_messages {client type channels} {
-    if {$client ne "owned" || $type ne "punsubscribe" || $channels ne {chan1.* chan2.* chan3.*}} {
+    if {$client ne "owned" || $type ne "@HELPER" || $channels ne {@CHANNELS}} {
         error "wrong acknowledgment inventory"
     }
     incr ::reads 3
@@ -79,19 +139,24 @@ proc consume_subscribe_messages {client type channels} {
 '''
         check = r'''
 if {[catch {
-    if {[punsubscribe owned] ne "original" || $::reads != 3} {error "missing acknowledgment fence"}
+    if {[@HELPER owned] ne "original" || $::reads != 3} {error "missing acknowledgment fence"}
     set ::last_count 1
-    if {![catch {punsubscribe owned} failure] || $failure ne "acknowledgment count mismatch"} {
+    if {![catch {@HELPER owned} failure] || $failure ne "acknowledgment count mismatch"} {
         error "unremoved subscription passed"
     }
     set ::cur_test other
-    if {[punsubscribe owned] ne "original" || $::reads != 6} {error "unrelated helper changed"}
+    if {[@HELPER owned] ne "original" || $::reads != 6} {error "unrelated helper changed"}
 } error]} {puts stderr $error; exit 1}
 '''
-        result = subprocess.run(['tclsh'], input=setup + HOOK + check, text=True,
-            capture_output=True, env=dict(os.environ, TOMO_TCL_PUBSUB_FENCES='1'))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
+        tests = [name for names in redis_tcl.PUBSUB_FENCED.values() for name in names]
+        for test, helper, channels in zip(tests, ('unsubscribe', 'punsubscribe', 'sunsubscribe'),
+                                          ('chan1 chan2 chan3', 'chan1.* chan2.* chan3.*', 'chan1 chan2 chan3')):
+            def fill(text):
+                return text.replace('@TEST', test).replace('@HELPER', helper).replace('@CHANNELS', channels)
+            with self.subTest(helper=helper):
+                result = subprocess.run(['tclsh'], input=fill(setup) + HOOK + fill(check), text=True,
+                    capture_output=True, env=dict(os.environ, TOMO_TCL_PUBSUB_FENCES='1'))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_acl_only_admits_the_first_live_api_block_without_changing_bodies(self):
         from redis_tcl import HOOK
@@ -265,7 +330,7 @@ if {[catch {
         process.poll.return_value=None
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as directory:
             args=SimpleNamespace(output=Path(directory),port=20599,cores='32-39',
-                binary=Path('/unused'),mode='2s',baseport=20599,idle_timeout=1,
+                binary=Path('/unused'),mode='1s',baseport=20599,idle_timeout=1,
                 file_timeout=1,arm_smove=True)
             with patch.object(redis_tcl,'Conn',UnarmedClient), \
                  patch.object(redis_tcl.subprocess,'Popen',return_value=process) as spawn, \
@@ -352,6 +417,8 @@ if {[catch {
                 'malformed setup error': lambda m: spec(m).update(known_setup_errors=[dict(command='', reply='x', count=1)]),
                 'zero-count setup error': lambda m: spec(m).update(known_setup_errors=[dict(command='c', reply='x', count=0)]),
                 'isolation hides an unknown test': lambda m: spec(m).update(isolated_tests={'missing': 'setup'}),
+                'admitted line twice': lambda m: spec(m).update(external_lines=[1, 1]),
+                'admitted line is no number': lambda m: spec(m).update(external_lines=['1']),
                 'isolation without reason': lambda m: spec(m).update(isolated_tests={'a': ''}),
             }
             for name, mutate in mutations.items():

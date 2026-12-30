@@ -33,7 +33,6 @@ void IoLoop::shutdown_on_issuer() {
             std::abort();  // Never free a buffer without its kernel lifetime fence.
         }
         (void)ring_.submit_and_reap();
-        fliplisten_release_files();
     }
 }
 
@@ -75,7 +74,9 @@ void IoLoop::shutdown_clients_after_join() {
         [](void* context, Client& client, Op& op) {
             auto* loop = static_cast<IoLoop*>(context);
             NotifyBatch* notifications = nullptr;
-            if (op.has_scatter_state()) {
+            if (op.has_prebuilt_set()) {
+                l4prebuild_discard_set(op);
+            } else if (op.has_scatter_state()) {
                 notifications = notify_take_batch(op);
                 xshard_retire(
                     *loop->srv_, *loop->self_, loop->ring_, client, op, loop->scatter_pool_,
@@ -117,8 +118,7 @@ void IoLoop::shutdown_clients_after_join() {
     if (!ring_.shutdown_complete()) {
         ring_.for_each_cqe([&](io_uring_cqe* cqe) {
             const UrKind kind = ur_kind(cqe->user_data);
-            if (kind == UrKind::Accept || kind == UrKind::TlsAccept || kind == UrKind::UnixAccept ||
-                kind == static_cast<UrKind>(18)) {
+            if (kind == UrKind::Accept || kind == UrKind::TlsAccept || kind == UrKind::UnixAccept) {
                 if (cqe->res >= 0) ::close(cqe->res);
             } else if (kind == UrKind::Send) {
                 (void)wb_.on_send_complete<false>(*ur_ptr<Client>(cqe->user_data), cqe->res);
@@ -143,11 +143,14 @@ void IoLoop::shutdown_clients_after_join() {
     std::vector<Client*> accept_handoffs;
     auto keep_handoff = [&](Client* c) {
         keep(c);
-        if (srv_->cfg().accept_balance != 0 && c &&
+        // A pending TLS handoff was never installed in either worker's table.
+        if (c && c->tls_slot() == kPendingAcceptTls &&
             !c->retire_queued().load(std::memory_order_acquire))
-            accept_handoffs.push_back(c);
+            c->set_tls_slot(Client::kNoTlsSlot);
+        if (c && !c->retire_queued().load(std::memory_order_acquire)) accept_handoffs.push_back(c);
     };
-    for (Client* c : pending_handoffs_) keep_handoff(c);
+    for (const auto& [tid, waiting] : pending_handoffs_)
+        for (Client* c : waiting) keep_handoff(c);
     for (Client* c : script_busy_client_posts_) keep(c);
     // Closing clients leave clients() before their final recv/send CQE. The WB
     // slot and active set continue owning them until close_client reaches Dead.
@@ -183,6 +186,7 @@ void IoLoop::shutdown_clients_after_join() {
     // ordered prefix before it (no later reply may overtake it) and discard it
     // after the ring fence below.
     std::vector<Op*> withheld;
+    uint64_t unread_clients = 0, unread_bytes = 0;
     for (Client* c : clients) {
         c->set_recv_armed(false);
         c->set_send_inflight(false);
@@ -204,8 +208,20 @@ void IoLoop::shutdown_clients_after_join() {
                 wb_.prepare<true>(*c, submit);
                 if (submit) wb_.pump<true>(*c);
             }
+            if (const uint64_t left = c->transport_lost() ? 0 : c->buffered_output_bytes()) {
+                ++unread_clients;
+                unread_bytes += left;
+            }
         }
     }
+    // Like Redis, the stop does not wait for a peer that reads slowly, but it says what was cut:
+    // complete replies whose socket had no more room.
+    if (unread_clients)
+        std::fprintf(stderr,
+                     "shutdown: io=%u closed %llu connections with %llu reply bytes unsent "
+                     "(socket full)\n",
+                     self_->id(), static_cast<unsigned long long>(unread_clients),
+                     static_cast<unsigned long long>(unread_bytes));
     for (Op* op : withheld) op->state.store(OpState::Done, std::memory_order_relaxed);
     // Phase 5: fence kernel lifetimes, discard residual operations and free clients.
     // No callbacks below may submit work. Queue exit is the final fence for raw
@@ -216,7 +232,8 @@ void IoLoop::shutdown_clients_after_join() {
         pass->held.clear();
         pass->owned_bytes.store(0, std::memory_order_relaxed);
     }
-    if (auto* state = recv_ring_controls[self_->id()].get()) state->alternate.release();
+    msr_ring_.release();
+    if (auto* state = recv_ring_controls[self_->id()].get()) state->shutdown();
     auto release = [&](int32_t shard, const char* ptr) {
         srv_->shard(shard).store().unborrow(ptr);
     };
@@ -227,7 +244,9 @@ void IoLoop::shutdown_clients_after_join() {
         if (!c->dead()) {
             for (uint64_t id = c->rob().flush_id(); id != c->rob().dispatch_id(); ++id) {
                 Op& op = c->rob().at(id);
-                if (op.has_blocking_state())
+                if (op.has_prebuilt_set())
+                    l4prebuild_discard_set(op);
+                else if (op.has_blocking_state())
                     blocking_retire(*srv_, *c, op, *self_);
                 else if (op.has_multi_state()) {
                     // A withheld EXEC, or a Done one behind an unfinished older op
@@ -240,7 +259,7 @@ void IoLoop::shutdown_clients_after_join() {
                 } else if (op.has_scatter_state()) {
                     auto* state = op.scatter_state();
                     op.detach_scatter_state();
-                    xshard_destroy(state, scatter_pool_, self_->id());
+                    xshard_discard_joined(*srv_, state, scatter_pool_, self_->id());
                 } else if (op.has_notify_state())
                     notify_discard_batch(notify_take_batch(op));
                 else if (op.zc_ptr && op.zc_shard >= 0)
@@ -255,27 +274,26 @@ void IoLoop::shutdown_clients_after_join() {
         latency_tracking_forget_client(*c);
         delete c;
     }
+    receive_stats[self_->id()].clear();
     // Phase 6: clear owning queues and drain releases/events with every producer joined.
     // No producer remains. Dropping these references is a real join fence, not
     // a relaxation of the normal reaper's serve_pending/recv/send conditions.
     self_->clients().clear();
     active_.v.clear();
+    turns_.clear();
     dead_ready_.clear();
     dead_next_.clear();
     pending_serve_.clear();
     pending_handoffs_.clear();
     script_busy_client_posts_.clear();
     capacity_waiters_.clear();  // BUGS9: every member is a gathered client (clients())
+    self_->atomic_admission_state().queued = {};
     client_migrations_.clear();
     while (!pending_releases_.empty()) {
         auto r = pending_releases_.front();
         pending_releases_.pop_front();
         release(r.shard, r.ptr);
     }
-#if TOMO_SPLIT_BUILD
-    for (const BorrowRelease& r : flip_borrow_releases_) release(r.shard, r.ptr);
-    flip_borrow_releases_.clear();
-#endif
     // TLS MULTI retirement and pre-join send completions can already have
     // published releases. Drain every inbox here, including owners whose IO
     // destructor ran earlier; no worker remains to consume these channels.

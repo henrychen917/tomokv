@@ -3,7 +3,8 @@
 
 Every round sends one GET per shard on one connection per client-serving thread.
 DEBUG LBSIGNALS proves owner coverage and operation conservation; INFO LB proves
-both controllers are enabled and ticking. Gathers are diagnostic: the owner's
+that both controllers are enabled. Afterwards all load goes to the shards of one worker, and a shard
+or a connection must leave it: the controller was alive all the time. Gathers are diagnostic: the owner's
 thrash definition is ownership moves. No skipped or shortened assertion window.
 """
 import argparse
@@ -11,6 +12,7 @@ from collections import Counter
 from contextlib import ExitStack, closing
 import json
 from pathlib import Path
+import threading
 import time
 
 import _lib
@@ -35,9 +37,46 @@ def unmoved(before, after):
             raise AssertionError(f'stationary LB moved after stabilization: {key} {before[key]} -> {after[key]}')
 
 
-def active(before, after, rounds):
-    if not rounds or after[TICKS] <= before[TICKS]:
-        raise AssertionError('stationary LB assertion window never opened: no rounds/ticks')
+def active(rounds):
+    if not rounds:
+        raise AssertionError('stationary LB assertion window never opened: no rounds')
+
+
+def gets_relief(before, sample, overload, seconds=20):
+    """Overload one worker until a shard or a connection leaves it. False if none ever does."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        overload()
+        now = sample()
+        if any(now[key] > before[key] for key in MOTION):
+            return True
+    return False
+
+
+def overload_owner(admin, clients, count=20000):
+    """Every connection sends a long batch at once, all for shards of one worker."""
+    snap = _lib.lbsignals(admin)
+    owner = snap.shards[0].owner
+    mine = {s.sid for s in snap.shards if s.owner == owner}
+    keys = {}
+    for i in range(8192):
+        key = f'lb-absent:{i:06}'
+        sid = _lib.shard_of(admin, key)
+        if sid in mine:
+            keys.setdefault(sid, key)
+        if len(keys) == len(mine):
+            break
+    batch = b''.join(_lib.encode('GET', key) for key in keys.values()) * (count // len(keys))
+    answers = b'$-1\r\n' * (count // len(keys) * len(keys))
+
+    def run():
+        senders = [threading.Thread(target=conn.raw, args=(batch,)) for conn in clients]
+        for sender in senders: sender.start()
+        for conn in clients:
+            if conn._read(len(answers)) != answers:
+                raise AssertionError('overload reply corruption')
+        for sender in senders: sender.join()
+    return run
 
 
 def checked_ops(before, after, rounds, clients, shards):
@@ -74,10 +113,10 @@ def checked_ops(before, after, rounds, clients, shards):
 def client_threads(snap, info):
     """Cross-check the actual serving set, as lbsignals.py does for each mode."""
     mode = snap.derived['thread_mode']
-    role = {'1s': 'fused', '2s': 'io'}[mode]
+    role = 'fused'
     tids = {t.tid for t in snap.threads if t.role == role}
     count = len(tids)
-    count_field = 'lb_fused_threads' if mode == '1s' else 'lb_io_threads'
+    count_field = 'lb_fused_threads'
     if not count or not (int(snap.derived['client_threads']) ==
                          int(snap.rollups[role]['threads']) ==
                          int(info[count_field]) == count):
@@ -114,8 +153,7 @@ def attempt(host, port, seconds, number):
         tids = client_threads(snap, _lib.info(admin, 'LB'))
         if len(snap.shards) != 16 or len(snap.threads) != 8:
             raise AssertionError('stationary LB requires the gate 8-thread/16-shard geometry')
-        if _lib.info(admin, 'server').get('flip_auto') != '0':
-            raise AssertionError('stationary LB requires flip-auto 0')
+        _lib.wait_placement_idle(admin)
         keys = {}
         for i in range(8192):
             key = f'lb-hold:{number}:{i:06}'
@@ -146,7 +184,6 @@ def attempt(host, port, seconds, number):
         print(f'LB stationary owners: mode={snap.derived["thread_mode"]} '
               f'clients={sorted(clients)} shards={len(keys)}', flush=True)
         before = counters(admin)
-        initial = before
         snapshot = _lib.lbsignals(admin)
         quiet_since = time.monotonic()
         deadline = quiet_since + 60
@@ -182,7 +219,7 @@ def attempt(host, port, seconds, number):
                 elif any(after[k] != before[k] for k in MOTION):
                     quiet_since = now
                 elif now - quiet_since >= SETTLE_SECONDS:
-                    active(initial, after, rounds)
+                    active(rounds)
                     baseline = after
                     deadline = now + seconds  # a full hold starts HERE
                     print(f'LB stationary window armed: attempt {number}, hold {seconds}s', flush=True)
@@ -193,8 +230,10 @@ def attempt(host, port, seconds, number):
             return None, 'stabilization window never opened'
         after = counters(admin)
         unmoved(baseline, after)
-        active(baseline, after, hold_rounds)
+        active(hold_rounds)
         checked_ops(snapshot, _lib.lbsignals(admin), rounds, len(clients), len(keys))
+        if not gets_relief(after, lambda: counters(admin), overload_owner(admin, list(clients.values()))):
+            raise AssertionError('stationary LB: an overloaded worker got no relief')
         return dict(before=baseline, after=after, rounds=hold_rounds, seconds=seconds,
                     samples=samples, gather_delta=after[GATHERS] - baseline[GATHERS]), None
 
@@ -217,14 +256,12 @@ def self_test():
     # Real gate shapes: 8 fused client owners, or 6 IO + 2 executor owners.
     # Give noncontiguous IDs to make accidental range(count) assumptions fail.
     request = b''.join(_lib.encode('GET', f'fixture:{sid}') for sid in range(16)) * 4
-    for mode, tids, owners in (('1s', [2, 4, 6, 8, 10, 12, 14, 16], 8),
-                               ('2s', [2, 4, 6, 8, 10, 12], 2)):
-        role = 'fused' if mode == '1s' else 'io'
+    for mode, tids, owners in (('1s', [2, 4, 6, 8, 10, 12, 14, 16], 8),):
+        role = 'fused'
         base = [N(tid=tid, role=role, ops=0) for tid in tids]
-        if mode == '2s': base += [N(tid=20 + i, role='ex', ops=0) for i in range(owners)]
         snap = N(threads=base, derived=dict(thread_mode=mode, client_threads=str(len(tids))),
                  rollups={role: dict(threads=len(tids))})
-        field = 'lb_fused_threads' if mode == '1s' else 'lb_io_threads'
+        field = 'lb_fused_threads'
         assert client_threads(snap, {field: str(len(tids))}) == set(tids)
         try: client_threads(snap, {field: str(len(tids) + 1)})
         except AssertionError as error:
@@ -261,18 +298,22 @@ def self_test():
         assert [call.args[-1] for call in attempts.call_args_list] == [1, 2, 3]
     before = dict(zip((*MOTION, TICKS, GATHERS), (4, 7, 20, 9)))
     unmoved(before, dict(before, **{TICKS: 50, GATHERS: 10}))
-    active(before, dict(before, **{TICKS: 50}), 100)
+    active(100)
     for key in MOTION:
         try:
             unmoved(before, dict(before, **{key: before[key] + 1}))
         except AssertionError as error:
             assert 'moved after stabilization' in str(error)
         else: raise AssertionError('move negative control passed')
-    for after, rounds in ((before, 100), (dict(before, **{TICKS: 50}), 0)):
-        try: active(before, after, rounds)
-        except AssertionError as error:
-            assert 'window never opened' in str(error)
-        else: raise AssertionError('inactive-window negative control passed')
+    try: active(0)
+    except AssertionError as error:
+        assert 'window never opened' in str(error)
+    else: raise AssertionError('inactive-window negative control passed')
+    turns = []
+    assert gets_relief(before, lambda: dict(before, **{TICKS: 50, MOTION[0]: 4 + (len(turns) == 3)}),
+                       lambda: turns.append(1)) and len(turns) == 3
+    assert not gets_relief(before, lambda: dict(before, **{TICKS: 50}), lambda: None, .01), \
+        'a balancer that only looks passed'
     before_ops = N(shards=[N(sid=i, owner=i % 2, ops=0) for i in range(16)],
                    threads=[N(tid=i, role='fused', ops=0) for i in range(2)])
     after_ops = N(shards=[N(sid=i, owner=i % 2, ops=20) for i in range(16)],

@@ -89,11 +89,10 @@ def main(feature, battery, *, multi=False, flags=()):
     p = argparse.ArgumentParser()
     p.add_argument('--binary', default='build/tomokv')
     p.add_argument('--oracle', default=os.environ.get('GATE_DIFFER_ORACLE_BIN',
-                   str(Path(os.environ.get('REDIS74_ROOT', '/home/user/Projects/redis74')) /
+                   str(Path(os.environ.get('REDIS74_ROOT', '/opt/redis74')) /
                        'src/redis-server')))
     p.add_argument('--port', type=int, default=int(os.environ.get('GATE_PORT', 29800)))
     p.add_argument('--cores', default=os.environ.get('GATE_CORES', '48-55'))
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, default=Path('build/datafix1/proof'))
     p.add_argument('--oracle-only', action='store_true')
     args = p.parse_args()
@@ -103,7 +102,7 @@ def main(feature, battery, *, multi=False, flags=()):
     boot_locale = 'C'
     legs = [('oracle', '2s', 0, 0)] if args.oracle_only else [
         (engine, mode, local, atomic)
-        for engine in ('epoll', 'uring') for mode, local in (('2s', 0), ('1s', 0), ('1s', 1))
+        for engine in ('epoll', 'uring') for mode, local in (('1s', 0), ('1s', 1))
         for atomic in ((0, 1) if multi else (0,))]
     for engine, mode, local, atomic in legs:
         name = f'{engine}-{mode}-rl{local}-a{atomic}'
@@ -113,9 +112,7 @@ def main(feature, battery, *, multi=False, flags=()):
                       locale=boot_locale, oracle=True) as oracle:
                 target_flags = ['--shards', '16', '--databases', '1',
                                 '--thread-mode', mode, '--read-local', str(local), '--atomic', str(atomic),
-                                '--net-io', engine, '--flip-auto', '0', *flags]
-                if mode == '2s':
-                    target_flags += ['--ratio', args.ratio]
+                                '--net-io', engine, *flags]
                 target_context = contextlib.nullcontext(None) if args.oracle_only else boot(
                     args.binary, args.port, args.cores, directory / 'target', target_flags, locale=boot_locale)
                 with target_context as target, (directory / 'replies.jsonl').open('w') as receipt:

@@ -1,26 +1,40 @@
 // Periodic owner-side maxmemory enforcement, including idle CONFIG SET.
 // Kept out of the header so its victim search cannot affect command inlining.
 #include "../store/flatstore.h"
+#include "client_pause.h"
 
 namespace tomo {
-uint32_t FlatStore::evict_over_limit() {
-    if (!maxmemory_enabled_ || maxmemory_policy_ == MaxmemoryPolicy::NoEviction || snapshot_active_)
-        return 0;
-    uint32_t removed = 0;
-    for (uint32_t attempt = 0; attempt < kEvictionsPerOp && accounted_bytes() > maxmemory_limit_;
-         ++attempt) {
-        KvObj* victim = choose_victim<false>(Slice());
-        if (!victim) break;  // pinned or sparse: the next owner beat tries again
-        const Slice key = victim->key();
-        const uint64_t hash = hash_key(key);
-        (void)aof_.record_delete(key);
-        const uint32_t before = size();
-        const bool live = erase(hash, key);
-        if (size() == before) break;
-        if (live && evicted_counter_) ++*evicted_counter_;
-        ++removed;
+// The steps of memory_evict (store/memory_budget.h) for a store above its lease: the budget and
+// a look at the whole server come before any key.
+struct FlatStore::TurnEviction {
+    FlatStore& store;
+    uint64_t* tour;
+    MemoryLease& lease = store.storesize_state()->lease;
+    bool covered() { return store.lease_cover(); }
+    bool look_due() { return lease.budget && lease.look_due(); }
+    MemoryVerdict lend(uint64_t rest, MemoryVerdict most) {
+        return store.lease_lend(store.charged_bytes(), rest, {}, most);
     }
-    return removed;
+    bool evict_one() {
+        uint64_t left = store.capacity();
+        auto* victim = store.choose_victim<false>(tour ? tour : &left);
+        return victim && store.evict_selected(victim);
+    }
+};
+
+uint32_t FlatStore::evict_over_limit(uint64_t* tour) {
+    if (!eviction_due()) return 0;
+    note_deficit(0, charged_bytes());
+    hash_view_shed();
+    if (!has_evictable() || client_pause_expiry_held() ||
+        charged_bytes(ViewCharge::AfterGrace) <= maxmemory_limit_ ||
+        (atomic_pending_ && atomic_pending_->group_installing))
+        return 0;
+    TurnEviction step{*this, tour};
+    const bool evicted = memory_evict(step);
+    // A store that paid its part of a debt was above its lease until now: say when it is under.
+    if (evicted && !eviction_due()) (void)lease_cover();
+    return evicted;
 }
 
 }  // namespace tomo

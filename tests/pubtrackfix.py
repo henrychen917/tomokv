@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exact RESP regressions for the four selected pubtrackfix mechanisms.
 
-One invocation owns a gate row: Redis, then both engines/modes, both database
+One invocation owns a gate row: Redis, then both fused engines, both database
 namespaces, both atomic settings and both read-local settings. No rate assertions.
 """
 import argparse
@@ -157,16 +157,14 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--case',choices=ROOTS,required=True)
     p.add_argument('--binary',required=True);p.add_argument('--oracle',required=True)
     p.add_argument('--cores',required=True);p.add_argument('--port',type=int,required=True)
-    p.add_argument('--ratio',default='6:2');p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--output',type=Path,required=True)
     args=p.parse_args();args.output=args.output.resolve();args.output.mkdir(parents=True,exist_ok=False)
     failures=0
     for binary,oracle in ((args.oracle,True),(args.binary,False)):
         run=Run(args,binary,oracle)
-        legs=[('redis','oracle',16,1,0)] if oracle else itertools.product(('1s','2s'),('uring','epoll'),(1,16),(0,1),(0,1))
+        legs=[('redis','oracle',16,1,0)] if oracle else itertools.product(('1s',),('uring','epoll'),(1,16),(0,1),(0,1))
         variants=('foo','') if args.case==ROOTS[3] else ('foo',)
         for (mode,engine,db,atomic,local),key in itertools.product(legs,variants):
-            if mode == '2s' and local:
-                continue
             label=f'{mode}-{engine}-db{db}-a{atomic}-r{local}'
             if args.case==ROOTS[3]:label+='-'+('foo' if key else 'empty-key')
             extra=['--enable-debug-command','yes']

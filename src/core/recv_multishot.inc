@@ -1,10 +1,10 @@
 // Included inside IoLoop. Receive for plain TCP connections on the io_uring engine: one
 // IORING_RECV_MULTISHOT request per connection, fed by this loop's provided-buffer ring
-// (default auto: 64..128 x 4 KiB; setting 0: 512 x 4 KiB), switched to plain single-shot recv
-// for large receives only with setting 0 (below msr_arm). Always on; a kernel or ring
+// (auto: one funded page up to the effective submission group). A direct bridge
+// can keep streaming across full-page completions. A kernel or ring
 // that refuses it leaves the thread (or the connection) on single-shot recv. The marked
 // completion entry on_recv_multishot lives in io_loop.h so the R7 envelope mirrors its parser
-// call. --uring-recv-ring != 0 keeps multishot and optionally resizes between two groups;
+// call. Release keeps multishot and rotates groups only on idle retirement;
 // the group bit belongs to the request/FIFO until both are empty. TLS (including kTLS) and AF_UNIX connections, epoll, accept and send paths are unchanged.
 //
 // Why: a single-shot recv re-armed right after a reply usually finds no data yet, so io_uring
@@ -13,16 +13,15 @@
 //
 // Invariants (Client::msr_* in net/conn.h):
 //  - The kernel never holds a pointer into Client::rbuf. Each completion's bytes are copied into
-//    it through read_space/commit_read, the single-shot commit path, so the parser, ROB and
-//    argv Slices see exactly what a single-shot recv would have written; the read buffer still
-//    resets/grows only at ROB quiescence, while the request stays armed.
+//    it through read_space/commit_read. A switch preserves the framed prefix in its old
+//    block. A request may still be armed while these private blocks change.
 //  - recv_armed()/kMsrArmed are the Client lifetime fence and clear only on the completion
 //    without IORING_CQE_F_MORE. close (safe_to_release), reap_dead and migration wait for it
 //    exactly as for a single-shot recv; shutdown_on_issuer's cancel-all ends every request.
 //  - No byte is lost, duplicated or reordered: bytes that do not fit are parked as a slice
 //    (buffer, offset, length) at the tail of the connection's FIFO and every later completion
 //    queues behind it. A buffer returns to the ring only when the kernel is done with it and no
-//    parked slice references it (RecvBufferRing::release_if_idle). With pass-requests enabled,
+//    parked slice references it (RecvBufferRing::release_if_idle). During a parser pass,
 //    parked bytes own a copy and release their buffer immediately; FIFO and close fences persist.
 //  - Backpressure: the first parked slice cancels the request, so the socket buffer and TCP
 //    flow control hold the rest, as when the single-shot path leaves its recv unarmed. Parked
@@ -32,6 +31,11 @@
 //    (msr_bridge): re-arming multishot alone can lose the buffer race on every pass.
 //  - Parked slices never cross threads: a transfer copies them into the read buffer first
 //    (the ROB is quiescent, so the buffer may grow to the query-buffer limit).
+//  - The receive window (ReceiveCredit) says how much may be asked for, not what may be taken:
+//    what has arrived is placed. A visit that leaves more than the window allows marks the
+//    connection, and bytes that arrive for it after that end the request (msr_stop). If its
+//    parser is what holds it up, it goes on with plain receives of what the window allows
+//    (kRecvStream), until its peer sends batches of less than a page again.
     static_assert(RecvBufferRing::kNoSlice == Client::kMsrNone, "one 'no parked slice' id");
 
     unsigned msr_group(const Client* c) const { return (c->msr_flags() & Client::kMsrGroup) ? 1 : 0; }
@@ -42,41 +46,67 @@
         return group ? recv_ring_controls[self_->id()]->alternate : msr_ring_;
     }
 
-    // Register before publishing the new arming group. Old requests keep their bit until
-    // their terminal CQE AND FIFO drain; cancellation acknowledgements are never a fence.
-    [[gnu::cold, gnu::noinline]] void msr_ring_pass(uint64_t now) {
-        auto& state = *recv_ring_controls[self_->id()];
-        if (!state.automatic) return;
-        if (state.retiring >= 0) {
-            for (Client* c : self_->clients())
-                if (c->msr_armed() && msr_group(c) == unsigned(state.retiring)) msr_cancel(c);
-            if (state.can_retire()) {
-                const int rc = io_uring_unregister_buf_ring(ring_.raw(), state.retiring);
-                if (rc < 0) {
-                    RecvMultishotCounters::bump(state.failures);
-                    return;  // retain mapped storage and retry; never unmap registered buffers
-                }
-                msr_group_buffers(state.retiring).release();
-                state.retiring = -1;
-                RecvMultishotCounters::bump(state.retired);
+    // Bound the pool by the actual mapping, including ENOMEM reductions.
+    // Registration requires a power of two.
+    uint32_t msr_capacity() {
+        auto* r = ring_.raw();
+        return std::bit_floor(std::min({srv_->maxclients(), task_pass_allowance(srv_->nthreads()),
+                                        r->sq.ring_entries, r->cq.ring_entries, RecvBufferRing::kMaxEntries}));
+    }
+
+    // No group replacement on a pressure change. Only a real idle audit
+    // can recall pages still published to the kernel. An unreturned slice
+    // or original request holds the old mapping. Cancellation acks do not
+    // count. New input can use a direct receive throughout this interval.
+    [[gnu::cold, gnu::noinline]] void msr_trim(RecvRingControl& state) {
+        if (state.retry_cancel) {
+            state.retry_cancel = false;
+            for (Client* c : self_->clients()) {
+                if (!c->msr_armed() || msr_group(c) != unsigned(state.retiring)) continue;
+                msr_cancel(c);
+                if (!(c->msr_flags() & Client::kMsrCancel)) state.retry_cancel = true;
             }
         }
-        const uint32_t count = state.target(now, self_->clients().size(),
-            msr_stats_->completions.load(std::memory_order_relaxed),
-            msr_stats_->enobufs.load(std::memory_order_relaxed));
-        if (!count) return;
-        const unsigned next = state.current ^ 1;
-        if (msr_group_buffers(next).setup(ring_.raw(), count, 4096, next) < 0) {
+        state.stalled.store(msr_group_buffers(state.retiring).pinned(), std::memory_order_relaxed);
+        if (!state.can_retire()) return;
+        if (io_uring_unregister_buf_ring(ring_.raw(), state.retiring) < 0) {
             RecvMultishotCounters::bump(state.failures);
             return;
         }
-        const auto old = state.size.load(std::memory_order_relaxed);
-        state.retiring = state.current;
-        state.current = next;
-        state.size.store(count, std::memory_order_relaxed);
-        RecvMultishotCounters::bump(count > old ? state.grows : state.shrinks);
-        for (Client* c : self_->clients())
-            if (c->msr_armed() && msr_group(c) == unsigned(state.retiring)) msr_cancel(c);
+        msr_group_buffers(state.retiring).release();
+        RecvMultishotCounters::bump(state.pages_released, state.size.exchange(0));
+        RecvMultishotCounters::bump(state.retired);
+        state.retiring = -1;
+        state.current ^= 1;
+        state.stalled.store(0, std::memory_order_relaxed);
+        if (msr_group_buffers(state.current).setup(ring_.raw(), msr_capacity(), kRbufInitial,
+                                                   state.current, 1) < 0) {
+            RecvMultishotCounters::bump(state.failures);
+            msr_on_ = false;  // direct fallback, no registered group remains
+            msr_stats_->enabled.store(0, std::memory_order_relaxed);
+            return;
+        }
+        state.size.store(1, std::memory_order_relaxed);
+        RecvMultishotCounters::bump(state.registrations);
+        RecvMultishotCounters::bump(state.pages_added);
+    }
+
+    void msr_ring_pass(uint64_t) {
+        auto& state = *recv_ring_controls[self_->id()];
+        if (!msr_on_) return;
+        if (state.retiring >= 0) return msr_trim(state);
+        auto& pool = msr_group_buffers(state.current);
+        state.pass(pool, std::min(pool.count(), msr_capacity()));
+    }
+
+    void msr_idle() {
+        auto* state = recv_ring_controls[self_->id()].get();
+        if (!msr_on_ || !state || state->retiring >= 0) return;
+        state->idle();
+        if (state->retiring >= 0) {
+            state->retry_cancel = true;
+            msr_trim(*state);
+        }
     }
 
     // Boot, on this loop's issuer thread (IoLoop::init) once the ring exists. A kernel that fails
@@ -86,11 +116,12 @@
         msr_stats_ = &recv_multishot_counters[self_->id()];
         if (epoll_ || msr_ring_.active()) return;
         if (recv_multishot_supported() < 0) return;
-        const int setting = std::atoi(cfg_process_value(srv_->cfg(),
-            cfg_process_find(Slice("uring-recv-ring"))));
-        const uint32_t count = setting ? (setting < 0 ? 64 : setting) : kRecvBufCount;
-        const uint32_t size = setting ? 4096 : kRecvBufSize;
-        const int rc = msr_ring_.setup(ring_.raw(), count, size);
+        const uint32_t count = msr_capacity();
+        const uint32_t size = kRbufInitial;
+        auto state = std::unique_ptr<RecvRingControl>(new (std::nothrow) RecvRingControl);
+        // Register capacity, provide just the first page until demand arrives.
+        const uint32_t start = 1;
+        const int rc = state ? msr_ring_.setup(ring_.raw(), count, size, 0, start) : -ENOMEM;
         if (rc < 0) {
             std::fprintf(stderr,
                          "WARNING: io_uring worker %u: provided-buffer ring (%u x %u bytes) "
@@ -101,13 +132,10 @@
         msr_on_ = true;
         RecvMultishotCounters& st = *msr_stats_;
         st.enabled.store(1, std::memory_order_relaxed);
-        st.adaptive.store(setting == 0, std::memory_order_relaxed);
-        if (setting) {
-            auto state = std::make_unique<RecvRingControl>();
-            state->automatic = setting < 0;
-            state->size.store(count, std::memory_order_relaxed);
-            recv_ring_controls[self_->id()] = std::move(state);
-        }
+        state->size.store(start, std::memory_order_relaxed);
+        state->pages_added.store(start, std::memory_order_relaxed);
+        state->registrations.store(1, std::memory_order_relaxed);
+        recv_ring_controls[self_->id()] = std::move(state);
     }
 
     // One store per loop pass makes this pass's returned buffers visible to the kernel. Called
@@ -120,8 +148,11 @@
     }
 
     // Offer a buffer back to the ring once nothing (kernel or parked slice) still uses it.
-    void msr_release(Client* c, uint16_t bid) {
-        if (bid != RecvBufferRing::kDetached) (void)msr_buffers(c).release_if_idle(bid);
+    [[gnu::always_inline]] void msr_release(Client* c, uint16_t bid) {
+        if (bid == RecvBufferRing::kDetached) return;
+        auto* state = recv_ring_controls[self_->id()].get();
+        if (state) state->release(msr_buffers(c), bid);
+        else (void)msr_buffers(c).release_if_idle(bid);
     }
     uint32_t msr_slice_key(const Client* c, uint32_t index) const {
         return (msr_group(c) << 24) | index;
@@ -129,10 +160,23 @@
 
     void msr_park(Client* c, uint16_t bid, uint32_t off, uint32_t len) {
         const uint32_t index = msr_buffers(c).slice_new(bid, off, len);
+        if (index == RecvBufferRing::kNoSlice) {
+            c->fail_receive();
+            return;
+        }
         if (auto* pass = pass_request_states[self_->id()].get()) {
             const char* src = msr_buffers(c).data(bid) + off;
-            pass->parked.emplace(msr_slice_key(c, index), std::vector<char>(src, src + len));
-            pass->held[c] += len;
+            const auto key = msr_slice_key(c, index);
+            try {
+                pass->parked.emplace(key, std::vector<char>(src, src + len));
+                pass->held[c] += len;
+            } catch (const std::bad_alloc&) {
+                // No published link or byte charge yet. The completion still owns bid.
+                pass->parked.erase(key);
+                msr_buffers(c).slice_free(index);
+                c->fail_receive();
+                return;
+            }
             PassRequests::bump(pass->copies);
             PassRequests::bump(pass->copied_bytes, len);
             PassRequests::bump(pass->owned_bytes, len);
@@ -160,7 +204,7 @@
         const uint32_t next = slice.next;
         if (slice.bid == RecvBufferRing::kDetached) {
             auto& pass = *pass_request_states[self_->id()];
-            pass.consume(c, slice.len);
+            if (!pass.consume(c, slice.len)) c->output_account().broken();
             pass.parked.erase(msr_slice_key(c, index));
         }
         if (next == RecvBufferRing::kNoSlice) {
@@ -177,10 +221,10 @@
     }
 
     // Copy parked bytes into the read buffer, oldest first, while read_space offers room
-    // (growth only at ROB quiescence). Fully copied slices free their buffer references; the
+    // (including a block switch). Fully copied slices free their buffer references; the
     // returned buffers are published here. Returns the bytes committed; the caller owns the
     // query-buffer check and the parse.
-    [[gnu::noinline]] uint64_t msr_deliver(Client* c) {
+    [[gnu::noinline]] uint64_t msr_deliver(Client* c, bool transferring = false) {
         if (c->rob().quiesced()) c->reset_rbuf_at_quiescence();  // no kernel pointer into rbuf
         uint64_t total = 0;
         while (c->msr_held()) {
@@ -188,15 +232,18 @@
             auto* pass = pass_request_states[self_->id()].get();
             const bool detached = s.bid == RecvBufferRing::kDetached;
             size_t avail = 0;
-            char* dst = c->read_space(std::max<size_t>(kRbufInitial, s.len), avail,
-                                      c->rob().quiesced(), proto_max_bulk_len_,
+            // A transfer must materialize already received data on the
+            // source. Ordinary visits wait for credit just like a fresh read.
+            const auto offer = transferring ? s.len : std::min<size_t>(s.len, c->receive_room());
+            if (!offer) break;
+            char* dst = c->read_space(offer, avail, true, proto_max_bulk_len_,
                                       query_buffer_limit(*c), queued_query_bytes(*c) - (detached ? s.len : 0));
             if (!dst) break;
-            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(avail, s.len));
+            const uint32_t n = static_cast<uint32_t>(std::min(avail, offer));
             const char* src = detached ? pass->parked.at(msr_slice_key(c, c->msr_head())).data()
                                        : msr_buffers(c).data(s.bid);
             std::memcpy(dst, src + s.off, n);
-            if (detached) pass->consume(c, n);
+            if (detached && !pass->consume(c, n)) c->output_account().broken();
             c->commit_read(n);
             total += n;
             s.off += n;
@@ -215,20 +262,41 @@
     bool msr_place(Client* c, uint16_t bid, uint32_t off, uint32_t len) {
         if (__builtin_expect(c->msr_held(), false)) {
             msr_park(c, bid, off, len);
-            return msr_deliver(c) != 0;
+            return !c->receive_failed() && msr_deliver(c) != 0;
         }
         if (c->rob().quiesced()) c->reset_rbuf_at_quiescence();  // no kernel pointer into rbuf
         size_t avail = 0;
-        char* dst = c->read_space(std::max<size_t>(kRbufInitial, len), avail, c->rob().quiesced(),
-                                  proto_max_bulk_len_, query_buffer_limit(*c),
-                                  queued_query_bytes(*c));
-        const uint32_t n = dst ? static_cast<uint32_t>(std::min<size_t>(avail, len)) : 0;
+        // What has arrived is ours already. The credit decides about asking for more, once the
+        // parser has seen what this makes (receive_frontier). A value of 4 KB comes in two pieces,
+        // and to refuse the second would end the request and arm another for every such value.
+        const size_t offer = len;
+        char* dst = nullptr;
+        uint32_t n = 0;
+        if (offer) [[likely]] {
+            const auto limit = query_buffer_limit(*c);
+            const auto queued = queued_query_bytes(*c);
+            // With no suffix or framed refusal, a complete offer that
+            // fits in the existing tail and query budget needs no moves.
+            // Leave the crossing byte and all growth to read_space.
+            if (!c->has_input() && c->rbuf() && offer <= c->rcap() - c->rlen() &&
+                queued <= limit && offer <= limit - queued) [[likely]] {
+                dst = c->rbuf() + c->rlen();
+                n = static_cast<uint32_t>(offer);
+            } else {
+                dst = c->read_space(offer, avail, true, proto_max_bulk_len_, limit, queued);
+                if (dst) n = static_cast<uint32_t>(std::min(avail, offer));
+                // The last visit left more than the window allows, and the peer still sends.
+                if (c->receive_credit().over()) msr_stop(c);
+            }
+        }
         if (__builtin_expect(n != 0, true)) {
             std::memcpy(dst, msr_buffers(c).data(bid) + off, n);
             c->commit_read(n);
+            c->rob().warm_next();  // the parser comes once all that arrived is placed
             RecvMultishotCounters::bump(msr_stats_->bytes, n);
         }
-        if (__builtin_expect(n != len, false)) msr_park(c, bid, off + n, len - n);
+        if (__builtin_expect(n != len, false) && !c->receive_failed())
+            msr_park(c, bid, off + n, len - n);
         return n != 0;
     }
 
@@ -264,32 +332,27 @@
             receive_fin(c, true);
             return false;
         }
-        if (auto* state = recv_ring_controls[self_->id()].get()) {
+        auto* state = recv_ring_controls[self_->id()].get();
+        if (state) {
+            // A cancelled idle socket needs a receive but is not
+            // evidence of shortage. Do not count it as a new bridge.
+            if (state->retiring >= 0) return true;
             c->msr_clear(Client::kMsrGroup);
             if (state->current) c->msr_set(Client::kMsrGroup);
         }
-        // Adaptive single-shot state: back to multishot only after kRecvAdaptiveStreak small
-        // single-shot receives in a row, onto an empty read buffer (so the first multishot
-        // completion does not find unparsed input and switch straight back), and while the ring
-        // has a buffer. The ENOBUFS bridge takes exactly one single-shot receive, then returns.
+        // Only a short direct completion returns to multishot.
         if (__builtin_expect(c->msr_single(), false)) {
-            const uint8_t streak = c->msr_streak();
-            if (streak == kRecvBridgeArmed) return true;
-            if (streak == kRecvBridgeDone) {
-                c->set_msr_streak(0);
-                c->msr_clear(Client::kMsrSingle);  // the bridge ended its turn: a re-arm
-            } else {
-                if (streak < kRecvAdaptiveStreak || c->rlen() != c->rpos() ||
-                    msr_buffers(c).pinned() >= msr_buffers(c).count())
-                    return true;
-                c->set_msr_streak(0);
-                c->msr_clear(Client::kMsrSingle | Client::kMsrEnded);  // a switch, not a re-arm
-                RecvMultishotCounters::bump(msr_stats_->to_multishot);
-            }
+            if (c->msr_streak() != kRecvBridgeDone) return true;
+            c->set_msr_streak(0);
+            c->msr_clear(Client::kMsrSingle);
         }
+        // The parser of this connection is held: a request that stays armed would take in more
+        // than its window and be ended at the next visit. A plain receive takes what is allowed.
+        if (__builtin_expect(c->receive_credit().held(), false)) return true;
         // Every buffer is pinned by parked bytes: an armed request could end in ENOBUFS. Bridge
         // instead of waiting for other connections to release them.
-        if (__builtin_expect(msr_buffers(c).pinned() >= msr_buffers(c).count(), false)) {
+        const auto supply = state ? state->size.load(std::memory_order_relaxed) : msr_buffers(c).count();
+        if (__builtin_expect(msr_buffers(c).pinned() >= supply, false)) {
             msr_bridge(c);
             return true;
         }
@@ -302,7 +365,7 @@
         io_uring_prep_recv_multishot(s, c->fd(), nullptr, 0, 0);
         s->flags |= IOSQE_BUFFER_SELECT;
         s->buf_group = msr_group(c);
-        if (auto* state = recv_ring_controls[self_->id()].get()) ++state->requests[msr_group(c)];
+        if (state) ++state->requests[msr_group(c)];
         s->user_data = ur_tag(UrKind::RecvMulti, c);
         c->set_recv_armed(true);
         RecvMultishotCounters& st = *msr_stats_;
@@ -313,54 +376,38 @@
         return false;
     }
 
-    // ---- adaptive switching -------------------------------------------------------------------
-    // Multishot saves the re-arm and the empty receive of small request/reply traffic, but every
-    // byte is copied once more, from a provided buffer that the ring cycles through; measured
-    // loopback SET pipelines lost more to that copy than they saved. Each connection starts in
-    // multishot. A completion of at least kRecvAdaptiveBytes, or one that lands on unparsed or
-    // parked input, sets kMsrSingle and cancels the request; its final completion ends it as any
-    // backpressure cancellation does (bytes that won the race are placed in order first), and
-    // arm_recv arms the plain single-shot recv once nothing is parked: the kernel then writes
-    // straight into the read buffer, exactly as without multishot. Each of its completions is
-    // counted (msr_single_recv); msr_arm switches back at the next arm after kRecvAdaptiveStreak
-    // consecutive small ones. recv_armed() stays the one-receive fence throughout: a single-shot
-    // recv is armed only after the multishot request's final completion, and a multishot request
-    // only after the single-shot recv completed.
-
-    // A live connection's multishot completion of len > 0 bytes, before they are placed.
-    void msr_adapt(Client* c, uint32_t len, bool more) {
-        if (recv_ring_controls[self_->id()]) return;
-        if (__builtin_expect(c->msr_single(), false)) {
-            if (more) msr_cancel(c);  // no-op once submitted; retries after an SQE shortage
-            return;
-        }
-        if (__builtin_expect(len < kRecvAdaptiveBytes, true) && c->rlen() == c->rpos() &&
-            !c->msr_held())
-            return;
-        msr_to_single(c, more);
-    }
-
-    [[gnu::cold, gnu::noinline]] void msr_to_single(Client* c, bool more) {
-        c->msr_set(Client::kMsrSingle);
-        c->set_msr_streak(0);
-        RecvMultishotCounters::bump(msr_stats_->to_single);
-        if (more) msr_cancel(c);  // otherwise the request already ended with this completion
-    }
-
-    // on_recv, for a live connection's single-shot completion of res > 0 bytes before its commit.
-    // In the single-shot state, a receive that would have moved the connection (large, or onto
-    // unparsed input) restarts the count of small receives.
+    // A plain receive of a connection in its single-shot state has been placed. One that brought
+    // less than was offered says that the peer has sent all it had. If that was all of a batch and
+    // less than a page, a request with provided buffers serves this peer again, and the next arm
+    // is multishot, as before. But the last piece of a batch that took several receives says
+    // nothing of the kind: the window was too small for the batch, and so would the buffers of a
+    // request be, or its room. (By size alone a stream went back to a request that ended at once
+    // for want of a buffer, 16,000 times in 160 MB, and every batch of 200 commands began with
+    // such a request.)
     [[gnu::noinline]] void msr_single_recv(Client* c, int res) {
-        if (!c->msr_single()) return;
-        if (__builtin_expect(c->msr_streak() == kRecvBridgeArmed, false)) {
-            c->set_msr_streak(kRecvBridgeDone);  // the bridge received; the next arm is multishot
-            return;
-        }
-        RecvMultishotCounters::bump(msr_stats_->single_recvs);
-        if (static_cast<uint32_t>(res) >= kRecvAdaptiveBytes || c->rlen() != c->rpos())
-            c->set_msr_streak(0);
-        else if (c->msr_streak() < kRecvAdaptiveStreak)
-            c->set_msr_streak(static_cast<uint8_t>(c->msr_streak() + 1));
+        if (!c->msr_single() || c->msr_streak() == kRecvBridgeDone) return;
+        const uint8_t state = c->msr_streak();
+        const bool bridge = recv_bridge(state);
+        if (static_cast<uint32_t>(res) >= c->receive_offer())
+            c->set_msr_streak(bridge ? kRecvBridgeMore : kRecvStreamMore);
+        else if (state == kRecvBridgeMore || state == kRecvStreamMore)
+            c->set_msr_streak(bridge ? kRecvBridgeArmed : kRecvStream);
+        else if (static_cast<size_t>(res) < kRbufInitial)
+            c->set_msr_streak(kRecvBridgeDone);
+    }
+    // msr_place: a visit left more than the window has room for, and more has arrived since. The
+    // request ends and the socket keeps the rest. A connection that waited for its turn arms a
+    // new request when it has room again. One whose parser is held (it took its fill and input is
+    // still left) has a stream to receive, not a batch: every new request would bring more than
+    // the window in one go and be ended again. It goes on with plain receives of what the window
+    // allows, which need no cancellation and no provided buffer, until the peer sends batches
+    // of less than a page again (msr_single_recv).
+    [[gnu::cold, gnu::noinline]] void msr_stop(Client* c) {
+        c->receive_over(false);  // acted on; the next visit that leaves too much says so anew
+        msr_cancel(c);
+        if (!c->receive_credit().held() || c->msr_single()) return;
+        c->msr_set(Client::kMsrSingle);
+        c->set_msr_streak(kRecvStream);
     }
 
     // Completion without IORING_CQE_F_MORE: the kernel released the request and its Client*.
@@ -405,13 +452,12 @@
             mark_active(c);
             return true;
         }
-        if (res < 0 && res != -ECANCELED && res != -ENOBUFS) {
+        if (res < 0 && res != -ECANCELED && res != -ENOBUFS && !retryable_socket_completion(res)) {
             close_client(c);  // receive error: the single-shot path closes too
             return false;
         }
         // Final data (CQ overflow), backpressure/rollback cancellation or an empty ring: re-armed
         // from flush_ready's arm_recv once nothing is parked; an empty ring through the bridge.
-        // (A connection already switching to single-shot keeps that adaptive state.)
         if (res == -ENOBUFS && !c->msr_single()) msr_bridge(c);
         mark_active(c);
         return true;
@@ -437,16 +483,16 @@
     // with cancellation are copied into the read buffer and move with the connection; nothing
     // parses on this owner.
     [[gnu::cold, gnu::noinline]] void msr_complete_migrating(Client* c, int res, bool more) {
-        if (c->msr_held()) (void)msr_deliver(c);
+        if (c->msr_held() && !c->receive_failed()) (void)msr_deliver(c, true);
         // At ROB quiescence the read buffer grows to the query-buffer limit, so bytes stay parked
         // only beyond it (or after a failed realloc): close, as on_recv does for its racing bytes.
-        if (query_buffer_exceeded(*c) || c->msr_held()) {
+        if (c->receive_failed() || query_buffer_exceeded(*c) || c->msr_held()) {
             cancel_client_transfer<false>(c);
             close_client(c);
             return;
         }
         if (more) return;  // the migration's cancellation ends the request
-        if (res > 0 || res == -ECANCELED || res == -ENOBUFS) {
+        if (res > 0 || res == -ECANCELED || res == -ENOBUFS || retryable_socket_completion(res)) {
             (void)finish_client_transfer<false>(c);
             return;
         }
@@ -463,17 +509,22 @@
 
     // finish_client_transfer: parked slices belong to this ring and cannot move.
     [[gnu::cold, gnu::noinline]] bool msr_settle_transfer(Client* c) {
-        (void)msr_deliver(c);
+        (void)msr_deliver(c, true);
         if (!query_buffer_exceeded(*c) && !c->msr_held()) return true;
         cancel_client_transfer<false>(c);
         close_client(c);
         return false;
     }
 
-    // flush_ready (before its re-parse) and the script-busy pass: deliver what now fits, which
-    // is normally at ROB quiescence. The connection stays active until its parser consumed it.
+    // Ordinary and script-busy visits deliver the oldest credited bytes
+    // before re-parsing, independent of the lifetime of earlier slots.
     [[gnu::cold, gnu::noinline]] void msr_deliver_visit(Client* c) {
-        if (!msr_deliver(c)) return;
+        const auto bytes = msr_deliver(c);
+        if (c->receive_failed()) {
+            force_close_client(c);
+            return;
+        }
+        if (!bytes) return;
         if (query_buffer_exceeded(*c)) {
             close_client(c);
             return;
@@ -501,9 +552,13 @@
         uint32_t off = 0;
         if (__builtin_expect(flags & IORING_CQE_F_BUFFER, true)) {
             const uint16_t bid = static_cast<uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT);
-            if (__builtin_expect(bid >= msr_buffers(c).count(), false)) std::abort();  // not ours
+            auto& pool = msr_buffers(c);
+            if (__builtin_expect(bid >= pool.count(), false)) std::abort();  // not ours
             RecvMultishotCounters::bump(msr_stats_->completions);
-            off = msr_buffers(c).take(bid);
+            off = pool.take(bid);
+            if (res > 0 && unsigned(res) < pool.size())
+                if (auto* state = recv_ring_controls[self_->id()].get())
+                    state->short_arrival();
             buffer = bid;
             if (res > 0)
                 self_->sig().net_input_bytes.store(
@@ -529,11 +584,14 @@
         }
         if (buffer >= 0) {
             if (res > 0) {
-                msr_adapt(c, static_cast<uint32_t>(res), more);
                 committed =
                     msr_place(c, static_cast<uint16_t>(buffer), off, static_cast<uint32_t>(res));
             }
             msr_release(c, static_cast<uint16_t>(buffer));
+        }
+        if (c->receive_failed()) [[unlikely]] {
+            force_close_client(c);
+            return false;
         }
         if (pass_request_states[self_->id()] && query_buffer_exceeded(*c)) {
             close_client(c);

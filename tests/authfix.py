@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CG4.1/CG4.2/SV4.1/SV4.2, adapted from round4-read's T5/T9 and T1/T2.
+"""CG4.1/CG4.2/SV4.1/SV4.2.
 
 Owns its boot and port. Expected results are the fixed Redis 7.4 contract;
 --oracle repeats every selected probe against Redis, preserving positive witnesses.
@@ -89,11 +89,7 @@ class Server:
                       '--appendonly', 'no', '--dir', str(self.directory), '--protected-mode', 'no']
         if not run.oracle:
             self.args += ['--databases', str(getattr(run.args, 'databases', 1)), '--thread-mode', mode, '--shards', '16']
-            if mode == '2s':
-                self.args += ['--ratio', run.args.ratio]
         self.args += list(extra)
-        from splitroute import route
-        self.args = route(self.args)
         self.binary = Path(self.args[3])
         self.refusal = refusal
         self.booted = False
@@ -170,7 +166,7 @@ class Run:
         return path
 
     def modes(self):
-        return ['redis'] if self.oracle else ['1s', '2s']
+        return ['redis'] if self.oracle else ['1s']
 
     def password(self, server, password, label):
         with server.client() as c:
@@ -315,7 +311,6 @@ def main():
     parser.add_argument('--oracle')
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--databases', type=int, nargs='+', choices=(1, 16), default=[1, 16])
     parser.add_argument('--case', required=True, choices=['config-nul', 'arity', 'rewrite', 'slowlog-1s', 'slowlog-2s'])
     parser.add_argument('--output', required=True, type=Path)

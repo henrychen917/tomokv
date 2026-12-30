@@ -24,6 +24,26 @@ def script_helpers():
 
 
 class Contracts(unittest.TestCase):
+    def test_held_queue_must_overlap_an_old_pause_on_the_same_owner(self):
+        from v13_pause_pairs import spanned_pause
+        before = dict(owner=1, admissions=5, pending=2)
+        held = dict(owner=1, held_now=0, held_admissions=3)
+        sample = dict(held, held_now=1)
+        after = dict(owner=1, admissions=6, pending=2)
+        self.assertTrue(spanned_pause(before, held, sample, after))
+        self.assertTrue(spanned_pause(before, held, dict(held, held_admissions=4), after))
+        self.assertFalse(spanned_pause(before, held, held, after))
+        self.assertFalse(spanned_pause(before, held, dict(sample, owner=0), after))
+        self.assertFalse(spanned_pause(before, held, sample, dict(after, pending=1)))
+        self.assertFalse(spanned_pause(before, held, sample, dict(after, owner=0)))
+
+    def test_unreported_pause_counter_cannot_prove_drain(self):
+        from v13_pause_diff import info
+        conn = SimpleNamespace(cmd=lambda *_: b'long_yield_commands:0\r\n')
+        self.assertEqual(info(conn, 'long_yield_commands'), 0)
+        with self.assertRaisesRegex(AssertionError, 'long_yield_pins'):
+            info(conn, 'long_yield_pins')
+
     def test_battery_restores_both_arms_even_on_failure(self):
         for atomic in (0, 1):
             for rc in (0, 7):
@@ -110,9 +130,9 @@ class Contracts(unittest.TestCase):
                 def close(self): pass
             def info(conn, section):
                 if section == "server": return {"shards": "16"}
-                return {"atomic_" + key: str(value) for key, value in
-                        dict(groups=0, inflight=0, window_stalls=0, window_over=0,
-                             credit_debt=0, credit_pool=256).items()}
+                return {"multikey_window": "batches=1.00,limit_keys=1,raised=0,lowered=0,trying=0",
+                        **{"atomic_" + key: str(value) for key, value in
+                           dict(groups=0, inflight=0, window_stalls=0).items()}}
             class ReachedFreshArm(Exception): pass
             def discover(conn, prefix, **kwargs):
                 prefixes.append((conn, prefix))
@@ -159,9 +179,9 @@ class Contracts(unittest.TestCase):
             def close(self): pass
         def info(conn, section):
             if section == "server": return {"shards": "16"}
-            return {"atomic_" + key: str(value) for key, value in
-                    dict(groups=0, inflight=0, window_stalls=0, window_over=0,
-                         credit_debt=0, credit_pool=256).items()}
+            return {"multikey_window": "batches=1.00,limit_keys=1,raised=0,lowered=0,trying=0",
+                    **{"atomic_" + key: str(value) for key, value in
+                       dict(groups=0, inflight=0, window_stalls=0).items()}}
         with patch.object(_lib, "Conn", Connection), patch.object(_lib, "info", info), \
              patch.object(_lib, "owner_buckets", side_effect=AssertionError("malformed")) as discover:
             with self.assertRaisesRegex(AssertionError, "malformed"):

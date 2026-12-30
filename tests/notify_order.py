@@ -65,14 +65,14 @@ class Peer:
             observed = info(self.admin, 'server')
             wanted = dict(thread_mode=mode, net_io=engine, atomic=str(atomic),
                           read_local=str(read_local), shards='16', key_lb='0',
-                          client_lb='0', flip_auto='0')
+                          client_lb='0')
             for field, value in wanted.items():
                 equal(observed.get(field), value, 'declared geometry ' + field)
             equal(len(self.topo.roles), 8, 'eight actual threads')
             equal(len(self.topo.shard_owner), 16, 'sixteen actual shards')
             equal(self.topo.mode, mode, 'LBSIGNALS mode')
             roles = {role: list(self.topo.roles.values()).count(role) for role in ('io', 'ex', 'fused')}
-            equal(roles, dict(io=6, ex=2, fused=0) if mode == '2s' else dict(io=0, ex=0, fused=8),
+            equal(roles, dict(io=0, ex=0, fused=8),
                   'actual 6:2 split or eight fused threads')
             print('GEOMETRY observed=' + json.dumps(wanted), flush=True)
             ios = sorted(t for t, role in self.topo.roles.items() if role in ('io', 'fused'))
@@ -89,6 +89,9 @@ class Peer:
                 assert connect_cpus, 'no authorized connect CPU names a keyless coordinator'
             # Observe the accepted connection's IO in the actual boot. Hold rejected
             # connections until selection ends, so asynchronous closes cannot obscure +1.
+            # connect() can complete before the listener's IO has counted it. Both
+            # existing connections must have replied before sampling the baseline.
+            equal(self.listener.cmd('PING'), b'PONG', 'listener readiness')
             prior = {t.tid: t.clients for t in lbsignals(self.admin).threads}
             for attempt in range(64):
                 affinity = os.sched_getaffinity(0)
@@ -309,7 +312,8 @@ def run_case_once(peers, kind, trial, window):
 
 
 def run_case(peers, kind, trial):
-    for window in range(8 if kind == 'C7' else 1):
+    # The two owners race, and the one with the live key often wins: up to half of the attempts miss.
+    for window in range(40 if kind == 'C7' else 1):
         if run_case_once(peers, kind, trial, window):
             return
     raise AssertionError('C7: physical deletion before cross-owner abort never opened')
@@ -422,7 +426,7 @@ def main():
     parser.add_argument('port', type=int)
     parser.add_argument('--oracle', nargs=2, required=True)
     parser.add_argument('--aof', type=Path, help='check local script AOF and write evidence')
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--engine', choices=('epoll', 'uring'), required=True)
     parser.add_argument('--atomic', type=int, choices=(0, 1), required=True)
     parser.add_argument('--read-local', type=int, choices=(0, 1), required=True)

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """PS4.10/PS4.11: acknowledged shutdown writes and cancelled live captures.
 
-Adapted from round4-read/tests/persist/{probes2,at26}.py and server-atomics/T13.
 Each row owns its boots, port and fresh data. The same assertions run on PRE
 and POST; an unobserved race window retries fresh state and ultimately fails.
 """
@@ -47,10 +46,7 @@ def boot(args, directory, label, recovery=False):
     else:
         argv += ['--thread-mode', args.mode, '--net-io', args.net_io,
                  '--shards', '16', '--atomic', str(args.atomic), '--databases', str(args.databases),
-                 '--read-local', str(args.read_local), '--key-lb', '0', '--client-lb', '0',
-                 '--flip-auto', '0', '--enable-debug-command', 'yes']
-        if args.mode == '2s':
-            argv += ['--ratio', args.ratio]
+                 '--read-local', str(args.read_local), '--key-lb', '0', '--client-lb', '0', '--enable-debug-command', 'yes']
     path = directory / (label + '.log')
     (directory / (label + '.argv.json')).write_text(json.dumps(argv) + '\n')
     with path.open('wb') as log:
@@ -172,6 +168,13 @@ class Writers:
         assert not self.errors, self.errors
 
 
+def retained(current, before):
+    """Older values of acknowledged writes that the capture holds: a save counts those it has kept
+    itself, and `atomic_pending_entries` are the transactions that are open."""
+    return (int(current.get('snapshot_preimages', 0)) - before or
+            int(current.get('atomic_pending_entries', 0)))
+
+
 def prefix(args, directory):
     # A real incomplete data prefix, not just in_progress or an empty temp file.
     for path in directory.rglob('*'):
@@ -229,6 +232,7 @@ def attempt(args, directory):
                     # altogether. Open the real capture first, then put the same
                     # streams back in flight while its partial file is observed.
                     writers.pause()
+                before = int(info(conn, 'all').get('snapshot_preimages', 0))
                 reply = conn.must('BGSAVE' if args.case == 'bgsave' else 'BGREWRITEAOF')
                 emit('capture_started', reply=reply.decode())
                 deadline = time.monotonic() + 5
@@ -241,7 +245,7 @@ def attempt(args, directory):
                     partial = prefix(args, directory)
                     active = int(current.get('rdb_bgsave_in_progress', 0)) if args.case == 'bgsave' \
                         else int(current.get('aof_rewrite_in_progress', 0))
-                    entries = int(current.get('atomic_pending_entries', 0))
+                    entries = retained(current, before)
                     if active and partial and (entries > 0 or args.oracle):
                         witness = dict(prefix=partial, in_progress=active,
                                        atomic_pending_entries=entries, acked=writers.acked[:])
@@ -258,7 +262,7 @@ def attempt(args, directory):
                     partial = prefix(args, directory)
                     active = int(current.get('rdb_bgsave_in_progress', 0)) if args.case == 'bgsave' \
                         else int(current.get('aof_rewrite_in_progress', 0))
-                    entries = int(current.get('atomic_pending_entries', 0))
+                    entries = retained(current, before)
                     emit('capture_rechecked', prefix=partial, in_progress=active,
                          atomic_pending_entries=entries, writers_parked=all(writers.parked))
                     witness = dict(prefix=partial, in_progress=active,
@@ -323,11 +327,10 @@ def main():
     parser.add_argument('--cores', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--case', choices=('acks', 'bgsave', 'rewrite'), required=True)
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--action', choices=('sigterm', 'command'), default='sigterm')
     parser.add_argument('--atomic', choices=(0, 1), type=int, default=0)
     parser.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--keys', type=int,
                         help='default 524288 for rewrite and bgsave, 131072 for the acks rows')
     parser.add_argument('--value-bytes', type=int, default=200)

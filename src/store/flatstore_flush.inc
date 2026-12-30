@@ -11,7 +11,18 @@ AtomicEntry* atomic_install_flush(ScatterState* group, int ns, std::atomic<uint6
 void atomic_flush_release(AtomicEntry* entry);
 bool atomic_flush_ready(AtomicEntry* range, uint64_t floor, uint64_t cutoff);
 bool atomic_flush_has_post(const AtomicEntry& range) const;
-bool atomic_flush_erase(AtomicEntry& range);
+bool atomic_flush_erase(AtomicEntry& range, bool sync = false);
+bool flush_busy() const {
+    const auto& state = *storesize_state();
+    return retired_slots() || state.flush_sync || state.flush_post_count;
+}
+bool flush_join() {
+    auto& state = *storesize_state();
+    if (retired_slots() || state.flush_post_count || state.flush_pending) return false;
+    state.flush_sync = false;
+    return true;
+}
+void detach_flush(int ns, bool sync);
 uint64_t atomic_flush_resolved_size(uint64_t snapshot);
-AtomicResolved atomic_resolve_range(uint64_t hash, Slice key, uint64_t snapshot,
-                                    bool count_predecessor);
+AtomicResolved atomic_resolve_range(uint64_t hash, Slice key, KvObj* physical_value,
+                                    uint64_t snapshot, bool count_predecessor);

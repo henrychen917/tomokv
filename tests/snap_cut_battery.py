@@ -230,9 +230,22 @@ if MODE == "atomic_groups":
     for t in workers: t.start()
     time.sleep(0.6)
     torn_total = 0
+    h, hf = conn()
+    HELD = ["held:%d" % i for i in range(16)]
     for i in range(SAVES):
         t0 = time.time()
+        # A group has to be open when the cut looks. Those of the storm have closed by the time that the barrier
+        # is up (0 of 5 cuts waited), so a transaction of another client is held open for 20 ms.
+        if WRITE == "mset":
+            for frame in (["MULTI"], ["MSET", *[x for k in HELD for x in (k, "v")]], ["MGET", *HELD]):
+                h.sendall(enc(frame)); rr(hf)
+            cmd("DEBUG", "ATOMIC-FANOUT-DEFER", "20000")
+            h.sendall(enc(["EXEC"]))
+            time.sleep(0.005)
         reply = cmd("SAVE")
+        if WRITE == "mset":
+            cmd("DEBUG", "ATOMIC-FANOUT-DEFER", "0")
+            rr(hf)
         if reply != b"+OK": fail.append("SAVE #%d replied %r" % (i, reply))
         copy = "%s.cut%d" % (DUMP, i)
         shutil.copyfile(DUMP, copy)
@@ -301,7 +314,10 @@ if MODE == "save":
     t0=time.monotonic()
     wait_save_idle()
     print("bgsave done in %.1fs (mutation storm raced the capture)" % (time.monotonic()-t0))
-    print("last_save_time:", info_field("last_save_time"))
+    # INFO persistence and LASTSAVE must describe the same completed cut.
+    saved = info_field("rdb_last_save_time")
+    assert saved and int(saved) > 0 and cmd("LASTSAVE") == b":" + saved, saved
+    print("rdb_last_save_time:", saved)
 elif MODE == "verify_cut":
     # the dump is the state at the cut: every original pk value, no MUTATED, no post:*, no gone:*
     bad=0; first=None

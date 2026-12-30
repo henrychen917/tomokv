@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TRACK-KEYLESS-CAP-DROP: with many tracked keys expiring together, every forgotten key must
-get an invalidation (or a flush).  TomoKV's per-shard keyless notification queue holds 4096
-records; records beyond that are dropped (notify_events_dropped).
+get an invalidation (or a flush).  TomoKV's per-shard keyless notification queue used to hold
+4096 records and dropped the rest (notify_events_dropped). Now it takes every record.
 
 Per attempt (fresh key prefix):
   1. DEBUG SET-ACTIVE-EXPIRE 0 (so the trigger, not the background cycle, reaps in bulk)
@@ -12,8 +12,8 @@ Per attempt (fresh key prefix):
      both servers), then DEBUG SET-ACTIVE-EXPIRE 1 and wait for DBSIZE 0
   6. collect T's invalidations until 2 s quiet
 Verdict per attempt: distinct keys invalidated vs N (a flush counts for all).
-HIT (TomoKV) = the old drop counter advanced, or the fixed overflow branch
-published a whole-cache invalidation. No FLUSH command runs while tracking is on.
+HIT (TomoKV) = more reaps fired than the old queues could hold together, or a loss shows: the
+drop counter advanced, or a whole-cache invalidation went out. No FLUSH command runs meanwhile.
 """
 import argparse
 import json
@@ -138,9 +138,10 @@ def run(geom, port, attempts, n, ttl_ms, trigger, out, mode="default", mget_chun
             info1 = {} if is_redis else info_dict(w)
             dropped = int(info1.get("notify_events_dropped", 0)) - dropped0
             fired = int(info1.get("notify_events_fired", 0)) - fired0
-            # The repair correctly stops counting a tracking invalidation as
-            # dropped. Its whole-cache frame witnesses the same overflow path.
-            hit = True if is_redis else dropped > 0 or flushes > 0
+            # The trigger reaps more keys of each shard than the old queue held. So either every
+            # reap fired, or the loss shows in the counter or as a flush.
+            hit = (is_redis or dropped > 0 or flushes > 0 or
+                   fired >= n > 4096 * int(info1["shards"]))
             row = {"attempt": a, "n": n, "dbsize_before_trigger": dbsize_before,
                    "dbsize_after": dbsize_after, "trigger_calls": scans,
                    "trigger_seconds": round(trig_s, 3), "enrol_seconds": round(enrol_done, 3),

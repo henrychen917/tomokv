@@ -3,15 +3,14 @@
 
 The linked production fixture supplies the exact held-owner/lane schedules.
 These wire legs exercise CONFIG publication, both engines, and pipelined toggles.
-An unopened SORT window rearms on fresh connections, bounded; it never passes.
+A script holds the owner. An unopened window rearms on fresh connections, bounded; it never passes.
 """
 import argparse
-import random
 import select
 import threading
 import time
 
-from _lib import Conn, encode, info
+from _lib import HOLD, Conn, encode, hold_loops, info
 
 
 def expect(actual, wanted):
@@ -37,30 +36,20 @@ def pair(host, port, avoid):
     raise AssertionError("two connections on one non-owner IO not found")
 
 
-def populate(c, big):
-    rng = random.Random(11)
-    for _ in range(20):
-        commands = [("RPUSH", big, *[rng.randrange(1 << 40) for _ in range(1000)]) for _ in range(50)]
-        c.raw(b"".join(encode(*cmd) for cmd in commands))
-        for _ in commands:
-            assert isinstance(c.read(), int)
-    expect(c.cmd("LLEN", big), 1_000_000)
-
-
 def monotonic(host, port, oracle=False):
     ctl = Conn(host, port)
-    k, big, owner = "rlfix5:key", "rlfix5:sort", -1
+    k, big, owner = "rlfix5:key", "rlfix5:held", -1
     ctl.must("FLUSHALL")
     if not oracle:
         expect(info(ctl, "server")["read_local"], "1")
         owner = ctl.must("DEBUG", "SHARDS", k)[0][1]
         for i in range(10000):
-            big = "rlfix5:sort:" + str(i)
+            big = "rlfix5:held:" + str(i)
             if ctl.must("DEBUG", "SHARDS", big)[0][1] == owner:
                 break
         else:
-            raise AssertionError("SORT key owner unavailable")
-    populate(ctl, big)
+            raise AssertionError("no key on another shard of the owner")
+    rounds = hold_loops(ctl, big, 0.6)
     cases = (
         ("STRLEN", "v1", ("SET", k, "new-value"), ("STRLEN", k), 9, b"new-value"),
         ("EXISTS", None, ("SET", k, "created"), ("EXISTS", k), 1, b"created"),
@@ -78,7 +67,7 @@ def monotonic(host, port, oracle=False):
             c, writer = (Conn(host, port, buffering=0), Conn(host, port, buffering=0)) if oracle else pair(host, port, owner)
             blocker = Conn(host, port, buffering=0)
             try:
-                blocker.send("SORT", big, "LIMIT", 0, 1)
+                blocker.send("EVAL", HOLD, 1, big, rounds)
                 time.sleep(0.03)
                 writer.send(*write)
                 time.sleep(0.01)

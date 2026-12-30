@@ -89,15 +89,15 @@ def run():
         names = c.cmd("COMMAND", "LIST")
         name_set = set(names) if isinstance(names, list) else set()
         expect("PFDEBUG inventory row listed", b"pfdebug" in name_set, True)
-        expect("COMMAND COUNT includes MOVE and SWAPDB", c.cmd("COMMAND", "COUNT"), 245)
+        expect("COMMAND COUNT counts the list", c.cmd("COMMAND", "COUNT"), sum(b"|" not in name for name in name_set))
+        expect("MOVE and SWAPDB listed", {b"move", b"swapdb"} <= name_set, True)
         info = c.cmd("COMMAND", "INFO", "PFDEBUG")
         routing = ((info[0][0], info[0][1], info[0][3], info[0][4], info[0][5])
                    if isinstance(info, list) and info and isinstance(info[0], list)
                    else None)
         expect("PFDEBUG routing fields", routing, (b"pfdebug", 3, 2, 2, 1))
 
-        handed_on = {b"cluster", b"migrate", b"module", b"move", b"psync", b"replconf",
-                     b"swapdb", b"sync"}
+        handed_on = {b"cluster", b"migrate", b"module", b"psync", b"replconf", b"sync"}
         expect("architectural handoff inventory control", name_set.isdisjoint(handed_on), True)
 
         arity = RespError(b"ERR wrong number of arguments for 'pfdebug' command")

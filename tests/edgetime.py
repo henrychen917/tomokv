@@ -2,7 +2,7 @@
 """Directed expiry-interaction battery. Usage: tests/edgetime.py HOST PORT [MODE]
 
 MODE defaults to ``all``.  Extra modes, neither of them gate modes -- each reproduces a SHELVED
-defect written up in NOTES-EDGETIME.md and exits 1 while that defect is present:
+defect and exits 1 while that defect is present:
   ``repro-hop``        the cross-shard fan-out expiry straddle. Carries its own negative control
                        (same widened fan-out, deadline an hour out -> no tear).
   ``repro-randomkey``  RANDOMKEY answering nil while live keys exist, once elapsed-unreaped keys

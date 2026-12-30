@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
-#include <optional>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,7 +48,7 @@ struct CoreConcurrencyTest {
     enum class Window { Capture, Copy, Open };
     inline static Fault fault = Fault::None;
     inline static FlatStore* changing = nullptr;
-    inline static std::optional<FlatStore::ReadLocalTableGuard> guard;
+    inline static uint64_t withheld_root = 0;
     inline static unsigned captures = 0, flips = 0;
     inline static bool leave_open = false;
 
@@ -60,18 +59,30 @@ struct CoreConcurrencyTest {
         }
     }
     static Slice slice(const std::string& s) { return {s.data(), static_cast<uint32_t>(s.size())}; }
+    // Exercise the unavailable-root branch separately. A published pair
+    // remains readable even if the owner pauses indefinitely mid-resize.
+    static void withhold() {
+        require(!withheld_root, "one root withdrawal");
+        withheld_root = changing->read_local_store_state_required().lookup.exchange(0);
+        require(withheld_root, "published root withdrawn");
+    }
+    static void restore() {
+        if (withheld_root) changing->read_local_store_state_required().lookup.store(withheld_root);
+        withheld_root = 0;
+    }
     static void flip() {
         if (flips || fault == Fault::NoFlip) return;
         const uint64_t before = changing->read_local_state_acquire();
-        guard.emplace(changing->read_local_table_guard());
-        require(FlatStore::read_local_table_mutating(changing->read_local_state_acquire()),
-                "writer bracket opened");
+        require(!changing->rehashing() && changing->start_rehash(changing->cap_[0] * 2) &&
+                    changing->rehashing(),
+                "real resize starts");
         if (!leave_open) {
-            guard.reset();
-            require(!FlatStore::read_local_generation_equal(before,
-                                                            changing->read_local_state_acquire()),
-                    "generation advanced");
+            changing->evacuate(changing->cap_[1]);
+            require(!changing->rehashing(), "resize completed inside capture");
         }
+        require(
+            !FlatStore::read_local_generation_equal(before, changing->read_local_state_acquire()),
+            "generation advanced");
         ++flips;
     }
     static void captured(const FlatStore&) {
@@ -81,11 +92,19 @@ struct CoreConcurrencyTest {
 
     struct Fixture {
         Server server;
-        ExLoopT<true> reader, owner;
+        ExLoop reader, owner;
         IoLoop io;
         uint32_t owner_id, reader_id;
         int32_t sid;
         std::string key;
+        std::string key_on_shard(const char* prefix) {
+            for (unsigned i = 0; i < 100000; ++i) {
+                std::string name = prefix + std::to_string(i);
+                if (server.router().shard_of(FlatStore::hash_key(slice(name))) == sid) return name;
+            }
+            require(false, "bounded fixture key search");
+            return {};
+        }
         Fixture(ThreadMode mode, uint32_t databases = 1)
             : owner_id(mode == ThreadMode::Fused ? 0 : 6),
               reader_id(mode == ThreadMode::Fused ? 7 : 0) {
@@ -101,20 +120,22 @@ struct CoreConcurrencyTest {
             }
             require(count == 8, "eight allowed CPUs required, no skip");
             require(server.topo_.declare(domain.c_str()), "fixture topology");
-            require(mode == ThreadMode::Fused ? server.placement_.build_fused(server.topo_, nullptr)
-                                              : server.placement_.build_even(server.topo_, 6, 2),
+            require(mode == ThreadMode::Fused
+                        ? server.placement_.build_fused(server.topo_, nullptr)
+                        : server.placement_.build_fused(server.topo_, nullptr),
                     "fixture placement");
-            require(server.placement_.reserve_runtime_roles(8), "fixture roles");
+            require(server.placement_.total_threads() == 8, "fixture roles");
             Config cfg;
             cfg.thread_mode = mode;
             cfg.databases = databases;
             cfg.shards = 16;
             cfg.read_local = cfg.atomic = cfg.key_lb = cfg.client_lb = 1;
-            cfg.flip_auto = 0;
+
             cfg.save.clear();
             require(server.init(cfg), "fixture initialization");
             for (uint32_t tid = 0; tid < server.nthreads(); ++tid) {
                 auto& thread = server.thread(tid);
+                thread.publish_read_local_parked(server.read_local_epoch());
                 require(mode == ThreadMode::Fused
                             ? thread.init_task_inbox_local_fused()
                             : thread.init_task_inbox_local(server.placement().ifid_threads(),
@@ -142,22 +163,23 @@ struct CoreConcurrencyTest {
                 &io, [](void* context, Client* client, const uint64_t* ids,
                         const ReadLocalFallbackReason* reasons, uint32_t count, uint32_t& demoted) {
                     auto& loop = *static_cast<IoLoop*>(context);
-                    if (fault == Fault::DirtyReply) client->rob().at(ids[0]).reply.append("bad", 3);
+                    if (fault == Fault::DirtyReply)
+                        client->rob().at(ids[0]).sink().append("bad", 3);
                     require(client->rob().at(ids[0]).reply.size() == 0,
                             "private reply cleared before demotion");
                     const bool result =
                         loop.fused_demote_local_read_batch(client, ids, reasons, count, demoted);
-                    if (fault == Fault::NoCount)
-                        loop.self_->read_local_stats().fallback_seq_churn--;
+                    if (fault == Fault::NoCount) {
+                        auto& stats = loop.self_->read_local_stats();
+                        if (reasons[0] == ReadLocalFallbackReason::Generation)
+                            --stats.fallback_generation;
+                        else
+                            --stats.fallback_seq_churn;
+                    }
                     return result;
                 });
             sid = server.thread(owner_id).shards().front()->id();
-            for (unsigned i = 0; i < 100000; ++i) {
-                key = "rltopo-" + std::to_string(i);
-                if (server.router().shard_of(FlatStore::hash_key(slice(key))) == sid) break;
-            }
-            require(server.router().shard_of(FlatStore::hash_key(slice(key))) == sid,
-                    "bounded fixture key search");
+            key = key_on_shard("rltopo-");
             KvObj* object = kvobj_new_string(slice(key), Slice("value"));
             require(object &&
                         server.shard(sid).store().insert(FlatStore::hash_key(slice(key)), object) ==
@@ -165,25 +187,30 @@ struct CoreConcurrencyTest {
                     "fixture value");
         }
         ~Fixture() {
-            guard.reset();
+            restore();
             FlatStore::test_read_local_captured = nullptr;
-            ExLoopT<true>::test_local_read_copied_ = nullptr;
+            ExLoop::test_local_read_copied_ = nullptr;
             owner.read_local_impl().deferred.drain_shutdown();
             for (Shard* sh : server.thread(owner_id).shards())
                 sh->store().configure_read_local(false, {});
         }
         Op& enqueue(Client& client, unsigned keys) {
-            client.set_id(1);
-            client.set_ifid_thread(reader_id);
-            client.set_wb_slot(server.thread(reader_id).assign_wb_slot(&client));
+            return enqueue(client, keys, key);
+        }
+        Op& enqueue(Client& client, unsigned keys, const std::string& name) {
+            if (!client.rob().dispatch_id()) {
+                client.set_id(1);
+                client.set_ifid_thread(reader_id);
+                client.set_wb_slot(server.thread(reader_id).assign_wb_slot(&client));
+            }
             Op* op = client.rob().acquire_read_local();
             require(op != nullptr, "fixture ROB slot");
             require(op->push_arg(Slice(keys ? "MGET" : "GET")), "fixture command name");
             for (unsigned i = 0; i < (keys ? keys : 1); ++i)
-                require(op->push_arg(slice(key)), "fixture key argument");
+                require(op->push_arg(slice(name)), "fixture key argument");
             op->spec = command_lookup(op->arg(0));
             require(op->spec != nullptr, "fixture command registered");
-            op->hash = FlatStore::hash_key(slice(key));
+            op->hash = FlatStore::hash_key(slice(name));
             op->shard = sid;
             op->mark_read_local();
             op->state.store(OpState::Issued, std::memory_order_release);
@@ -191,21 +218,21 @@ struct CoreConcurrencyTest {
             client.rob().mark_current_read_local_hash(id, op->hash);
             if (keys) client.rob().arm_current_local_mget_fence();
             client.rob().publish();
-            reader.enqueue_local_read(&client, id, keys ? std::min(keys, server.nshards()) : 1);
+            reader.enqueue_local_read(&client, id, keys ? keys : 1);
             return *op;
         }
     };
 
-    // Exact private-reply and demotion contracts for the single-attempt cleanup. Mutants in
-    // `git show v1.0:tools/archive/tools/readreply_proof.py` change the real header, never these expected results.
+    // Exact private-reply and demotion contracts for the single-attempt cleanup. Mutants
+    // change the real header, never these expected results.
     inline static uint64_t readreply_hash = 0;
     inline static bool readreply_publish_conflict = false;
-    inline static bool readreply_use_epochs = false;
+    inline static bool readreply_touch_cell = false;
     static void readreply_copied() {
         if (fault == Fault::NoFlip) return;
         if (readreply_publish_conflict) {
             if (!flips++) changing->foreign_read_scope_open(readreply_hash);
-        } else if (readreply_use_epochs) {
+        } else if (readreply_touch_cell) {
             if (!flips++) {
                 changing->foreign_read_scope_open(readreply_hash);
                 changing->foreign_read_scope_close(readreply_hash);
@@ -235,7 +262,13 @@ struct CoreConcurrencyTest {
                                                               state == "persisted");
         require(object && store.insert(hash, object) == FlatStore::InsertResult::Inserted,
                 "readreply fixture replacement");
-        object->set_eviction_meta(3);
+        require(store.configure_maxmemory(true, SIZE_MAX, MaxmemoryPolicy::AllKeysLru, 1),
+                "owner LRU accounting");
+        // Keep the original expiry test instant. The key was there before the limit, so nothing is
+        // recorded of its uses yet, and the owner has to hear of the next one.
+        store.set_cached_now_ms(1000);
+        object->set_eviction_meta(UseSteps::kUnrecorded);
+        const auto used = [&] { return object->eviction_meta() != UseSteps::kUnrecorded; };
         const Enc encoding = object->encoding();
         check(encoding == (state == "integer"    ? Enc::Int
                            : state == "external" ? Enc::Extern
@@ -253,37 +286,40 @@ struct CoreConcurrencyTest {
         op.spec = command_lookup(op.arg(0));
         op.hash = hash;
         op.shard = f.sid;
-        op.reply.append("stale", 5);
+        op.sink().append("stale", 5);
         op.reply_code_ = static_cast<uint8_t>(ReplyCode::Int);
         op.reply_ival_ = 42;
         op.zc_ptr = "stale";
         op.zc_len = 5;
         op.zc_shard = f.sid;
         f.reader.maxmemory_enabled_ = true;
-        f.reader.foreign_touch_policy_ = ExLoopT<true>::kForeignTouchLru;
-        f.reader.cached_lru_clock_ = 9;
-        ExLoopT<true>::test_local_get_reply_attempts_ = 0;
+        f.reader.foreign_touch_policy_ = ExLoop::kForeignTouchLru;
+        ExLoop::test_local_get_reply_attempts_ = 0;
         changing = &store;
         readreply_hash = hash;
         readreply_publish_conflict = state == "tail-pending";
-        readreply_use_epochs = mget;
+        readreply_touch_cell = mget;
         flips = captures = 0;
         leave_open = false;
         if (state == "pending") store.foreign_read_scope_open(hash);
-        if (state == "churn" || state == "churn-pending") {
-            guard.emplace(store.read_local_table_guard());
-            check(FlatStore::read_local_table_mutating(store.read_local_state_acquire()),
-                  "topology window entered");
-        }
+        if (state == "churn") withhold();
+        ReadLocalScope pin(*f.reader.self_, f.server);
         auto capture = store.read_local_prefetch_capture(hash, slice(f.key));
-        if (state == "churn-pending") store.foreign_read_scope_open(hash);
+        if (state == "churn-pending") {
+            flip();
+            store.foreign_read_scope_open(hash);
+        }
         if (state == "invalid" || state == "tail-pending")
-            ExLoopT<true>::test_local_read_copied_ = readreply_copied;
+            ExLoop::test_local_read_copied_ = readreply_copied;
+        ExLoop::AccessPrefix accepted;
+        f.reader.begin_access(accepted);
         const auto result = f.reader.prepare_local_read(op, mget ? nullptr : &store, mget,
                                                         mget ? nullptr : &capture);
+        f.reader.finish_access(accepted, result);
+        if (accepted.cursor != accepted.first) f.reader.publish_access(accepted);
         // This counts entries into the real GET emission path, including integer replies.
         // The restored-continue mutant must fail here even when its final bytes are correct.
-        check(ExLoopT<true>::test_local_get_reply_attempts_ <= 1, "at most one GET reply attempt");
+        check(ExLoop::test_local_get_reply_attempts_ <= 1, "at most one GET reply attempt");
         if (state == "invalid" || state == "tail-pending")
             check(flips == 1, "copy window entered exactly once");
         ReadLocalFallbackReason reason = ReadLocalFallbackReason::None;
@@ -313,16 +349,16 @@ struct CoreConcurrencyTest {
                   result.keyspace_misses == (success && state == "missing" ? (mget ? 2u : 1u) : 0u),
               "exact accepted hit and miss counts");
         if (state != "missing" && state != "encoding") {
-            // MGET records each accepted value before its outer window closes. GET records
-            // access only after final validation; retain this intentional ordering difference.
-            const bool touched =
-                success || (mget && (state == "invalid" || state == "tail-pending"));
-            check(object->eviction_meta() == (touched ? 9 : 3), "access metadata ordering");
+            check(!used(), "reader never writes owner metadata");
+            check(f.server.drain_local_access(f.owner_id) == (success ? (mget ? 2u : 1u) : 0u),
+                  "owner receives one report per validated occurrence");
+            check(used() == success && !(success && store.object_idle_seconds(object)),
+                  "access metadata ordering");
         }
-        ExLoopT<true>::test_local_read_copied_ = nullptr;
+        ExLoop::test_local_read_copied_ = nullptr;
         if (state == "pending" || state == "tail-pending" || state == "churn-pending")
             store.foreign_read_scope_close(hash);
-        guard.reset();
+        restore();
         if (state == "typed") object->type = static_cast<uint8_t>(Type::String);
         if (state == "encoding") object->enc = static_cast<uint8_t>(encoding);
         std::printf("PASS readreply %s db=%u\n", label.c_str(), databases);
@@ -348,12 +384,17 @@ struct CoreConcurrencyTest {
         if (window == Window::Capture)
             FlatStore::test_read_local_captured = captured;
         else if (window == Window::Copy)
-            ExLoopT<true>::test_local_read_copied_ = flip;
-        else
-            flip();
+            ExLoop::test_local_read_copied_ = flip;
+        else {
+            withhold();
+            ++flips;
+        }
         // Restore a reader retry in the fixture, outside production code. The capture
         // hook counts actual probes, so this must fail even though INFO has no retry row.
-        if (fault == Fault::Retry) (void)f.reader.prepare_captured_local_mget(op);
+        if (fault == Fault::Retry) {
+            ReadLocalScope pin(*f.reader.self_, f.server);
+            (void)f.reader.prepare_captured_local_mget(op);
+        }
         require(f.reader.drain_local_reads() == 1, "one lane operation consumed");
         require(flips == 1, "forced topology window fired exactly once");
         const auto& stats = f.server.thread(f.reader_id).read_local_stats();
@@ -370,9 +411,9 @@ struct CoreConcurrencyTest {
                 "exactly one topology demotion");
         require(!client.rob().has_pending_read_local() && op.state.load() == OpState::Issued,
                 "demoted read pending on owner");
-        guard.reset();
+        restore();
         FlatStore::test_read_local_captured = nullptr;
-        ExLoopT<true>::test_local_read_copied_ = nullptr;
+        ExLoop::test_local_read_copied_ = nullptr;
         unsigned tasks = f.server.thread(f.owner_id).drain_tasks([&](const Task& task) {
             require(task.client == &client && task.op_id == client.rob().flush_id(),
                     "owner receives same ROB operation");
@@ -384,17 +425,74 @@ struct CoreConcurrencyTest {
         std::string expected;
         if (keys) expected = "*" + std::to_string(keys) + "\r\n";
         for (unsigned i = 0; i < (keys ? keys : 1); ++i) expected += "$5\r\nvalue\r\n";
-        if (fault == Fault::CorruptReply) op.reply.append("bad", 3);
+        if (fault == Fault::CorruptReply) op.sink().append("bad", 3);
         require(std::string(op.reply.data(), op.reply.size()) == expected, "owner reply intact");
         const unsigned retired = fault == Fault::NoRetire ? 0 : client.rob().drain([](Op&) {});
         require(retired == 1, "single ROB retirement");
         Client clean(-1);
         Op& clean_op = f.enqueue(clean, keys);
-        if (fault == Fault::KeepChanging) guard.emplace(changing->read_local_table_guard());
+        if (fault == Fault::KeepChanging) withhold();
         require(f.reader.drain_local_reads() == 1 && clean_op.state.load() == OpState::Done &&
                     stats.hits == 1 && stats.fallbacks() == 1,
                 "next stable read stays local without another demotion");
         clean.rob().drain([](Op&) {});
+    }
+
+    static void mget_run(ThreadMode mode) {
+        Fixture f(mode);
+        Client c(-1);
+        auto& lane = f.reader.read_local_impl();
+        auto& rob = c.rob();
+        const auto slots = task_lane_slots(f.server.nthreads(), f.server.nshards());
+        lane.lane_mask = slots - 1;
+        lane.lane_admit_cap = slots;
+        // These repeated keys all map to one shard. Every copy counts.
+        for (unsigned i = 0; i < slots / 100; ++i) {
+            require(f.reader.local_read_lane_has_room(100), "room for a whole wide MGET");
+            f.enqueue(c, 100);
+        }
+        require(!f.reader.local_read_lane_has_room(100), "key demand stops wide MGETs");
+        while (lane.lane_count) {
+            require(f.reader.drain_local_reads_bounded(kReadLocalDrainChunkOps) == 1,
+                    "one wide command per local gather");
+            require(rob.local_mget_fence_pending() == (lane.lane_count != 0),
+                    "a wide prefix leaves the newest fence");
+        }
+        require(rob.drain([](Op&) {}) == slots / 100, "wide MGETs retire");
+
+        // The first fallback overlaps the last MGET but skips the second.
+        // Selecting only by overlap would strand that disjoint MGET after
+        // its fence was cleared. Keep both keys on one owner to see the FIFO.
+        const std::string other = f.key_on_shard("rltopo-other-");
+        require(FlatStore::hash_key(slice(other)) != FlatStore::hash_key(slice(f.key)),
+                "second independent key on the fixture shard");
+        // Fill one wave, leaving a point behind the last MGET.
+        const auto first = rob.dispatch_id();
+        const auto count = f.server.nshards();
+        const auto old = f.server.atomic_snapshot();
+        for (unsigned i = 0; i < count; ++i)
+            f.enqueue(c, 1, i == 1 ? other : f.key).set_read_cut(old);
+        Op& tail = f.enqueue(c, 0);
+        tail.set_read_cut(old);
+        std::atomic<uint64_t> epoch{0};
+        const auto newer = f.server.atomic_commit_group(epoch);
+        auto& store = f.server.shard(f.sid).store();
+        store.foreign_read_scope_open(tail.hash);
+        require(f.reader.drain_local_reads_bounded(1) == count, "first fallback fills one wave");
+        store.foreign_read_scope_close(tail.hash);
+        require(!rob.local_mget_fence_pending() && rob.pending_read_local_count() == 1 &&
+                    newer > old && tail.read_cut(0) == newer,
+                "deferred point inherits the cut as the last MGET leaves");
+        auto next = first;
+        auto execute = [&](const Task& task) {
+            require(task.op_id == next++ && rob.at(task.op_id).read_cut(0) == newer &&
+                        f.owner.execute(task), "owner receives reads once in issue order");
+        };
+        auto& owner = f.server.thread(f.owner_id);
+        require(owner.drain_tasks(execute) == count && f.reader.drain_local_reads() == 1 &&
+                    owner.drain_tasks(execute) == 1 && !lane.lane_demotion_demand &&
+                    rob.drain([](Op&) {}) == count + 1,
+                "tagged suffix follows to the owner even after the prefix finishes");
     }
 
     static void arm(bool oom) {
@@ -472,12 +570,14 @@ struct CoreConcurrencyTest {
     }
 
     static void run(ThreadMode mode) {
+        mget_run(mode);
         readreply_all(mode);
         for (bool open : {false, true}) {
             topology(mode, 0, Window::Capture, open);
             topology(mode, 0, Window::Copy, open);
             topology(mode, 1, Window::Capture, open);
-            topology(mode, ExLoopT<true>::LocalMgetWindow::kMaxEpochKeys + 1, Window::Copy, open);
+            for (unsigned width : {kReadLocalPrefetchKeys, kReadLocalPrefetchKeys + 1, 128u, 129u})
+                topology(mode, width, Window::Copy, open);
         }
         topology(mode, 0, Window::Open, true);
         topology(mode, 1, Window::Open, true);

@@ -1,0 +1,12 @@
+# SWAPDB brings elements for both keys that three pops wait for. The owner of the second key was quicker than the owner of the
+# first one and served from there.
+# modes: default readlocal epoll reorder strict
+# tries: 600
+place 0:0 0:0 0:0 0:0
+databases 2
+start RPUSH k2 11 12 13 14 ; RPUSH k3 21 22 23 24
+c1 +0 BLPOP k0 k1 0
+c2 +0 BRPOP k1 k0 0
+c3 +0 BLMPOP 0 2 k0 k1 LEFT
+c4 +200 SWAPDB 2
+end

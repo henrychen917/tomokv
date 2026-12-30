@@ -99,8 +99,7 @@ struct Fixture {
         object = tomo::kvobj_new_string(key, Slice("value"));
         check(object && store.insert(hash, object) == Store::InsertResult::Inserted, "fixture",
               "known Hit insertion succeeds");
-        // Make state nonzero, so an adapter dropping the state cannot pass.
-        { auto guard = store.read_local_table_guard(); }
+        check(store.read_local_state_acquire() != 0, "fixture", "boot published a generation");
     }
     void expect(const char* state, Result expected, const KvObj* object, Slice identity) {
         const auto result = probe(store, Store::hash_key(identity), identity, state);
@@ -112,18 +111,26 @@ struct Fixture {
     }
 };
 
-static Store::ReadLocalPrefetchCapture transition(Fixture& f, bool adapter, uint8_t database) {
+static uint64_t transition(Fixture& f, bool adapter, uint8_t database) {
     const auto before = f.store.rehash_progress();
     const auto state = f.store.read_local_state_acquire();
     Witness witness(f.store);
     witness.resize = true;
     witness.database = database;
-    Store::ReadLocalPrefetchCapture result{};
     if (adapter) {
         const auto p = f.store.read_local_probe(f.hash, f.key);
-        result = {p.result, nullptr, p.object, p.state};
+        check(
+            p.result == Result::Churn && !p.object && p.state == f.store.read_local_state_acquire(),
+            "transition", "adapter rejects crossing resize and reports current generation");
     } else {
-        result = f.store.read_local_prefetch_capture(f.hash, f.key);
+        const auto result = f.store.read_local_prefetch_capture(f.hash, f.key);
+        // A raw capture is provisional until the command closes.
+        check(result.result == Result::Hit && result.object == f.object && result.slot &&
+                  result.state == state && result.object->str_value() == Slice("value"),
+              "transition", "old capture stays readable");
+        check(f.store.read_local_validate(f.hash, result.state, result.epoch) ==
+                  Store::ReadLocalCheck::Changed,
+              "transition", "command rejects crossing resize");
     }
     const auto after = f.store.rehash_progress();
     check(witness.entries == 1 && witness.walks == 1, "transition",
@@ -132,10 +139,7 @@ static Store::ReadLocalPrefetchCapture transition(Fixture& f, bool adapter, uint
               after.old_capacity == 64 && after.current_capacity == 128 &&
               state != f.store.read_local_state_acquire(),
           "transition", "real resize entered within 128 insertions");
-    check(result.result == Result::Churn && !result.object && !result.slot &&
-              result.state == f.store.read_local_state_acquire(),
-          "transition", "invalid topology returns Churn/null/current state");
-    return result;
+    return f.store.read_local_state_acquire();
 }
 
 static void states(uint8_t database) {
@@ -148,12 +152,6 @@ static void states(uint8_t database) {
     check(f.store.foreign_read_key_unsafe(f.hash), "AtomicPending", "unsafe-key window entered");
     f.expect("AtomicPending", Result::AtomicPending, nullptr, f.key);
     f.store.foreign_read_scope_close(f.hash);
-    {
-        auto guard = f.store.read_local_table_guard();
-        check(Store::read_local_table_mutating(f.store.read_local_state_acquire()), "Churn",
-              "odd topology window entered");
-        f.expect("Churn", Result::Churn, nullptr, f.key);
-    }
     // Independently fresh twins enter the same real grow through the adapter and
     // capture respectively. Both must report the identical changed state word.
     Fixture a(database), b(database);
@@ -161,9 +159,8 @@ static void states(uint8_t database) {
     b.arm();
     const auto adapter = transition(a, true, database);
     const auto capture = transition(b, false, database);
-    check(adapter.result == capture.result && adapter.object == capture.object &&
-              adapter.state == capture.state,
-          "transition", "exact result/object/state projection across fresh twins");
+    check(adapter == capture, "transition", "same generation after both real resizes");
+    a.expect("stable resize", Result::Hit, a.object, a.key);
     std::printf(
         "PASS probeadapter states db=%u: disabled Hit Missing AtomicPending Churn real-resize\n",
         database);

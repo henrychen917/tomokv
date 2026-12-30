@@ -1,0 +1,15 @@
+# A COPY had written k1, which had an element for two clients that waited there. Its claim was taken out of the line of k1 while the first of the
+# two was served, before the COPY itself had said that it was done. Nothing promised the second one a look any more, so the
+# owner of k3 gave him an element of his second key, although his first one still had one.
+# modes: default one-db readlocal
+# tries: 1000
+place 0:0 1:0 2:0 0:0
+start ZADD k3 11 c ; ZADD k2 12 a ; ZADD k0 13 c
+c1 +0/1 ZADD k3 14 a ; BZMPOP 0 1 k1 MAX ; BZMPOP 0 2 k3 k2 MAX ; BZMPOP 0 1 k1 MAX ; COPY k2 k1 ; COPY k1 k0
+c1 +135 COPY k2 k0 REPLACE
+c2 +0 COPY k2 k0 REPLACE ; BZMPOP 0.02 4 k1 k3 k2 k0 MAX
+c2 +0 BZMPOP 0 2 k2 k0 MIN ; BZMPOP 0 3 k2 k0 k1 MIN COUNT 2 ; BZMPOP 0 4 k3 k1 k0 k2 MIN ; ZRANGE k2 0 -1 WITHSCORES ; COPY k1 k0
+c3 +0 BZMPOP 0 1 k0 MAX ; COPY k3 k1 REPLACE ; COPY k0 k2 REPLACE
+c3 +0 COPY k0 k3 REPLACE
+c3 +0 BZMPOP 0.02 1 k0 MAX ; BZMPOP 0 4 k1 k0 k2 k3 MIN ; BZMPOP 0 4 k2 k1 k3 k0 MIN
+end

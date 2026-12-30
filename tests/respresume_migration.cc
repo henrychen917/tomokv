@@ -8,7 +8,7 @@ namespace tomo {
 struct LbPlannerTest {
     using Core = CoreConcurrencyTest;
     template <bool Fused, bool Shadow>
-    static void run(bool flip) {
+    static void run() {
         Core::Fixture<Fused> f;
         Client client(-1);
         f.client(client);
@@ -40,19 +40,7 @@ struct LbPlannerTest {
         client.rbuf()[4] = '!';  // Replay control, independent of elapsed time.
         std::string error;
         Core::require(f.io.client_transfer_ready(&client, destination, error), error.c_str());
-        const auto flip_before = f.server.flip_clients_transferred_.load();
-        if (flip) {
-            Core::require(f.io.prepare_client_transfer(&client, destination, error), error.c_str());
-            Core::require(f.io.client_transfers_prepared(),
-                          "FLIP partial client actually prepared");
-            Core::require(client.ifid_thread() == f.io_id, "prepare retains source ownership");
-            Core::require(f.io.template commit_client_transfer<false>(&client),
-                          "FLIP commit partial frame");
-            Core::require(f.server.flip_clients_transferred_.load() == flip_before + 1,
-                          "FLIP transfer counter witnesses commit");
-        } else {
-            Core::require(f.io.request_client_transfer(&client, destination, error), error.c_str());
-        }
+        Core::require(f.io.request_client_transfer(&client, destination, error), error.c_str());
         Core::require(client.ifid_thread() == destination && client.multibulk_pending(),
                       "frontier crosses real single ownership edge");
         unsigned installed = 0;
@@ -85,17 +73,14 @@ struct LbPlannerTest {
                       "consume clears migrated frontier");
         command_client_disconnected(&client);
         f.server.thread(f.io_id).clients().clear();
-        std::printf("PASS respresume migration: %s %s %s\n", Fused ? "1s" : "2s",
-                    Shadow ? "R7" : "ordinary", flip ? "FLIP prepare/commit" : "client-LB handoff");
+        std::printf("PASS respresume migration: 1s %s %s\n", Shadow ? "R7" : "ordinary",
+                    "client-LB handoff");
     }
 };
 }
 int main() {
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(false),
                                        "initialize command registry");
-    for (bool flip : {false, true}) {
-        tomo::LbPlannerTest::run<false, false>(flip);
-        tomo::LbPlannerTest::run<true, false>(flip);
-        tomo::LbPlannerTest::run<true, true>(flip);
-    }
+    tomo::LbPlannerTest::run<true, false>();
+    tomo::LbPlannerTest::run<true, true>();
 }

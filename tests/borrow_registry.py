@@ -7,7 +7,7 @@
 #                 almost no wire cost
 #   no obuf limit -> the holders below are deliberately slow readers and must not be disconnected
 #
-# GUARDS a defect that was REPRODUCED on a live server (see NOTES-XPERF2.md): the registry was a
+# GUARDS a defect that was REPRODUCED on a live server: the registry was a
 # linear vector scanned once per borrow, per release, per retirement and per in-place-overwrite
 # check, so a borrowed GET cost 2903 -> 3185 ns/op (+9.7%) as the live borrow count on its shard
 # went 0 -> ~1100, while the identical NON-borrowed GET stayed flat.

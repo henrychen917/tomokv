@@ -4,10 +4,8 @@ may be written in.
 
     tests/doubles.py HOST PORT
 
-Every row is an exact reply, and the whole battery passes unchanged against the redis 7.4 oracle
-(`redis-server --port P --save '' --enable-debug-command yes`), which is what makes it a parity
-battery rather than a transcript of current behaviour. Run it against the oracle first if you
-change a row.
+Every row checks an exact reply. Numeric SORT uses the Redis 8 grammar on
+TomoKV and the 8.8.1 oracle. Redis 7.4 retains its original four replies.
 
 Two campaigns are locked here.
 
@@ -22,8 +20,8 @@ PARSE. Redis has three float grammars, not one, and which applies depends on the
     leading space, an out-of-range magnitude refused, NaN refused -- but hexadecimal accepted,
     because strtod accepts it;
   * a score RANGE BOUND uses a bare strtod: "" is 0, " 5" is 5, "1e309" is +inf;
-  * numeric SORT is that same bare strtod plus an ERANGE test, so a subnormal is refused where a
-    score would keep it.
+  * numeric SORT in Redis 7.4 uses bare strtod with an ERANGE check.
+    Redis 8 and TomoKV use the score grammar.
 
 Every rejection below sits next to an accepted spelling of the same argument, and every rejection
 that could have written something is followed by a read proving it wrote nothing. An over-tight
@@ -385,27 +383,33 @@ def section_geo(c):
 # --------------------------------------------------------------------------- 6. SORT
 
 def section_sort(c):
-    section("6. numeric SORT: a bare strtod with an ERANGE test")
+    # Select from identity before sending any SORT, independently of its reply.
+    info = dict(row.split(b":", 1) for row in c.command("INFO", "SERVER").splitlines()
+                if b":" in row)
+    version = info[b"redis_version"]
+    modern = b"tomokv_version" in info or version.startswith(b"8.")
+    if not modern and not version.startswith(b"7.4."):
+        raise AssertionError(f"unknown SORT oracle {version!r}")
+    section("6. numeric SORT (" + ("Redis 8" if modern else "Redis 7.4") + ")")
+    invalid = b"-ERR One or more scores can't be converted into double\r\n"
+    subnormal = b"*2\r\n$6\r\n5e-324\r\n$1\r\n1\r\n" if modern else invalid
     expect(c.command("DEL", "d:s"), b":0\r\n", "clean sort key")
     expect(c.command("RPUSH", "d:s", "", "1"), b":2\r\n", "empty-element list seeded")
-    expect(c.command("SORT", "d:s"), b"*2\r\n$0\r\n\r\n$1\r\n1\r\n",
-           "an empty element sorts as zero")
+    expect(c.command("SORT", "d:s"), invalid if modern else b"*2\r\n$0\r\n\r\n$1\r\n1\r\n",
+           "empty element refused" if modern else "an empty element sorts as zero")
     expect(c.command("DEL", "d:s"), b":1\r\n", "sort key cleared")
     expect(c.command("RPUSH", "d:s", " 5", "1"), b":2\r\n", "spaced-element list seeded")
-    expect(c.command("SORT", "d:s"), b"*2\r\n$1\r\n1\r\n$2\r\n 5\r\n",
-           "a leading space sorts as five")
+    expect(c.command("SORT", "d:s"), invalid if modern else b"*2\r\n$1\r\n1\r\n$2\r\n 5\r\n",
+           "leading space refused" if modern else "a leading space sorts as five")
     expect(c.command("DEL", "d:s"), b":1\r\n", "sort key cleared")
     expect(c.command("RPUSH", "d:s", "0x10", "1"), b":2\r\n", "hex-element list seeded")
     expect(c.command("SORT", "d:s"), b"*2\r\n$1\r\n1\r\n$4\r\n0x10\r\n",
            "a hexadecimal element sorts as sixteen")
     expect(c.command("DEL", "d:s"), b":1\r\n", "sort key cleared")
     expect(c.command("RPUSH", "d:s", "5e-324", "1"), b":2\r\n", "subnormal-element list seeded")
-    expect(c.command("SORT", "d:s"),
-           b"-ERR One or more scores can't be converted into double\r\n",
-           "a subnormal element is refused, because strtod raises ERANGE for it")
-    expect(c.command("SORT_RO", "d:s"),
-           b"-ERR One or more scores can't be converted into double\r\n",
-           "SORT_RO takes the same grammar")
+    expect(c.command("SORT", "d:s"), subnormal,
+           "nonzero subnormal accepted" if modern else "ERANGE subnormal refused")
+    expect(c.command("SORT_RO", "d:s"), subnormal, "SORT_RO takes the same grammar")
     expect(c.command("DEL", "d:s"), b":1\r\n", "sort key cleared")
     expect(c.command("RPUSH", "d:s", "1e400", "1"), b":2\r\n", "overflow-element list seeded")
     expect(c.command("SORT", "d:s"),

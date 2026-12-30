@@ -1,6 +1,4 @@
-# Frozen inventory: 181 headline cells; smoke 18.
-# Every historical ID, order and smoke flag is retained. Split rl=ro=0; fused axes unchanged.
-# Former split feature pairs are repeated observations of the supported zero posture.
+# Fused inventory of 92 headline rows, including 11 smoke rows.
 # Overlap was explored and retired. ov=0 is a surviving-default assertion, not a server flag.
 # Historical cell IDs are retained; former overlap pairs now share the same schedule.
 # Headline regression cell definitions. Measurements live in gate_measurements.json.
@@ -10,26 +8,13 @@
 # Throughput cells use measured load floors. Tail cells instead fix 16 generators as
 # part of their rate-limited instrument; no throughput calibration can change that default.
 # Reserved columns keep diagnostic fixture grammar compatible; production rows must leave them empty.
-# Full: retained64 + multi-key96 + mixed6 + connections4 + atomic4 + tail6 + warmup1 = 181.
-# --subset full is the ABBA default. --subset smoke is a complete18-cell ITERATION result.
-# It cannot replace the full set at a push or release.
+# Full includes 32 single-key, 48 multi-key, 3 mixed, 2 connection, 2 atomic,
+# 4 tail and 1 warmup. The full panel is the default.
+# Smoke keeps GET p32 at h01/h07/h11/h15, SET p1 at h48 and MSET p8 at m47.
+# t00 warms the instrument before t01/t02/t05/t06 cover the four scheduling
+# and read-local combinations. Require the full panel for other interactions.
 #
-# SMOKE JUSTIFICATION, EVERY CELL:
-# h15/h31: GETp32 fused all-on and split supported zero posture.
-# h01/h17: all-off000 baselines, each execution model; this also carries reorder-off throughput.
-# t01/t02 and t03/t04: fused reorder off/on and split reorder off repeats, p8 mixed service costs, scored by
-# short GET p99.9 with a separate BITCOUNT p99.9 starvation guard. rl0 prevents GET
-# h48: fused all-on SETp1, covers write traffic and round-trip latency.
-# Multi-key smoke IDs are identified beside their rows: split zero-posture MGETp8 and fused
-# all-on MSETp8 restore BOTH multi-key paths at their measured congestion knee.
-#
-# SMOKE GIVES UP: the other four knob combinations per mode and most knob/workload
-# interactions; SETp32 and split SETp1; other multi-key modes/depths/knob combinations;
-# mixed read/write, 2048 connections, atomic0, and read-local-on reorder-tail interactions.
-# Full retains/adds all of those throughput regimes; tail remains a directed four-cell design.
-# OFAT cannot prove interactions. No claim of full cross-product coverage belongs to smoke.
-#
-# ORIGINAL64: preserve 64 historical IDs, GET/SET x p1/p32 at512connections; fused rl x ro, split zero repeats.
+# Single-key GET and SET at p1 and p32 with 512 connections.
 # Historical observations are retained in the config, marked unverified because their geometry
 # was not recorded. Recalibration must establish the live floor before those values can gate.
 # First-boot warmup: identical to t01, reported only.
@@ -50,22 +35,6 @@ h13 | 1s | rl=1 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=r
 h14 | 1s | rl=1 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
 h15 | 1s | rl=1 | ov=0 | ro=1 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
 h16 | 1s | rl=1 | ov=0 | ro=1 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h17 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
-h18 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h19 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h20 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h21 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h22 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h23 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
-h24 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h25 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h26 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h27 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
-h28 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h29 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h30 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-h31 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
-h32 | 2s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
 h33 | 1s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 h34 | 1s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 h35 | 1s | rl=0 | ov=0 | ro=1 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
@@ -82,24 +51,8 @@ h45 | 1s | rl=1 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=la
 h46 | 1s | rl=1 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 h47 | 1s | rl=1 | ov=0 | ro=1 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 h48 | 1s | rl=1 | ov=0 | ro=1 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=1
-h49 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h50 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h51 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h52 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h53 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h54 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h55 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h56 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h57 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h58 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h59 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h60 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h61 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h62 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h63 | 2s | rl=0 | ov=0 | ro=0 | GET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-h64 | 2s | rl=0 | ov=0 | ro=0 | SET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 #
- # MULTI-KEY96: 96 historical IDs: fused rl x ro interactions and split zero repeats,
+# The 48 multi-key rows retain the read-local and reorder combinations for
 # both operations and p1/p8/p32. p8 samples the measured multi-key knee.
 m01 | 1s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
 m02 | 1s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
@@ -150,87 +103,25 @@ m46 | 1s | rl=1 | ov=0 | ro=1 | MSET | p1 | 512 | - | - | - | atomic=1 | score=l
 # m47: smoke spot check, 1s all-on MSET at p8; distinct from single-key GET/SET.
 m47 | 1s | rl=1 | ov=0 | ro=1 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
 m48 | 1s | rl=1 | ov=0 | ro=1 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m49 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m50 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m51 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m52 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m53 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m54 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m55 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m56 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m57 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m58 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m59 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m60 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m61 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m62 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m63 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m64 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m65 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m66 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m67 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m68 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m69 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m70 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m71 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m72 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m73 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m74 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m75 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m76 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m77 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m78 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m79 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m80 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m81 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m82 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m83 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m84 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m85 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m86 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m87 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m88 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m89 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m90 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m91 | 2s | rl=0 | ov=0 | ro=0 | MGET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-# m92: smoke spot check, 2s all-on MGET at p8; distinct from single-key GET/SET.
-m92 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=1
-m93 | 2s | rl=0 | ov=0 | ro=0 | MGET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m94 | 2s | rl=0 | ov=0 | ro=0 | MSET | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=- | smoke=0
-m95 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-m96 | 2s | rl=0 | ov=0 | ro=0 | MSET | p32 | 512 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-#
-# MIXED6: fused read-local off/on at7:1p1 exposes the armed write tax; split zero repeats.
-# The18:14 multi-key p128 pair adds deep same-connection congestion, without crossing every new axis.
+# Mixed reads and writes include two p1 rows and a deep multi-key p128 row.
 x01 | 1s | rl=0 | ov=0 | ro=1 | MIX | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=7:1 | smoke=0
 x02 | 1s | rl=1 | ov=0 | ro=1 | MIX | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=7:1 | smoke=0
-x03 | 2s | rl=0 | ov=0 | ro=0 | MIX | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=7:1 | smoke=0
-x04 | 2s | rl=0 | ov=0 | ro=0 | MIX | p1 | 512 | - | - | - | atomic=1 | score=latency | mix=7:1 | smoke=0
 x05 | 1s | rl=1 | ov=0 | ro=1 | MIX8 | p128 | 512 | - | - | - | atomic=1 | score=rate | mix=18:14 | smoke=0
-x06 | 2s | rl=0 | ov=0 | ro=0 | MIX8 | p128 | 512 | - | - | - | atomic=1 | score=rate | mix=18:14 | smoke=0
 #
-# CONNECTIONS4: GETp32 at2048connections, fused read-local off/on and split zero repeats.
+# GET p32 with 2,048 connections and read-local off and on.
 c01 | 1s | rl=0 | ov=0 | ro=1 | GET | p32 | 2048 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
 c02 | 1s | rl=1 | ov=0 | ro=1 | GET | p32 | 2048 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-c03 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 2048 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
-c04 | 2s | rl=0 | ov=0 | ro=0 | GET | p32 | 2048 | - | - | - | atomic=1 | score=rate | mix=- | smoke=0
 #
-# ATOMIC4: atomic0 in both modes for MGET/MSETp8 (fused all-on, split zero). The atomic group/scatter
-# paths distinguish this axis most strongly; matching atomic1 cells exist above.
+# MGET and MSET p8 with atomic off have matched atomic-on rows above.
 a01 | 1s | rl=1 | ov=0 | ro=1 | MGET | p8 | 512 | - | - | - | atomic=0 | score=rate | mix=- | smoke=0
 a02 | 1s | rl=1 | ov=0 | ro=1 | MSET | p8 | 512 | - | - | - | atomic=0 | score=rate | mix=- | smoke=0
-a03 | 2s | rl=0 | ov=0 | ro=0 | MGET | p8 | 512 | - | - | - | atomic=0 | score=rate | mix=- | smoke=0
-a04 | 2s | rl=0 | ov=0 | ro=0 | MSET | p8 | 512 | - | - | - | atomic=0 | score=rate | mix=- | smoke=0
 #
 # Tail cells: 65,536 blockers x 256 KiB (16 GiB), GET:BITCOUNT 8:2, p8,
 # 512 connections across 16 generators, 1,400 ops/s per connection = 716,800/s.
 # This is 68% of the 1.06M/s bandwidth wall. t00 (at the top) warms the instrument
 # before the measured cells. All tail rows report only; they never gate on p99.9.
-# Same-binary p99.9 spread: 2-3.5% in 1s, 6-10% in 2s (owner, 2026-09-15).
-# Fused ro=0/1 compares scheduling; split historical tail IDs repeat ro=0.
+# The fused schedule and read-local axes vary independently.
 t01 | 1s | rl=0 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
 t02 | 1s | rl=0 | ov=0 | ro=1 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
-t03 | 2s | rl=0 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
-t04 | 2s | rl=0 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
 t05 | 1s | rl=1 | ov=0 | ro=1 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1
 t06 | 1s | rl=1 | ov=0 | ro=0 | REORDER | p8 | 512 | - | - | - | atomic=1 | score=p999 | mix=8:2 | smoke=1

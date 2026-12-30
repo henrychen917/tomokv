@@ -12,11 +12,10 @@ controls = {
     5: 'script guard publishes cancellation before completion',
     6: 'plain writer cannot pass first read',
     9: 'bounded script completion and released pending credit',
-    10: 'optimistic undecided record cancelled by scatter writer',
     11: 'claim APPLY contributes no scatter cancel targets',
 }
 for binary in ('scriptonewave-unit', 'scriptonewave-db0-unit'):
-    for mode in ('1s', '2s'):
+    for mode in ('1s',):
         for atomic in ('0', '1'):
             for control in (0, *controls):
                 selected = binary.replace("scriptonewave-", "scriptonewave-barrier-") if control == 1 else binary

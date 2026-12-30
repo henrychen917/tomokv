@@ -98,11 +98,9 @@ def probe(a):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--binary', type=Path, required=True)
-    p.add_argument('--split-binary', type=Path, required=True)
     p.add_argument('--oracle', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--single', action='store_true')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=True)
@@ -110,11 +108,11 @@ def main():
     # The original LOAD REPLACE matrix keeps both namespaces; the other kinds cover
     # PS5.3's specification: both modes, both engines and every fsync policy.
     legs = [(True, 'oracle', 'normal', 1, policy, kind) for kind in KINDS for policy in policies]
-    legs += [(False, mode, engine, db, policy, 'replace') for mode in ('1s','2s')
+    legs += [(False, mode, engine, db, policy, 'replace') for mode in ('1s',)
              for engine in ('uring','epoll') for db in (1,16) for policy in policies]
-    legs += [(False, mode, engine, 16, policy, kind) for kind in KINDS[1:] for mode in ('1s','2s')
+    legs += [(False, mode, engine, 16, policy, kind) for kind in KINDS[1:] for mode in ('1s',)
              for engine in ('uring','epoll') for policy in policies]
-    if a.single: legs = [(False, '2s', 'epoll', 16, 'no', 'replace')]
+    if a.single: legs = [(False, '1s', 'epoll', 16, 'no', 'replace')]
     failures = []
     for oracle, mode, engine, db, policy, kind in legs:
         leg = copy.copy(a)
@@ -123,7 +121,6 @@ def main():
         leg.output = a.output/f'{mode}-{engine}-db{db}-{policy}{suffix}'
         leg.output.mkdir()
         if oracle: leg.binary = a.oracle
-        elif mode == "2s": leg.binary = a.split_binary
         try:
             probe(leg); emit('pass', leg=leg.output.name)
         except Exception as error:

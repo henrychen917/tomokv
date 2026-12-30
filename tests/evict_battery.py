@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 # Eviction scenario battery. One SECTION per fresh server boot (the lane has no FLUSHALL, and
-# cross-section residue poisons verdicts). tests/gate.sh boots lfu and lruclock on the split and
+# cross-section residue poisons verdicts). tests/gate.sh boots both LFU cohorts and lruclock on the owner and
 # the fused+read-local boots; the other sections are the original driver's scenario set.
 #   python3 evict_battery.py <port> <section>
-# Sections: off noev lru vlru vttl lfu lruclock growth config
-#   lfu       hot-set survival under pressure PLUS the mechanism: OBJECT FREQ rises for ordinary
+# Sections: off noev lru vlru vttl lfu lfuembedded lruclock growth config
+#   lfu and lfuembedded use raw and embstr respectively. Both require hot-set survival under pressure PLUS the mechanism: OBJECT FREQ rises for ordinary
 #             reads and stays put for CLIENT NO-TOUCH reads, whoever serves the read.
-#   lruclock  the LRU twin on the fixed 256 s clock: seed every old cohort before one bucket
-#             boundary, then prove ordinary reads reset age, NO-TOUCH retains age, and
-#             all 50 re-read keys enter a newer bucket before eviction. The bounded clock wait
-#             can take 260 s per boot. Sampled eviction cannot promise universal hot-key survival.
-# On a fused boot with the read-local lane armed (INFO server read_local:1) both sections also
+#   lruclock  the LRU twin: age an old cohort for some seconds, then prove ordinary reads reset
+#             age, NO-TOUCH retains age, and all 50 re-read keys are younger than the others
+#             before eviction. Sampled eviction cannot promise universal hot-key survival.
+# On a fused boot with the read-local lane armed (INFO server read_local:1) all three sections also
 # assert the reads they measure were LANE-served: before the lane learned to touch, a key kept hot
 # only by such reads was never counted as accessed and was evicted FIRST -- the policy inverted.
 import socket, sys, time
@@ -87,10 +86,10 @@ def check(name, ok, detail=""):
     print("  %-52s %s %s" % (name, "ok" if ok else "FAIL", detail))
     P, F = P + (1 if ok else 0), F + (0 if ok else 1)
 
-MM = "1048576"   # fixed limit for admission/config scenarios; includes idle-clock nodes
+MM = "1048576"   # fixed limit for admission/config scenarios
 
 def clock_cohort_budget(prefix, count, target, value_size):
-    # Clock metadata now counts toward maxmemory. Measure a fresh cohort with
+    # Measure a fresh cohort in the selected representation with
     # eviction disabled by headroom, then derive pressure for the same intended
     # live-key population as the original fixture. Every mechanism assertion
     # below is unchanged; pressure must still fire, never silently skip.
@@ -174,21 +173,22 @@ elif SECTION == "vttl":
     check("volatile-ttl: soon evicted more than late", soon < late, "soon=%d late=%d" % (soon, late))
     check("volatile-ttl: permanents survive", alive("perm", range(300)) == 300)
 
-elif SECTION == "lfu":
+elif SECTION == "lfu" or SECTION == "lfuembedded":
+    from v13_e8_evict import select
+    from v13_e8_encoding import INLINE_CAP
     must("CONFIG", "SET", "maxmemory-policy", "allkeys-lfu")
-    # External strings keep the retained address-tree cost below the evictable
-    # value budget for this long pressure sequence. The 100-byte footprint
-    # matrix separately exercises the metadata-dominated small-value case.
-    value_size = 1000
+    must("CONFIG", "SET", "maxmemory", str(1 << 30))
+    expected = b"raw" if SECTION == "lfu" else b"embstr"
+    value_size = select(cmd, INLINE_CAP, expected)
+    if dbsize() or info_num("evicted_keys") != 0:
+        raise AssertionError("LFU premise left pressure or keys")
+    print("LFU observed class", expected, "bytes", value_size)
     limit = clock_cohort_budget("lfucalibration", 3000, 8000, value_size)
     must("CONFIG", "SET", "maxmemory", str(limit))
     lane_armed = info_num("read_local") == 1
     fill("lfuhot", 20, sz=value_size)
-    # The premise of the 1,000-byte choice above: these values are EXTERNAL strings (OBJECT
-    # ENCODING raw), so the idle clock indexes small headers. A build that embeds them (1.1
-    # embedfit did, with 8- to 19-byte keys) must fail here, at the cause, not in the hot set.
     premise = [cmd("OBJECT", "ENCODING", k) for k in ("lfucalibration:0", "lfuhot:0", "lfuhot:19")]
-    check("allkeys-lfu: premise: the 1,000-byte values are raw", premise == [b"raw"] * 3, premise)
+    check("allkeys-lfu installed cohort encoding", premise == [expected] * 3, premise)
     lane0 = info_num("read_local_keyspace_hits") or 0
     # The hot set is read THROUGH the pressure, not in a burst before each fill, and that is what
     # makes this row deterministic instead of a coin flip. Our LFU counter has five header bits and
@@ -261,7 +261,6 @@ elif SECTION == "lfu":
     nt.close()
 
 elif SECTION == "lruclock":
-    # The production clock is fixed at 256 seconds per bucket.
     must("CONFIG", "SET", "maxmemory", str(1 << 30)); must("CONFIG", "SET", "maxmemory-policy", "allkeys-lru")
     # LRU reads metadata without aging it. However, these are 64 draws WITH REPLACEMENT,
     # deduplicated after drawing, not an exhaustive scan (flatstore.h choose_victim*).
@@ -274,19 +273,21 @@ elif SECTION == "lruclock":
     must("SET", "lruc:probe", "v")
     must("SET", "lruc:no-touch", "v")
     fill("lruold", 3000)
-    assert dbsize() == 3002 and info_num("evicted_keys") == 0, "old cohort evicted before aging"
-    # Age all three cohorts together. Poll the last-created key without touching it, so the
-    # whole cohort must cross a real production bucket; an unchanged clock must fail this arm.
-    deadline = time.monotonic() + 260
+    # With read-local the uses of the newer half of the keys are not reported. These make up that half.
+    fill("lruyounger", 6000)
+    assert dbsize() == 9002 and info_num("evicted_keys") == 0, "old cohort evicted before aging"
+    # Age all three cohorts together. Poll the last-created key without touching it; a clock that
+    # stands still must fail this arm.
+    OLD = 3
+    deadline = time.monotonic() + 20
     aged = None
     while time.monotonic() < deadline:
         aged = as_int(cmd("OBJECT", "IDLETIME", "lruold:2999"))
-        if aged is not None and aged >= 256:
+        if aged is not None and aged >= OLD:
             break
         time.sleep(0.1)
-    check("lruclock: production clock advanced for the full old cohort",
-          aged is not None and aged >= 256, aged)
-    # Retry the read/probe pair only if a clock boundary fell between its two commands.
+    check("lruclock: the old cohort has aged", aged is not None and aged >= OLD, aged)
+    # Retry the read/probe pair only if a second went by between its two commands.
     def read_then_idle(key):
         for _ in range(3):
             cmd("GET", key)
@@ -304,7 +305,7 @@ elif SECTION == "lruclock":
         cmd_on(nt, ntf, "GET", "lruc:no-touch")
     lane_nt = (info_num("read_local_keyspace_hits") or 0) - lane1
     idle = as_int(cmd("OBJECT", "IDLETIME", "lruc:no-touch"))
-    check("lruclock: 20 NO-TOUCH reads preserve an old bucket", idle is not None and idle >= 256, idle)
+    check("lruclock: 20 NO-TOUCH reads preserve the age", idle is not None and idle >= OLD, idle)
     nt.close()
     if lane_armed:
         check("lruclock: the probe reads were lane-served", lane_probe >= 3 and lane_nt >= 15,
@@ -323,8 +324,8 @@ elif SECTION == "lruclock":
                 assert cmd("GET", key) == b"v" * 100, key
         must("CLIENT", "NO-TOUCH", "OFF")
         old_ages = [as_int(cmd("OBJECT", "IDLETIME", key)) for key in HOT]
-        assert all(age is not None and age >= 256 for age in old_ages), (
-            "lruclock: fresh re-read cohort never armed in an old bucket", old_ages)
+        assert all(age is not None and age >= OLD for age in old_ages), (
+            "lruclock: fresh re-read cohort is not old", old_ages)
         lane2 = info_num("read_local_keyspace_hits") or 0
         for _ in range(3):
             for key in HOT:
@@ -341,8 +342,8 @@ elif SECTION == "lruclock":
           hot_ages == [0] * 50, hot_ages)
     cold_ages = [as_int(cmd("OBJECT", "IDLETIME", "lruold:%d" % i))
                 for i in range(150, 3000, 57)]
-    check("lruclock: untouched keys are in an older bucket than all 50 re-reads",
-          hot_ages == [0] * 50 and all(age is not None and age >= 256 for age in cold_ages),
+    check("lruclock: untouched keys are older than all 50 re-reads",
+          hot_ages == [0] * 50 and all(age is not None and age >= OLD for age in cold_ages),
           cold_ages)
     if lane_armed:
         check("lruclock: all measured re-reads were lane-served", lane_hot == reads,
@@ -350,7 +351,7 @@ elif SECTION == "lruclock":
     # Exercise real pressure as well, but judge its exact accounting identity. Survivor counts
     # are diagnostics: the sampler's contract is oldest IN THE SAMPLE, not oldest in the shard.
     # The complete cohort has now proved its touch behavior. Start pressure at
-    # its measured footprint, including retained clock pages, instead of the
+    # its measured footprint, including slot overhead, instead of the
     # former object-only 1 MB ceiling that evicted the witness during setup.
     must("CONFIG", "SET", "maxmemory", str(info_num("used_memory")))
     ooms = 0
@@ -365,12 +366,12 @@ elif SECTION == "lruclock":
     # INFO's eviction counter is batch-published. With all writes acknowledged, NOW is an
     # exact census; wait for the counter to catch up to that identity without any count slack.
     deadline = time.monotonic() + 1
-    while live + (ev or 0) + ooms != 9002 and time.monotonic() < deadline:
+    while live + (ev or 0) + ooms != 15002 and time.monotonic() < deadline:
         time.sleep(.001)
         ev = info_num("evicted_keys")
     check("lruclock: eviction FIRED", ev and ev > 0, "evicted=%s" % ev)
-    check("lruclock: every pressure write is accounted for", live + (ev or 0) + ooms == 9002,
-          "live=%d evicted=%s rejected=%d offered=9002" % (live, ev, ooms))
+    check("lruclock: every pressure write is accounted for", live + (ev or 0) + ooms == 15002,
+          "live=%d evicted=%s rejected=%d offered=15002" % (live, ev, ooms))
     print("  lruclock: sampled survival (diagnostic): untouched %d/50, re-read %d/50" % (cold, hot))
 
 elif SECTION == "growth":

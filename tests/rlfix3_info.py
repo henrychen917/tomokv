@@ -15,7 +15,7 @@ from wave7 import selected_fields
 
 
 SECTIONS = ("server", "clients", "memory", "persistence", "stats", "replication",
-            "cpu", "commandstats", "latencystats", "errorstats", "cluster", "keyspace", "writeback", "lb", "flipctl", "napi")
+            "cpu", "commandstats", "latencystats", "errorstats", "cluster", "keyspace", "writeback", "lb", "napi")
 DEFAULT = set(SECTIONS) - {"commandstats", "latencystats", "lb"}
 
 
@@ -77,7 +77,8 @@ def main():
         print(f"RL4.11 CONFIG REWRITE rc={r.returncode}", flush=True)
         if r.returncode: failures.append((unit, "rewrite", r.returncode, r.stderr.decode(errors="replace")))
         for shards in (16, 256):
-            for names in (("server",), ("clients",), ("server", "clients"), ("unknown",)):
+            # SERVER shows what the stores keep for reuse and has to ask them.
+            for names in (("clients",), ("persistence", "clients", "replication"), ("unknown",)):
                 r = native(unit, "metadata", mode, str(shards), *names)
                 print(f"RL4.15 metadata {mode} shards={shards} sections={names} rc={r.returncode}", flush=True)
                 if r.returncode: failures.append((unit, "metadata", shards, names, r.returncode))

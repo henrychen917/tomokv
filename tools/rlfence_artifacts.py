@@ -74,7 +74,7 @@ def tables(elf, out, label):
 def identity(reference, candidate, out, require_equal=False):
     """Literal comparison, including every defined function and duplicate name.
 
-    A newer mainline can legitimately differ from frozen ALT. Record those
+    A newer maintainer can legitimately differ from frozen ALT. Record those
     differences instead of treating normalized instructions as byte identity.
     Use the separate audit command to explain changed IO instructions.
     """

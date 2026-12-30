@@ -74,7 +74,7 @@ def main():
                         directory=fresh/cell;directory.mkdir(exist_ok=True)
                         # Split owner queues offer fewer accidental reorderings.
                         # Widen only the stimulus, retaining every acceptance rule.
-                        seconds=max(a.seconds,6) if cfg['mode']=='2s' else a.seconds
+                        seconds=a.seconds
                         row=probe(a,directory,cell,seconds,4,True,place_connections=bool(attempt % 2))
                         records.append(row)
                         # Anti-vacuity failure alone cannot kill a negative control.

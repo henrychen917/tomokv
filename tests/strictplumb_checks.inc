@@ -26,12 +26,7 @@ static void strictplumb_publication(bool r7, bool scatter) {
     command_bind_server(&f.server);
     std::string error;
     require(acl_initialize(f.server, f.server.cfg(), error), "plumbing ACL");
-    if (r7) {
-        f.server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(8);
-        for (unsigned i=0; i<command_registry_size(); ++i)
-            if (const auto* spec=command_registry_at(i))
-                f.server.reorder_learn_storage_->register_command(*spec);
-    }
+    if (r7) require(f.server.reorder_learning(), "R7 learner initialized at boot");
     f.io.fused_executor_=&f.loops[f.io_id]; f.io.refresh_notify_config();
     Client client(-1); f.client(client); client.set_id(331);
     command_client_connected(&client,"127.0.0.1:36099","127.0.0.1:36000",false,1000);
@@ -70,15 +65,41 @@ static void strictplumb_publication(bool r7, bool scatter) {
     };
     auto refuse=[&] {
         const auto saved=client.strict_last_nb();
+        const auto frame=client.rob().dispatch_id();
+        const auto credits=f.server.atomic_inflight();
+        PassRequests pass;
+        pass.allowance=task_pass_allowance(f.server.nthreads());
+        auto* outer=std::exchange(pass_requests_local,&pass);
         unsigned fillers=0;
         while(f.server.thread(f.source).post_task_quiet(f.io_id,Task{},f.server.thread(f.io_id).sig())) ++fillers;
         require(fillers>0,"full owner inbox ARMED");input();
-        require(parse()==IoLoop::DispatchResult::Progress && client.rpos()==0 && client.rob().quiesced(),
-                "refused post preserves frame and ROB frontier");
+        {
+            PassRequestWindow window;
+            require(parse()==IoLoop::DispatchResult::Progress, "owner refusal ends a parser visit");
+        }
+        require(client.has_frame() && client.rob().quiesced() && client.rob().dispatch_id()==frame &&
+                    client.capacity_wait() && f.io.capacity_waiters_.size()==1 &&
+                    f.io.capacity_waiters_.front().demand.count[f.source]==1 &&
+                    f.server.atomic_inflight()==credits && !f.server.atomic_apply_inflight(),
+                "refused post preserves the unread frame and owns no provisional resources");
         require(client.strict_last_nb()==saved,"refused publication restores exact NB head");
         unsigned removed=0;f.server.thread(f.source).drain_tasks_unmasked([&](const Task&){++removed;});
         require(removed==fillers,"only fixture fillers removed");
-        parse();require(client.rpos()==client.rlen(),"retry consumes frame once");
+        require(parse()==IoLoop::DispatchResult::NeedInput && client.has_frame() &&
+                    client.rob().dispatch_id()==frame, "ordinary parse cannot bypass the F2 line");
+        auto visit=[&] {
+            PassRequestWindow window;
+            return f.io.capacity_wait_retry([&](Client* c) {
+                require(c==&client && pass.retrying, "B1 retry of the refused connection");
+                parse();
+            });
+        };
+        require(visit()==1 && pass.wait_visits==1 && !client.has_input() &&
+                    client.rob().dispatch_id()==frame+1 && !client.capacity_wait() &&
+                    f.io.capacity_waiters_.empty(), "retry consumes frame once");
+        require(visit()==0 && !pass.wait_visits && client.rob().dispatch_id()==frame+1,
+                "no duplicate publication on the following pass");
+        pass_requests_local=outer;
         require(client.rob().at(client.rob().flush_id()).ord_prev==order::none,
                 "retired predecessor normalized to none on actual parser");
         finish();
@@ -86,7 +107,7 @@ static void strictplumb_publication(bool r7, bool scatter) {
     refuse();refuse(); // rollback with both none and a retired saved head
     // Exercise both generated and ordinary publication hooks across ROB reuse.
     // Both generated and ordinary parser arms must link two live ROB generations.
-    f.io.strict_order_=false;input();parse();finish(); // odd head crosses slot 63 -> 0
+    input();parse();finish(); // odd head crosses slot 63 -> 0
     wire+=wire;
     bool wrapped=false;
     for (unsigned round=0;round<36;++round) {
@@ -102,6 +123,7 @@ static void strictplumb_publication(bool r7, bool scatter) {
     std::printf("ARMED strictplumb %s %s refusal, rollback, retry and predecessor chain\n",
                 r7?"r7":"plain",scatter?"scatter":"owner");
     for (unsigned id=0;id<8;++id) f.loops[id].atomic_cleanup_cycle(256);
+    command_client_disconnected(&client);
     f.server.thread(f.io_id).release_wb_slot(client.wb_slot());
     for (unsigned sid=0;sid<16;++sid) f.server.shard(sid).store().atomic_shutdown_release_records();
     f.io.scatter_pool_.reap_deferred(UINT32_MAX); acl_shutdown(); command_bind_server(nullptr);

@@ -9,9 +9,9 @@
 namespace tomo {
 
 bool auth_arity_reply(Op& op, const CommandSpec& spec, bool unauthenticated, bool outer_rejected) {
-    // Owner-defined TomoKV extension, not an invalid Redis request. Its normal
+    // TomoKV extension, not an invalid Redis request. Its normal
     // authorization gate still applies; preserve the authenticated exact census.
-    if (op.cmd_name().eq_icase("dbsize") && op.argc() == 2 && op.arg(1).eq_icase("now"))
+    if (spec.verb() == CommandVerb::Dbsize && op.argc() == 2 && op.arg(1).eq_icase("now"))
         return false;
     const CommandMetadata* metadata = command_metadata_resolve(op, 0);
     if (!metadata) {
@@ -26,7 +26,7 @@ bool auth_arity_reply(Op& op, const CommandSpec& spec, bool unauthenticated, boo
     if (!command_metadata_arity_ok(*metadata, op.argc())) {
         const Slice name = command_metadata_name(*metadata);
         std::string message =
-            op.cmd_name().eq_icase("exec")
+            spec.verb() == CommandVerb::Exec
                 ? "EXECABORT Transaction discarded because of: wrong number of arguments for '"
                 : "ERR wrong number of arguments for '";
         message.append(name.p, name.n);

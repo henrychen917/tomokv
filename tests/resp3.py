@@ -247,8 +247,7 @@ def shape_matrix():
     expect(zscan.kind == b"*" and all(item.kind == b"$" for item in zscan.value[1].value),
            "ZSCAN scores stay bulk", zscan)
 
-    # XPENDING and GEO are not registered in this tree. Their audited RESP3 invariance is recorded
-    # in NOTES-COMPAT.md; there is no implemented shape to exercise here.
+    # XPENDING and GEO are not registered in this tree. There is no implemented shape to exercise here.
     client.close()
 
 

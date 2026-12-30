@@ -535,7 +535,7 @@
       ],
       "provenance": {
         "when": "2026-09-09 (manifest recording date; exact measurement time not retained)",
-        "how": "/home/user/Projects/bench-bins/MANIFEST.md, Headline-number reference set: one memtier instance pinned to 64-127 capped around 12-13M ops/s. Informational measurement only; never a rate target or saturation exemption."
+        "how": "/opt/bench-bins/MANIFEST.md, Headline-number reference set: one memtier instance pinned to 64-127 capped around 12-13M ops/s. Informational measurement only; never a rate target or saturation exemption."
       }
     }
   },
@@ -562,12 +562,12 @@
     }
   },
   "reference_binary": {
-    "path": "/home/user/Projects/bench-bins/tomokv-headline-79ce7ee132",
+    "path": "/opt/bench-bins/tomokv-headline-79ce7ee132",
     "commit": "79ce7ee1320f48b26f0979a0ad3893cbc4e84843",
     "sha256": "b367057e1475705a5ebb1f3ff1191a6bfe988377784c8f023c7c0c5793e3e1d8",
     "provenance": {
       "when": "2026-11-09T11:04:37.418815+00:00",
-      "how": "rebaseline.sh after a green gate pushed this commit to origin/cpp"
+      "how": "pinned after a passing gate"
     }
   },
   "load_floors": {
@@ -841,7 +841,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "h02": {
@@ -1114,7 +1114,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h03": {
@@ -1387,7 +1387,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h04": {
@@ -1660,7 +1660,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h05": {
@@ -1933,7 +1933,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h06": {
@@ -2206,7 +2206,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h07": {
@@ -2479,7 +2479,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "h08": {
@@ -2752,7 +2752,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h09": {
@@ -3025,7 +3025,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h10": {
@@ -3298,7 +3298,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h11": {
@@ -3571,7 +3571,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h12": {
@@ -3844,7 +3844,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "h13": {
@@ -4117,7 +4117,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h14": {
@@ -4390,7 +4390,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "h15": {
@@ -4663,7 +4663,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h16": {
@@ -4936,7 +4936,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "h17": {
@@ -5209,7 +5209,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h18": {
@@ -5482,7 +5482,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h19": {
@@ -5755,7 +5755,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h20": {
@@ -6028,7 +6028,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h21": {
@@ -6301,7 +6301,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h22": {
@@ -6574,7 +6574,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h23": {
@@ -6847,7 +6847,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h24": {
@@ -7120,7 +7120,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h25": {
@@ -7393,7 +7393,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "h26": {
@@ -7666,7 +7666,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "h27": {
@@ -7939,7 +7939,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h28": {
@@ -8212,7 +8212,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h29": {
@@ -8485,7 +8485,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "h30": {
@@ -8758,7 +8758,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h31": {
@@ -9031,7 +9031,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "h32": {
@@ -9304,7 +9304,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "m47": {
@@ -9577,7 +9577,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m92": {
@@ -9850,7 +9850,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "t01": {
@@ -10219,7 +10219,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m51": {
@@ -10492,7 +10492,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m02": {
@@ -10765,7 +10765,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m05": {
@@ -11038,7 +11038,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m06": {
@@ -11311,7 +11311,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m08": {
@@ -11584,7 +11584,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m09": {
@@ -11857,7 +11857,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m11": {
@@ -12130,7 +12130,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m12": {
@@ -12403,7 +12403,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m14": {
@@ -12676,7 +12676,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m15": {
@@ -12949,7 +12949,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m17": {
@@ -13222,7 +13222,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m18": {
@@ -13495,7 +13495,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m20": {
@@ -13768,7 +13768,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m21": {
@@ -14041,7 +14041,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m23": {
@@ -14314,7 +14314,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m24": {
@@ -14587,7 +14587,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m26": {
@@ -14860,7 +14860,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m27": {
@@ -15133,7 +15133,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m29": {
@@ -15406,7 +15406,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m30": {
@@ -15679,7 +15679,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m32": {
@@ -15952,7 +15952,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m33": {
@@ -16225,7 +16225,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m35": {
@@ -16498,7 +16498,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m36": {
@@ -16771,7 +16771,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m38": {
@@ -17044,7 +17044,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m39": {
@@ -17317,7 +17317,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m41": {
@@ -17590,7 +17590,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m42": {
@@ -17863,7 +17863,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m44": {
@@ -18136,7 +18136,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m45": {
@@ -18409,7 +18409,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m48": {
@@ -18682,7 +18682,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m50": {
@@ -18955,7 +18955,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "m53": {
@@ -19228,7 +19228,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m54": {
@@ -19501,7 +19501,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m56": {
@@ -19774,7 +19774,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "m57": {
@@ -20047,7 +20047,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m59": {
@@ -20320,7 +20320,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m60": {
@@ -20593,7 +20593,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m62": {
@@ -20866,7 +20866,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m63": {
@@ -21139,7 +21139,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "m65": {
@@ -21412,7 +21412,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m66": {
@@ -21685,7 +21685,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m68": {
@@ -21958,7 +21958,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "m69": {
@@ -22231,7 +22231,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m71": {
@@ -22504,7 +22504,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m72": {
@@ -22777,7 +22777,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m74": {
@@ -23050,7 +23050,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m75": {
@@ -23323,7 +23323,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m77": {
@@ -23596,7 +23596,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m78": {
@@ -23869,7 +23869,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m80": {
@@ -24142,7 +24142,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m81": {
@@ -24415,7 +24415,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m83": {
@@ -24688,7 +24688,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m84": {
@@ -24961,7 +24961,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m86": {
@@ -25234,7 +25234,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m87": {
@@ -25507,7 +25507,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m89": {
@@ -25780,7 +25780,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m90": {
@@ -26053,7 +26053,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m93": {
@@ -26326,7 +26326,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m95": {
@@ -26599,7 +26599,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "m96": {
@@ -26872,7 +26872,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "x06": {
@@ -27145,7 +27145,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=8; confirmation=12"
       }
     },
     "c01": {
@@ -27418,7 +27418,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "c02": {
@@ -27691,7 +27691,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=4; confirmation=8"
       }
     },
     "c03": {
@@ -27964,7 +27964,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "c04": {
@@ -28237,7 +28237,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "a01": {
@@ -28510,7 +28510,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=2; confirmation=4"
       }
     },
     "a02": {
@@ -28783,7 +28783,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "a03": {
@@ -29056,7 +29056,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     },
     "a04": {
@@ -29329,7 +29329,7 @@
       },
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
+        "how": "abbagate --calibrate (single-arm, persistent server, PIN only); build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; candidate=ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133; lowest tested qualifying instances=1; confirmation=2"
       }
     }
   },
@@ -29603,7 +29603,7 @@
       "binary_sha256": "ef52de792f72ab8dae240fcd8194e1f14aa94b3828dc7e512eea7256b50c1133",
       "provenance": {
         "when": "2026-09-29T22:45:15Z",
-        "how": "abbagate --calibrate; /home/user/Projects/cx-nullrefresh/build/nullrefresh5-mainline-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; identical-arm ceiling control only; saturation UNPROVEN"
+        "how": "abbagate --calibrate; build/nullrefresh5-maintainer-20260929T224208Z/calibration/results.json; sha256=546d0f542aba5cb88d0af789be8ac68cbe67a05918a430ddd073bc418281793c; identical-arm ceiling control only; saturation UNPROVEN"
       }
     }
   }

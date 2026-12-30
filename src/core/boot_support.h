@@ -5,9 +5,11 @@
 
 #include <cstdio>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 #include "../base/alloc.h"
@@ -15,6 +17,12 @@
 #include "placement.h"
 
 namespace tomo {
+
+inline std::string boot_error(const char* phase, unsigned tid, int cpu, int code) {
+    auto text = std::string(phase) + " t" + std::to_string(tid) + " cpu=" + std::to_string(cpu);
+    if (code) text += " errno=" + std::to_string(code) + " (" + std::strerror(code) + ")";
+    return text;
+}
 
 // Print resolved placement on the main thread before workers can change roles.
 // Borrows srv and out; publishes no runtime state and flushes the stream once.
@@ -25,46 +33,18 @@ template <typename ServerState>
 [[gnu::cold, gnu::noinline]]
 void print_boot_presentation(ServerState& srv, std::FILE* out = stdout) {
     const Config& cfg = srv.cfg();
-    const bool fused = !thread_mode_split(cfg.thread_mode);  // constant in the default build
     const bool read_local = srv.read_local_enabled();
     const char* network = cfg.net_io == NetIoEngine::Epoll ? "epoll" : "io_uring";
-    if (fused) {
-        std::fprintf(out,
-                     "tomokv-cpp: %u unified threads, %u shard(s), thread-mode=1s,"
-                     " owner-batch prefetch, %s, alloc=%s,"
-                     " reorder=%d, read-local=%u\n",
-                     srv.nthreads(), srv.nshards(), network, alloc_backend(),
-                     static_cast<int32_t>(cfg.reorder), static_cast<unsigned>(read_local));
-    } else if (read_local) {
-        std::fprintf(out,
-                     "tomokv-cpp: %u threads (%zu io + %zu ex), %u shard(s),"
-                     " thread-mode=2s, reorder=%d, read-local=%u, %s, alloc=%s\n",
-                     srv.nthreads(), srv.placement().ifid_threads().size(),
-                     srv.placement().ex_threads().size(), srv.nshards(),
-                     static_cast<int32_t>(cfg.reorder), static_cast<unsigned>(read_local), network,
-                     alloc_backend());
-    } else {
-        std::fprintf(out,
-                     "tomokv-cpp: %u threads (%zu io + %zu ex), %u shard(s),"
-                     " thread-mode=2s, %s, alloc=%s, reorder=%d, read-local=%u\n",
-                     srv.nthreads(), srv.placement().ifid_threads().size(),
-                     srv.placement().ex_threads().size(), srv.nshards(), network, alloc_backend(),
-                     static_cast<int32_t>(cfg.reorder), static_cast<unsigned>(read_local));
-    }
+    std::fprintf(out,
+                 "tomokv-cpp: %u unified threads, %u shard(s), thread-mode=1s,"
+                 " owner-batch prefetch, %s, alloc=%s,"
+                 " reorder=%d, read-local=%u\n",
+                 srv.nthreads(), srv.nshards(), network, alloc_backend(),
+                 static_cast<int32_t>(cfg.reorder), static_cast<unsigned>(read_local));
     for (const ThreadPlacement& p : srv.placement().threads()) {
         const size_t shards = srv.thread(p.id).shards().size();
-        if (fused) {
-            std::fprintf(out, "  thread t%u: role=unified cpu=%d L3=%u shards=%zu send=self\n",
-                         p.id, p.cpu, p.domain, shards);
-        } else {
-            const char* role = p.role == Role::Ifid ? "ifid" : p.role == Role::Ex ? "ex" : "idle";
-            if (read_local)
-                std::fprintf(out, "  thread t%u: role=%s cpu=%d L3=%u shards=%zu read-local=%u\n",
-                             p.id, role, p.cpu, p.domain, shards, p.role == Role::Ifid ? 1u : 0u);
-            else
-                std::fprintf(out, "  thread t%u: role=%s cpu=%d L3=%u shards=%zu\n", p.id, role,
-                             p.cpu, p.domain, shards);
-        }
+        std::fprintf(out, "  thread t%u: role=unified cpu=%d L3=%u shards=%zu send=self\n", p.id,
+                     p.cpu, p.domain, shards);
     }
     std::fflush(out);
 }
@@ -107,10 +87,20 @@ template <typename OpenListener, typename CloseListener = int (*)(int)>
 bool probe_boot_listener(const Config& cfg, uint32_t port, bool tls, OpenListener open_listener,
                          CloseListener close_listener = ::close) {
     if (!port) return true;
-    const int fd = open_listener(cfg.bind_addr, port, cfg.tcp_backlog, tls);
+    int fd = open_listener(cfg.bind_addr, port, cfg.tcp_backlog, tls);
+    // The kernel takes the rings of a killed process down in the background, and its listener with them:
+    // some milliseconds later than the process ends. Whoever restarts it at once waits for that. A port
+    // that is really in use is reported a second later.
+    for (int left = 100; fd < 0 && errno == EADDRINUSE && left; --left) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        fd = open_listener(cfg.bind_addr, port, cfg.tcp_backlog, tls);
+    }
     if (fd < 0) {
-        std::fprintf(stderr, "Could not create server TCP listening socket %s:%u: %s\n",
-                     cfg.bind_addr, port, std::strerror(errno));
+        const int code = errno;
+        std::fprintf(stderr,
+                     "Could not create server TCP listening socket %s:%u: %s errno=%d (%s)\n",
+                     cfg.bind_addr, port, tls ? "TLS" : "TCP", code, std::strerror(code));
+        errno = code;
         return false;
     }
     close_listener(fd);

@@ -9,7 +9,7 @@ is as described in the [1.1 release notes](RELEASE-1.1.md).
 | Area | 1.1.1 behavior | Option for 1.1 behavior |
 | --- | --- | --- |
 | Connection placement | On by default (`accept-balance 1`). Each IO thread still accepts on its own SO_REUSEPORT listener, but a new plain TCP connection is handed to the IO thread with the fewest connections, instead of staying where the kernel's flow hash put it. Handoffs not yet adopted count toward a thread's load. Existing connections are never moved by this setting; the client balancer is unchanged. | `accept-balance 0` restores the kernel's spread exactly. The setting is boot-only: set it on the command line or in the configuration file and restart. |
-| AF_UNIX connections | Placed on the least-loaded IO thread instead of round-robin from the listener's owner. | `accept-balance 0` restores round-robin. |
+| AF_UNIX connections | Placed on the least-loaded IO thread instead of round-robin from the listener's worker. | `accept-balance 0` restores round-robin. |
 | TLS connections | Unchanged: a TLS connection stays on the thread whose listener accepted it. | — |
 | Simultaneous connects | Placement is approximate. The spread is exact only when each connection is adopted before the next one arrives; a burst of concurrent connects on several threads can leave a difference of a few connections. | — |
 | Visibility | A handed-off connection appears in CLIENT LIST and `connected_clients` once its thread has adopted it; `total_connections_received` counts it at accept. maxclients, protected mode and AUTH are still decided on the accepting thread. DEBUG LBSIGNALS ends each thread row with `accept_inflight=<n>`, the handoffs reserved for that thread (always 0 with `accept-balance 0`). | — |
@@ -18,7 +18,7 @@ is as described in the [1.1 release notes](RELEASE-1.1.md).
 Why: with the kernel's hash, a fixed set of connections could leave one IO
 thread with several more connections than another, and at high load that
 thread's latency dominated the server's. The full option grammar is in
-[configuration.md](configuration.md#connection-balancing-in-111).
+[configuration.md](configuration.md).
 
 ## Fixed in 1.1.1
 

@@ -8,12 +8,15 @@
 // Executor/read-local helpers record observations in selected receipts; completion
 // publication makes them available to IO retirement. Unselected ops return at the tag check.
 // The synthetic NOTIFY_TRACKING class shares mutation capture with keyspace
-// notifications, including expiry and eviction. Changed keys go to the IO mask
-// in Server::climon_tracking_io_mask(); each IO filters its own table. REDIRECT
-// uses TrackingDeliver and process-unique IDs across owners, not foreign Client
-// pointers. Remote transport has a queue mutex. The global monotonic key filter
-// avoids irrelevant broadcasts when no BCAST prefixes are registered.
+// notifications, including expiry and eviction. A changed key goes to the IOs that
+// hold it (tracking_route) and there to the clients that hold it. REDIRECT uses
+// TrackingDeliver and process-unique IDs across owners, not foreign Client
+// pointers. Remote transport has a queue mutex. An invalidation that cannot be
+// recorded, sent or framed turns into a whole-cache invalidation
+// (tracking_request_flush), so no allocation failure leaves a stale key behind.
 
+#include "notify_batch.h"
+#include "prefix_table.h"
 #include "t_stream.h"
 #include "../core/io_loop.h"
 
@@ -34,35 +37,81 @@ bool tracking_flush_before_reply(const WbEngine& wb, Client& client) {
         const Op& op = rob.at(id);
         if (op.state.load(std::memory_order_relaxed) == OpState::Free) continue;
         // Suppression discards this Op's segments; its push must stay OOB.
-        // Redis 7.4 puts SYNC's push before +OK and ASYNC's afterward.
-        return !op.reply_skip() && (op.argc() < 2 || !op.arg(1).eq_icase("async"));
+        // Redis 7.4 puts SYNC's push before +OK and ASYNC's afterward. EXEC's reply can carry
+        // values read before its own change, so there the push follows the reply (as in Redis).
+        return !op.reply_skip() && !op.has_multi_state() &&
+               (op.argc() < 2 || !op.arg(1).eq_icase("async"));
     }
     std::abort();  // a live retirement must still name its current ROB slot
 }
 
-// Monotonic membership filter over keys registered by any owner. Bits are set
-// with relaxed fetch_or and remain set across table flushes: clearing could race
-// a remote registration. False positives cause extra broadcasts that each IO
-// filters against its table; the filter does not itself enroll or invalidate keys.
-constexpr uint32_t kTrackFilterWords = 1024;  // 64 Kbit
-std::atomic<uint64_t> g_track_filter[kTrackFilterWords];
-// Number of registered BCAST prefixes across the process. Non-zero forces every changed key to
-// broadcast, because prefix membership cannot be tested by the key filter.
-std::atomic<uint64_t> g_track_bcast_prefixes{0};
+// The live membership: which IOs hold a key, by an enrolled result or by a read still in flight.
+// An IO enters itself before the first such read can execute and leaves with the last. A writer
+// looks its keys up after the change is visible. Both sides fence, so for every pair either the
+// read returns the new value or the writer finds the IO. Exact, hence nothing to clear or age.
+// One stripe per possible IO keeps concurrent registrations apart.
+struct TrackRoutes {
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view key) const {
+            return FlatStore::hash_key(Slice(key.data(), static_cast<uint32_t>(key.size())));
+        }
+    };
+    struct alignas(64) Stripe {
+        std::mutex mutex;
+        std::atomic<size_t> live{0};  // keys.size(), so an unused stripe costs one load
+        std::unordered_map<std::string, ClimonIoMask, Hash, std::equal_to<>> keys;
+    };
+    Stripe stripes[kMaxThreads];
+
+    Stripe& stripe(std::string_view key) {
+        return stripes[(Hash{}(key) >> 32) % std::size(stripes)];  // the maps use the low half
+    }
+    void enter(const std::string& key, uint32_t io) {
+        auto& s = stripe(key);
+        {
+            std::lock_guard lock(s.mutex);
+            s.keys[key].add(io);
+            s.live.store(s.keys.size(), std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    void leave(std::string_view key, uint32_t io) {
+        auto& s = stripe(key);
+        std::lock_guard lock(s.mutex);
+        const auto found = s.keys.find(key);
+        if (found == s.keys.end()) std::abort();
+        auto& word = found->second.words[ClimonIoMask::word(io)];
+        word &= ~(uint64_t{1} << (io % 64));
+        if (!found->second) s.keys.erase(found);
+        s.live.store(s.keys.size(), std::memory_order_relaxed);
+    }
+    ClimonIoMask find(std::string_view key) {
+        auto& s = stripe(key);
+        if (!s.live.load(std::memory_order_relaxed)) return {};
+        std::lock_guard lock(s.mutex);
+        const auto found = s.keys.find(key);
+        return found == s.keys.end() ? ClimonIoMask{} : found->second;
+    }
+};
+TrackRoutes g_track_routes;
+
+// Which IOs have a BCAST client for a prefix. A key that is looked up after a prefix was entered
+// finds it; one looked up before was changed before the client had its reply.
+PrefixTable<ClimonIoMask> g_track_prefixes;
+void track_prefix_change(const std::string& prefix, uint32_t io, bool enter) {
+    g_track_prefixes.change(prefix, [&](ClimonIoMask& ios) {
+        if (enter)
+            ios.add(io);
+        else
+            ios.words[ClimonIoMask::word(io)] &= ~(uint64_t{1} << (io % 64));
+        return bool(ios);
+    });
+}
 // Release certificates follow actual publication, never speculative fire points.
-// A separate line avoids false sharing with the membership filter and prefix counter.
+// A separate line avoids false sharing with the membership above.
 alignas(64) std::atomic<uint64_t> g_tracking_clock{1};
 void tracking_read_marker(Shard& shard, Op& op) { tracking_execute_read(shard, op); }
-
-inline void track_filter_add(uint64_t hash) {
-    const uint32_t word = static_cast<uint32_t>((hash >> 6) % kTrackFilterWords);
-    g_track_filter[word].fetch_or(1ull << (hash & 63), std::memory_order_relaxed);
-}
-
-inline bool track_filter_may_contain(uint64_t hash) {
-    const uint32_t word = static_cast<uint32_t>((hash >> 6) % kTrackFilterWords);
-    return (g_track_filter[word].load(std::memory_order_relaxed) >> (hash & 63)) & 1;
-}
 
 // Explicit BCAST prefixes cannot overlap; adding the implicit empty prefix later is Redis's
 // exception, handled after validation below and with per-prefix delivery above.
@@ -90,6 +139,16 @@ bool tracking_script_keys(const Op& op, uint32_t& count) {
 
 }  // namespace
 
+ClimonIoMask tracking_route(Slice key) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);  // pairs with TrackRoutes::enter
+    ClimonIoMask route = g_track_routes.find(key.sv());
+    g_track_prefixes.visit(key.sv(), [&](size_t, const ClimonIoMask& ios) {
+        for (uint32_t w = 0; w < std::size(route.words); ++w) route.words[w] |= ios.words[w];
+        return true;
+    });
+    return route;
+}
+
 uint64_t tracking_clock_observe() { return g_tracking_clock.load(std::memory_order_acquire); }
 
 uint64_t tracking_clock_commit() {
@@ -116,8 +175,8 @@ void tracking_observe_read(Shard& shard, Op& op) {
     // strict13aof item 2: the default engine has the same window (the seal precedes the decision
     // CAS and the safe-watermark publication), so it applies the same rule.
     if (shard.store().atomic_has_records()) stamp = 0;
-    uint64_t& observed = read.observed[shard.id()];
-    observed = std::min(observed, stamp);  // each shard slot has exactly one writer
+    // Each cell has exactly one writer. A shard without a key of this read has none.
+    if (auto* cell = read.cell(shard.id())) cell->observed = std::min(cell->observed, stamp);
 }
 
 // Redis enrolls a blocking read when it parks and again when the woken command re-runs; the
@@ -128,7 +187,8 @@ void tracking_observe_read(Shard& shard, Op& op) {
 void tracking_observe_wake(Shard& shard, Op& op) {
     if (!op.spec || op.spec->handler_notify != tracking_read_marker) return;
     auto& read = *static_cast<IoLoop::TrackingRead*>(const_cast<CommandSpec*>(op.spec));
-    if (read.woken.empty()) return;
+    auto* cell = read.stream ? read.cell(shard.id()) : nullptr;
+    if (!cell) return;
     // A single-owner command (or a local script, at its end) serves parked readers from its own
     // handler, after all of its writes but before its epilogue seals its publication certificate.
     // Seal it now (idempotent) so this capture's observation follows the write it captured. A
@@ -138,44 +198,168 @@ void tracking_observe_wake(Shard& shard, Op& op) {
     if (waking && !waking->has_scatter_state() && !waking->has_blocking_state() &&
         !waking->has_multi_state())
         notify_tracking_commit(*waking);
-    uint64_t& woken = read.woken[shard.id()];
-    woken = std::min(woken, tracking_clock_observe());
+    cell->woken = std::min(cell->woken, tracking_clock_observe());
 }
 
 // The executing owner is the activation's only writer of these flags; the IO reads them at
 // retirement, after the reply's publication. Every nested command names exactly one key, and
 // the script layer already refused any undeclared one.
-void tracking_note_script_read(Op& parent, Slice key) {
+void tracking_note_script_read(Op& parent, Slice key, uint64_t call) {
     if (!parent.spec || parent.spec->handler_notify != tracking_read_marker) return;
     auto& read = *static_cast<IoLoop::TrackingRead*>(const_cast<CommandSpec*>(parent.spec));
-    for (size_t i = 0; i < read.script_reads.size(); ++i) {
-        const std::string& name = read.keys[i];
-        if (name.size() == key.n && std::memcmp(name.data(), key.p, key.n) == 0) {
-            read.script_reads[i] = 1;
-            return;
-        }
-    }
+    const auto found = read.script_keys.find(key.sv());
+    if (found != read.script_keys.end() && !read.script_reads[found->second])
+        read.script_reads[found->second] = call;
 }
 
-void tracking_observe_local(Server& server, Op& op) {
+void tracking_observe_local(Server& server, Op& op, uint64_t stamp) {
     (void)server;
     if (!op.spec || op.spec->handler_notify != tracking_read_marker) return;
     auto& read = *static_cast<IoLoop::TrackingRead*>(const_cast<CommandSpec*>(op.spec));
-    const uint64_t stamp = tracking_clock_observe();
-    for (uint32_t shard : read.shards) read.observed[shard] = std::min(read.observed[shard], stamp);
+    for (auto& cell : read.cells) cell.observed = std::min(cell.observed, stamp);
 }
 
 // ---- registration --------------------------------------------------------------------------
 
 void IoLoop::tracking_note_prefix_registered(const std::string& prefix, bool added) {
     (void)prefix;
-    if (added) {
-        g_track_bcast_prefixes.fetch_add(1, std::memory_order_relaxed);
-        srv_->climon_note_tracking_prefix_delta(1);
-    } else {
-        g_track_bcast_prefixes.fetch_sub(1, std::memory_order_relaxed);
-        srv_->climon_note_tracking_prefix_delta(-1);
+    srv_->climon_note_tracking_prefix_delta(added ? 1 : -1);
+}
+
+// Enter a client under those of its prefixes it is not entered under yet, or remove it from all.
+void IoLoop::tracking_note_bcast(uint64_t id, bool added) {
+    ClimonConn* state = climon_conn_find(id);
+    if (!state) return;
+    for (const std::string& prefix : state->prefixes) {
+        if (!added) {
+            const auto entry = tracking_prefixes_.find(prefix);
+            if (entry == tracking_prefixes_.end() || !entry->second.members.erase(id)) continue;
+            if (!entry->second.members.empty()) continue;
+            track_prefix_change(prefix, self_->id(), false);
+            tracking_bcast_drop(*entry);
+            continue;
+        }
+        const auto [entry, fresh] = tracking_prefixes_.try_emplace(prefix);
+        try {
+            if (fresh) ++tracking_prefix_lengths_[prefix.size()];
+        } catch (const std::bad_alloc&) {
+            tracking_prefixes_.erase(entry);
+            throw;
+        }
+        auto& members = entry->second.members;
+        try {
+            const bool first = members.empty();
+            if (!members.try_emplace(id, TrackingPrefix::Member{state, tracking_changes_}).second)
+                continue;
+            if (first) track_prefix_change(prefix, self_->id(), true);
+        } catch (const std::bad_alloc&) {
+            members.erase(id);
+            tracking_bcast_drop(*entry);
+            throw;
+        }
     }
+}
+
+// Forget a prefix nobody here asks for any more. With a batch still listed it waits for the pass.
+void IoLoop::tracking_bcast_drop(TrackingPrefixes::value_type& entry) {
+    if (!entry.second.members.empty() || entry.second.dirty) return;
+    const auto length = tracking_prefix_lengths_.find(entry.first.size());
+    if (!--length->second) tracking_prefix_lengths_.erase(length);
+    tracking_prefixes_.erase(entry.first);
+}
+
+// This IO holds a key while a client here has it enrolled or has a read of it in flight, or while
+// such a client has left and its route is still open.
+bool IoLoop::tracking_holds(std::string_view key) const {
+    return climon_track_keys_.contains(key) || tracking_waiting_.contains(key) ||
+           tracking_departed_.contains(key);
+}
+
+// A read of this key by this client is about to be dispatched. Null: the same receipt already
+// claims the key.
+IoLoop::TrackingPending* IoLoop::tracking_wait(ClimonConn& state, uint64_t id, std::string_view key,
+                                               uint64_t receipt) {
+    if (const auto found = state.tracking_pending.find(key);
+        found != state.tracking_pending.end()) {
+        TrackingPending& pending = found->second;
+        if (std::exchange(pending.receipt, receipt) == receipt) return nullptr;
+        ++pending.reads;
+        return &pending;
+    }
+    auto waiting = tracking_waiting_.find(key);
+    const bool first = waiting == tracking_waiting_.end();
+    const bool enter = first && !tracking_holds(key);
+    if (first) waiting = tracking_waiting_.try_emplace(std::string(key), nullptr).first;
+    TrackingPending* pending = nullptr;
+    try {
+        if (enter) g_track_routes.enter(waiting->first, self_->id());
+        try {
+            pending =
+                &state.tracking_pending.try_emplace(waiting->first, TrackingPending{&*waiting, id})
+                     .first->second;
+        } catch (const std::bad_alloc&) {
+            if (enter) g_track_routes.leave(key, self_->id());
+            throw;
+        }
+    } catch (const std::bad_alloc&) {
+        if (first) tracking_waiting_.erase(waiting);
+        throw;
+    }
+    pending->receipt = receipt;
+    pending->reads = 1;
+    pending->next = waiting->second;
+    if (pending->next) pending->next->previous = pending;
+    waiting->second = pending;
+    return pending;
+}
+
+// One read of this key by this client is over. The last one ends the claim.
+void IoLoop::tracking_wait_end(ClimonConn& state, TrackingPending& pending) {
+    if (--pending.reads) return;
+    auto& waiting = *pending.key;
+    (pending.previous ? pending.previous->next : waiting.second) = pending.next;
+    if (pending.next) pending.next->previous = pending.previous;
+    state.tracking_pending.erase(std::string_view(waiting.first));  // a view of waiting.first
+    if (waiting.second) return;
+    if (!climon_track_keys_.contains(waiting.first) && !tracking_departed_.contains(waiting.first))
+        g_track_routes.leave(waiting.first, self_->id());
+    tracking_waiting_.erase(waiting.first);
+}
+
+// Remove one client from an enrolled key. Returns false once the key itself is gone.
+bool IoLoop::tracking_unenroll(TrackedKeys::iterator key, size_t owner) {
+    auto& owners = key->second;
+    owners[owner] = owners.back();
+    owners.pop_back();
+    srv_->climon_note_tracking_item_delta(-1);
+    if (!owners.empty()) return true;
+    srv_->climon_note_tracking_key_delta(-1);
+    const std::string name = std::move(climon_track_keys_.extract(key).key());
+    if (!tracking_holds(name)) g_track_routes.leave(name, self_->id());
+    return false;
+}
+
+// A whole-cache invalidation withdraws every enrollment and pending read of this IO.
+void IoLoop::tracking_withdraw_all() {
+    for (auto& [id, state] : climon_conn_) {
+        state.tracking_enrolled.clear();
+        state.enrolled_storage = 0;
+        for (auto& read : state.tracking_reads) {
+            read.second->canceled = true;
+            read.second->canceled_early = state.sends_ahead();
+        }
+        state.tracking_pending.clear();
+    }
+    for (const auto& [key, clients] : tracking_waiting_)
+        if (!climon_track_keys_.contains(key) && !tracking_departed_.contains(key))
+            g_track_routes.leave(key, self_->id());
+    tracking_waiting_.clear();
+    for (const auto& [key, owners] : climon_track_keys_) {
+        srv_->climon_note_tracking_item_delta(-static_cast<int64_t>(owners.size()));
+        srv_->climon_note_tracking_key_delta(-1);
+        if (!tracking_departed_.contains(key)) g_track_routes.leave(key, self_->id());
+    }
+    climon_track_keys_.clear();
 }
 
 // Record a pending read on the connection IO, from climon_armed_gate or
@@ -203,7 +387,10 @@ void IoLoop::tracking_register_read(Client* client, ClimonConn& state, Op& op) {
     // Only genuine reads register. A write from the tracking connection is not a subscription.
     if (!script && (!(spec->flags & CmdFlags::Readonly) || (spec->flags & CmdFlags::Write))) return;
     // Writes consumed CACHING above, but cannot enroll in either tracking mode.
-    if (state.bcast) return;
+    // BCAST hears of every change by its prefixes, behind the replies of all reads that are under way. Only a read
+    // in which the client is blocked can get its reply behind that, so only XREAD BLOCK needs a receipt.
+    const bool stream = (spec->flags & CmdFlags::StreamRoute) != 0;
+    if (state.bcast && !stream) return;
     // OPTIN: register only when the previous command was CLIENT CACHING yes.
     // OPTOUT: register unless the previous command was CLIENT CACHING no.
     if (state.optin && !caching) return;
@@ -213,7 +400,6 @@ void IoLoop::tracking_register_read(Client* client, ClimonConn& state, Op& op) {
     uint32_t end = spec->last_key < 0
                        ? op.argc()
                        : std::min<uint32_t>(op.argc(), static_cast<uint32_t>(spec->last_key) + 1);
-    const bool stream = (spec->flags & CmdFlags::StreamRoute) != 0;
     if (stream) {
         // Registration must not append a parser error to the real reply; dispatch owns that error.
         Op probe;
@@ -224,6 +410,7 @@ void IoLoop::tracking_register_read(Client* client, ClimonConn& state, Op& op) {
             ErrorStatsProbe metadata_only;
             if (!stream_parse_xread(probe, parsed)) return;
         }
+        if (state.bcast && !parsed.block) return;
         first = parsed.first_key;
         end = first + parsed.key_count;
     }
@@ -234,35 +421,56 @@ void IoLoop::tracking_register_read(Client* client, ClimonConn& state, Op& op) {
         end = first + count;
     }
     if (!first) return;
-    (void)client;
     const int32_t step = spec->key_step > 0 ? spec->key_step : 1;
     const uint64_t stamp = tracking_clock_observe();
-    auto read =
-        std::make_unique<TrackingRead>(op.spec, stamp, srv_->atomic_snapshot(), srv_->nshards());
-    if (stream) read->woken.assign(srv_->nshards(), UINT64_MAX);
-    auto& keys = read->keys;
-    for (uint32_t i = first; i < end; i += static_cast<uint32_t>(step)) {
-        const Slice key = op.arg(i);
-        const std::string name(key.p, key.n);
-        if (std::find(keys.begin(), keys.end(), name) != keys.end()) continue;
-        keys.push_back(name);
-        read->shards.push_back(srv_->router().shard_of(FlatStore::hash_key(key)));
-        state.tracking_pending[keys.back()].reads.push_back(&op);
-        // Publish interest before execution. A foreign write cannot pass the
-        // monotonic filter just because this read has not retired yet.
-        track_filter_add(FlatStore::hash_key(Slice(key.p, key.n)));
+    const size_t most = end > first ? (end - first + step - 1) / step : 0;
+    // The table owns the receipt first, so whatever fails below finds the keys claimed so far.
+    auto& slot = state.tracking_reads[&op];
+    try {
+        slot = TrackingRead::make(op.spec, stamp, srv_->atomic_snapshot(), most);
+        TrackingRead& read = *slot;
+        const uint64_t receipt = ++tracking_receipts_;
+        for (uint32_t i = first; i < end; i += static_cast<uint32_t>(step)) {
+            const Slice key = op.arg(i);
+            // Publish interest before execution. A foreign write must find this IO
+            // even though the read has not retired yet.
+            TrackingPending* pending = tracking_wait(state, client->id(), key.sv(), receipt);
+            if (!pending) continue;
+            const size_t n = read.keys.size();
+            read.keys = {read.keys.data(), n + 1};
+            read.keys[n] = {pending, 0, uint32_t(srv_->router().shard_of(FlatStore::hash_key(key))),
+                            pending->frames};
+        }
+        read.place_cells();
+        for (size_t i = 0; i < read.keys.size(); ++i)
+            read.cells[i] = {read.keys[i].cell, UINT64_MAX, UINT64_MAX};
+        if (read.keys.size() > 1) {
+            std::ranges::sort(read.cells, {}, &TrackingRead::Cell::shard);
+            const auto rest = std::ranges::unique(read.cells, {}, &TrackingRead::Cell::shard);
+            read.cells = read.cells.first(rest.begin() - read.cells.begin());
+        }
+        for (auto& key : read.keys) key.cell = read.cell(key.cell) - read.cells.data();
+        read.stream = stream;
+        read.after_write = state.write_ahead;
+        if (script) {
+            read.script_reads.assign(read.keys.size(), 0);
+            // The owner looks keys up while this IO may cancel the claims: it needs its own names.
+            for (size_t i = 0; i < read.keys.size(); ++i)
+                read.script_keys.emplace(read.keys[i].name(), i);
+        }
+        read.handler_notify = tracking_read_marker;
+    } catch (const std::bad_alloc&) {
+        if (slot) tracking_release_read(state, *slot);
+        state.tracking_reads.erase(&op);
+        throw;
     }
-    if (script) read->script_reads.assign(keys.size(), 0);
-    read->handler_notify = tracking_read_marker;
     // A queued receipt is not selected for execution. clientcompat_post() routes
-    // registration through EXEC preparation; its compatibility control can also
-    // collect receipts while MULTI is queueing, without replacing the registry spec.
-    if (!multi_session_active(*client)) op.spec = read.get();
-    state.tracking_reads[&op] = std::move(read);
+    // registration through EXEC preparation, which selects the receipt itself; its compatibility
+    // control can also collect receipts while MULTI is queueing, without replacing the registry spec.
+    if (!multi_session_active(*client)) op.spec = slot.get();
 }
 
-void IoLoop::tracking_register_key(uint64_t id, const std::string& name, uint64_t stamp) {
-    const Slice key(name.data(), static_cast<uint32_t>(name.size()));
+void IoLoop::tracking_register_key(uint64_t id, const std::string& name, TrackingEnrollment entry) {
     if (srv_->cfg().tracking_table_max_keys &&
         climon_track_keys_.size() >= srv_->cfg().tracking_table_max_keys &&
         climon_track_keys_.find(name) == climon_track_keys_.end()) {
@@ -277,26 +485,115 @@ void IoLoop::tracking_register_key(uint64_t id, const std::string& name, uint64_
         auto victim = climon_track_keys_.find(sampled->first);
         if (victim != climon_track_keys_.end()) {
             const Slice vkey(victim->first.data(), static_cast<uint32_t>(victim->first.size()));
-            for (uint64_t owner : victim->second) {
-                ClimonConn* target = climon_conn_find(owner);
-                if (target) {
+            for (bool more = true; more;) {
+                const size_t last = victim->second.size() - 1;
+                const uint64_t owner = victim->second[last];
+                if (ClimonConn* target = climon_conn_find(owner)) {
                     tracking_deliver_frame(*target, owner, vkey, false);
-                    target->tracking_enrolled.erase(victim->first);
+                    auto entry = target->tracking_enrolled.find(victim->first);
+                    if (entry != target->tracking_enrolled.end()) target->erase_enrollment(entry);
                 }
+                more = tracking_unenroll(victim, last);
             }
-            srv_->climon_note_tracking_item_delta(-static_cast<int64_t>(victim->second.size()));
-            srv_->climon_note_tracking_key_delta(-1);
-            climon_track_keys_.erase(victim);
         }
     }
-    auto& owners = climon_track_keys_[name];
-    if (owners.empty()) srv_->climon_note_tracking_key_delta(1);
-    if (std::find(owners.begin(), owners.end(), id) == owners.end()) {
+    ClimonConn* state = climon_conn_find(id);
+    if (!state) return;
+    if (const auto known = state->tracking_enrolled.find(name);
+        known != state->tracking_enrolled.end()) {
+        // The client may still hold the earlier result, under another command (GET k, then MGET k j).
+        // A change between the two reads is owed to it, also when its event comes after the later
+        // one. So the older certificate counts for the changes of others, the newer one for its own.
+        TrackingEnrollment& held = known->second;
+        held = {std::min(held.stamp, entry.stamp),
+                std::max({held.stamp, held.own, entry.stamp, entry.own})};
+        return;
+    }
+    if (!tracking_holds(name)) g_track_routes.enter(name, self_->id());
+    try {
+        auto& owners = climon_track_keys_[name];
+        if (owners.size() == owners.capacity()) owners.reserve(owners.size() * 2 + 1);
+        auto [mine, inserted] = state->tracking_enrolled.emplace(name, entry);
+        if (inserted) state->enrolled_storage += client_storage::heap(mine->first);
+        // Nothing below can fail, so the three tables agree.
+        if (owners.empty()) srv_->climon_note_tracking_key_delta(1);
         owners.push_back(id);
         srv_->climon_note_tracking_item_delta(1);
+    } catch (const std::bad_alloc&) {
+        const auto key = climon_track_keys_.find(name);
+        if (key != climon_track_keys_.end() && key->second.empty()) climon_track_keys_.erase(key);
+        if (!tracking_holds(name)) g_track_routes.leave(name, self_->id());
+        throw;
     }
-    if (auto* state = climon_conn_find(id)) state->tracking_enrolled[name] = stamp;
-    track_filter_add(FlatStore::hash_key(key));
+}
+
+// A receipt gives up its claims. Its keys must not be used afterwards.
+void IoLoop::tracking_release_read(ClimonConn& state, TrackingRead& receipt) {
+    receipt.canceled = true;
+    for (auto& key : receipt.keys) tracking_wait_end(state, *key.pending);
+}
+
+// The reply is final. Enroll this key of the read, unless the result is already stale: then the
+// client is told, once.
+void IoLoop::tracking_settle_read(ClimonConn& state, uint64_t id, Op& op,
+                                  const TrackingRead& receipt, size_t i) {
+    TrackingPending& obligation = *receipt.keys[i].pending;
+    const TrackingRead::Cell& cell = receipt.cells[receipt.keys[i].cell];
+    const std::string& key = obligation.key->first;
+    const Slice name(key.data(), static_cast<uint32_t>(key.size()));
+    uint64_t stamp = receipt.exec_child ? receipt.keys[i].stamp : cell.observed;
+    if (stamp == UINT64_MAX) stamp = 0;  // no successful observation certificate
+    // The ordinary retirement hook runs before notify_take_batch.
+    // Include a lazy reap observed by this read, but never a later
+    // write by the script. EXEC has already resolved each key above.
+    if (!receipt.exec_child && (op.has_notify_state() || op.has_scatter_state())) {
+        const uint64_t own =
+            notify_tracking_plain_stamp(op, Slice(name.p, name.n, op.physical_db),
+                                        receipt.script_reads.empty() ? 0 : receipt.script_reads[i]);
+        if (own) {
+            // The read has changed the key itself: it found its deadline passed. The client is
+            // told once that earlier results are gone, and the fresh one stands for the key.
+            const auto old = state.tracking_enrolled.find(key);
+            if (old != state.tracking_enrolled.end() && old->second.stamp < own) {
+                if (obligation.delivered < own && !state.noloop) {
+                    tracking_deliver_frame(state, id, name, false);
+                    obligation.told(own, true);
+                }
+                old->second.stamp = own;
+            }
+            stamp = own;
+        }
+    }
+    // A woken XREAD enrolls with its wake probe's certificate (tracking_observe_wake).
+    uint64_t enrol = stamp;
+    if (!receipt.exec_child && cell.woken != UINT64_MAX) enrol = cell.woken;
+    // A declared key the script never read: neither enrolled nor owed a delivery.
+    if (!receipt.script_reads.empty() && !receipt.script_reads[i]) return;
+    if (state.bcast) {  // nothing to enroll: only what can have gone out in front of the reply is said again
+        const auto covers = [&](const std::string& prefix) { return key.starts_with(prefix); };
+        if (enrol < obligation.invalidated && (state.prefixes.empty() || std::ranges::any_of(state.prefixes, covers)))
+            tracking_deliver_frame(state, id, name, false);
+        return;
+    }
+    // The stamp is a lower bound: the read may have seen a change that is newer than it. A read
+    // that is not enrolled for that needs an invalidation behind its reply. One that was sent
+    // before the read was dispatched, or while the client was blocked in it, is not.
+    if (stamp < obligation.invalidated) {
+        const bool holds_it = enrol >= obligation.invalidated;
+        if (obligation.delivered < obligation.invalidated ||
+            (!holds_it && obligation.frames == receipt.keys[i].frames)) {
+            tracking_deliver_frame(state, id, name, false);
+            obligation.told(obligation.invalidated, true);
+        }
+        if (!holds_it) return;
+    }
+    // Nobody is told of an own write under NOLOOP. It takes the read's entry away only if the
+    // read is surely the older one. The writes ahead of the read had their stamps when it was
+    // dispatched, or have them now if one was in flight.
+    const uint64_t own = receipt.after_write ? tracking_clock_observe() : receipt.dispatch_stamp;
+    if (std::max(enrol, own) < obligation.own) return;
+    if (!state.tracking_on) return;
+    tracking_register_key(id, key, {enrol, own});
 }
 
 void IoLoop::tracking_retire_read(Client& client, Op& op) {
@@ -305,46 +602,43 @@ void IoLoop::tracking_retire_read(Client& client, Op& op) {
     auto read = state->tracking_reads.find(&op);
     if (read == state->tracking_reads.end()) return;
     auto& receipt = *read->second;
-    for (size_t i = 0; i < receipt.keys.size(); ++i) {
-        const std::string& key = receipt.keys[i];
-        if (receipt.canceled) continue;
-        uint64_t stamp = receipt.observed[receipt.shards[i]];
-        if (stamp == UINT64_MAX) stamp = 0;  // no successful observation certificate
-        // A woken XREAD enrolls with its wake probe's certificate (tracking_observe_wake).
-        uint64_t enrol = stamp;
-        if (!receipt.woken.empty() && receipt.woken[receipt.shards[i]] != UINT64_MAX)
-            enrol = receipt.woken[receipt.shards[i]];
-        auto pending = state->tracking_pending.find(key);
-        if (pending == state->tracking_pending.end()) std::abort();
-        auto& obligation = pending->second;
-        if (!receipt.script_reads.empty() && !receipt.script_reads[i]) {
-            // A declared key the script never read: neither enrolled nor owed a delivery.
-        } else if (stamp < obligation.invalidated) {
-            if (obligation.delivered < obligation.invalidated) {
-                tracking_deliver_frame(*state, client.id(),
-                                       Slice(key.data(), static_cast<uint32_t>(key.size())), false);
-                obligation.delivered = obligation.invalidated;
+    if (!receipt.canceled) {
+        for (size_t i = 0; i < receipt.keys.size(); ++i) try {
+                tracking_settle_read(*state, client.id(), op, receipt, i);
+            } catch (const std::bad_alloc&) {
+                // The client may keep a result that nothing here can invalidate any more.
+                state->tracking_flush = tracking_flush_clients_ = pubsub_pass_pending_ = true;
             }
-            if (enrol >= obligation.invalidated && state->tracking_on)
-                tracking_register_key(client.id(), key, enrol);
-        } else if (state->tracking_on) {
-            tracking_register_key(client.id(), key, enrol);
+        tracking_release_read(*state, receipt);
+    } else if (receipt.canceled_early && state->tracking_on) try {
+            tracking_deliver_frame(*state, client.id(), Slice(), true);
+        } catch (const std::bad_alloc&) {
+            state->tracking_flush = tracking_flush_clients_ = pubsub_pass_pending_ = true;
         }
-        auto member = std::find(obligation.reads.begin(), obligation.reads.end(), &op);
-        if (member == obligation.reads.end()) std::abort();
-        obligation.reads.erase(member);
-        if (obligation.reads.empty()) state->tracking_pending.erase(pending);
-    }
     op.spec = receipt.original;
     state->tracking_reads.erase(read);
-    if (state->tracking_draining && state->tracking_reads.empty()) {
-        state->tracking_draining = false;
-        if (!climon_local_trackers_) std::abort();
-        --climon_local_trackers_;
-        if (!climon_local_trackers_) srv_->climon_set_tracking_io(self_->id(), false);
-        srv_->climon_tracking_removed();
-        climon_refresh_armed();
-    }
+    tracking_drained(*state);
+}
+
+// The command was tried and had to wait, and now it is answered without being run (a script keeps its worker busy).
+void IoLoop::tracking_give_up(ClimonConn& state, Op& op) {
+    const auto read = state.tracking_reads.find(&op);
+    if (read == state.tracking_reads.end()) return;
+    if (!read->second->canceled) tracking_release_read(state, *read->second);
+    state.tracking_reads.erase(read);
+    tracking_drained(state);
+}
+
+// Tracking stays armed after OFF until the last receipt retires, and while an EXEC may still
+// turn it on.
+void IoLoop::tracking_drained(ClimonConn& state) {
+    if (!state.tracking_draining || state.tracking_exec || !state.tracking_reads.empty()) return;
+    state.tracking_draining = false;
+    if (!climon_local_trackers_) std::abort();
+    --climon_local_trackers_;
+    client_routing_refresh_masks();
+    srv_->climon_tracking_removed();
+    climon_refresh_armed();
 }
 
 // The cold suppressing drain's retire hook stays SPECIAL-only (zc_ptr state, as in the hot serve)
@@ -358,109 +652,83 @@ bool IoLoop::tracking_retire_plain(Client* client) {
 
 void IoLoop::tracking_forget_client(uint64_t id, ClimonConn& state) {
     // OFF/RESET can run with older reads still executing. Their spec copies live until
-    // retirement; cancellation is IO-owned and never consulted by the executor.
-    for (auto& read : state.tracking_reads) read.second->canceled = true;
-    state.tracking_pending.clear();
-    state.tracking_enrolled.clear();
-    state.tracking_bcast_pending.clear();
-    for (auto it = climon_track_keys_.begin(); it != climon_track_keys_.end();) {
-        auto& owners = it->second;
-        auto found = std::find(owners.begin(), owners.end(), id);
-        if (found != owners.end()) {
-            owners.erase(found);
-            srv_->climon_note_tracking_item_delta(-1);
-        }
-        if (owners.empty()) {
-            srv_->climon_note_tracking_key_delta(-1);
-            it = climon_track_keys_.erase(it);
-        } else {
-            ++it;
-        }
+    // retirement; cancellation is IO-owned and never consulted by the executor. An OFF inside
+    // EXEC cancels the children before it. A later child belongs to the mode that follows.
+    for (auto& [op, read] : state.tracking_reads) {
+        if (read->canceled || read->unit > state.tracking_unit) continue;
+        tracking_release_read(state, *read);
     }
+    tracking_depart(id, state);
+    state.tracking_enrolled.clear();
+    state.enrolled_storage = 0;
+    if (!state.tracking_exec) state.tracking_flush = false;
+    tracking_release_flush(state);  // no obligation survives its TRACKING configuration
+    tracking_note_bcast(id, false);
     for (const std::string& prefix : state.prefixes) tracking_note_prefix_registered(prefix, false);
     state.prefixes.clear();
     if (state.tracking_on) {
         state.tracking_on = false;
-        state.tracking_dispatch = false;
         state.bcast = state.optin = state.optout = state.noloop = false;
         state.caching_armed = false;
         state.redirect = 0;
-        state.tracking_draining = !state.tracking_reads.empty();
-        if (!state.tracking_draining) {
-            if (climon_local_trackers_) climon_local_trackers_--;
-            if (!climon_local_trackers_) srv_->climon_set_tracking_io(self_->id(), false);
-            srv_->climon_tracking_removed();
-        }
-        if (state.client) command_client_set_tracking_view(state.client, false, -1);
+        state.tracking_draining = true;
+        tracking_drained(state);
+        if (state.client) command_client_set_tracking_view(state.client, -1, false, false);
     }
 }
 
-void IoLoop::tracking_migration_snapshot(uint64_t id, std::vector<std::string>& keys) const {
-    for (const auto& entry : climon_track_keys_)
-        if (std::find(entry.second.begin(), entry.second.end(), id) != entry.second.end())
-            keys.push_back(entry.first);
-}
+// ---- a tracking client moves ---------------------------------------------------------------
 
-void IoLoop::tracking_migration_extract(uint64_t id, std::vector<std::string>& keys) {
-    size_t out = 0;
-    for (size_t i = 0; i < keys.size(); i++) {
-        std::string& key = keys[i];
-        auto entry = climon_track_keys_.find(key);
-        if (entry == climon_track_keys_.end()) continue;  // invalidated since reversible prepare
-        auto owner = std::find(entry->second.begin(), entry->second.end(), id);
-        if (owner == entry->second.end()) continue;
-        *owner = entry->second.back();
-        entry->second.pop_back();
-        srv_->climon_note_tracking_item_delta(-1);
-        if (entry->second.empty()) {
-            srv_->climon_note_tracking_key_delta(-1);
-            climon_track_keys_.erase(entry);
-        }
-        if (out != i) keys[out] = std::move(key);
-        out++;
-    }
-    keys.resize(out);
-}
-
-bool IoLoop::tracking_migration_install(uint64_t id, const std::vector<std::string>& keys) {
+// Stay entered for the keys of a connection that is about to leave, until its route is closed.
+void IoLoop::tracking_route_hold(const std::vector<std::string>& keys) {
+    size_t held = 0;
     try {
-        climon_track_keys_.reserve(climon_track_keys_.size() + keys.size());
-        for (const std::string& key : keys) {
-            std::vector<uint64_t>& owners = climon_track_keys_[key];
-            if (owners.empty()) srv_->climon_note_tracking_key_delta(1);
-            if (std::find(owners.begin(), owners.end(), id) == owners.end()) {
-                owners.push_back(id);
-                srv_->climon_note_tracking_item_delta(1);
-            }
-            track_filter_add(
-                FlatStore::hash_key(Slice(key.data(), static_cast<uint32_t>(key.size()))));
-        }
+        for (; held < keys.size(); ++held) ++tracking_departed_[keys[held]];
     } catch (const std::bad_alloc&) {
-        return false;
+        tracking_route_release(keys, held);
+        throw;
     }
-    return true;
+}
+
+void IoLoop::tracking_route_release(const std::vector<std::string>& keys, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto found = tracking_departed_.find(keys[i]);
+        if (found == tracking_departed_.end()) std::abort();
+        if (--found->second) continue;
+        tracking_departed_.erase(found);
+        if (!tracking_holds(keys[i])) g_track_routes.leave(keys[i], self_->id());
+    }
+}
+
+// Drop its enrollments from this IO's index. The connection keeps its own list.
+void IoLoop::tracking_depart(uint64_t id, const ClimonConn& state) {
+    for (const auto& [key, stamp] : state.tracking_enrolled) {
+        const auto found = climon_track_keys_.find(key);
+        if (found == climon_track_keys_.end()) std::abort();
+        const auto& owners = found->second;
+        const auto mine = std::find(owners.begin(), owners.end(), id);
+        if (mine == owners.end()) std::abort();
+        tracking_unenroll(found, mine - owners.begin());
+    }
+}
+
+// Enter them in the index of its new IO. Nothing was reserved for this: without memory the rest
+// is forgotten here, and the client is owed a whole-cache invalidation, which forgets it there.
+void IoLoop::tracking_arrive(uint64_t id, ClimonConn& state) {
+    const auto enrolled = std::exchange(state.tracking_enrolled, {});
+    // Re-entry can stop at any key. Charge only the successful insertions.
+    state.enrolled_storage = 0;
+    try {
+        for (const auto& [key, entry] : enrolled) tracking_register_key(id, key, entry);
+    } catch (const std::bad_alloc&) {
+        state.tracking_flush = tracking_flush_clients_ = pubsub_pass_pending_ = true;
+    }
 }
 
 // ---- delivery ------------------------------------------------------------------------------
 
 void IoLoop::tracking_emit_invalidation(Client* target, bool redirected, Slice key, bool flush,
-                                        uint64_t source_id, uint64_t generation, bool batched) {
-    const uint32_t live_io = target->ifid_thread();
-    if (live_io != self_->id()) {
-        PubSubEvent* event = pubsub_new_event(PubSubEventKind::TrackingDeliver);
-        event->target_io = live_io;
-        event->origin_io = self_->id();
-        event->client_id = target->id();
-        event->caller_id = source_id;
-        event->op_id = generation;
-        event->subscribe = redirected;
-        event->pattern = batched;
-        event->count = flush ? 1 : 0;
-        event->channel.assign(key.p, key.n);
-        pubsub_post(live_io, event);
-        srv_->tracking_forwarded_stale_added();
-        return;
-    }
+                                        bool batched) {
     // Redis decides after resolving REDIRECT. RESP3 always has a push channel; RESP2 only has a
     // valid carriage when another connection is the target and that connection is in pub/sub mode.
     const bool resp3_push = target->resp3();
@@ -489,11 +757,18 @@ void IoLoop::tracking_emit_invalidation(Client* target, bool redirected, Slice k
         reply_array_header(frame, 1);
         reply_bulk(frame, key);
     }
-    if (flush && tracking_flush_before_reply(wb_, *target)) {
+    if (frame.failed()) {
+        target->fail_output();
+        enqueue_serve(target);
+        mark_active(target);
+        return;
+    }
+    if (flush && tracking_own_flush_ && tracking_flush_before_reply(wb_, *target)) {
         // climon_flush_completed runs after every shard has completed and
         // before scatter retirement assembles this flush's reply. Seal older
         // bytes and append a whole frame, without the generic OOB frontier
         // which would put the self-invalidation behind +OK.
+        if (!output_admit_push(target, frame.size())) return;
         if (target->append_oob(frame.data(), frame.size())) srv_->note_oob_frame_segmented();
         enqueue_serve(target);
         mark_active(target);
@@ -506,6 +781,8 @@ void IoLoop::tracking_emit_invalidation(Client* target, bool redirected, Slice k
 void IoLoop::tracking_redirect_broken(ClimonConn& state) {
     state.broken_redirect = true;
     Client* client = state.client;
+    command_client_set_tracking_view(client, static_cast<int64_t>(state.redirect), state.bcast,
+                                     true);
     if (client && !client->dead() && !client->closing() && client->resp3()) {
         SmallBuf<64> frame;
         reply_push_header(frame, 2);
@@ -515,18 +792,31 @@ void IoLoop::tracking_redirect_broken(ClimonConn& state) {
     }
 }
 
+// A RESP2 target is a subscriber, so the usual redirect needs no walk over the connections.
+Client* IoLoop::tracking_target(uint64_t id) const {
+    if (const auto found = pubsub_local_.find(id); found != pubsub_local_.end())
+        return found->second.client;
+    if (const auto found = climon_conn_.find(id);
+        found != climon_conn_.end() && found->second.client)
+        return found->second.client;
+    for (Client* client : self_->clients())
+        if (client && client->id() == id) return client;
+    return nullptr;
+}
+
 // owner_id names the TRACKING connection. The frame goes to it, or to its REDIRECT target.
 void IoLoop::tracking_deliver_frame(ClimonConn& state, uint64_t owner_id, Slice key, bool flush,
-                                    bool batched) {
+                                    bool batched,
+                                    const std::shared_ptr<PubSubNotificationChain>& chain) {
     if (!state.redirect) {
         Client* target = state.client;
         if (!target || target->dead() || target->closing()) return;
-        tracking_emit_invalidation(target, false, key, flush, 0, 0, batched);
+        tracking_emit_invalidation(target, false, key, flush, batched);
         return;
     }
     // REDIRECT: the target may be owned by another io thread.
     uint32_t owner_io = 0;
-    if (!command_client_directory_find(state.redirect, owner_io)) {
+    if (!client_find(state.redirect, owner_io)) {
         // Detect the missing target on delivery, without a disconnect callback;
         // tracking stays ON. A RESP3 tracking client receives a `tracking-redir-broken` push
         // on EVERY subsequent invalidation attempt; a RESP2 one sees nothing on the wire and only
@@ -535,24 +825,15 @@ void IoLoop::tracking_deliver_frame(ClimonConn& state, uint64_t owner_id, Slice 
         return;
     }
     if (owner_io == self_->id()) {
-        ClimonConn* target_state = climon_conn_find(state.redirect);
-        Client* target = target_state ? target_state->client : nullptr;
-        if (!target) {
-            for (Client* c : self_->clients())
-                if (c && c->id() == state.redirect) {
-                    target = c;
-                    break;
-                }
-        }
+        Client* target = tracking_target(state.redirect);
         if (!target || target->dead() || target->closing()) {
             tracking_redirect_broken(state);
             return;
         }
-        tracking_emit_invalidation(target, true, key, flush, owner_id, state.tracking_generation,
-                                   batched);
+        tracking_emit_invalidation(target, true, key, flush, batched);
         return;
     }
-    PubSubEvent* event = pubsub_new_event(PubSubEventKind::TrackingDeliver);
+    ClimonEvent event(*this, PubSubEventKind::TrackingDeliver);
     event->target_io = owner_io;
     event->origin_io = self_->id();
     event->client_id = state.redirect;
@@ -562,50 +843,62 @@ void IoLoop::tracking_deliver_frame(ClimonConn& state, uint64_t owner_id, Slice 
     event->pattern = batched;
     event->count = flush ? 1 : 0;
     event->channel.assign(key.p, key.n);
-    pubsub_post(owner_io, event);
+    // Without room there the client is owed one whole-cache invalidation instead.
+    if (!event.post_within(owner_io, notify_tracking_bytes(key)))
+        tracking_defer_flush(state, chain);
 }
 
 // One owner's local pass over a changed key.
-void IoLoop::tracking_invalidate_local(Slice key, uint64_t writer_id, uint64_t stamp) {
+void IoLoop::tracking_invalidate_local(Slice key, uint64_t writer_id, uint64_t stamp,
+                                       const std::shared_ptr<PubSubNotificationChain>& chain) {
     if (!stamp) std::abort();  // every transport must carry its publication certificate
-    const std::string name(key.p, key.n);
-    for (auto& entry : climon_conn_) {
-        ClimonConn& state = entry.second;
-        if (!state.tracking_on) continue;
-        const bool suppressed = state.noloop && entry.first == writer_id;
-        if (state.bcast) {
-            for (const auto& prefix : state.prefixes) {
-                if (!name.starts_with(prefix)) continue;
-                auto& changed = state.tracking_bcast_pending[prefix][name];
-                if (stamp >= changed.first) changed = {stamp, writer_id};
-                pubsub_pass_pending_ = true;
-            }
-            continue;
+    const std::string_view name = key.sv();
+    const auto conn = [this](uint64_t id) -> ClimonConn& {
+        ClimonConn* state = climon_conn_find(id);
+        if (!state) std::abort();  // every index entry leaves with its connection
+        return *state;
+    };
+    for (const auto& [length, count] : tracking_prefix_lengths_) {
+        if (length > name.size()) break;
+        const auto found = tracking_prefixes_.find(name.substr(0, length));
+        if (found == tracking_prefixes_.end()) continue;
+        TrackingPrefix& prefix = found->second;
+        if (!prefix.dirty) {
+            tracking_dirty_.push_back(&*found);
+            prefix.dirty = true;
         }
-        auto pending = state.tracking_pending.find(name);
-        if (pending != state.tracking_pending.end()) {
-            pending->second.invalidated = std::max(pending->second.invalidated, stamp);
-            if (suppressed) pending->second.delivered = std::max(pending->second.delivered, stamp);
+        pubsub_pass_pending_ = true;
+        auto change = prefix.changed.find(name);
+        if (change == prefix.changed.end())
+            change = prefix.changed.try_emplace(std::string(name)).first;
+        if (stamp >= change->second.stamp) {
+            change->second.stamp = stamp;
+            change->second.writer = writer_id;
         }
-        auto enrolled = state.tracking_enrolled.find(name);
-        if (enrolled == state.tracking_enrolled.end() || enrolled->second >= stamp) continue;
-        state.tracking_enrolled.erase(enrolled);
-        auto found = climon_track_keys_.find(name);
-        if (found != climon_track_keys_.end()) {
-            auto& owners = found->second;
-            auto owner = std::find(owners.begin(), owners.end(), entry.first);
-            if (owner != owners.end()) {
-                owners.erase(owner);
-                srv_->climon_note_tracking_item_delta(-1);
-            }
-            if (owners.empty()) {
-                srv_->climon_note_tracking_key_delta(-1);
-                climon_track_keys_.erase(found);
-            }
+        change->second.order = ++tracking_changes_;
+    }
+    // Reads in flight first. They settle at retirement against what is noted here.
+    if (const auto waiting = tracking_waiting_.find(name); waiting != tracking_waiting_.end())
+        for (TrackingPending* pending = waiting->second; pending; pending = pending->next) {
+            const bool own = pending->client == writer_id && conn(writer_id).noloop;
+            uint64_t& newest = own ? pending->own : pending->invalidated;
+            newest = std::max(newest, stamp);
         }
-        if (!suppressed) tracking_deliver_frame(state, entry.first, key, false);
-        if (pending != state.tracking_pending.end())
-            pending->second.delivered = std::max(pending->second.delivered, stamp);
+    auto found = climon_track_keys_.find(name);
+    if (found == climon_track_keys_.end()) return;
+    for (size_t i = found->second.size(); i--;) {
+        const uint64_t id = found->second[i];
+        ClimonConn& state = conn(id);
+        const auto enrolled = state.tracking_enrolled.find(name);
+        if (enrolled == state.tracking_enrolled.end()) std::abort();
+        const bool own = state.noloop && id == writer_id;
+        if (std::max(enrolled->second.stamp, own ? enrolled->second.own : 0) >= stamp) continue;
+        if (!own) tracking_deliver_frame(state, id, key, false, false, chain);
+        if (const auto pending = state.tracking_pending.find(name);
+            !own && pending != state.tracking_pending.end())
+            pending->second.told(stamp, !state.sends_ahead());
+        state.erase_enrollment(enrolled);
+        if (!tracking_unenroll(found, i)) return;
     }
 }
 
@@ -613,90 +906,255 @@ void IoLoop::tracking_invalidate_local(Slice key, uint64_t writer_id, uint64_t s
 // its pending bit; flush_ready then enters bounded reply serving. One frame per
 // prefix carries the keys accumulated for that prefix. Remember suppressed
 // writes too: the NOLOOP decision uses the last writer of each key.
-uint32_t IoLoop::tracking_bcast_flush() {
+uint32_t IoLoop::tracking_bcast_flush(const std::shared_ptr<PubSubNotificationChain>& chain) {
     uint32_t work = 0;
-    for (auto& [id, state] : climon_conn_) {
-        auto pending = std::move(state.tracking_bcast_pending);
-        state.tracking_bcast_pending.clear();
-        std::vector<std::string> prefixes;
-        for (const auto& item : pending) prefixes.push_back(item.first);
-        std::sort(prefixes.begin(), prefixes.end());
-        for (const auto& prefix : prefixes) {
-            std::vector<std::string> keys;
-            for (const auto& [key, source] : pending.at(prefix))
-                if (!state.noloop || source.second != id) keys.push_back(key);
-            if (keys.empty()) continue;
-            std::sort(keys.begin(), keys.end());
-            SmallBuf<128> array;
-            reply_array_header(array, keys.size());
-            for (const auto& key : keys)
-                reply_bulk(array, Slice(key.data(), static_cast<uint32_t>(key.size())));
-            tracking_deliver_frame(
-                state, id, Slice(array.data(), static_cast<uint32_t>(array.size())), false, true);
-            ++work;
+    // Redis's order: by prefix, then by client. The last one is taken off before it is sent, so
+    // the list is right whatever fails.
+    std::sort(tracking_dirty_.begin(), tracking_dirty_.end(),
+              [](const auto* a, const auto* b) { return a->first > b->first; });
+    while (!tracking_dirty_.empty()) {
+        auto& entry = *tracking_dirty_.back();
+        tracking_dirty_.pop_back();
+        entry.second.dirty = false;
+        try {
+            tracking_bcast_frames(entry, work, chain);
+        } catch (const std::bad_alloc&) {
+            if (chain) throw;  // the stage falls back to a whole-cache invalidation of all
+            for (auto& [id, member] : entry.second.members) member.state->tracking_flush = true;
+            tracking_flush_clients_ = pubsub_pass_pending_ = true;
         }
+        tracking_bcast_drop(entry);
     }
     return work;
 }
 
-void IoLoop::tracking_broadcast_keys(const std::vector<std::string>& keys, uint64_t writer_id,
-                                     uint64_t stamp) {
-    if (keys.empty()) return;
-    const ClimonIoMask mask = srv_->climon_tracking_io_mask();
-    if (!mask) return;
-    const bool bcast_active = g_track_bcast_prefixes.load(std::memory_order_relaxed) != 0;
-    std::vector<std::string> interesting;
-    interesting.reserve(keys.size());
-    for (const std::string& key : keys) {
-        const Slice slice(key.data(), static_cast<uint32_t>(key.size()));
-        if (!bcast_active && !track_filter_may_contain(FlatStore::hash_key(slice))) continue;
-        // One command can fire more than one notification for the SAME key (a type change plus
-        // a value change, a MULTI body touching it twice). A client must see one invalidation.
-        if (std::find(interesting.begin(), interesting.end(), key) != interesting.end()) continue;
-        interesting.push_back(key);
+// Send one prefix's batch. The members share one array of keys. Its own array gets only a client
+// that must not see all of them: one that joined after the first, or a NOLOOP client that wrote.
+void IoLoop::tracking_bcast_frames(TrackingPrefixes::value_type& entry, uint32_t& work,
+                                   const std::shared_ptr<PubSubNotificationChain>& chain) {
+    const auto changed = std::exchange(entry.second.changed, {});
+    if (entry.second.members.empty() || changed.empty()) return;
+    std::vector<const std::pair<const std::string, TrackingPrefix::Change>*> keys;
+    keys.reserve(changed.size());
+    std::unordered_set<uint64_t> writers;
+    uint64_t oldest = UINT64_MAX;
+    for (const auto& change : changed) {
+        keys.push_back(&change);
+        writers.insert(change.second.writer);
+        oldest = std::min(oldest, change.second.order);
     }
-    if (interesting.empty()) return;
-
-    PubSubEvent local;
-    local.kind = PubSubEventKind::TrackingInvalidate;
-    local.route_mask = mask;
-    local.caller_id = writer_id;
-    local.items.reserve(interesting.size());
-    for (const std::string& key : interesting)
-        local.items.push_back(PubSubEventItem{0, false, stamp, key});
-    if (mask.contains(self_->id())) /* TOMO_TOOL_BIND tracking_handle_event */
-        tracking_handle_event(local);
-    for (uint32_t io : srv_->placement().ifid_threads()) {
-        if (io == self_->id()) continue;
-        if (!mask.contains(io)) continue;
-        PubSubEvent* event = pubsub_new_event(PubSubEventKind::TrackingInvalidate);
-        event->target_io = io;
-        event->origin_io = self_->id();
-        event->caller_id = writer_id;
-        event->route_mask = mask;
-        event->items = local.items;
-        pubsub_post(io, event);
+    std::ranges::sort(keys, {},
+                      [](const auto* change) -> const std::string& { return change->first; });
+    using Array = SmallBuf<128>;
+    const auto frame = [&](Array& array, auto&& wanted) {
+        const size_t count = std::ranges::count_if(keys, wanted);
+        if (!count) return false;
+        reply_array_header(array, count);
+        for (const auto* key : keys)
+            if (wanted(key))
+                reply_bulk(array,
+                           Slice(key->first.data(), static_cast<uint32_t>(key->first.size())));
+        return true;
+    };
+    Array common;
+    bool built = false;
+    for (auto& [id, member] : entry.second.members) {
+        ClimonConn& state = *member.state;
+        const bool skip_own = state.noloop && writers.contains(id);
+        const auto deliver = [&](const Array& array) {
+            if (array.failed() || array.size() > UINT32_MAX)
+                tracking_deliver_frame(state, id, {}, true, false, chain);  // drop the whole cache
+            else
+                tracking_deliver_frame(state, id,
+                                       Slice(array.data(), static_cast<uint32_t>(array.size())),
+                                       false, true, chain);
+            ++work;
+        };
+        if (!skip_own && member.since < oldest) {
+            if (!std::exchange(built, true)) frame(common, [](const auto*) { return true; });
+            deliver(common);
+            continue;
+        }
+        Array own;
+        if (frame(own, [&, id = id, since = member.since](const auto* key) {
+                return key->second.order > since && !(skip_own && key->second.writer == id);
+            }))
+            deliver(own);
     }
 }
 
+void IoLoop::tracking_broadcast_keys(const std::vector<std::string>& keys, uint64_t writer_id,
+                                     uint64_t stamp) {
+    if (keys.empty() || !srv_->climon_tracking_io_mask()) return;
+    std::set<std::string_view> seen;
+    std::vector<PubSubEventItem> items;
+    items.reserve(keys.size());
+    for (const std::string& key : keys) {
+        // One command can fire more than one notification for the SAME key (a type change plus
+        // a value change, a MULTI body touching it twice). A client must see one invalidation.
+        if (keys.size() > 1 && !seen.insert(key).second) continue;
+        items.push_back(PubSubEventItem{0, false, stamp, key});
+    }
+    tracking_post_keys(items, writer_id);
+}
+
+// Send the wanted ones of these changed keys to one IO. Without memory, or room in its inbox, it
+// gets a whole-cache flush instead. A strict sender must join that control too.
+template <typename Wanted>
+void IoLoop::tracking_post_items(uint32_t io, const std::vector<PubSubEventItem>& items,
+                                 Wanted&& wanted, uint64_t writer_id,
+                                 const std::shared_ptr<PubSubNotificationChain>& chain) {
+    bool posted = false, counted = false;
+    try {
+        ClimonEvent event(*this, PubSubEventKind::TrackingInvalidate);
+        event->origin_io = self_->id();
+        event->caller_id = writer_id;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!wanted(i)) continue;
+            const std::string& key = items[i].value;
+            bytes += notify_tracking_bytes(Slice(key.data(), static_cast<uint32_t>(key.size())));
+            event->items.push_back(items[i]);
+        }
+        if (event->items.empty()) return;
+        event->notification = chain;
+        if ((counted = chain != nullptr))
+            chain->tracking_pending.fetch_add(1, std::memory_order_relaxed);
+        posted = event.post_within(io, bytes);
+    } catch (const std::bad_alloc&) {
+    }
+    if (posted) return;
+    if (counted) chain->tracking_pending.fetch_sub(1, std::memory_order_relaxed);
+    if (chain)
+        strict_tracking_flush(ClimonIoMask::only(io), chain);
+    else
+        tracking_request_flush(ClimonIoMask::only(io));
+}
+
+// Send every key to the IOs that hold it, and only to them. A strict stage passes its chain and
+// waits for each recipient; otherwise this IO applies its own part at once.
+void IoLoop::tracking_post_keys(const std::vector<PubSubEventItem>& items, uint64_t writer_id,
+                                const std::shared_ptr<PubSubNotificationChain>& chain) {
+    std::vector<ClimonIoMask> routes;
+    ClimonIoMask targets;
+    routes.reserve(items.size());
+    for (const auto& item : items) {
+        const ClimonIoMask& route = routes.emplace_back(
+            tracking_route(Slice(item.value.data(), static_cast<uint32_t>(item.value.size()))));
+        for (uint32_t w = 0; w < std::size(route.words); ++w) targets.words[w] |= route.words[w];
+    }
+    if (!chain && targets.contains(self_->id())) {
+        PubSubEvent local;
+        local.kind = PubSubEventKind::TrackingInvalidate;
+        local.caller_id = writer_id;
+        for (size_t i = 0; i < items.size(); ++i)
+            if (routes[i].contains(self_->id())) local.items.push_back(items[i]);
+        /* TOMO_TOOL_BIND tracking_handle_event */ tracking_handle_event(local);
+    }
+    for (uint32_t io : srv_->placement().ifid_threads())
+        if (targets.contains(io) && (chain || io != self_->id()))
+            tracking_post_items(
+                io, items, [&](size_t i) { return routes[i].contains(io); }, writer_id, chain);
+}
+
 void IoLoop::tracking_broadcast_flush() {
-    // Membership is monotonic for the process lifetime. Clearing here could erase
-    // a remote registration that races the asynchronous flush delivery.
     const ClimonIoMask mask = srv_->climon_tracking_io_mask();
     if (!mask) return;
-    PubSubEvent local;
-    local.kind = PubSubEventKind::TrackingFlush;
-    local.route_mask = mask;
-    if (mask.contains(self_->id())) tracking_handle_event(local);
-    for (uint32_t io : srv_->placement().ifid_threads()) {
-        if (io == self_->id()) continue;
-        if (!mask.contains(io)) continue;
-        PubSubEvent* event = pubsub_new_event(PubSubEventKind::TrackingFlush);
-        event->target_io = io;
-        event->origin_io = self_->id();
-        event->route_mask = mask;
-        pubsub_post(io, event);
+    if (mask.contains(self_->id())) {
+        PubSubEvent local;
+        local.kind = PubSubEventKind::TrackingFlush;
+        local.route_mask = mask;
+        // This connection's own FLUSH pushes before its reply. See tracking_flush_before_reply.
+        tracking_own_flush_ = true;
+        tracking_handle_event(local);
+        tracking_own_flush_ = false;
     }
+    for (uint32_t io : srv_->placement().ifid_threads()) {
+        if (io == self_->id() || !mask.contains(io)) continue;
+        try {
+            ClimonEvent event(*this, PubSubEventKind::TrackingFlush);
+            event->target_io = io;
+            event->origin_io = self_->id();
+            event->route_mask = mask;
+            event.post(io);
+        } catch (const std::bad_alloc&) {
+            tracking_request_flush(ClimonIoMask::only(io));
+        }
+    }
+}
+
+// The fallback when single invalidations were lost or did not fit: every tracking client of
+// these IOs drops its whole cache. It allocates nothing here, so it cannot fail as well.
+void IoLoop::tracking_request_flush(const ClimonIoMask& targets) {
+    if (!targets) return;
+    tracking_owe_flush(targets);
+    srv_->tracking_flush_requested();
+}
+
+void IoLoop::tracking_request_flush() { tracking_request_flush(srv_->climon_tracking_io_mask()); }
+
+void IoLoop::tracking_defer_flush(ClimonConn& state,
+                                  const std::shared_ptr<PubSubNotificationChain>& chain) {
+    state.tracking_flush = tracking_flush_clients_ = pubsub_pass_pending_ = true;
+    if (!chain) return;
+    auto& waiters = state.tracking_flush_waiters;
+    if (std::find(waiters.begin(), waiters.end(), chain) != waiters.end()) return;
+    waiters.push_back(chain);
+    chain->tracking_pending.fetch_add(1, std::memory_order_relaxed);
+}
+
+void IoLoop::tracking_release_flush(ClimonConn& state) {
+    for (const auto& chain : state.tracking_flush_waiters) strict_tracking_done(chain);
+    state.tracking_flush_waiters.clear();
+}
+
+void IoLoop::tracking_owe_flush(ClimonIoMask targets) {
+    if (targets.contains(self_->id())) {
+        tracking_flush_owed_ = pubsub_pass_pending_ = true;
+        const ClimonIoMask moved = tracking_moved_to();
+        for (uint32_t w = 0; w < std::size(moved.words); ++w) targets.words[w] |= moved.words[w];
+    }
+    for (uint32_t io : srv_->placement().ifid_threads()) {
+        if (io == self_->id() || !targets.contains(io)) continue;
+        ThreadCtx& peer = srv_->thread(io);
+        delivery_marker(peer, !peer.post_tracking_flush(*self_, ring_));
+    }
+}
+
+// Pass boundary, outside every reply drain: the frame follows all replies dispatched so far, so
+// it also covers results that are still on their way to the client. A client that has no room
+// for the frame keeps its debt for the next pass.
+uint32_t IoLoop::tracking_flush_pass() {
+    uint32_t work = 0;
+    // A client that is moving here may be meant as well, so it has to be installed first.
+    if (tracking_flush_owed_ && self_->client_transfers_quiesced()) {
+        tracking_flush_owed_ = false;
+        for (auto& [id, state] : climon_conn_)
+            state.tracking_flush = state.tracking_on || state.tracking_exec;
+        tracking_withdraw_all();
+        tracking_flush_clients_ = true;
+    }
+    if (std::exchange(tracking_flush_clients_, false))
+        for (auto& [id, state] : climon_conn_) {
+            // A mode change normally settles at EXEC end. A strict stage
+            // already owes the current mode a delivery before it can end.
+            if (!state.tracking_flush ||
+                (state.tracking_exec && state.tracking_flush_waiters.empty()))
+                continue;
+            state.tracking_flush = false;
+            try {
+                tracking_deliver_frame(state, id, Slice(), true);
+            } catch (const std::bad_alloc&) {
+                state.tracking_flush = tracking_flush_clients_ = true;
+            }
+            if (!state.tracking_flush) {
+                tracking_release_flush(state);
+                ++work;
+            }
+        }
+    if (tracking_flush_clients_)
+        climon_armed_cached_ |= kClimonRefreshPending;  // pubsub_pass_flush clears its own bit
+    return work;
 }
 
 // Apply a borrowed local-stack or queued event on the receiving IO; its caller
@@ -709,126 +1167,123 @@ void IoLoop::tracking_broadcast_flush() {
 void IoLoop::tracking_handle_event(PubSubEvent& event) {
     switch (event.kind) {
         case PubSubEventKind::TrackingInvalidate:
-            for (const PubSubEventItem& item : event.items)
-                tracking_invalidate_local(
-                    Slice(item.value.data(), static_cast<uint32_t>(item.value.size())),
-                    event.caller_id, item.count);
-            /* TOMO_TOOL_BIND tracking_forward_stale */ tracking_forward_stale(event);
-            if (event.notification) {
+            // Whoever could not be told about its key here is told to drop everything.
+            try {
+                for (const PubSubEventItem& item : event.items)
+                    tracking_invalidate_local(
+                        Slice(item.value.data(), static_cast<uint32_t>(item.value.size())),
+                        event.caller_id, item.count, event.notification);
+                /* TOMO_TOOL_BIND tracking_forward_stale */ tracking_forward_stale(event);
                 // BCAST and redirected frames must enter their destination
                 // queues before this strict stage acknowledges delivery.
-                tracking_bcast_flush();
-                strict_tracking_done(event);
+                if (event.notification) tracking_bcast_flush(event.notification);
+            } catch (const std::bad_alloc&) {
+                if (event.notification)
+                    strict_tracking_flush(srv_->climon_tracking_io_mask(), event.notification);
+                else
+                    tracking_request_flush();
             }
+            if (event.notification) strict_tracking_done(event.notification);
             break;
         case PubSubEventKind::TrackingFlush: {
-            for (auto& entry : climon_conn_) {
-                ClimonConn& state = entry.second;
+            // A whole-cache invalidation does not clear Redis's pending
+            // prefix keys: the pass still emits its BCAST arrays afterward.
+            for (auto& [id, state] : climon_conn_) {
+                state.tracking_flush |= state.tracking_exec;
                 if (!state.tracking_on) continue;
-                tracking_deliver_frame(state, entry.first, Slice(), true);
-                state.tracking_enrolled.clear();
-                // A whole-cache invalidation does not clear Redis's pending
-                // prefix keys: the pass still emits its BCAST arrays afterward.
-                for (auto& read : state.tracking_reads) read.second->canceled = true;
-                state.tracking_pending.clear();
+                try {
+                    tracking_deliver_frame(state, id, Slice(), true, false, event.notification);
+                } catch (const std::bad_alloc&) {
+                    tracking_defer_flush(state, event.notification);
+                }
             }
-            for (auto& entry : climon_track_keys_) {
-                srv_->climon_note_tracking_item_delta(-static_cast<int64_t>(entry.second.size()));
-                srv_->climon_note_tracking_key_delta(-1);
-            }
-            climon_track_keys_.clear();
-            tracking_forward_stale(event);
+            tracking_withdraw_all();
+            if (event.notification) {
+                // A forwarded flush follows the transfer and precedes ClientRouteClosed.
+                // The new owner cannot move that client again before the fence closes.
+                // Follow the open routes once, even if a peer also got an earlier broadcast.
+                if (!event.rebind)
+                    strict_tracking_flush(tracking_moved_to(), event.notification, true);
+                strict_tracking_done(event.notification);
+            } else
+                tracking_owe_flush(tracking_moved_to());
             break;
         }
-        case PubSubEventKind::TrackingDeliver: {
-            // A rejected delivery returns to the source's CURRENT owner. Keep
-            // only process-unique IDs in transport; never retain a foreign Client.
-            if (event.rebind) {
-                uint32_t source_io = 0;
-                if (!command_client_directory_find(event.caller_id, source_io)) break;
-                if (source_io != self_->id()) {
-                    PubSubEvent* forward = pubsub_new_event(PubSubEventKind::TrackingDeliver);
-                    *forward = event;
-                    forward->target_io = source_io;
-                    pubsub_post(source_io, forward);
+        case PubSubEventKind::TrackingDeliver:
+            try {
+                // The frame goes to its target, a rejection back to the tracking client. Transport
+                // carries only process-unique IDs, so either may have moved since.
+                const auto pass_on = [&](uint32_t io, bool rejected) {
+                    ClimonEvent next(*this, PubSubEventKind::TrackingDeliver);
+                    *next = event;
+                    next->bytes = 0;  // that room belongs to the event received here
+                    next->origin_io = self_->id();
+                    next->target_io = io;
+                    next->rebind = rejected;
+                    next.post(io);
+                    srv_->tracking_forwarded_stale_added(!rejected);
+                };
+                uint32_t io = 0;
+                if (client_find(event.rebind ? event.caller_id : event.client_id, io) &&
+                    io != self_->id()) {
+                    pass_on(io, event.rebind);
                     break;
                 }
-                ClimonConn* source = climon_conn_find(event.caller_id);
-                if (source && source->tracking_on && source->redirect == event.client_id &&
-                    source->tracking_generation == event.op_id)
-                    tracking_redirect_broken(*source);
-                break;
-            }
-            uint32_t live_io = 0;
-            if (command_client_directory_find(event.client_id, live_io) && live_io != self_->id()) {
-                PubSubEvent* forward = pubsub_new_event(PubSubEventKind::TrackingDeliver);
-                forward->target_io = live_io;
-                forward->origin_io = self_->id();
-                forward->client_id = event.client_id;
-                forward->caller_id = event.caller_id;
-                forward->op_id = event.op_id;
-                forward->subscribe = event.subscribe;
-                forward->pattern = event.pattern;
-                forward->count = event.count;
-                forward->channel = event.channel;
-                pubsub_post(live_io, forward);
-                srv_->tracking_forwarded_stale_added();
-                break;
-            }
-            Client* target = nullptr;
-            for (Client* c : self_->clients())
-                if (c && c->id() == event.client_id) {
-                    target = c;
+                if (event.rebind) {
+                    ClimonConn* source = climon_conn_find(event.caller_id);
+                    if (source && source->tracking_on && source->redirect == event.client_id &&
+                        source->tracking_generation == event.op_id)
+                        tracking_redirect_broken(*source);
                     break;
                 }
-            if (!target || target->dead() || target->closing()) {
-                uint32_t source_io = 0;
-                if (event.subscribe && event.caller_id &&
-                    command_client_directory_find(event.caller_id, source_io)) {
-                    PubSubEvent* rejected = pubsub_new_event(PubSubEventKind::TrackingDeliver);
-                    rejected->target_io = source_io;
-                    rejected->origin_io = self_->id();
-                    rejected->client_id = event.client_id;
-                    rejected->caller_id = event.caller_id;
-                    rejected->op_id = event.op_id;
-                    rejected->rebind = true;
-                    pubsub_post(source_io, rejected);
+                Client* target = tracking_target(event.client_id);
+                if (!target || target->dead() || target->closing()) {
+                    if (event.subscribe && event.caller_id && client_find(event.caller_id, io))
+                        pass_on(io, true);
+                    break;
                 }
+                tracking_emit_invalidation(
+                    target, event.subscribe,
+                    Slice(event.channel.data(), static_cast<uint32_t>(event.channel.size())),
+                    event.count != 0, event.pattern);
+                break;
+            } catch (const std::bad_alloc&) {
+                // The tracking client's IO still knows whom to tell. Let it flush instead.
+                uint32_t io = 0;
+                if (client_find(event.caller_id ? event.caller_id : event.client_id, io))
+                    tracking_request_flush(ClimonIoMask::only(io));
                 break;
             }
-            tracking_emit_invalidation(
-                target, event.subscribe,
-                Slice(event.channel.data(), static_cast<uint32_t>(event.channel.size())),
-                event.count != 0, event.caller_id, event.op_id, event.pattern);
-            break;
-        }
         default:
             break;
     }
 }
 
+// The IOs that tracking clients of this one have moved to. While their routes are open, what
+// arrives here may be meant for them. They may get it a second time: a key leaves the index with
+// its first invalidation, and a repeated whole-cache invalidation is harmless.
+ClimonIoMask IoLoop::tracking_moved_to() const {
+    ClimonIoMask ios;
+    for (const auto& [id, route] : routing_forward_)
+        if (route.tracking) ios.add(route.destination);
+    return ios;
+}
+
 void IoLoop::tracking_forward_stale(const PubSubEvent& event) {
-    if (routing_forward_.empty()) return;
-    ClimonIoMask posted = event.route_mask;
-    for (const auto& entry : routing_forward_) {
-        if (!entry.second.tracking) continue;
-        uint32_t live_io = 0;
-        if (!command_client_directory_find(entry.first, live_io) || live_io == self_->id())
-            continue;
-        if (posted.contains(live_io)) continue;
-        posted.add(live_io);
-        PubSubEvent* forward = pubsub_new_event(event.kind);
-        forward->target_io = live_io;
-        forward->origin_io = self_->id();
-        forward->caller_id = event.caller_id;
-        forward->route_mask = posted;
-        forward->items = event.items;
-        forward->notification = event.notification;
-        if (forward->notification)
-            forward->notification->tracking_pending.fetch_add(1, std::memory_order_relaxed);
-        pubsub_post(live_io, forward);
-        srv_->tracking_forwarded_stale_added(
-            event.kind == PubSubEventKind::TrackingFlush ? 1 : event.items.size());
+    const ClimonIoMask moved = tracking_moved_to();
+    if (!moved) return;
+    for (uint32_t io : srv_->placement().ifid_threads()) {
+        if (!moved.contains(io)) continue;
+        uint64_t passed = 0;
+        tracking_post_items(
+            io, event.items,
+            [&](size_t i) {
+                const bool departed = tracking_departed_.contains(event.items[i].value);
+                passed += departed;
+                return departed;
+            },
+            event.caller_id, event.notification);
+        srv_->tracking_forwarded_stale_added(passed);
     }
 }
 
@@ -945,125 +1400,12 @@ IoLoop::ClimonStartResult IoLoop::tracking_client_subcommand(Client* client, Op&
         return ClimonStartResult::Sync;
     }
 
-    // Phase 3: parse TRACKING options into temporary values.
+    // Phases 3 and 4: parse TRACKING options into temporary values and validate the change.
     if (!sub.eq_icase("tracking")) return ClimonStartResult::NotHandled;
-    if (op.argc() < 3) {
-        reply_err(op.sink(), "ERR wrong number of arguments for 'client|tracking' command");
-        return ClimonStartResult::Sync;
-    }
-
-    bool enable = false;
-    if (op.arg(2).eq_icase("on"))
-        enable = true;
-    else if (op.arg(2).eq_icase("off"))
-        enable = false;
-    else {
-        reply_syntax(op.sink());
-        return ClimonStartResult::Sync;
-    }
-
-    bool bcast = false, optin = false, optout = false, noloop = false;
-    uint64_t redirect = 0;
-    std::vector<std::string> prefixes;
-    for (uint32_t i = 3; i < op.argc(); i++) {
-        const Slice token = op.arg(i);
-        if (token.eq_icase("redirect")) {
-            if (++i >= op.argc()) {
-                reply_syntax(op.sink());
-                return ClimonStartResult::Sync;
-            }
-            int64_t id = 0;
-            if (!climon_parse_i64(op.arg(i), id)) {
-                reply_err(op.sink(), "ERR value is not an integer or out of range");
-                return ClimonStartResult::Sync;
-            }
-            // A negative or zero id parses fine and then simply names no connection.
-            uint32_t owner_io = 0;
-            if (id <= 0 || !command_client_directory_find(static_cast<uint64_t>(id), owner_io)) {
-                reply_err(op.sink(), "ERR The client ID you want redirect to does not exist");
-                return ClimonStartResult::Sync;
-            }
-            redirect = static_cast<uint64_t>(id);
-        } else if (token.eq_icase("bcast")) {
-            bcast = true;
-        } else if (token.eq_icase("prefix")) {
-            if (++i >= op.argc()) {
-                reply_syntax(op.sink());
-                return ClimonStartResult::Sync;
-            }
-            prefixes.emplace_back(op.arg(i).p, op.arg(i).n);
-        } else if (token.eq_icase("optin")) {
-            optin = true;
-        } else if (token.eq_icase("optout")) {
-            optout = true;
-        } else if (token.eq_icase("noloop")) {
-            noloop = true;
-        } else {
-            reply_syntax(op.sink());
-            return ClimonStartResult::Sync;
-        }
-    }
-
-    // Phase 4: validate mode transitions, then ordered prefix collisions.
-    //   1 OPTIN+OPTOUT together        4 OPTIN/OPTOUT switch on an already-on client
-    //   2 PREFIX without BCAST         5 BCAST combined with OPTIN/OPTOUT
-    //   3 BCAST switch on an           6 for each supplied prefix, overlap with held prefixes,
-    //     already-on client              then with later prefixes supplied by this command
-    // OFF still parses options above, but skips these mode/prefix constraints.
     ClimonConn* existing = climon_conn_find(client->id());
-    const bool live = existing != nullptr && existing->tracking_on && enable;
-
-    if (enable && optin && optout) {
-        reply_err(op.sink(), "ERR You can't specify both OPTIN mode and OPTOUT mode");
-        return ClimonStartResult::Sync;
-    }
-    if (enable && !prefixes.empty() && !bcast) {
-        reply_err(op.sink(), "ERR PREFIX option requires BCAST mode to be enabled");
-        return ClimonStartResult::Sync;
-    }
-    if (live && existing->bcast != bcast) {
-        reply_err(op.sink(),
-                  "ERR You can't switch BCAST mode on/off before disabling tracking for this "
-                  "client, and then re-enabling it with a different mode.");
-        return ClimonStartResult::Sync;
-    }
-    // Adding a mode the connection did not have is legal; CONTRADICTING the held one is not.
-    if (live && ((existing->optin && optout) || (existing->optout && optin))) {
-        reply_err(op.sink(),
-                  "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this "
-                  "client, and then re-enabling it with a different mode.");
-        return ClimonStartResult::Sync;
-    }
-    if (enable && bcast && (optin || optout)) {
-        reply_err(op.sink(), "ERR OPTIN and OPTOUT are not compatible with BCAST");
-        return ClimonStartResult::Sync;
-    }
-    // Validation is ordered by the supplied prefix, not by collision category: with held "a"
-    // and supplied "b", "", Redis reports the supplied b/empty collision before empty/held a.
-    for (size_t a = 0; enable && a < prefixes.size(); a++) {
-        if (live)
-            for (const std::string& held : existing->prefixes)
-                if (track_prefix_overlaps(prefixes[a], held)) {
-                    std::string error = "ERR Prefix '";
-                    error += prefixes[a];
-                    error += "' overlaps with an existing prefix '";
-                    error += held;
-                    error += "'. Prefixes for a single client must not overlap.";
-                    reply_err(op.sink(), error.c_str());
-                    return ClimonStartResult::Sync;
-                }
-        for (size_t b = a + 1; b < prefixes.size(); b++)
-            if (track_prefix_overlaps(prefixes[a], prefixes[b])) {
-                // Name the first-listed prefix first in the collision error.
-                std::string error = "ERR Prefix '";
-                error += prefixes[a];
-                error += "' overlaps with another provided prefix '";
-                error += prefixes[b];
-                error += "'. Prefixes for a single client must not overlap.";
-                reply_err(op.sink(), error.c_str());
-                return ClimonStartResult::Sync;
-            }
-    }
+    TrackingChange change;
+    if (!tracking_parse_change(tracking_mode(existing), op, change)) return ClimonStartResult::Sync;
+    auto& [enable, bcast, optin, optout, noloop, redirect, prefixes] = change;
 
     // Phase 5: apply OFF or install ON state, then acknowledge configuration readiness.
     if (!enable) {
@@ -1078,7 +1420,6 @@ IoLoop::ClimonStartResult IoLoop::tracking_client_subcommand(Client* client, Op&
     }
 
     ClimonConn& state = climon_conn_get(client);
-    state.tracking_dispatch = true;
     if (!state.tracking_on) {
         state.tracking_on = true;
         if (!state.tracking_draining) {
@@ -1103,6 +1444,7 @@ IoLoop::ClimonStartResult IoLoop::tracking_client_subcommand(Client* client, Op&
     state.optin = optin;
     state.optout = optout;
     state.noloop = noloop;
+    state.write_end_id = client->rob().dispatch_id() + 1;  // the writes before it were not noted
     state.redirect = redirect;
     state.tracking_generation = tracking_clock_commit();
     state.broken_redirect = false;
@@ -1111,9 +1453,131 @@ IoLoop::ClimonStartResult IoLoop::tracking_client_subcommand(Client* client, Op&
         state.prefixes.push_back(std::move(prefix));
     }
     std::sort(state.prefixes.begin(), state.prefixes.end());  // redis reports them sorted
-    command_client_set_tracking_view(client, true, static_cast<int64_t>(redirect));
+    command_client_set_tracking_view(client, static_cast<int64_t>(redirect), bcast, false);
+    if (bcast) tracking_note_bcast(client->id(), true);
     climon_refresh_armed();
     return tracking_ack_enable(client, op);
+}
+
+IoLoop::TrackingMode IoLoop::tracking_mode(const ClimonConn* state) {
+    if (!state || !state->tracking_on) return {};
+    return {true, state->bcast, state->optin, state->optout, state->prefixes};
+}
+
+// Parse and validate one CLIENT TRACKING against the mode it would change. False leaves the
+// error in the reply. EXEC preparation runs it on a copy of each child to know which reads the
+// child will track, so it changes nothing else.
+bool IoLoop::tracking_parse_change(const TrackingMode& held, Op& op, TrackingChange& change) {
+    auto& [enable, bcast, optin, optout, noloop, redirect, prefixes] = change;
+    if (op.argc() < 3) {
+        reply_err(op.sink(), "ERR wrong number of arguments for 'client|tracking' command");
+        return false;
+    }
+    if (op.arg(2).eq_icase("on"))
+        enable = true;
+    else if (!op.arg(2).eq_icase("off")) {
+        reply_syntax(op.sink());
+        return false;
+    }
+
+    for (uint32_t i = 3; i < op.argc(); i++) {
+        const Slice token = op.arg(i);
+        if (token.eq_icase("redirect")) {
+            if (++i >= op.argc()) {
+                reply_syntax(op.sink());
+                return false;
+            }
+            int64_t id = 0;
+            if (!climon_parse_i64(op.arg(i), id)) {
+                reply_err(op.sink(), "ERR value is not an integer or out of range");
+                return false;
+            }
+            // A negative or zero id parses fine and then simply names no connection.
+            uint32_t owner_io = 0;
+            if (id <= 0 || !command_client_directory_find(static_cast<uint64_t>(id), owner_io)) {
+                reply_err(op.sink(), "ERR The client ID you want redirect to does not exist");
+                return false;
+            }
+            redirect = static_cast<uint64_t>(id);
+        } else if (token.eq_icase("bcast")) {
+            bcast = true;
+        } else if (token.eq_icase("prefix")) {
+            if (++i >= op.argc()) {
+                reply_syntax(op.sink());
+                return false;
+            }
+            prefixes.emplace_back(op.arg(i).p, op.arg(i).n);
+        } else if (token.eq_icase("optin")) {
+            optin = true;
+        } else if (token.eq_icase("optout")) {
+            optout = true;
+        } else if (token.eq_icase("noloop")) {
+            noloop = true;
+        } else {
+            reply_syntax(op.sink());
+            return false;
+        }
+    }
+
+    // Phase 4: validate mode transitions, then ordered prefix collisions.
+    //   1 OPTIN+OPTOUT together        4 OPTIN/OPTOUT switch on an already-on client
+    //   2 PREFIX without BCAST         5 BCAST combined with OPTIN/OPTOUT
+    //   3 BCAST switch on an           6 for each supplied prefix, overlap with held prefixes,
+    //     already-on client              then with later prefixes supplied by this command
+    // OFF still parses options above, but skips these mode/prefix constraints.
+    if (!enable) return true;
+
+    if (optin && optout) {
+        reply_err(op.sink(), "ERR You can't specify both OPTIN mode and OPTOUT mode");
+        return false;
+    }
+    if (!prefixes.empty() && !bcast) {
+        reply_err(op.sink(), "ERR PREFIX option requires BCAST mode to be enabled");
+        return false;
+    }
+    if (held.on && held.bcast != bcast) {
+        reply_err(op.sink(),
+                  "ERR You can't switch BCAST mode on/off before disabling tracking for this "
+                  "client, and then re-enabling it with a different mode.");
+        return false;
+    }
+    // Adding a mode the connection did not have is legal; CONTRADICTING the held one is not.
+    if ((held.optin && optout) || (held.optout && optin)) {
+        reply_err(op.sink(),
+                  "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this "
+                  "client, and then re-enabling it with a different mode.");
+        return false;
+    }
+    if (bcast && (optin || optout)) {
+        reply_err(op.sink(), "ERR OPTIN and OPTOUT are not compatible with BCAST");
+        return false;
+    }
+    // Validation is ordered by the supplied prefix, not by collision category: with held "a"
+    // and supplied "b", "", Redis reports the supplied b/empty collision before empty/held a.
+    for (size_t a = 0; a < prefixes.size(); a++) {
+        for (const std::string& prior : held.prefixes)
+            if (track_prefix_overlaps(prefixes[a], prior)) {
+                std::string error = "ERR Prefix '";
+                error += prefixes[a];
+                error += "' overlaps with an existing prefix '";
+                error += prior;
+                error += "'. Prefixes for a single client must not overlap.";
+                reply_err(op.sink(), error.c_str());
+                return false;
+            }
+        for (size_t b = a + 1; b < prefixes.size(); b++)
+            if (track_prefix_overlaps(prefixes[a], prefixes[b])) {
+                // Name the first-listed prefix first in the collision error.
+                std::string error = "ERR Prefix '";
+                error += prefixes[a];
+                error += "' overlaps with another provided prefix '";
+                error += prefixes[b];
+                error += "'. Prefixes for a single client must not overlap.";
+                reply_err(op.sink(), error.c_str());
+                return false;
+            }
+    }
+    return true;
 }
 
 }  // namespace tomo

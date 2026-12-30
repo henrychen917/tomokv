@@ -1,4 +1,4 @@
-// AT4.12. Cold script admission and escalation, included after txn_group.inc.
+// Cold script admission and escalation, included after txn_group.inc.
 #include <list>
 namespace tomo {
 struct ScriptWindow {
@@ -20,8 +20,11 @@ struct ScriptWindow {
 namespace {
 void script_window_refresh(Server& server, uint32_t io) {
     auto& lane = server.multi_retry_lane(io);
+    // Every visit to a waiting frame comes here, and most find nothing. A release that this look
+    // misses is seen by the next one: whoever releases wakes a worker that has parked meanwhile.
+    if (!lane.script_releases.load(std::memory_order_relaxed)) return;
     const auto released = lane.script_releases.exchange(0, std::memory_order_acquire);
-    if (released > (lane.script_admission & 127u)) std::abort();
+    if (released > (lane.script_admission & MultiRetryLane::count_mask)) std::abort();
     lane.script_admission -= released;
 }
 
@@ -34,7 +37,7 @@ void script_window_erase(MultiRetryLane& lane, ScriptWindow& window,
     if (window.granted == member->client) window.granted = nullptr;
     window.members.erase(member->client);
     window.fifo.erase(member);
-    if (window.fifo.empty()) lane.script_admission &= 127u;
+    if (window.fifo.empty()) lane.script_admission &= MultiRetryLane::count_mask;
 }
 
 Client* script_window_head(Server& server, MultiRetryLane& lane, ScriptWindow& window) {
@@ -96,7 +99,7 @@ bool cut_window_wait(Server& server, ScatterArenaPool& pool, uint32_t io, Client
     // members. They must make the head lookup too: a completed frame's member leaves only
     // there, and a woken BLMOVE/BRPOPLPUSH continuation (blocking_resume_move, no connection
     // passed) that only read cut_waiting waited forever behind a stale member when no other
-    // connection on this IO ever looked again (chaos11 B1).
+    // connection on this IO ever looked again.
     if (!client) {
         if (lane.cut_waiting && lane.cut_window) cut_window_head(server, lane, *lane.cut_window);
         return pool.can_register_snapshot() && !lane.cut_waiting;
@@ -139,7 +142,7 @@ bool cut_window_wait(Server& server, ScatterArenaPool& pool, uint32_t io, Client
 // connection's NEXT frame, which this admission never publishes, so the member outlived the request
 // at the FIFO head and every later cut on this IO waited for that connection to send another
 // command -- the lane head behind it, the connections fenced behind lane MGETs, and through the
-// lane parse gate every parse on the thread (hang12). The lowering needs only window room, as an
+// lane parse gate every parse on the thread. The lowering needs only window room, as an
 // already-dispatched EXEC retry does (multi_dispatch_attempt), and may take it ahead of a queued
 // frame. A full ROB cannot be parsing a frame, and below 64 in flight an older op never shares the
 // dispatch id's slot; a caller passing a connection must pass one of that connection's ROB ops.
@@ -162,11 +165,10 @@ void cut_window_forget(MultiRetryLane& lane, Client& client) {
     const auto found = window.members.find(&client);
     if (found != window.members.end()) cut_window_erase(lane, window, found->second);
 }
-
 bool script_window_wait(Server& server, uint32_t io, Client& client) {
     auto& lane = server.multi_retry_lane(io);
     script_window_refresh(server, io);
-    if (lane.script_admission < 4) return true;
+    if (lane.script_admission < MultiRetryLane::script_capacity) return true;
     try {
         if (!lane.script_window) lane.script_window = std::make_shared<ScriptWindow>();
         auto& window = *lane.script_window;
@@ -183,10 +185,11 @@ bool script_window_wait(Server& server, uint32_t io, Client& client) {
                 window.fifo.pop_back();
                 throw;
             }
-            lane.script_admission |= 128u;
+            lane.script_admission |= MultiRetryLane::fifo_bit;
             server.note_script_window_wait();
         }
-        if ((lane.script_admission & 127u) >= 4 ||
+        if ((lane.script_admission & MultiRetryLane::count_mask) >=
+                MultiRetryLane::script_capacity ||
             script_window_head(server, lane, window) != &client)
             return false;
         window.granted = &client;
@@ -198,20 +201,21 @@ bool script_window_wait(Server& server, uint32_t io, Client& client) {
 }
 
 bool script_window_admissible(Server& server, uint32_t io, Client* client, bool force_atomic) {
-    // Escalated attempts take no slot (C8); a carrier without a client (internal) is not queued.
+    // Escalated attempts take no slot; a carrier without a client (internal) is not queued.
     if (force_atomic || !client) return true;
     // Not dispatchable while an older op of this connection is in flight: no slot, no FIFO entry.
     if (client->rob().in_flight() != 0) return false;
-    if (server.multi_retry_lane(io).script_admission >= 4)
+    if (server.multi_retry_lane(io).script_admission >= MultiRetryLane::script_capacity)
         return script_window_wait(server, io, *client);
     return true;
 }
 
 bool script_window_admit(ScatterState& state) {
     auto& lane = state.server->multi_retry_lane(state.owner_io);
-    if ((lane.script_admission & 127u) >= 4) std::abort();
+    if ((lane.script_admission & MultiRetryLane::count_mask) >= MultiRetryLane::script_capacity)
+        std::abort();
     // A granted FIFO head is popped where its slot is counted, so a credit refusal between the
-    // grant and here keeps its place (design §3.2 step 3).
+    // grant and here keeps its place.
     if (lane.script_window && lane.script_window->granted &&
         lane.script_window->granted->id() == state.origin_conn_id)
         script_window_forget(*state.server, state.owner_io, *lane.script_window->granted);
@@ -224,7 +228,9 @@ void script_window_release(ScatterState& state) {
     if (!state.script_slot_live) return;
     state.script_slot_live = false;
     auto& lane = state.server->multi_retry_lane(state.owner_io);
-    if (lane.script_releases.fetch_add(1, std::memory_order_release) >= 4) std::abort();
+    if (lane.script_releases.fetch_add(1, std::memory_order_release) >=
+        MultiRetryLane::script_capacity)
+        std::abort();
 }
 
 void script_window_retire(ScatterState& state) {
@@ -239,7 +245,7 @@ bool script_group_prepare(ScatterState& state, Server& server, uint32_t io, Op& 
         attempt->retry.owner_io = io;
         attempt->participants = state.nsub;
         attempt->slots.init(state.nsub, state.groups);
-        { // Script claims borrow from the attempt-owned key arena.
+        {  // Script claims borrow from the attempt-owned key arena.
             size_t bytes = 0;
             for (uint32_t i = 0; i < state.key_count; ++i) bytes += op.arg(state.keys[i].arg).n;
             attempt->claim_bytes = std::make_unique<char[]>(bytes ? bytes : 1);
@@ -252,6 +258,20 @@ bool script_group_prepare(ScatterState& state, Server& server, uint32_t io, Op& 
                 attempt->claim_keys.emplace_back(dest, key.n, key.ns);
                 offset += key.n;
             }
+            // A wide script can exhaust the owner-side claim budget. Build
+            // exact per-shard lists here, before publishing the attempt. The
+            // same bit used by txn_group_arrive skips its lazy cap on retry.
+            if (state.key_count > kTxnClaimsPerShard) {
+                MultiClaimIndex index;
+                constexpr uint8_t claims_built = 1u << 3;
+                for (uint32_t i = 0; i < state.key_count; ++i) {
+                    const auto sid = state.keys[i].shard;
+                    index.add(attempt->claims[sid], sid,
+                              TxnKeyName::borrowed(attempt->claim_keys[i], state.keys[i].hash),
+                              TxnClaimMode::Write, true);
+                    attempt->arrived[sid] |= claims_built;
+                }
+            }
             server.script_claim_first_lane(io).wave_arenas.fetch_add(1, std::memory_order_relaxed);
         }
         state.group_attempt_storage = attempt.release();
@@ -261,24 +281,22 @@ bool script_group_prepare(ScatterState& state, Server& server, uint32_t io, Op& 
         return false;
     }
 }
-
-void script_cancel(ScatterState& state) {
+void script_cancel(ScatterState& state, uint32_t worker) {
     uint64_t zero = 0;
     state.epoch.compare_exchange_strong(zero, kAtomicCancelledEpoch, std::memory_order_acq_rel);
     state.aborted.store(true, std::memory_order_release);
+    step_taken(state, worker);
 }
 
 ScatterFinish script_escalate_handoff(Server& server, ThreadCtx& self, Ring& ring, const Task& task,
                                       Op& op) {
     auto& state = *task.scatter;
-    if (state.pending.load(std::memory_order_acquire) || state.script_ticket_live ||
-        state.script_certifier || state.script_pins_live)
-        std::abort();
+    if (state.pending.load(std::memory_order_acquire) || state.script_pins_live) std::abort();
     for (uint32_t i = 0; i < state.key_count; ++i)
         if (state.script_pinned[i]) std::abort();
-    script_cancel(state);
+    script_cancel(state, self.id());
     aof_abort_scatter_group(state);
-    notify_discard_speculative(state.notify);
+    notify_discard_speculative(state.notify, state.origin_conn_id);
     server.atomic_apply_close(self.id(), state.apply_open);
     script_snapshot_done(server, state);
     if (!state.group_attempt()) {
@@ -294,9 +312,7 @@ ScatterFinish script_escalate_handoff(Server& server, ThreadCtx& self, Ring& rin
     state.commit_op_id = task.op_id;
     state.commit_shard = task.shard;
     // The retry consumer may retire the state as soon as it is published.
-    const uint32_t owner_io = state.owner_io;
-    multi_enqueue_node(server, owner_io, state.group_attempt()->retry);
-    server.thread(owner_io).wake_if_parked(ring, self.sig());
+    multi_post_node(server, self, &ring, state.owner_io, state.group_attempt()->retry);
     return ScatterFinish::Waiting;
 }
 
@@ -306,12 +322,12 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
                                       Server::ScriptOnewaveCounter::Place);
     auto wounded = [&] {
         if (attempt.phase.load(std::memory_order_acquire) != TxnPhase::Wounded) return false;
-        // Complete a cancellation observed before the wounder's epoch store.
-        // This script-only guard does not modify the separate woundfix lane.
+            // Complete a cancellation observed before the wounder's epoch store.
+            // This script-only guard does not modify the separate woundfix lane.
 #ifdef TOMO_ONEWAVE_TEST
         if (TOMO_ONEWAVE_TEST(5)) return true;
 #endif
-        script_cancel(state);
+        script_cancel(state, state.server->worker_of_shard(shard.id()));
         return true;
     };
     if (wounded()) return ScatterTaskResult::Complete;
@@ -340,85 +356,79 @@ ScatterTaskResult script_group_read(ScatterState& state, Shard& shard, Op& op) {
 #if TOMO_STRICT_BUILD
     if (!collect.collected) {
         collect.collected = true;
-        if (state.strict_script_ready.fetch_add(1, std::memory_order_acq_rel) + 1 == attempt.participants) {
+        strict_claims_covered(attempt.claims[shard.id()], shard, *state.server,
+                              state.origin_conn_id);
+        CommandClock::settle();
+        if (state.strict_script_ready.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+            attempt.participants) {
             const auto instant = strict_claim_instant(*state.server, [&] {
-                auto now = order::read_wall_ms();
+                auto now = CommandClock::now();
                 for (uint32_t sid = 0; sid < state.server->nshards(); ++sid)
                     if (group_for(state, sid))
-                        now = std::max(now, state.server->shard(sid).store().strict_expired_through());
+                        now = std::max(now,
+                                       state.server->shard(sid).store().strict_expired_through());
                 return now;
             });
             state.strict_script_claim_cut = instant.first;
             state.strict_script_claim_now = instant.second;
             state.strict_script_cut_ready.store(true, std::memory_order_release);
+            step_taken(state, state.server->worker_of_shard(shard.id()));
         }
     }
-    if (!state.strict_script_cut_ready.load(std::memory_order_acquire)) return ScatterTaskResult::Defer;
+    if (!state.strict_script_cut_ready.load(std::memory_order_acquire)) {
+        step_wait_known = true;  // the last participant
+        return ScatterTaskResult::Defer;
+    }
     PinnedNowMs strict_time(shard, state.strict_script_claim_now);
     shard.store().atomic_set_read_context(state.strict_script_claim_cut, state.origin_conn_id);
 #else
     shard.store().atomic_set_read_context(UINT64_MAX, state.origin_conn_id);
 #endif
-    uint64_t bytes = 0;
-    for (uint32_t i = 0; i < group.count; ++i) {
-        const uint32_t pos = state.key_order[group.begin + i];
-        const auto& key = state.keys[pos];
-        if (!serialize_object(shard.store().find(key.hash, op.arg(key.arg)), state.images[pos])) {
-            group.error = WorkError::Oom;
-            state.aborted.store(true, std::memory_order_release);
-            break;
-        }
-        bytes += sizeof(ObjectImage) + op.arg(key.arg).n + state.images[pos].payload.size();
-    }
+    const uint64_t staged = script_stage_group(state, shard, op, group);
     shard.store().atomic_clear_read_epoch();
-    state.server->note_script_stage_owner(bytes);
-    if (state.script_staged_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes >
-        state.server->script_crossshard_max_bytes()) {
-        state.script_stage_limit = true;
-        group.error = WorkError::Oom;
-        state.aborted.store(true, std::memory_order_release);
-    }
-    // Preserve the original ordering: capture this shard's declared values before
-    // admission can evict budget victims; only its owner may perform that check.
-    if (state.script_front_run && shard.id() == state.script_coordinator_shard &&
-        !state.aborted.load(std::memory_order_acquire)) {
-        attempt.script_type_limits = shard.type_limits();
-        attempt.script_stream_limits = shard.stream_limits();
-        attempt.script_notify_mask = shard.notify_mask();
-        attempt.script_memory_admitted = FunctionMemoryScope::admit(shard, op.arg(state.keys[0].arg));
-    }
+    state.server->note_script_stage_owner(staged);
     return ScatterTaskResult::Complete;
 }
 
 ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, const Task& task,
                                  Op& op, WorkError error) {
     auto& state = *task.scatter;
-    if (state.script_ticket_live || state.script_certifier || state.script_pins_live ||
-        state.script_slot_live ||
+    if (state.script_pins_live || state.script_slot_live ||
 #if TOMO_STRICT_BUILD
         (state.snapshot_registered && state.script_claim_first))
 #else
         state.snapshot_registered)
 #endif
         std::abort();
+    // One of its keys has ended since it was read: once more. Nobody has seen anything of this run yet.
+    CommandClock::Deciding deciding;
+    if (error == WorkError::None &&
+        !LiveUntil::still(state.group_attempt()->live_until, deciding, self.id())) {
+        ++state.group_attempt()->lapses;
+        return script_escalate_handoff(server, self, ring, task, op);
+    }
+#if TOMO_STRICT_BUILD
+    if (error == WorkError::None) {
+        order::assert_gate(op, order::kThreads, "script final draw");
+        // strict13aof: the GCMT's commit-order slot before the script's ticket is published. A
+        // log that refuses it is the last participant to vote.
+        AofOwnerContext aof_context{self.id(), &ring, &self.sig()};
+        if (state.aof_group && !aof_prepare_commit(server.aof(), state.aof_group, aof_context))
+            error = WorkError::LogClosed;
+    }
+#endif
     if (error != WorkError::None) {
-        script_cancel(state);
+        script_cancel(state, self.id());
         aof_abort_scatter_group(state);
-        notify_discard_speculative(state.notify);
+        notify_discard_speculative(state.notify, state.origin_conn_id);
         server.note_script_abort_oom();
         script_engine_error_reply(op, state, error);
     } else {
         if (state.group_attempt()->phase.load(std::memory_order_acquire) != TxnPhase::Executing)
             std::abort();
-        // H3: no bracket spans placement, Lua, APPLY, or an owner-queue wait.
-#if TOMO_STRICT_BUILD
-        order::assert_gate(op, order::kThreads, "script final draw");
-        // strict13aof: the GCMT's commit-order slot before the script's ticket is published.
-        if (state.aof_group) {
-            AofOwnerContext aof_context{self.id(), &ring, &self.sig()};
-            (void)aof_prepare_commit(server.aof(), state.aof_group, aof_context);
-        }
-#endif
+        notify_place_script(server, state);
+        // No bracket spans placement, Lua, APPLY, or an owner-queue wait.
+        aof_deciding(state.aof_group);
         const uint64_t ticket = server.atomic_commit_reserve();
         uint64_t zero = 0;
         const bool won =
@@ -432,12 +442,13 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
 #else
         server.atomic_commit_publish();
 #endif
+        deciding.done();
         if (!won) std::abort();  // executing kind-2 scripts are immune
         aof_commit_scatter_group(state, self, ring, ticket);
         server.note_script_activation();
         server.note_script_group_commit();
         server.note_script_escalated_commit();
-        if (server.blocking_waiters()) blocking_atomic_published(server, self, ring, state);
+        blocking_wake_published(server, self, ring, state);
     }
 #if TOMO_STRICT_BUILD
     // RO fallback keeps its immutable GC floor until every owner image has
@@ -448,55 +459,6 @@ ScatterFinish script_group_final(Server& server, ThreadCtx& self, Ring& ring, co
     return ScatterFinish::Final;
 }
 
-// The existing retry inbox exclusively transfers this activation to its IO owner.
-// Queue-full APPLY publication is retried here without executing Lua again.
-template <bool IofusedPrivateQueue, bool Drain>
-void script_front_resume(Server& server, ThreadCtx& self, Ring& ring, ScatterState& state, Op& op) {
-    const Task task = state.group_attempt()->script_front_task;
-    const auto config = server.live_config_snapshot(self.id());
-    const SlowlogArm arm{config.slowlog_log_slower_than, config.latency_monitor_threshold,
-                         config.latency_tracking};
-    const uint64_t started = arm.armed() ? now_ns() : 0;
-    SlowlogTiming timing(started ? &op : nullptr, task.client->id(), self.id(), started,
-                         state.now_cut_ms, arm);
-    if (!state.script_resume_post) {
-        if (task.client->closing() || task.client->dead() || script_front_cancelled(state)) {
-            state.final_error = WorkError::Oom;
-            state.aborted.store(true, std::memory_order_release);
-        } else {
-            // Split scripts RUN on their connection IO, including snapshot drains.
-            // They must publish the same slow-owner word as executor RUN tasks.
-            wblat::SlowScope wb_slow(server.wb_group_thread(self.id()), true, [&] {
-                for (unsigned i = 0; i < server.nthreads(); ++i)
-                    if (i != self.id()) server.thread(i).wake_if_parked(ring, self.sig());
-                ring.submit_and_reap();
-            });
-            script_run_front_body<Drain>(server, self, state, op);
-        }
-        state.pending.store(1, std::memory_order_release);
-    }
-    const auto result = xshard_complete_script_final<IofusedPrivateQueue>(
-        server, self, ring, task, op, state);
-    // A snapshot drain waits on this IO, so its own pass cannot submit the owners' wakes.
-    if constexpr (Drain) ring.submit_and_reap();
-    if (result == ScatterFinish::Retry) {
-        multi_enqueue_node(server, self.id(), state.group_attempt()->retry);
-        return;
-    }
-    state.group_attempt()->script_front_waiting = false;
-    if (result == ScatterFinish::Final) {
-        notify_tracking_commit(op);
-        if (started) slowlog_complete(op);
-        // A Final still in RUN published no APPLY, so this activation logged nothing and its
-        // reply owes no AOF receipt. A receipt deferred on this IO's id would never be finished:
-        // only executor loops finish deferred completions (appendfsync always).
-        if (state.script_phase != ScriptPhase::Run && server.aof().configured() &&
-            server.aof().defer_completion(self.id(), op, task.client))
-            return;
-        op.state.store(OpState::Done, std::memory_order_release);
-    } else if (result != ScatterFinish::Waiting) std::abort();
-}
-
 template <bool IofusedPrivateQueue>
 void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, ScatterArenaPool& pool,
                                 ScatterState& previous) {
@@ -505,12 +467,12 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     Op& op = client.rob().at(previous.commit_op_id);
     auto again = [&] { multi_enqueue_node(server, self.id(), old.retry); };
     if (previous.apply_open.load(std::memory_order_acquire)) std::abort();
-    if (client.closing() || client.dead()) {
+    if (client.transport_lost() || client.dead()) {  // see txn_group_redispatch
         op.clear_reply();
         op.state.store(OpState::Done, std::memory_order_release);
         return;
     }
-    if (server.txn_retry_held() || now_ns() < old.retry_after_ns) {
+    if (server.txn_retry_held()) {
         again();
         return;
     }
@@ -520,7 +482,8 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
         xshard_prepare(server, op, pool, self.id(), client.id(), dispatch, true, &client);
     if (prepared != ScatterPrepare::Ready) {
         if (prepared == ScatterPrepare::Backpressure) {
-            again();
+            self.task_line().retry_blocked =
+                true;  // no read cut is free: see multi_dispatch_attempt
             return;
         }
         op.state.store(OpState::Done, std::memory_order_release);
@@ -528,9 +491,9 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     }
     auto* next = dispatch.state;
     if (next->group_attempt() || !next->atomic_group) std::abort();
-    // Ordinary prepare's read-cut computation is unchanged (as for TO-B groups): an escalated
-    // attempt reads at UINT64_MAX under its claims, so it releases that temporary cut before
-    // dispatch and never holds one (C8).
+        // Ordinary prepare's read-cut computation is unchanged (as for TO-B groups): an escalated
+        // attempt reads at UINT64_MAX under its claims, so it releases that temporary cut before
+        // dispatch and never holds one.
 #if TOMO_STRICT_BUILD
     if (previous.script_claim_first) {
 #endif
@@ -549,10 +512,8 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     for (uint32_t i = 0; i < next->nsub; ++i)
         ++needed[server.worker_of_shard(next->groups[i].shard)];
     for (uint32_t tid = 0; tid < server.nthreads(); ++tid)
-        if (needed[tid] && scatter_task_free_slots<IofusedPrivateQueue>(server.thread(tid),
-                                                                        self.id()) < needed[tid]) {
+        if (needed[tid] && !self.retry_task_room(server.thread(tid), needed)) {
             xshard_abandon_unpublished(next, pool, self.id());
-            again();
             return;
         }
     if (!script_group_prepare(*next, server, self.id(), op)) {
@@ -561,13 +522,19 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
         op.state.store(OpState::Done, std::memory_order_release);
         return;
     }
+    if (!try_apply_open(server, self.id(), next->apply_open)) {
+        xshard_abandon_unpublished(next, pool, self.id());
+        again();
+        return;
+    }
     auto& attempt = *next->group_attempt();
     attempt.attempt = old.attempt + 1;
+    attempt.lapses = old.lapses;
     attempt.age_ns = old.age_ns ? old.age_ns : now_ns();
     attempt.age_io = old.age_ns ? old.age_io : self.id();
     attempt.age_seq = old.age_ns ? old.age_seq : ++server.multi_retry_lane(self.id()).age_seq;
+    attempt.refusal.take(old.refusal);
     next->script_claim_first = previous.script_claim_first;
-    next->script_front_run = previous.script_front_run;
     next->script_hint_identity = previous.script_hint_identity;
     next->script_hint_live = previous.script_hint_live;
     next->script_cut = UINT64_MAX;
@@ -581,7 +548,7 @@ void script_escalate_redispatch(Server& server, ThreadCtx& self, Ring& ring, Sca
     op.attach_scatter_state(next);
     script_window_release(previous);
     script_window_refresh(server, self.id());
-    server.atomic_apply_open(self.id(), next->apply_open);
+    script_copies_release(previous);
     xshard_destroy(&previous, pool, self.id());
     // The last post lets the wave complete and its completer rebuild the groups.
     const uint32_t nsub = next->nsub;
@@ -610,28 +577,17 @@ void script_window_forget(Server& server, uint32_t io, Client& client) {
 void script_window_resume(Server& server, ScatterArenaPool& pool, uint32_t io, Client& client) {
     auto& lane = server.multi_retry_lane(io);
     script_window_refresh(server, io);
-    // STRICT7STARVE (lean engine) and BUGS9 (default and switch-off strict engines), INT10A (one rule
-    // for every engine): a full window (no snapshot barrier) holds back only a frame that would need
-    // a credit it cannot get. A frame of a connection with no admitted group takes the bounded
-    // waiver (Server::atomic_admit_over, while the overshoot bound has room), and in the strict
-    // engines a frame parked by its own connection's order takes no credit by being re-parsed (its
-    // dispatch checks admission again). Waiting here for a free credit let either wait for seconds
-    // while other connections' fresh frames took every freed credit. (Lean engine: a frame of a
-    // connection at its group bound, strict_lean_group_cap, is re-parsed here and refused at
-    // dispatch until one of its own groups retires: measured, holding it here without the re-parse
-    // cost 40% of the throughput at c16d32k32x11, docs/mkopt/starve.)
-    if (!server.atomic_can_admit(io) &&
-#if !(TOMO_STRICT_BUILD && defined(TOMO_STRICT7STARVE_NC_UNFAIR))
-        !(server.atomic_window_full_only() &&
-          (
+    // Without room this frame would only be refused again. In the strict engines a frame parked by
+    // its own connection's order takes no room by being re-parsed: its dispatch checks admission.
+    // (Lean engine: a frame of a connection at its group bound, strict_lean_group_cap, is re-parsed
+    // here and refused at dispatch until one of its own groups retires: holding it here without the
+    // re-parse cost 40% of the throughput at c16d32k32x11.)
+    if (!server.atomic_line_ready(io)
 #if TOMO_STRICT_BUILD
-              client.strict_order_parked() ||
+        && !(server.atomic_window_full_only(io) && client.strict_order_parked())
 #endif
-              (!client.has_atomic_group_io() && server.atomic_over_room()))) &&
-#endif
-        true) {
-        // Only another thread's credit retirement (or barrier clear) can admit this frame.
-        // This IO's park publishes itself as a credit waiter (Server::atomic_credit_wait_arm).
+    ) {
+        // A park publishes this IO if it is a barrier that has to go (Server::atomic_credit_wait_arm).
         server.thread(io).atomic_admission_state().credit_wait = true;
         return;
     }
@@ -640,7 +596,8 @@ void script_window_resume(Server& server, ScatterArenaPool& pool, uint32_t io, C
         const auto found = window.members.find(&client);
         if (found != window.members.end()) {
             if (!script_window_stale(*found->second)) {
-                if ((lane.script_admission & 127u) < 4 &&
+                if ((lane.script_admission & MultiRetryLane::count_mask) <
+                        MultiRetryLane::script_capacity &&
                     script_window_head(server, lane, window) == &client)
                     client.set_atomic_backpressure(false);
                 return;

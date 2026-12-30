@@ -1,10 +1,9 @@
 // R1/S failure paths in the existing serverless notify-oom row. No sockets/rings.
-static unsigned notify_expired_records(const tomo::NotifyBatch* batch) {
+static unsigned notify_expired_records(tomo::NotifyBatch* batch) {
     if (!batch) return 0;
     unsigned count = 0;
-    for (unsigned i = 0; i < batch->inline_size; ++i)
-        count += batch->inline_records[i].event == tomo::NotifyEventId::Expired;
-    for (const auto& record : batch->spill) count += record.event == tomo::NotifyEventId::Expired;
+    for (unsigned i = 0; i < batch->total; ++i)
+        count += batch->at(i).event == tomo::NotifyEventId::Expired;
     return count;
 }
 
@@ -12,8 +11,8 @@ static unsigned notify_expired_records(const tomo::NotifyBatch* batch) {
 // five discard sites, not a replacement implementation of the candidate rule.
 template <typename Batch>
 static void notify_test_discard(std::atomic<Batch*>& slot) {
-    if constexpr (requires { notify_discard_speculative(slot); })
-        notify_discard_speculative(slot);
+    if constexpr (requires { notify_discard_speculative(slot, 0); })
+        notify_discard_speculative(slot, 0);
     else
         tomo::notify_discard_batch(slot.exchange(nullptr));
 }
@@ -68,21 +67,21 @@ static void check_notify_overwrite_expiry() {
             check(old && store.insert(source.hash, old) == FlatStore::InsertResult::Inserted,
                   "overwrite fixture live TTL value");
 
-            // An undecided, unrelated group keeps the store's version resolver
+            // An undecided write of an unrelated EXEC keeps the store's version resolver
             // armed. A notifying find cannot physically reap while it is live.
             const Slice held("notifyorder:held-version");
             const uint64_t held_hash = FlatStore::hash_key(held);
             std::atomic<uint64_t> epoch{0};
             std::atomic<uint32_t> refs{1};
             std::atomic<bool> aborted{false};
-            void* group =
-                store.atomic_prepare_group(nullptr, 0, 1, &epoch, &refs, &aborted, 42, nullptr,
-                                           atomic_membership_bit(held_hash), true, held.n);
-            check(group, "overwrite fixture held group allocation");
-            check(!store.atomic_install_group(group, held_hash, held, nullptr),
+            void* record = nullptr;
+            KvObj* none = nullptr;
+            check(store.atomic_prepare_transaction(held, held_hash, 42, &epoch, &refs, &aborted,
+                                                   nullptr, record),
+                  "overwrite fixture held record allocation");
+            check(!store.atomic_install_transaction(held_hash, held, record, none),
                   "overwrite fixture absent held key");
-            store.atomic_finish_group_install(0, 0);
-            store.atomic_publish_group(group);
+            store.atomic_finish_plain();
             check(store.atomic_pending_entries() == 1, "overwrite fixture version window opened");
             store.set_cached_now_ms(201);
             shard.set_notify_mask(NOTIFY_TRACKING);
@@ -99,7 +98,7 @@ static void check_notify_overwrite_expiry() {
             for (unsigned i = 0; i < 10000 && store.atomic_pending_entries(); ++i)
                 store.atomic_sweep(UINT64_MAX, UINT64_MAX, 1);
             check(store.atomic_pending_entries() == 0 && refs.load() == 0,
-                  "overwrite fixture held group cleanup");
+                  "overwrite fixture held record cleanup");
         }
         blocks.release_all();
     }
@@ -130,6 +129,7 @@ static void check_notify_order_failures() {
               server.notify_events_fired() == 1,
           "physical fallback counts once");
     shard.notify_state_slot()->keyless.clear();
+    notify_abort_op(source);  // the command remembers that it has no batch
 
     // Nested commands can name a key which is not pinned in the carrier argv.
     // A failed owned-string copy must use the same fallback, without a partial
@@ -185,33 +185,35 @@ static void check_notify_order_failures() {
     check(allocations == 0 && batch && batch->total == 10 && notify_expired_records(batch) == 10,
           "script retry preserves physical effects without allocating");
     for (unsigned i = 0; i < 10; ++i) {
-        const auto& record = i < 8 ? batch->inline_records[i] : batch->spill[i - 8];
+        const auto& record = batch->at(i);
         check(record.event == NotifyEventId::Expired && record.sequence == 2 * i &&
                   record.key.sv() == surviving_keys[i],
               "physical compaction preserves sequence and key lifetime across spill");
     }
     notify_discard_batch(batch);
 
-    // A full batch and a failed spill growth both retain Expired through keyless.
-    for (unsigned count : {8u, kNotifyBatchCap}) {
+    // A failed spill growth retains Expired through keyless. A long batch just keeps growing.
+    for (unsigned count : {9u, 1024u}) {
+        const bool fails = count == 9;  // one inline and eight spilled: the vector is full
         batch = notify_get_or_create_batch(source);
         for (unsigned i = 0; i < count; ++i)
             notify_record(shard, source, NOTIFY_GENERIC, NotifyEventId::Set, key);
         const auto before = shard.save_changes();
-        if (count == 8) fault(0);
+        if (fails) fault(0);
         notify_flat_emit(&shard, NOTIFY_EXPIRED, NotifyEventId::Expired, key);
         const auto failures = netcmd_failures;
         fault(-1);
-        check(count != 8 || failures == 1, "physical spill allocation failure fired");
-        check(batch->total == count && notify_expired_records(batch) == 0 &&
-                  shard.notify_state_slot()->keyless.size() == 1,
-              "full/spill-failed batch falls back exactly once");
+        check(!fails || failures == 1, "physical spill allocation failure fired");
+        check(batch->total == count + !fails && notify_expired_records(batch) == !fails &&
+                  shard.notify_state_slot()->keyless.size() == fails,
+              "a failed spill falls back exactly once, a long batch never");
         check(shard.save_changes() == before + 1 && server.notify_events_dropped() == 0,
-              "full/spill fallback does not double-observe SAVE or count a drop");
+              "either way SAVE observes the reap once and no drop is counted");
         shard.notify_state_slot()->keyless.clear();
         slot.store(notify_take_batch(source));
         notify_test_discard(slot);
-        check(!slot.load(), "purely speculative batch still discarded");
+        check(!slot.load() == fails, "speculative records are discarded, a physical one stays");
+        notify_discard_batch(slot.exchange(nullptr));
     }
     shard.set_notify_mask(0);
     fault(0);

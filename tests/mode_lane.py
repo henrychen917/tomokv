@@ -34,7 +34,7 @@ def burst(conn, commands, replies):
 
 
 def main():
-    if (len(sys.argv) not in (5, 6) or sys.argv[3] not in ("1s", "2s") or
+    if (len(sys.argv) not in (5, 6) or sys.argv[3] not in ('1s',) or
             any(value not in ("0", "1") for value in sys.argv[4:])):
         raise SystemExit(__doc__)
     host, port, mode, lane = sys.argv[1:5]

@@ -6,6 +6,10 @@ inline tomo::MultiChildFinish flushfix2_fixture_complete(tomo::Server& server, t
                                                          tomo::ScatterState& state, tomo::Op& op,
                                                          uint32_t owner, uint32_t shard) {
     using namespace tomo;
+    if (state.kind == Kind::RandomKey && state.two_hop) {
+        // Its wave goes to one shard, and to the next one if that has no key.
+        return finish_phase1(state, op) ? MultiChildFinish::Final : MultiChildFinish::PhaseAdvanced;
+    }
     if (state.kind != Kind::Flush) return xshard_multi_child_complete(state, op, owner);
     Ring ring;
     const auto finish = flush_complete(server, server.thread(owner), ring,

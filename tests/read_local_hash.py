@@ -143,15 +143,23 @@ def product(host, port):
         assert delta(before, stats(c))["read_local_hash_fallback_other"] == 1
         c.must("UNWATCH")
         print("PASS G1 WATCH owner fallback")
+        # One limit in bytes for a shard: neither the number of fields nor the size of a value has
+        # its own. A hash above the limit is refused, one far below it is not.
+        limit = int(_lib.info(c, "server")["hash_view_limit"])
         for fields, width in ((129, 1), (1, 5000)):
+            c.must("DEL", capkey := "rlh:fits:%d" % fields)
+            c.must("HSET", capkey, *[a for i in range(fields) for a in ("f%d" % i, "x" * width)])
+            warm(c, capkey)
+        for fields, width in ((limit // 16, 1), (1, limit)):
             capkey = "rlh:cap:%d" % fields
             c.must("DEL", capkey)
-            c.must("HSET", capkey, *[a for i in range(fields) for a in ("f%d" % i, "x" * width)])
+            for i in range(0, fields, 1000):
+                c.must("HSET", capkey, *[a for j in range(i, min(fields, i + 1000)) for a in ("f%d" % j, "x" * width)])
             before = stats(c)
             for _ in range(4): assert c.must("HLEN", capkey) == fields
             change = delta(before, stats(c))
             assert change["read_local_hash_hits"] == 0 and change["read_local_hash_refused_cap"] > 0, change
-        print("PASS G1 entry and byte caps")
+        print("PASS G1 one byte limit")
         # Tracking must observe a read completed locally, and deliver the later invalidation.
         tracking = _lib.Conn(host, port)
         try:
@@ -225,8 +233,7 @@ def product(host, port):
         assert delta(before, stats(c))["read_local_hash_hits"] == 1024
         assert c.must("OBJECT", "FREQ", key) > old, "LFU did not record local accesses"
         c.must("CONFIG", "SET", "maxmemory-policy", "allkeys-lru")
-        time.sleep(1.1)
-        assert c.must("OBJECT", "IDLETIME", key) >= 1
+        # Idle time counts in steps of 256 s. evict_battery.py lruclock waits for one.
         assert c.must("HGET", key, "a") == b"lfu"
         assert c.must("OBJECT", "IDLETIME", key) == 0, "LRU did not record local access"
         c.must("CONFIG", "SET", "maxmemory", 0)

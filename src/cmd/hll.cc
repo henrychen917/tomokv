@@ -8,6 +8,7 @@
 #include "hll.h"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -466,12 +467,26 @@ uint64_t /* TOMO_TOOL_BIND count */ count(Slice image, bool& corrupt) {
     return estimate(histogram);
 }
 
-bool merge_registers(Slice image, std::array<uint8_t, kRegisters>& maximum) {
+bool merge_registers(Slice image, std::array<uint8_t, kRegisters>& maximum,
+                     SparseChanges* changes) {
     const uint8_t* source = bytes(image);
     if (source[4] == kDense) {
         source += kHeaderBytes;
-        for (uint32_t i = 0; i < kRegisters; i++)
-            maximum[i] = std::max(maximum[i], dense_get(source, i));
+        // Four consecutive six-bit registers occupy exactly three bytes.
+        // Each byte is read once, including the last byte of the image.
+        static_assert(kRegisters % 4 == 0);
+        // The command's register scratch and its image are disjoint.
+        // Each iteration consumes and produces separate groups of four.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+        for (uint32_t i = 0; i < kRegisters; i += 4, source += 3) {
+            const uint8_t a = source[0], b = source[1], c = source[2];
+            maximum[i] = std::max(maximum[i], uint8_t(a & kRegisterMax));
+            maximum[i + 1] = std::max(maximum[i + 1], uint8_t((a >> 6) | ((b & 15) << 2)));
+            maximum[i + 2] = std::max(maximum[i + 2], uint8_t((b >> 4) | ((c & 3) << 4)));
+            maximum[i + 3] = std::max(maximum[i + 3], uint8_t(c >> 2));
+        }
         return true;
     }
 
@@ -492,8 +507,13 @@ bool merge_registers(Slice image, std::array<uint8_t, kRegisters>& maximum) {
             const uint8_t value = val_value(opcode);
             pos++;
             if (run > kRegisters - index) return false;
-            for (uint32_t i = 0; i < run; i++, index++)
-                maximum[index] = std::max(maximum[index], value);
+            for (uint32_t i = 0; i < run; i++, index++) {
+                if (maximum[index] >= value) continue;
+                maximum[index] = value;
+                if (changes)
+                    changes->words[index / SparseChanges::bits] |=
+                        uint64_t{1} << (index % SparseChanges::bits);
+            }
             continue;
         }
         if (run > kRegisters - index) return false;
@@ -583,28 +603,48 @@ std::string selftest() {
     return {};
 }
 
-bool merge_result(Slice destination, bool destination_present,
-                  const std::array<uint8_t, kRegisters>& maximum, bool any_dense,
-                  std::string& result) {
-    if (destination_present)
-        result.assign(destination.p, destination.n);
-    else
-        result = create_sparse();
-
+bool merge_result(std::vector<uint8_t>& destination, const std::array<uint8_t, kRegisters>& maximum,
+                  bool any_dense, const SparseChanges& changes) {
     if (any_dense) {
-        if (!sparse_to_dense(result)) return false;
-        uint8_t* registers = bytes(result) + kHeaderBytes;
-        for (uint32_t i = 0; i < kRegisters; i++) dense_put(registers, i, maximum[i]);
-    } else {
-        for (uint32_t i = 0; i < kRegisters; i++) {
-            if (!maximum[i]) continue;
-            const int changed = static_cast<uint8_t>(result[4]) == kDense
-                                    ? dense_set(bytes(result) + kHeaderBytes, i, maximum[i])
-                                    : sparse_set(result, i, maximum[i]);
-            if (changed < 0) return false;
+        // The maximum already includes every destination register. Preserve
+        // its header, including reserved bytes and the cached count.
+        const bool fresh = destination.empty();
+        destination.resize(kDenseSize);
+        if (fresh) std::memcpy(destination.data(), "HYLL", 4);
+        destination[4] = kDense;
+        auto* out = destination.data() + kHeaderBytes;
+        // The same independence holds when packing the separate result.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+        for (uint32_t i = 0; i < kRegisters; i += 4, out += 3) {
+            const uint32_t word = maximum[i] | (uint32_t(maximum[i + 1]) << 6) |
+                                  (uint32_t(maximum[i + 2]) << 12) |
+                                  (uint32_t(maximum[i + 3]) << 18);
+            out[0] = uint8_t(word);
+            out[1] = uint8_t(word >> 8);
+            out[2] = uint8_t(word >> 16);
         }
+    } else if (destination.empty() ||
+               std::any_of(changes.words.begin(), changes.words.end(), [](auto w) { return w; })) {
+        // Keep the exact order of sparse mutations. An unchanged register
+        // would return from sparse_set before changing even the encoding.
+        auto result = destination.empty()
+                          ? create_sparse()
+                          : std::string(reinterpret_cast<const char*>(destination.data()),
+                                        destination.size());
+        for (uint32_t word = 0; word < changes.words.size(); ++word) {
+            for (auto bits = changes.words[word]; bits; bits &= bits - 1) {
+                const uint32_t i = word * SparseChanges::bits + std::countr_zero(bits);
+                const int changed = static_cast<uint8_t>(result[4]) == kDense
+                                        ? dense_set(bytes(result) + kHeaderBytes, i, maximum[i])
+                                        : sparse_set(result, i, maximum[i]);
+                if (changed < 0) return false;
+            }
+        }
+        destination.assign(result.begin(), result.end());
     }
-    invalidate_cache(result);
+    destination[15] |= 0x80;  // invalidate even when the sketch did not grow
     return true;
 }
 

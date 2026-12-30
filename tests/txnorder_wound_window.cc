@@ -37,6 +37,7 @@ void group_window(Server& server, const Config& cfg, bool oom, bool wounded_oom 
         groups[i].count = 1;
     }
     require(txn_group_prepare(state, server, 0), "group sidecar initialized");
+    state.group_attempt()->attempt = 1;  // retry barrier, before any claim
     require(!txn_group_ready(state, server.shard(1), request.op),
             "destination owner awaits arrival");
     require(txn_group_arrive(state, server.shard(0), request.op), "source owner arrives");
@@ -175,8 +176,8 @@ void exec_window(Server& server, bool oom = false) {
                 "EXEC allocation failure inside wound gap");
     }
     require(execute_watch_phase(*state, server.shard(0)), "last placement observes wound");
-    require(state->decision.epoch.load() == kAtomicCancelledEpoch &&
-                state->decision.aborted.load(), "last placer completes paused wound cancellation");
+    require(state->decision.epoch.load() == kAtomicCancelledEpoch && state->decision.aborted.load(),
+            "last placer completes paused wound cancellation");
     bool done[16]{};
     bool final = false;
     for (unsigned turn = 0; turn < 64 && state->tasks_pending.load(); ++turn)
@@ -234,7 +235,8 @@ void d2_group(Server& server, bool blind, int pause) {
     carrier->spec = run.request.op.spec;
     carrier->attach_scatter_state(run.state);
     const auto age = std::tuple(attempt->age_ns, attempt->age_io, attempt->age_seq);
-    require(!txn_group_arrive(state, server.shard(0), run.request.op), "first group arrival");
+    require(txn_group_arrive(state, server.shard(0), run.request.op) && !attempt->placements.load(),
+            "first group arrival may proceed, claims still unplaced");
     require(txn_group_arrive(state, server.shard(1), run.request.op), "all group arrivals");
     Ring ring;
     auto owner = [&](int sid) {
@@ -254,7 +256,7 @@ void d2_group(Server& server, bool blind, int pause) {
                                crossing->request.op,
                                server.worker_of_shard(0)) == ScatterTaskResult::Complete,
                 "blind candidate installs between arrival and placement");
-        require(txn_blind_scan(server.shard(0), attempt->claims[0], &state) == TxnBlind::Crossing,
+        require(txn_blind_scan(server.shard(0), attempt->slots.at(0).local(), &state) == TxnBlind::Crossing,
                 "real crossing is held open");
     } else {
         require(owner(1) == ScatterFinish::Waiting && state.images[0].present,
@@ -317,7 +319,6 @@ void d2_group(Server& server, bool blind, int pause) {
     require(hits == 1 && server.txn_counter(cause) == before + 1,
             "exactly one successful phase wound counted, even when helper won epoch CAS");
     if (blind) {
-        require(attempt->retry_after_ns > 0, "blind restart retains backoff");
         require(owner(0) == ScatterFinish::Waiting, "blind publisher completes aborted");
         if (pause == 5)
             require(owner(1) == ScatterFinish::Waiting, "waiting reader now enqueues restart");
@@ -328,7 +329,6 @@ void d2_group(Server& server, bool blind, int pause) {
         "cancelled group wrote nothing and kept source");
     require(server.multi_retry_lane(0).head.exchange(nullptr) == &attempt->retry,
             "one group retry is pending");
-    attempt->retry_after_ns = 0;  // advance the IO scheduler, not the version
     // Keep the old owner pins until after redispatch: retirement must not be
     // required for replay. Its lazy pins protect the old source image.
     if (server.thread_mode() == ThreadMode::Fused)
@@ -456,7 +456,6 @@ void d2_exec(Server& server, bool blind, int pause) {
             "one successful EXEC phase wound counted");
     if (blind) {
         finish();
-        require(state->backoff.load() && state->retry_after_ns, "blind EXEC backoff");
         crossing.reset();
     }
     require(local(server, {"GET", a}) == "$6\r\nbefore\r\n", "wounded EXEC executed no writes");
@@ -551,17 +550,20 @@ void d2_rank(Server& server) {
                     }
     std::printf("PASS: D2 rank: %u kind/phase/lexicographic age cells\n", cells);
 }
-void d2_condition(Server& server, bool wounded = false) {
-    const auto a = key_on(server, 0, "d2-nx-a"), b = key_on(server, 1, "d2-nx-b");
+void d2_condition(Server& server, bool wounded = false, uint32_t attempt = 0) {
+    const auto a = key_on(server, 0, attempt ? "d2-nx-again-a" : "d2-nx-a"),
+               b = key_on(server, 1, attempt ? "d2-nx-again-b" : "d2-nx-b");
     require(local(server, {"SET", a, "before"}) == "+OK\r\n", "MSETNX veto seeded");
     ScatterRun run(server, {"MSETNX", a, "after", b, "after"}, false);
-    if (wounded) {
+    if (attempt) {
+        // Only a later attempt arrives everywhere before its first claim (txn_first_visit).
+        run.state->group_attempt()->attempt = attempt;
         require(!txn_group_arrive(*run.state, server.shard(0), run.request.op), "NX first arrival");
         require(txn_group_arrive(*run.state, server.shard(1), run.request.op),
                 "NX arrivals before veto owner turn");
-        // Owner zero now places first and sees its existing key. The other
-        // owner has not placed yet, so the terminal condition is still Placing.
     }
+    // Owner zero places first and sees its existing key. The other owner has not
+    // placed then, so the terminal condition is still Placing.
     Ring ring;
     bool done[16]{};
     bool queued = false;
@@ -596,8 +598,10 @@ void d2_condition(Server& server, bool wounded = false) {
     require(
         local(server, {"GET", a}) == "$6\r\nbefore\r\n" && local(server, {"GET", b}) == "$-1\r\n",
         "failed NX writes nothing");
-    std::puts(wounded ? "PASS: wounded NX condition restarts"
-                      : "PASS: non-wound MSETNX condition remains terminal");
+    std::printf(
+        "PASS: %s, attempt %u\n",
+        wounded ? "wounded NX condition restarts" : "non-wound MSETNX condition remains terminal",
+        attempt);
 }
 void d2_windows(Server& server) {
     for (int point : {1, 4}) {
@@ -607,7 +611,7 @@ void d2_windows(Server& server) {
     for (int point : {2, 5}) d2_group(server, true, point);
     for (int point : {3, 6}) d2_exec(server, true, point);
     d2_rank(server);
-    d2_condition(server);
+    for (uint32_t attempt : {0, 1}) d2_condition(server, false, attempt);
     require(server.txn_counter(TxnCounter::OrderViolations) == 0, "D2 order violation count zero");
 }
 }
@@ -618,12 +622,11 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.atomic = 1;
     cfg.save.clear();
-    cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners initialized");
     command_bind_server(&server);
@@ -643,13 +646,12 @@ int main(int argc, char** argv) {
     else if (name == "exec" || name == "exec-no-help") {
         woundfix_drop_help = name == "exec-no-help";
         exec_window(server);
-    }
-    else if (name == "d2")
+    } else if (name == "d2")
         d2_windows(server);
     else if (name == "abort-gap") {
         group_window(server, cfg, true, true);
         exec_window(server, true);
-        d2_condition(server, true);
+        for (uint32_t attempt : {0, 1}) d2_condition(server, true, attempt);
     } else if (name == "no-arm")
         d2_group(server, false, 0);
     else

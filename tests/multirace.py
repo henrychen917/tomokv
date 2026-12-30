@@ -401,7 +401,7 @@ def case_liveness(admin, label, keys, rounds=150):
     """LIVENESS, and the one case that is about the FIX rather than the defect.
 
     The repair makes a transaction fragment WAIT on an older same-connection unit. A wait can
-    deadlock, and NOTES-MULTIRES.md §5(a) records an earlier attempt that did. The shape that
+    deadlock, as an earlier implementation did. The shape that
     could still close a cycle is a TWO-PHASE cross-shard unit -- RENAME, LMPOP, SMOVE -- whose
     second-phase fragment lands on an owner where the younger transaction has already installed:
     the unit would then be waiting on the transaction through atomic_group_has_own_undecided()
@@ -456,7 +456,7 @@ def run_mode(admin, mode):
 
     # Re-resolve ownership and use fresh keys as well as connections on every clean miss. The old
     # test kept the same shard set through all four attempts, even when its "different owners"
-    # were the same thread. GATEFIX.md records the PRE/POST and removed-park control.
+    # were the same thread.
     attempts = 0
     while True:
         attempts += 1
@@ -538,7 +538,7 @@ def run_mode(admin, mode):
     # the park's question at install time, and only the owner thread may publish into its own
     # pending list, so the answer must be no -- in BOTH modes, unconditionally, from boot. A
     # non-zero reading means a record became visible between dispatch and install, which is the
-    # premise of the acyclicity argument in NOTES-MULTIRACE.md §5 and the reason the hold is safe
+    # premise of the acyclicity argument and the reason the hold is safe
     # to take at dispatch at all. This is asserted as an absolute rather than a delta because the
     # honest value is zero forever, not merely unchanged across this battery.
     violations = late(admin)

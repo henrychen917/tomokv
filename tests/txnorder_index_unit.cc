@@ -384,13 +384,11 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.atomic = argc > 3 ? std::atoi(argv[3]) : 1;
-    cfg.thread_mode =
-        argc > 2 && std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     if (argc > 6) {
         const std::string engine = argv[6];
         require(engine == "uring" || engine == "epoll", "known engine");

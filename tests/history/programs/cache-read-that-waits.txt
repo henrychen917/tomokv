@@ -1,0 +1,9 @@
+# CLIENT TRACKING: the MGET waits for the MSET before it and is registered already. The word about the MSET goes out before its reply, but
+# was taken for one behind it: the MGET was not enrolled, and the client was not told of the GETDEL.
+# modes: strict-reorder strict
+# tries: 3000
+# hunt: --cache
+place 1:0 0:1 1:0
+scale 700
+c1 +0 MSET k0 739 k1 739 ; MGET k0 k1 k2 ; GETDEL k0
+c2 +0 MSET k0 740 k1 740 ; MGET k0 k1 k2 ; GETDEL k0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-key session-order probe, derived from paper3/orderprobe/order_probe.py.
+"""Cross-key session-order probe.
 
 One JSON record per cell; no process launch of the server and no rate verdicts.
 The sequential writer establishes a-before-b causality. Readers request b then a;

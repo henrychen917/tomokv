@@ -69,7 +69,7 @@ def parse_snapshot(raw: bytes) -> LbSnapshot:
 def bottleneck_saturation(start: LbSnapshot, end: LbSnapshot, *, floor_pct: float) -> dict:
     """Preserve the exact counters behind a productive-role occupancy score.
 
-    flipctl.cc documents the historical (2026-09-06) I/O submit/reap gap. IO
+    Earlier builds showed an I/O submit/reap gap. IO
     tenure accounting now includes it; the wall-idle demand signal is unchanged.
     ex_loop.h books empty polling
     passes as idle; CPU time alone would misclassify those spinners as useful work.
@@ -77,7 +77,7 @@ def bottleneck_saturation(start: LbSnapshot, end: LbSnapshot, *, floor_pct: floa
     average over ALL threads in each role. Dropping inactive peers or taking the
     hottest thread could make a control thread certify an otherwise idle server.
 
-    rl2s.cc:54 explicitly cancels local execution's second ops charge: split I/O
+    The old split engine cancels local execution's second ops charge: split I/O
     counts parsed/dispatched commands, while EX counts owner TASKS (MGET may fan
     out). Fused counts combined work. Use ops only to establish progress; never
     divide work between roles by counters that have different units. Clients is
@@ -194,6 +194,8 @@ def replay_saturation(record, *, floor_pct, mode=None, thread_count=None):
         if set(before) != set(range(len(before))) or thread_count is not None and len(before) != thread_count:
             raise ValueError("saturation thread inventory differs from server geometry")
         roles = {row["role"] for row in before.values()}
+        # Historical nulls include dedicated threads. Replay checks their
+        # original geometry. The live cell parser accepts only fused workers.
         if mode is not None and (mode not in ("1s", "2s") or
                 roles != ({"fused"} if mode == "1s" else {"io", "ex"})):
             raise ValueError("saturation roles differ from measured cell")
@@ -318,15 +320,25 @@ def self_test():
                     productive_saturation(before, bad, floor_pct=95)
 
         def test_raw_saturation_replays_after_json_round_trip(self):
-            before, after = self.pair([("io", 16, 10000, 10, 0, 20)] * 16 +
-                                      [("ex", 0, 0, 0, 20, 1)] * 16)
+            before, after = self.pair([("fused", 16, 10000, 10, 0, 20)] * 32)
             record = bottleneck_saturation(before, after, floor_pct=95)
             serialized = dict(record, threads={str(k): v for k, v in record["threads"].items()})
             replayed = replay_saturation(json.loads(json.dumps(serialized, sort_keys=True)), floor_pct=95,
-                                          mode="2s", thread_count=32)
+                                          mode="1s", thread_count=32)
             self.assertEqual(replayed, record)
             self.assertEqual(replayed["score_pct"], 100)
-            self.assertEqual(replayed["roles"]["ex"]["score_pct"], 0)
+            self.assertEqual(replayed["roles"]["fused"]["score_pct"], 100)
+
+        def test_archived_roles_replay_only_with_the_original_geometry(self):
+            io, ex = ("io", 16, 10000, 10, 0, 20), ("ex", 0, 0, 0, 20, 1)
+            record = bottleneck_saturation(*self.pair([io, io, ex, ex]), floor_pct=95)
+            self.assertEqual(replay_saturation(record, floor_pct=95, mode="2s", thread_count=4), record)
+            for mode in ("1s", "unknown"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "roles differ"):
+                    replay_saturation(record, floor_pct=95, mode=mode, thread_count=4)
+            skewed = bottleneck_saturation(*self.pair([io, io, io, ex]), floor_pct=95)
+            with self.assertRaisesRegex(ValueError, "fixed split geometry"):
+                replay_saturation(skewed, floor_pct=95, mode="2s", thread_count=4)
 
         def test_cached_saturation_cannot_hide_missing_or_unproductive_threads(self):
             before, after = self.pair([("fused", 16, 10000, 20, 0, 20)] * 32)

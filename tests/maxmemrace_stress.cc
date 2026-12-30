@@ -1,4 +1,4 @@
-// maxmemrace_stress.cc -- CONFIG SET maxmemory publication race stress (lane maxmemrace).
+// maxmemrace_stress.cc -- CONFIG SET maxmemory publication race stress (regression).
 //
 // One control connection toggles `CONFIG SET maxmemory` between a tight value and 0.  The moment
 // it reads each +OK, the driver writes SETs on K other connections (other IO owners and, through

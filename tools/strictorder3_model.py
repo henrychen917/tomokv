@@ -1463,7 +1463,7 @@ def main():
     except ValueError:
         parser.error("--allowed-cores takes a CPU list such as 0-111 or 112-127")
     if hasattr(os, "sched_getaffinity") and not os.sched_getaffinity(0) <= allowed:
-        parser.error(f"run with taskset inside {args.allowed_cores}; other lanes own the other cores")
+        parser.error(f"run with taskset inside {args.allowed_cores}; stay within the assigned CPU set")
     if sys.flags.optimize:
         parser.error("run without -O: model invariants and witness replay use assertions")
     if args.retries < 1 or args.jobs < 1 or args.jobs > 8 or args.state_limit < 1:

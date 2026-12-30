@@ -81,6 +81,8 @@ static void bucket_cases(Server& server) {
     assert(fail_next_allocation); fail_next_allocation = false;
     pool.plain_hold_cover(h, bucket, 8);
     assert(server.atomic_read_floor() == cut + 1 && h.a_end == 8);
+    const auto cleanup = [&] { return server.owner_cleanup_floor(0, server.atomic_snapshot()); };
+    assert(cleanup() == cut + 1);
     advance(server);
     const uint64_t newer = server.atomic_snapshot();
     assert(pool.plain_hold_begin(server, h, newer, 8, bucket, 0) == newer && bucket == 2);
@@ -95,11 +97,14 @@ static void bucket_cases(Server& server) {
     pool.plain_hold_cover(h, 0, 30); assert(h.b_end == 24);
     pool.plain_hold_retire(server, h, 7, false, 0);
     assert(h.live() && server.atomic_read_floor() == cut + 1);
+    assert(cleanup() == cut + 1);
     pool.plain_hold_retire(server, h, 8, false, 0);
     assert(h.a_slot == b && h.a_end == 24 && h.b_slot == PlainReadHold::kNone);
     assert(server.atomic_read_floor() == newer + 1);
+    assert(cleanup() == newer + 1);
     pool.plain_hold_retire(server, h, 24, false, 0);
     assert(!h.live() && server.atomic_read_floor() == UINT64_MAX);
+    assert(cleanup() == UINT64_MAX);
 
     // Both buckets may die in one drain; quiescence discards conservative ends too.
     for (bool quiesced : {false, true}) {
@@ -244,12 +249,17 @@ static void drain_cases(Server& server) {
 
 namespace tomo {
 struct CoreConcurrencyTest {
+    static void init_owner_inboxes(Server& server) {
+        for (uint32_t tid : server.placement().ex_threads())
+            assert(server.thread_mode() == ThreadMode::Fused
+                       ? server.thread(tid).init_task_inbox_local_fused()
+                       : server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
+                                                                  server.placement().ex_threads()));
+    }
     static void scatter_carry(Server& server) {
         IoLoop io;
         io.srv_ = &server; io.self_ = &server.thread(0);
-        for (uint32_t tid : server.placement().ex_threads())
-            assert(server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
-                                                           server.placement().ex_threads()));
+        init_owner_inboxes(server);
         std::string keys[2];
         for (int shard = 0; shard < 2; ++shard) {
             for (unsigned i = 0; i < 10000; ++i) {
@@ -263,6 +273,9 @@ struct CoreConcurrencyTest {
         Client client(-1); client.set_id(1); client.set_ifid_thread(0);
         client.set_wb_slot(server.thread(0).assign_wb_slot(&client));
         auto& rob = client.rob();
+        // The connection has read several keys before, so the keys of its writes are on a list, and the
+        // command in front (it writes nothing) does not hold the MGET back.
+        assert(rob.start_open_writes(0));
         Op* older = rob.acquire<true>(); assert(older); reply_ok(older->sink()); rob.publish();
         const uint64_t cut = server.atomic_snapshot();
         uint8_t bucket = 0;
@@ -326,9 +339,7 @@ struct CoreConcurrencyTest {
 
     static void refused_publication(Server& server) {
         IoLoop io; io.srv_ = &server; io.self_ = &server.thread(0);
-        for (uint32_t tid : server.placement().ex_threads())
-            assert(server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
-                                                           server.placement().ex_threads()));
+        init_owner_inboxes(server);
         Client client(-1); client.set_id(1); client.set_ifid_thread(0);
         client.set_wb_slot(server.thread(0).assign_wb_slot(&client));
         auto& rob = client.rob();
@@ -344,8 +355,9 @@ struct CoreConcurrencyTest {
         std::memcpy(client.rbuf(), request, sizeof(request) - 1);
         client.commit_read(sizeof(request) - 1);
         io.parse_and_dispatch<false>(&client);
-        assert(rob.dispatch_id() == 1 && client.rpos() == 0);
-        assert(server.atomic_read_floor() <= cut + 1);
+        assert(rob.dispatch_id() == 1 && client.has_input());
+        // The refused read took its hold first, and gave it back. Nothing else needs one here.
+        assert(!rob.plain_hold().live() && server.atomic_read_floor() == UINT64_MAX);
         // Quiet posts deliberately defer the producer-ready bit until pass end.
         // The refused parser post touched no owner, so publish our fixture's bit.
         owner.flush_task_notify(0, io.ring_, server.thread(0).sig());
@@ -367,9 +379,7 @@ struct CoreConcurrencyTest {
     static void parser_counts(Server& server) {
         IoLoop io;
         io.srv_ = &server; io.self_ = &server.thread(0);
-        for (uint32_t tid : server.placement().ex_threads())
-            assert(server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
-                                                           server.placement().ex_threads()));
+        init_owner_inboxes(server);
 #ifdef TOMO_TORNOFF_TEST
         for (bool priority : {false, true})
 #endif
@@ -453,20 +463,16 @@ struct CoreConcurrencyTest {
         puts("PASS parser counts, parse/arity errors, incomplete frame, ROB pressure, WAIT/EXEC/BLPOP boundaries");
     }
 
-    static void parser_wrap(Server& server) {
+    static void parser_wrap(Server& server, uint64_t start) {
         static_assert(offsetof(Rob<64>, plain_hold_) == 120);
         IoLoop io;
         io.srv_ = &server; io.self_ = &server.thread(0);
-        for (uint32_t tid : server.placement().ex_threads())
-            assert(server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
-                                                           server.placement().ex_threads()));
+        init_owner_inboxes(server);
         for (const char* reads : {
             "*2\r\n$3\r\nGET\r\n$1\r\nx\r\n*2\r\n$3\r\nGET\r\n$1\r\ny\r\n",
             "*2\r\n$3\r\nGET\r\n$1\r\nx\r\n*4\r\n$5\r\nXREAD\r\n$7\r\nSTREAMS\r\n$1\r\ns\r\n$1\r\n0\r\n",
             "*4\r\n$5\r\nXREAD\r\n$7\r\nSTREAMS\r\n$1\r\ns\r\n$1\r\n0\r\n*2\r\n$3\r\nGET\r\n$1\r\nx\r\n"})
-        for (uint64_t start : {uint64_t{65534}, UINT64_MAX - 1})
-            for (const char* tail : {"", "*3\r\n$4\r\nWAIT\r\n$1\r\n1\r\n$1\r\n0\r\n",
-                                    "*3\r\n$4\r\nFLIP\r\n$1\r\n1\r\n$1\r\n7\r\n"}) {
+            for (const char* tail : {"", "*3\r\n$4\r\nWAIT\r\n$1\r\n1\r\n$1\r\n0\r\n"}) {
             Client client(-1); client.set_id(1); client.set_ifid_thread(0);
             client.set_wb_slot(server.thread(0).assign_wb_slot(&client));
             auto& rob = client.rob();
@@ -478,12 +484,23 @@ struct CoreConcurrencyTest {
             const auto cut = server.atomic_snapshot();
             const auto xread_cuts = server.s1a_count(0);
             io.parse_and_dispatch<false>(&client);
-            assert(client.rpos() == request.size()); // OrderedLocal waits for both reads.
+            // OrderedLocal waits for both reads, so the tail is still unread.
             assert(rob.dispatch_id() == start + 2 && rob.plain_hold().live());
+            assert(client.rlen() - client.rpos() + client.frame_size() == std::strlen(tail));
             assert(rob.plain_hold().a_end == uint16_t(start + 2));
             advance(server);
             assert(rob.at(start).has_read_cut() && rob.at(start).read_cut(server.atomic_snapshot()) == cut);
             assert(rob.at(start + 1).has_read_cut() && rob.at(start + 1).read_cut(server.atomic_snapshot()) == cut);
+            // Model unrelated completed tickets in O(1), without allocating any
+            // decision records. Both real parsed tasks are still in the inbox.
+            constexpr uint64_t wrap = uint64_t{1} << 32;
+            for (uint64_t age : {wrap - 1, wrap, wrap * 2 + 7}) {
+                server.atomic_commit_batch(cut + age - server.atomic_snapshot(), [](uint64_t) {});
+                const auto now = server.atomic_snapshot();
+                assert(now == cut + age && server.atomic_read_floor() <= cut + 1);
+                assert(rob.at(start).read_cut(now) == cut);
+                assert(rob.at(start + 1).read_cut(now) == cut);
+            }
             assert(server.s1a_count(0) == xread_cuts + (request.find("XREAD") != std::string::npos));
             unsigned posted = 0;
             for (uint32_t tid : server.placement().ex_threads())
@@ -504,7 +521,8 @@ struct CoreConcurrencyTest {
             io.active_.erase(&client); client.set_in_active(false);
             server.thread(0).release_wb_slot(client.wb_slot());
         }
-        puts("PASS production parser/WB: end wraps at 2^16 and 2^64, hold survives partial drain");
+        std::printf("PASS production parser/WB from %llu, hold survives partial drain\n",
+                    static_cast<unsigned long long>(start));
     }
 };
 }
@@ -537,6 +555,31 @@ static void pass_lifetime(Server& server) {
     puts("PASS later-pass equal/new cuts and partial retirement floor inequality");
 }
 
+static void client_offset() {
+    Client client(-1);
+    client.set_id(1);
+    command_client_connected(&client, "unit", "unit", false, 1);
+    constexpr char frames[] = "PING\r\nCLIENT INFO\r\n";
+    std::memcpy(client.rbuf(), frames, sizeof(frames) - 1);
+    client.commit_read(sizeof(frames) - 1);
+    client.advance_parse(6);
+    assert(client.frame_at(sizeof(frames)-1) == 13);
+    Op* op = client.rob().acquire<true>();
+    assert(op && op->push_arg(Slice("CLIENT")) && op->push_arg(Slice("INFO")));
+    op->spec = command_lookup(op->cmd_name());
+    assert(op->spec && !command_reply_container_subcommand_arity(*op, *op->spec, &client));
+    client.advance_parse(13);
+    op->set_read_cut((uint64_t{91} << 32) + 1);
+    client.rob().publish();
+    const auto line = command_client_info_line(client, 1);
+    assert(line.find(" qbuf=13 ") != std::string::npos);
+    op->state.store(OpState::Done);
+    assert(client.rob().drain([](Op&) {}) == 1);
+    assert(command_client_info_line(client, 1).find(" qbuf=0 ") != std::string::npos);
+    command_client_disconnected(&client);
+    puts("PASS CLIENT frame offset survives a full-width stamp and retires with its command");
+}
+
 static void historical_counts() {
     for (unsigned n : {1u, 2u, 8u, 32u, 64u}) {
         PlainReadHolds registry;
@@ -552,13 +595,13 @@ static void historical_counts() {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
     static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
 #ifdef TOMO_TORNOFF_TEST
     assert(command_registry_init(false));
-    Config cfg; cfg.databases = 1; cfg.shards = 16; cfg.even_ifid = 6; cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear();
+    Config cfg; cfg.databases = 1; cfg.shards = 16;
+    cfg.key_lb = cfg.client_lb = 0; cfg.save.clear();
     Server server; assert(server.prepare_boot(cfg) && server.init(cfg));
     CoreConcurrencyTest::parser_counts(server);
     puts("PASS tornoff: both parsers, zero registrations/releases/stamps");
@@ -568,11 +611,14 @@ int main(int argc, char** argv) {
     historical_counts();
     if (argc == 1) ring_cases();
     assert(command_registry_init(false));
-    Config cfg; cfg.databases = 1; cfg.shards = 16; cfg.even_ifid = 6; cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear();
+    Config cfg; cfg.databases = 1; cfg.shards = 16;
+    cfg.key_lb = cfg.client_lb = 0; cfg.save.clear();
     Server server; assert(server.prepare_boot(cfg) && server.init(cfg));
     if (argc == 2 && std::string(argv[1]) == "--xread") {
-        CoreConcurrencyTest::parser_wrap(server); return 0;
+        CoreConcurrencyTest::parser_wrap(server, 65534); return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--wrap64") {
+        CoreConcurrencyTest::parser_wrap(server, UINT64_MAX - 1); return 0;
     }
     if (argc == 2) {
         assert(std::string(argv[1]) == "--progress");
@@ -583,11 +629,13 @@ int main(int argc, char** argv) {
     CoreConcurrencyTest::parser_counts(server);
     return 0;
 #endif
+    client_offset();
     pass_lifetime(server); bucket_cases(server); continuous_progress(server);
     drain_cases(server); CoreConcurrencyTest::parser_counts(server);
     CoreConcurrencyTest::refused_publication(server);
-    CoreConcurrencyTest::parser_wrap(server);
+    CoreConcurrencyTest::parser_wrap(server, 65534);
     CoreConcurrencyTest::scatter_carry(server);
+    CoreConcurrencyTest::parser_wrap(server, UINT64_MAX - 1);
     puts("PASS tornhold layouts and hold lifetime");
 #endif
 }

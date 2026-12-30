@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Directed live PS1/PS2 witnesses. MAINLINE ONLY; starts disposable owned servers.
+"""Directed live PS1/PS2 witnesses. maintainer ONLY; starts disposable owned servers.
 
 The kill case holds the executor after recording the marker SET and before post.
 An old-code ACK orders the in-window SIGKILL; a fixed server must first be released
@@ -258,9 +258,6 @@ class Run:
                 '--appendonly', 'yes', '--appendfsync', 'always', '--save', '',
                 '--auto-aof-rewrite-percentage', '0', '--enable-debug-command', 'yes',
                 '--dir', str(self.root.resolve()), '--net-io', self.args.net_io]
-        if self.args.mode == '2s': argv += ['--ratio', self.args.ratio]
-        from splitroute import route
-        argv = route(argv)
         self.process = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.identity.update(pid=self.process.pid, argv=argv)
         self.save_identity()
@@ -706,11 +703,10 @@ if __name__ == '__main__':
     p.add_argument('--self-test', action='store_true', help='serverless identity/failure schedules')
     live = '--self-test' not in sys.argv
     p.add_argument('--binary', type=Path, required=live)
-    p.add_argument('--mode', choices=('1s', '2s'), required=live)
+    p.add_argument('--mode', choices=('1s',), required=live)
     p.add_argument('--case', choices=('kill', 'term'), required=live)
     p.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
     p.add_argument('--cores', default='0-7')
-    p.add_argument('--ratio', default='3')
     p.add_argument('--port', type=int, default=16379)
     p.add_argument('--count', type=int, default=1024)
     p.add_argument('--artifacts', type=Path, default=Path('build/persistfix-live'))

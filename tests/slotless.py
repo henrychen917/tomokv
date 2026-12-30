@@ -17,17 +17,8 @@ def run(host, port):
             key = next(key for key, _, owner in _lib.probe_keys(admin, "slotless:remote", topo)
                        if owner != target)
             assert admin.must("SET", key, "remote-value") == b"OK"
-            deadline = time.monotonic() + 45
-            for attempt in range(30000):
-                conn = _lib.Conn(host, port, timeout=5)
-                if conn.must("DEBUG", "IO-THREAD") == target:
-                    clients.append(conn)
-                else:
-                    conn.close()
-                if len(clients) == 1030:
-                    break
-                assert time.monotonic() < deadline, "1030-client owner geometry never opened"
-            assert len(clients) == 1030, "1030-client owner geometry never opened"
+            clients += _lib.landed(lambda: _lib.Conn(host, port, timeout=5),
+                                   lambda conn: conn.must("DEBUG", "IO-THREAD"), target, 1030)
             for round_ in range(3):
                 for index, conn in enumerate(clients):
                     marker = f"{round_}:{index}".encode()

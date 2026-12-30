@@ -4,8 +4,8 @@
 #include <new>
 #include <utility>
 namespace tomo {
-// A lookup borrows immutable bytes and the routing hash. Map insertion copies
-// the encoded identity, so no owner queue depends on a particular claimant's life.
+// A lookup borrows immutable bytes and the routing hash. A queue either owns
+// its identity or borrows a packed name under its sole holder's owner pin.
 class TxnKeyName {
     std::string owned_;
     Slice bytes_;
@@ -51,7 +51,7 @@ public:
         std::string result(1, static_cast<char>(bytes_.ns));
         result.append(bytes_.p, bytes_.n); return result;
     }
-    // Only owner map entries expose this: their copy constructor owns encoding.
+    bool borrows_name() const { return !whole_ && owned_.empty(); }
     const std::string& owned_encoding() const { return owned_; }
     operator std::string() const { return encoded(); } // cold WATCH surfaces and fixtures
     bool operator==(const TxnKeyName& other) const {

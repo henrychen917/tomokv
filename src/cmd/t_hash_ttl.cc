@@ -239,6 +239,7 @@ void hexpire_generic(Shard& shard, Op& op, int64_t unit_ms, bool absolute, const
     }
 
     ObjectSizeTracker size_tracker(shard.store(), object);
+    if (!hash_prepare_erase(object, op)) return;
     HashFieldTtl** slot = hash_ttl_slot(object);
     bool set_any = false;
     bool deleted_any = false;
@@ -271,6 +272,17 @@ void hexpire_generic(Shard& shard, Op& op, int64_t unit_ms, bool absolute, const
             continue;
         }  // embedded and unexternalizable: cannot store
         if (!*slot) {
+            if (!shard.store().reserve_field_ttl(op.hash, object->key(), deadline)) {
+                out_of_memory = true;
+                break;
+            }
+            // The first registration now owns a wheel, a table and a key.
+            // On refusal withdraw it before publishing any field deadline.
+            if (!shard.store().budget_admit(object->key())) {
+                shard.store().note_field_ttl(op.hash, object);
+                reply_maxmemory_oom(op);
+                return;
+            }
             *slot = new (std::nothrow) HashFieldTtl;
             if (!*slot) {
                 out_of_memory = true;
@@ -291,7 +303,8 @@ void hexpire_generic(Shard& shard, Op& op, int64_t unit_ms, bool absolute, const
         *slot = nullptr;
     }
     if (!key_gone) hash_ttl_note_bytes(object);
-    if (set_any) shard.store().note_field_ttl(op.hash);
+    if (!key_gone && (set_any || deleted_any || out_of_memory))
+        shard.store().note_field_ttl(op.hash, object);
 
     if constexpr (kNotify) {
         if (deleted_any)
@@ -357,6 +370,7 @@ void hread_generic(Shard& shard, Op& op, Read kind) {
                 reply_int(op.sink(), -1);
                 continue;
             }
+            shard.store().judged_alive(object, at - 1);
             switch (kind) {
                 // Redis rounds every second-granularity answer UP (probed, not assumed).
                 case Read::Ttl:
@@ -403,6 +417,7 @@ void hread_generic(Shard& shard, Op& op, Read kind) {
         *slot = nullptr;
     }
     hash_ttl_note_bytes(object);
+    if (removed_any) shard.store().note_field_ttl(op.hash, object);
     if constexpr (kNotify)
         if (removed_any) notify_record(shard, op, NOTIFY_HASH, NotifyEventId::Hpersist, op.key());
     reply_array_header(op.sink(), fields.count);
@@ -445,8 +460,10 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"HPERSIST", 5, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_hpersist)},
 };
 
-#define TOMO_RLH_READ_PAIR(fn) rl_hash_read_row<fn<false>>, 1, 1, 1, rl_hash_read_row<notify_handler<fn<true>>>
-#define TOMO_RLH_WRITE_PAIR(fn) rl_hash_write_row<fn<false>>, 1, 1, 1, rl_hash_write_row<notify_handler<fn<true>>>
+#define TOMO_RLH_READ_PAIR(fn) \
+    rl_hash_read_row<fn<false>>, 1, 1, 1, rl_hash_read_row<notify_handler<fn<true>>>
+#define TOMO_RLH_WRITE_PAIR(fn) \
+    rl_hash_write_row<fn<false>>, 1, 1, 1, rl_hash_write_row<notify_handler<fn<true>>>
 
 static const CommandSpec kReadLocalTable[] = {
     // name          min max flags                                handler
@@ -468,28 +485,29 @@ static const CommandSpec kReadLocalTable[] = {
 
 }  // namespace
 
+bool HashFieldTtl::ByName::continue_change(KvObj* object) {
+    HashFieldTtl** slot = object->is_type(Type::Hash) ? hash_ttl_slot(object) : nullptr;
+    if (!slot || !*slot) return false;
+    const bool more = (*slot)->continue_change();
+    hash_ttl_note_bytes(object);
+    return more;
+}
+
 // ---- shared reaping ---------------------------------------------------------------------------
 
-// Removes every field whose deadline has passed. Idempotent and representation-agnostic; the two
-// callers differ only in what they do with an emptied hash.
-static uint32_t reap_due(KvObj* object, int64_t now_ms) {
+// Access needs a complete logical view. An active calendar turn pays for
+// one field, borrowing its name until removal from the deadline index.
+static uint32_t reap_due(KvObj* object, int64_t now_ms, bool one = false) {
     HashFieldTtl** slot = hash_ttl_slot(object);
     if (!slot || !*slot) return 0;
     HashFieldTtl* ttls = *slot;
     if (ttls->min_expire_ms() > now_ms) return 0;
-    std::vector<std::string> due;
-    try {
-        ttls->for_each([&](Slice field, int64_t at) {
-            if (at <= now_ms) due.emplace_back(field.p, field.n);
-        });
-    } catch (const std::bad_alloc&) {
-        return 0;
-    }
     uint32_t reaped = 0;
-    for (const std::string& field : due) {
-        const Slice slice(field.data(), static_cast<uint32_t>(field.size()));
-        ttls->erase(slice);
-        if (hash_ttl_field_erase(object, slice)) reaped++;
+    while (!ttls->empty() && ttls->min_expire_ms() <= now_ms) {
+        const Slice field = ttls->earliest();
+        if (hash_ttl_field_erase(object, field)) ++reaped;
+        ttls->erase(field);
+        if (one) break;
     }
     if (ttls->empty()) {
         delete ttls;
@@ -499,12 +517,35 @@ static uint32_t reap_due(KvObj* object, int64_t now_ms) {
     return reaped;
 }
 
+// True when a field that has lapsed must stay stored: an unfinished cross-owner unit reads by
+// an instant that still sees it (FlatStore::reap_bound). Costs a cached minimum until one is due.
+static bool field_held(const FlatStore& store, const KvObj* object, int64_t now_ms) {
+    const HashFieldTtl* ttls = ttl_table(object);
+    if (!ttls || ttls->min_expire_ms() > now_ms) return false;
+    const int64_t bound = store.reap_bound();
+    if (bound >= now_ms) return false;
+    bool held = false;
+    ttls->for_each([&](Slice, int64_t at) { held |= at > bound && at <= now_ms; });
+    return held;
+}
+
 bool hash_ttl_active_reap(FlatStore& store, KvObj* object, int64_t now_ms, uint32_t& reaped) {
     (void)store;
-    reaped = reap_due(object, now_ms);
+    reaped = reap_due(object, now_ms, true);
     if (!reaped) return false;
+    // The owner of the active sweep applies the delta after this call.
+    kvobj_charge(object);
     return hash_ttl_field_count(object) == 0;
 }
+
+void hash_ttl_judged(const FlatStore& store, const KvObj* object, int64_t now_ms) {
+    if (!LiveUntil::judging()) return;
+    const HashFieldTtl* deadlines = ttl_table(object);
+    const int64_t next = deadlines ? deadlines->next_after(now_ms) : HashFieldTtl::kNever;
+    if (next != HashFieldTtl::kNever) store.judged_alive(object, next - 1);
+}
+
+static void reap_on_access(Shard& shard, Op& op, KvObj*& object, bool notify);
 
 bool hash_ttl_on_access(Shard& shard, Op& op, KvObj*& object, bool notify) {
 #if TOMO_STRICT_BUILD
@@ -517,16 +558,27 @@ bool hash_ttl_on_access(Shard& shard, Op& op, KvObj*& object, bool notify) {
         // candidate. Ordinary hash readers filter in HashReadView (hash_parked_reply);
         // HTTL-family readers already use field_live.
         if (!shard.store().atomic_read_owns_value(op.hash, op.key(), object)) return true;
-        // CD5.3: a capture suspends read-side reaping, as it suspends active_expire(): a read takes
+        // A capture suspends read-side reaping, as it suspends active_expire(): a read takes
         // no pre-image, and the frozen table still has to serialize the pre-cut value. Answer from
         // the same reply-only view instead, so a lapsed field is never served. A command the view
         // does not cover (the HTTL family) filters with field_live itself.
-        if (shard.store().snapshot_active()) return !hash_capture_reply(shard, op, object);
+        // A field held for a cross-owner unit gets the same answer for the same reason.
+        if (shard.store().snapshot_active() || client_pause_expiry_held() ||
+            field_held(shard.store(), object, shard.now_ms()))
+            return !hash_capture_reply(shard, op, object);
     }
-    // A write reaps even during a capture: the executor's snapshot gate serializes its key's
-    // pre-image before the write runs, so an increment, HSETNX or HSET never sees a lapsed field.
-    const int64_t now_ms = shard.now_ms();
-    if (!shard.store().read_retirement_available()) {
+    reap_on_access(shard, op, object, notify);
+    if (object) hash_ttl_judged(shard.store(), object, shard.now_ms());
+    return true;
+}
+
+static void reap_on_access(Shard& shard, Op& op, KvObj*& object, bool notify) {
+    // The snapshot gate has serialized a writer's pre-image. A cross-owner
+    // cut can still hold fields, which writers must treat as logically absent.
+    const auto* deadlines = ttl_table(object);
+    if (!deadlines || deadlines->min_expire_ms() > shard.now_ms()) return;
+    const int64_t now_ms = shard.store().reap_bound();
+    if (!shard.store().read_retirement_available(object)) {
         // Reaping the last field calls store_erase(), which retires the hash header. Leave an
         // all-expired hash and its attention index intact when that would wait for QSBR. Partial
         // field reaping needs no header retirement and still leaves handlers a live-field view.
@@ -538,28 +590,33 @@ bool hash_ttl_on_access(Shard& shard, Op& op, KvObj*& object, bool notify) {
             });
             if (due && due == hash_ttl_field_count(object)) {
                 object = nullptr;
-                return true;
+                return;
             }
         }
     }
-    const size_t before = kvobj_size(object);
+    // The heap owns the names. Reaping no longer allocates a temporary list.
     const uint32_t reaped = reap_due(object, now_ms);
-    if (!reaped) return true;
+    if (!reaped) return;
+    shard.store().note_field_ttl(op.hash, object);
     shard.store().note_field_expired(reaped);
     if (hash_ttl_field_count(object) != 0) {
-        shard.store().note_object_size_change(before, kvobj_size(object));
+        shard.store().recharge(object);
         if (notify) notify_record(shard, op, NOTIFY_HASH, NotifyEventId::Hexpired, op.key());
-        return true;
+        return;
     }
     if (notify) notify_record(shard, op, NOTIFY_HASH, NotifyEventId::Hexpired, op.key());
     // erase() subtracts the object's whole footprint, so the growth bracket must not also report.
     (void)shard.store().aof().record_delete(op.key());
-    if (notify)
+    if (notify) {
+        // The last-field reap already released the field and its TTL table.
+        // As on active expiry, settle that delta before erase charges the rest.
+        shard.store().recharge(object);
         shard.store_erase<true>(op.hash, op.key());
-    else
+    } else {
+        shard.store().recharge(object);
         shard.store_erase<false>(op.hash, op.key());
+    }
     object = nullptr;
-    return true;
 }
 
 void hash_ttl_clear_field(Shard& shard, KvObj* object, Slice field) {
@@ -571,7 +628,11 @@ void hash_ttl_clear_field(Shard& shard, KvObj* object, Slice field) {
         *slot = nullptr;
     }
     hash_ttl_note_bytes(object);
-    (void)shard;
+    // CollectionEdit may still refuse a staged HSET. Only its successful
+    // slot exchange may change the resident's calendar in that case.
+    const auto hash = FlatStore::hash_key(object->key());
+    if (shard.store().find_resident(hash, object->key()) == object)
+        shard.store().note_field_ttl(hash, object);
 }
 
 CommandTable hash_ttl_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }

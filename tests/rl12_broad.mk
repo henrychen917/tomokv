@@ -1,9 +1,5 @@
 # A genuine negative-control unit build: every C++ translation unit sees the
 # same broad-order defect definition and the same production-fixture hooks.
-# All callers run a 2s negative witness too; emit the actual split implementation.
-ifneq ($(TOMO_SPLIT_BUILD),1)
-$(error rl12 broad controls require TOMO_SPLIT_BUILD=1 TOMO_SPLIT_TREE=1 BUILD_ROOT=build)
-endif
 RL12_BROAD_ROOT ?= build/rl12tests/negative-control-broad
 RL12_BROAD_DEF ?= TOMO_BROAD_ORDER_NEGATIVE_CONTROL
 RL12_BROAD_OBJ := $(MDBQSBR_SRC:%.cc=$(RL12_BROAD_ROOT)/%.o)

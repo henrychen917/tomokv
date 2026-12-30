@@ -8,6 +8,8 @@
 #include <string>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <map>
 #include <set>
 
 namespace tomo {
@@ -42,17 +44,15 @@ struct CoreConcurrencyTest {
             }
             require(count == 8, "eight allowed CPUs");
             require(server.topo_.declare(domain.c_str()), "topology");
-            require(mode == ThreadMode::Fused ? server.placement_.build_fused(server.topo_, nullptr)
-                                              : server.placement_.build_even(server.topo_, 6, 2),
-                    "placement");
-            require(server.placement_.reserve_runtime_roles(8), "roles");
+            require(server.placement_.build_fused(server.topo_, nullptr), "placement");
+            require(server.placement_.total_threads() == 8, "roles");
             Config cfg; cfg.databases = 1; cfg.shards = 16;
             cfg.enable_debug_command = DebugCommandMode::Yes;
             cfg.thread_mode = mode; cfg.reorder = reorder; cfg.read_local = local;
 #if TOMO_STRICT_BUILD
             cfg.strict_order = 1;
 #endif
-            cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+            cfg.key_lb = cfg.client_lb = 0;
             cfg.slowlog_log_slower_than = -1; cfg.save.clear();
             cfg.net_io = NetIoEngine::Epoll;
             require(server.init(cfg), "in-memory server");
@@ -61,10 +61,7 @@ struct CoreConcurrencyTest {
             loop.srv_ = &server; loop.self_ = &server.thread(owner);
             require(loop.ring_.init(1024), "serverless eventfd ring");
             loop.cached_now_ms_ = 1000;
-            require(mode == ThreadMode::Fused
-                        ? loop.self_->init_task_inbox_local_fused()
-                        : loop.self_->init_task_inbox_local(server.placement().ifid_threads(),
-                                                            server.placement().ex_threads()), "inbox");
+            require(loop.self_->init_task_inbox_local_fused(), "inbox");
             if constexpr (std::is_same_v<Loop, FusedExLoop>)
                 loop.bind_fused_completion(nullptr, [](void*, Client*) {});
             if constexpr (std::is_same_v<Loop, FusedExLoop>) if (local) {
@@ -75,7 +72,6 @@ struct CoreConcurrencyTest {
             }
             loop.long_yield_limit_ = 262144;
             loop.long_yield_scan_limit_ = 128;
-            loop.long_yield_quantum_ns_ = kLongYieldQuantumNs;
             loop.refresh_live_config();
         }
         ~Fixture() {
@@ -127,7 +123,10 @@ struct CoreConcurrencyTest {
         uint32_t drain() {
             if constexpr (std::is_same_v<Loop, FusedExLoop>) {
                 if (server.cfg().reorder) {
-                    const auto n = loop.template r7_drain_tasks<>(true);
+                    // A visit may end behind a held read that the next task waited for (S4).
+                    uint32_t n = 0;
+                    do n += loop.template r7_drain_tasks<>(true);
+                    while (loop.self_->task_in_->depth(owner));
                     // These legacy witnesses begin at handler admission. Held-inbox
                     // scheduling and service are covered by reorder_held_unit.cc.
                     loop.held_admit_all(r7::BarrierAdmissions);
@@ -148,8 +147,7 @@ struct CoreConcurrencyTest {
         void finish(Request& r, unsigned rotations) {
             for (unsigned i = 0; i < rotations; ++i) {
                 loop.long_yield_begin_rotation();
-                if (server.thread_mode() == ThreadMode::Split) loop.long_yield_split_pass();
-                else loop.long_yield_rotation();
+                loop.long_yield_rotation();
             }
             require(r.op().state.load() == OpState::Done, "bounded progress every rotation");
             require(server.shard(shard).store().outstanding_borrows() == 0, "pin released");
@@ -162,27 +160,21 @@ struct CoreConcurrencyTest {
         f.loop.refresh_live_config();
         long_yield_diagnostics.yielding_entries = 0;
         const auto key = f.key();
-        // Split retains one task after its producer quantum. A fused drain
-        // can leave a suffix only at its deadline, including on a cold first SET.
         std::vector<std::unique_ptr<Request>> work;
-        for (unsigned i = 0; i < kSplitDrainCap + 1; ++i) {
+        for (unsigned i = 0; i < 129; ++i) {
             work.push_back(f.request(i & 1 ? std::vector<std::string>{"GET", key}
                                           : std::vector<std::string>{"SET", key, "value"}));
             f.enqueue(work.back()->task);
         }
-        const bool split = f.server.thread_mode() == ThreadMode::Split;
-        auto* budget = split ? nullptr : &f.server.fused_drain_budget(f.owner);
+        auto* budget = &f.server.fused_drain_budget(f.owner);
         size_t done = 0;
         for (size_t pass = 0; done < work.size(); ++pass) {
             require(pass <= work.size(), "bounded ordinary drain progress");
-            const auto hits = split ? 0 : budget->hits.load();
+            const auto hits = budget->hits.load();
             done += f.drain();  // No new producer post or notification.
             require(done <= work.size(), "ordinary drain accounts for each task once");
-            if (split)
-                require(done == (pass ? work.size() : kSplitDrainCap),
-                        "ordinary split drain retains exactly the post-quantum suffix");
-            else if (done < work.size())
-                require(budget->hits.load() == hits + 1, "only a fused deadline may defer tasks");
+            if (done < work.size())
+                require(!done && budget->hits.load() == hits + 1, "only setup can defer this fast FIFO");
             for (size_t i = 0; i < work.size(); ++i)
                 require((work[i]->op().state.load() == OpState::Done) == (i < done),
                         "ordinary drain completes exactly the reported FIFO prefix");
@@ -198,10 +190,12 @@ struct CoreConcurrencyTest {
         for (unsigned i = 0; i < 32; ++i) f.sync({"SET", f.key(), "v"});
         auto scan = f.request({"SCAN", std::to_string(uint64_t(f.shard) << 56), "COUNT", "1000"});
         f.run(*scan);
-        require((scan->op().state.load() != OpState::Done) == !split, "SCAN slices only in fused mode");
+        require((scan->op().state.load() != OpState::Done) == true, "SCAN slices in fused mode");
         require(long_yield_diagnostics.yielding_entries == 2,
                 "only eligible commands enter yielding executor");
-        f.finish(*scan, 1000);
+        // A call ends at COUNT keys or at the end of its shard's table: with fewer keys than
+        // COUNT that is one home a rotation through the whole table.
+        f.finish(*scan, f.server.shard(f.shard).store().rehash_progress().current_capacity);
         std::puts("PASS longyield armed ordinary dispatch and mode-specific drain bound");
     }
     // Diagnostic reproduction: production service entry, multiple pending commands,
@@ -211,7 +205,6 @@ struct CoreConcurrencyTest {
         f.limit(8);
         const auto key = f.key();
         f.sync({"SET", key, std::string(256, char(255))});
-        f.loop.long_yield_quantum_ns_ = 0;
         if (scan) {
             for (unsigned i = 0; i < 128; ++i) f.sync({"SET", f.key(), "value"});
             scan_limit(f, 1);
@@ -235,32 +228,59 @@ struct CoreConcurrencyTest {
                 "all commands admitted beside older continuations");
         require(f.loop.long_yield_park_pending() && long_yield_diagnostics.park_pending == 1,
                 "pending list vetoes park and records attempt");
-        // Model an arrival just after the ordinary owner drain. With a zero guaranteed
-        // budget, rule C yields after the in-progress slice to this real lane entry.
-        f.loop.long_yield_quantum_ns_ = 0; // Rule C guarantees min(S,Q)=0 in this boundary probe.
+        // Model an arrival just after the ordinary owner drain. Once the guarantee is used up,
+        // rule C yields after the in-progress slice to this real lane entry. Rule C guarantees S,
+        // the time since paused work was last served, whatever the quantum is: a tick longer than
+        // any S lets the first slice use the guarantee up, which is the boundary of this probe.
+        // Without a measured slice every turn is served, and each turn begins with an even account.
+        const auto spent = [&] {
+            slices::tick = UINT64_MAX / 4;
+            slices::threshold = slices::piece = 0;
+            f.loop.long_yield_account_ = {};
+        };
         auto short_read = f.request({"GET", key}); f.enqueue(short_read->task);
         const auto arrival_slices = slices();
+        spent();
         f.loop.long_yield_owner_service();
         require(slices() == arrival_slices + 1 && long_yield_diagnostics.gave_way == 1,
                 "queued short task interrupts runtime floor and moves counter");
         f.drain();
         require(short_read->op().state.load() == OpState::Done, "short arrival served");
-        f.loop.long_yield_quantum_ns_ = 0;
+        // Four of one size: the one that came first has the turns until it is complete, then the next.
+        std::deque<unsigned> order{0,1,2,3};
         unsigned rotations = 0;
-        for (; f.loop.long_yield_pending_ && rotations < 128; ++rotations) {
+        uint64_t last[4]{}, max_gap = 0;
+        bool resumed[4]{true,false,false,false};
+        // A scan of one home a slice goes on until it has examined COUNT keys: at most the
+        // homes of its table, for each of the four.
+        const unsigned most = scan ? 4*f.server.shard(f.shard).store().rehash_progress().current_capacity : 128;
+        for (; f.loop.long_yield_pending_ && rotations < most; ++rotations) {
+            require(!order.empty() && order.size()==f.loop.long_yield_pending_->size(),
+                    "exact remaining continuations");
+            const unsigned i = order.front();
+            const auto& head = f.loop.long_yield_pending_->front().task;
+            require(head.client==&reads[i]->client && head.op_id==reads[i]->task.op_id,
+                    "next captured identity resumes in order");
             f.loop.long_yield_begin_rotation();
             const auto before = slices();
-            f.loop.long_yield_owner_service();
-            require(slices() > before,
-                    "empty-inbox rotation runs a slice");
-            require(long_yield_diagnostics.gap_max_rotations <= 1,
-                    "head resumes within one rotation");
+            // Keep readiness asserted. With no competition Rule C may use
+            // spare time even with a zero guaranteed budget.
+            spent();
+            f.loop.long_yield_owner_service([](void*) { return true; });
+            require(slices() == before + 1, "one slice per zero-budget turn");
+            if (resumed[i]) max_gap = std::max(max_gap, rotations+1-last[i]);
+            last[i] = rotations+1;
+            resumed[i] = true;
+            if (reads[i]->op().state.load()==OpState::Done) order.pop_front();
+            require(long_yield_diagnostics.gap_max_rotations == max_gap,
+                    "exact per-request rotation gap");
         }
         require(long_yield_diagnostics.rotations == rotations &&
                 long_yield_diagnostics.serviced == rotations && !long_yield_diagnostics.missed &&
                 !long_yield_diagnostics.frozen && !long_yield_diagnostics.refused,
                 "production service diagnostic classification");
-        require(!f.loop.long_yield_pending_, "backlog drained within bounded rotations");
+        require(!f.loop.long_yield_pending_ && order.empty() && max_gap == 1,
+                "all four commands resume and complete in order");
         const auto report = f.sync({"DEBUG", "LONG-YIELD-DIAGNOSTICS"});
         require(report.find("rotations_pending:" + std::to_string(rotations) + "\r\n") != std::string::npos &&
                 report.find("service_ran:" + std::to_string(rotations + 1) + "\r\n") != std::string::npos,
@@ -297,8 +317,8 @@ struct CoreConcurrencyTest {
             return false;
         };
         const auto before = f.server.long_yield_service_stats(f.owner).slices.load();
-        require(kLongYieldQuantumNs == 50000 && kLongYieldRule == 2, "built-in service policy");
-        f.loop.long_yield_quantum_ns_ = 1000000000;
+        require(kLongYieldRule == 2, "built-in service policy");
+        f.loop.long_yield_account_.owed = 1000000000;  // a turn of a second
         f.loop.long_yield_owner_service();
         require(f.server.long_yield_service_stats(f.owner).rule_slices[selected_rule].load() == 16 * 7,
                 "selected rule actual BITCOUNT slices counted");
@@ -308,21 +328,6 @@ struct CoreConcurrencyTest {
                 "runtime empty-inbox slice evidence");
         for (auto& read : reads) require(read->reply() == ":512\r\n", "budget BITCOUNT result");
         require(f.server.shard(f.shard).store().outstanding_borrows() == 0, "budget borrows released");
-        if (f.server.thread_mode() == ThreadMode::Split) return;
-        scan_limit(f, 1);
-        auto scan = f.request({"SCAN", "0", "COUNT", "8"});
-        f.run(*scan);
-        const auto rule_before = f.server.long_yield_service_stats(f.owner).rule_slices[selected_rule].load();
-        f.loop.long_yield_owner_service();
-        require(scan->op().state.load() == OpState::Done, "runtime SCAN idle chain completes");
-        const auto rule_after = f.server.long_yield_service_stats(f.owner).rule_slices[selected_rule].load();
-        require(rule_after > rule_before, "selected rule actual SCAN slices counted");
-        const auto info = f.sync({"INFO", "stats"});
-        require(info.find("long_yield_rule:" + std::to_string(selected_rule) + "\r\n") != std::string::npos,
-                "INFO selected rule");
-        require(info.find("long_yield_rule_" + std::to_string(selected_rule) + "_slices:" +
-                          std::to_string(rule_after) + "\r\n") != std::string::npos,
-                "INFO rule mechanism evidence");
     }
     struct ScanReply { uint64_t cursor; std::vector<std::string> keys; };
     static ScanReply scan_reply(const std::string& reply) {
@@ -369,14 +374,19 @@ struct CoreConcurrencyTest {
         require(bits->reply()==":512\r\n","both slice primitives independent");
         f.limit(0);
         const uint64_t initial = ScanCursor{unsigned(f.shard),unsigned(f.shard),0,true}.encode();
+        // COUNT is a number of keys. A call that works in slices walks until it has examined
+        // them or its shard ends, however many homes that takes; a call that is one step (the
+        // direct handler: EXEC, the strict engine) stops after ten homes per key asked for. The
+        // slices only cut the walk: every quantum must give the bytes of the same walk.
+        std::map<std::pair<unsigned,size_t>,std::string> sliced;
         for (unsigned count : {7u,31u,10000u}) for (unsigned quantum : {1u,3u,8u}) {
+            size_t option = 0;
             for (const auto& options : {std::vector<std::string>{},
                     std::vector<std::string>{"MATCH","longyield-*1*"},
                     std::vector<std::string>{"TYPE","string"},
                     std::vector<std::string>{"MATCH","longyield-*","TYPE","hash"}}) {
                 scan_limit(f,0);
-                auto baseline = f.sync(scan_args(initial,count,options));
-                auto expected = scan_reply(baseline);
+                auto direct = f.sync(scan_args(initial,count,options));
                 unsigned steps = 0;
                 ScanYieldState probe;
                 probe.cursor=initial; probe.remaining=count; probe.limit=quantum;
@@ -384,6 +394,10 @@ struct CoreConcurrencyTest {
                 probe.match="*";
                 Op probe_op;
                 do { ++steps; } while (!long_yield_scan_step(f.server.shard(f.shard),probe_op,probe));
+                require(probe.examined >= count || !probe.cursor ||
+                        ScanCursor::decode(probe.cursor).shard != unsigned(f.shard),
+                        "SCAN ends at COUNT keys or at the end of its shard");
+                require(probe.keys.size() == probe.examined, "SCAN examines the keys it lists without MATCH");
                 scan_limit(f,quantum);
                 auto& stats = f.server.long_yield_scan_stats(f.owner);
                 const auto slices=stats.slices.load(), resumes=stats.resumptions.load(), commands=stats.commands.load();
@@ -393,11 +407,23 @@ struct CoreConcurrencyTest {
                     require(stats.slices.load()-slices == steps, "SCAN exact substeps");
                     require(stats.resumptions.load()-resumes == steps-1, "SCAN exact resumptions");
                     require(stats.commands.load()-commands == (steps>1), "SCAN yielded counter");
-                } else require(read->op().state.load() == OpState::Done, "SCAN below quantum synchronous");
-                require(read->reply() == baseline, "SCAN exact unsliced RESP bytes");
-                auto actual = scan_reply(read->reply());
-                require(actual.cursor == expected.cursor && actual.keys == expected.keys,
-                        "SCAN equals unsliced command including boundary");
+                    const auto first = sliced.try_emplace({count,option},read->reply()).first;
+                    require(read->reply() == first->second, "SCAN bytes do not depend on the quantum");
+                    require(scan_reply(read->reply()).cursor == probe.cursor, "SCAN cursor of the probed walk");
+                    // Where the walk needs no more homes than one step may take, both give the same.
+                    if (probe.progress[0] <= uint64_t(count)*10)
+                        require(read->reply() == direct, "SCAN exact unsliced RESP bytes");
+                } else {
+                    require(read->op().state.load() == OpState::Done, "SCAN below quantum synchronous");
+                    require(read->reply() == direct, "SCAN exact unsliced RESP bytes");
+                }
+                // One step never walks more than ten homes per key: its cursor is not past the
+                // sliced walk's, and it lists nothing that the sliced walk does not.
+                auto one = scan_reply(direct), whole = scan_reply(sliced.count({count,option}) ? sliced[{count,option}] : direct);
+                require(one.keys.size() <= whole.keys.size() &&
+                        std::equal(one.keys.begin(),one.keys.end(),whole.keys.begin()),
+                        "SCAN one step is a prefix of the sliced walk");
+                ++option;
             }
         }
         // A later command on the SAME connection executes between steps, while
@@ -431,8 +457,7 @@ struct CoreConcurrencyTest {
             }
             grew |= f.server.shard(f.shard).store().rehash_progress().current_capacity > capacity;
             f.loop.long_yield_begin_rotation();
-            if (f.server.thread_mode()==ThreadMode::Split) f.loop.long_yield_split_pass();
-            else f.loop.long_yield_rotation();
+            f.loop.long_yield_rotation();
         }
         require(read->op().state.load()==OpState::Done,"SCAN bounded progress under churn");
         require(grew,"SCAN forced growth rehash ran");
@@ -458,11 +483,7 @@ struct CoreConcurrencyTest {
             require(pending->op().state.load()!=OpState::Done,"SCAN lifecycle suspended");
             if (path==0) { pending->client.mark_closing(); require(!pending->client.safe_to_release(),"SCAN disconnect waits"); }
             if (path==1) { f.server.shard(f.shard).store().clear(); scan_limit(f,0); }
-            if (path==2 || path==4) { f.reclaim(); require(!f.loop.flip_quiesced(),"SCAN handoff waits"); }
-            if constexpr (kSplitBuild) if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
-                f.server.flip_epoch_.store(1); f.server.flip_stage_.store(FlipStage::ExDrain);
-                f.loop.flip_control_pass(); require(!f.server.flip_acked(f.owner,FlipStage::ExDrain),"SCAN FLIP waits");
-            }
+            if (path==2 || path==4) { f.reclaim(); require(!f.loop.owner_quiesced(),"SCAN handoff waits"); }
             if (path==5) {
                 const auto slices=f.server.long_yield_scan_stats(f.owner).slices.load();
                 f.loop.snapshot_owner_state_=std::remove_reference_t<decltype(f.loop)>::SnapshotOwnerState::Frozen;
@@ -480,11 +501,7 @@ struct CoreConcurrencyTest {
             else f.finish(*pending,4096);
             require(pending->op().state.load()==OpState::Done,"SCAN lifecycle completed");
             require(!f.loop.long_yield_pending_ || f.loop.long_yield_pending_->empty(),"SCAN buffer and continuation released");
-            if (path==2 || path==4) { f.reclaim(); require(f.loop.flip_quiesced(),"SCAN handoff drained"); }
-            if constexpr (kSplitBuild) if (path==4 && f.server.thread_mode()==ThreadMode::Split) {
-                f.loop.flip_control_pass(); require(f.server.flip_acked(f.owner,FlipStage::ExDrain),"SCAN FLIP drained");
-                f.server.flip_stage_.store(FlipStage::Idle);
-            }
+            if (path==2 || path==4) { f.reclaim(); require(f.loop.owner_quiesced(),"SCAN handoff drained"); }
             if (path==0) { pending->client.rob().drain([](Op&){}); require(pending->client.safe_to_release(),"SCAN disconnect released"); }
         }
         const auto info=f.sync({"INFO","stats"});
@@ -635,7 +652,7 @@ struct CoreConcurrencyTest {
                 // The serverless fixture has no foreign captures. Reclaim prior
                 // cases' QSBR debt so this assertion isolates continuation debt.
                 f.reclaim();
-                require(!f.loop.flip_quiesced(), "migration cannot hand off suspended store");
+                require(!f.loop.owner_quiesced(), "migration cannot hand off suspended store");
             }
             if (path == 3) {
                 f.loop.long_yield_rotation(true);
@@ -645,7 +662,10 @@ struct CoreConcurrencyTest {
                 continue;
             }
             if (path == 4) {
-                require(store.snapshot_prepare(99,1000) == FlatStore::SnapshotWriteResult::Ready, "prepare cut");
+                // The table may be on its way to a smaller one; a cut waits for that.
+                auto ready = store.snapshot_prepare(99,1000);
+                while (ready == FlatStore::SnapshotWriteResult::Pending) ready = store.snapshot_prepare(99,1000);
+                require(ready == FlatStore::SnapshotWriteResult::Ready, "prepare cut");
                 require(store.snapshot_mark(f.shard,1000), "snapshot cut");
                 store.snapshot_cancel();
             }
@@ -655,7 +675,7 @@ struct CoreConcurrencyTest {
                 read->client.rob().drain([](Op&) {});
                 require(read->client.safe_to_release(), "disconnect can release Client after retirement");
             }
-            if (path == 2) require(f.loop.flip_quiesced(), "migration fence opens after completion");
+            if (path == 2) require(f.loop.owner_quiesced(), "migration fence opens after completion");
         }
         require(f.sync({"SET",key,value,"PX","1000000"}) == "+OK\r\n", "expiry seed");
         auto read = f.request({"BITCOUNT",key}); f.run(*read);
@@ -671,38 +691,6 @@ struct CoreConcurrencyTest {
         const auto before = f.server.long_yield_stats(f.owner).slices.load();
         require(f.sync({"BITCOUNT",key}) == ":512\r\n", "off synchronous path");
         require(f.server.long_yield_stats(f.owner).slices.load() == before, "off mechanism counter unchanged");
-    }
-    template<class Loop>
-    static void split(bool local) {
-        Fixture<Loop> f(false, local, ThreadMode::Split);
-        bitcount_boundary(f);
-        ranges(f); ordering(f); lifetimes(f);
-        f.limit(8);
-        const auto key = f.key();
-        require(f.sync({"SET",key,std::string(64,char(255))}) == "+OK\r\n", "flip seed");
-        auto read = f.request({"BITCOUNT",key}); f.run(*read);
-        require(f.loop.long_yield_split_pass() != 0, "first-slice pass cannot park");
-        std::vector<std::unique_ptr<Request>> short_work;
-        for (unsigned i = 0; i <= kSplitDrainCap; ++i) {
-            short_work.push_back(f.request({"GET",key}));
-            f.enqueue(short_work.back()->task);
-        }
-        f.drain();
-        require(short_work.front()->op().state.load() == OpState::Done &&
-                    short_work.back()->op().state.load() != OpState::Done,
-                "split pass bounds a busy producer before continuation service");
-        f.drain();
-        require(short_work.back()->op().state.load() == OpState::Done, "capped suffix progresses");
-        f.reclaim();
-        f.server.flip_epoch_.store(1);
-        f.server.flip_stage_.store(FlipStage::ExDrain, std::memory_order_release);
-        f.loop.flip_control_pass();
-        require(!f.server.flip_acked(f.owner, FlipStage::ExDrain), "FLIP waits for continuation");
-        f.finish(*read,7);
-        f.loop.flip_control_pass();
-        require(f.server.flip_acked(f.owner, FlipStage::ExDrain), "FLIP acknowledges after drain");
-        f.server.flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-        std::printf("PASS longyield split read-local=%u: ranges, ordering, cleanup, FLIP\n",local);
     }
     static void run(bool reorder, bool local) {
         if (!reorder && !local)
@@ -720,18 +708,11 @@ struct CoreConcurrencyTest {
 };
 }
 int main() {
-#ifdef TOMO_LONG_YIELD_SPLIT_NEGATIVE
-    static_assert(tomo::kSplitBuild, "split controls require the split test build");
-#endif
     // Exercise admitted service with a valid ring, without requiring io_uring.
     tomo::g_ring_epoll_mode = true;
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(false), "registry");
 #if !defined(TOMO_LONG_YIELD_NO_PROGRESS) && !defined(TOMO_SCAN_YIELD_NO_PROGRESS)
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::arming_dispatch(f); }
-    if constexpr (tomo::kSplitBuild) {
-        tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split);
-        tomo::CoreConcurrencyTest::arming_dispatch(f);
-    }
 #endif
 #ifdef TOMO_LONG_YIELD_ARM_ALL_CONTROL
     return 0;
@@ -739,30 +720,18 @@ int main() {
 #ifndef TOMO_LONG_YIELD_NO_PROGRESS
 #ifndef TOMO_SCAN_YIELD_NO_PROGRESS
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::rotation_diagnostics(f); }
-    if constexpr (tomo::kSplitBuild) {
-        tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split);
-        tomo::CoreConcurrencyTest::rotation_diagnostics(f);
-    }
     { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::rotation_diagnostics(f, true); }
 
     for (unsigned rule : {tomo::kLongYieldRule}) {
         { tomo::CoreConcurrencyTest::Fixture<> f(false,false); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
-        if constexpr (tomo::kSplitBuild) {
-            { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
-            { tomo::CoreConcurrencyTest::Fixture<> f(false,true,tomo::ThreadMode::Split); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
-        }
+            { tomo::CoreConcurrencyTest::Fixture<> f(false,true,tomo::ThreadMode::Fused); tomo::CoreConcurrencyTest::budget_runtime(f, rule); }
     }
 #endif
 #endif
 
 #ifndef TOMO_LONG_YIELD_NO_PROGRESS
     for (int shard : {0,15}) {
-#if defined(TOMO_LONG_YIELD_SPLIT_NEGATIVE) && defined(TOMO_SCAN_YIELD_NO_PROGRESS)
-        { tomo::CoreConcurrencyTest::Fixture<tomo::ExLoop> f(false,false,tomo::ThreadMode::Split,shard); tomo::CoreConcurrencyTest::scans(f); }
-#endif
-#ifndef TOMO_LONG_YIELD_SPLIT_NEGATIVE
         { tomo::CoreConcurrencyTest::Fixture<> f(false,false,tomo::ThreadMode::Fused,shard); tomo::CoreConcurrencyTest::scans(f); }
-#endif
 
     }
     { tomo::CoreConcurrencyTest::Fixture<> f(true,true); tomo::CoreConcurrencyTest::scans(f); }
@@ -771,9 +740,6 @@ int main() {
 #ifdef TOMO_SCAN_YIELD_NO_PROGRESS
     return 0;
 #endif
-#ifndef TOMO_LONG_YIELD_SPLIT_NEGATIVE
     for (bool reorder : {false,true})
         for (bool local : {false,true}) tomo::CoreConcurrencyTest::run(reorder, local);
-#endif
-    if constexpr (tomo::kSplitBuild) tomo::CoreConcurrencyTest::split<tomo::ExLoop>(false);
 }

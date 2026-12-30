@@ -2,6 +2,8 @@
 // no listeners, io_uring queues, worker loops, sleeps or timing-based arming.
 #include "src/core/server.h"
 #include <functional>
+#include <fcntl.h>
+#include <sys/resource.h>
 namespace tomo {
 static std::function<void(Server&, Op&)> after_database_stamp;
 static void boundary_test_stamp(Server& server, Op& op, uint8_t logical) {
@@ -33,12 +35,11 @@ struct CoreConcurrencyTest {
         Config cfg;
         cfg.databases = 16;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = ReadLocal;
         cfg.atomic = 1;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = cfg.protected_mode = 0;
+        cfg.key_lb = cfg.client_lb = cfg.protected_mode = 0;
         require(server.prepare_boot(cfg) && server.init(cfg), "admission fixture initialization");
         require(server.nthreads() == 8, "exact eight-core admission fixture");
         command_bind_server(&server);
@@ -49,9 +50,15 @@ struct CoreConcurrencyTest {
         // instantiations. Use epoll for socketpair reads so no uring is started.
         io.epoll_ = true;
         require(io.ep_.init(), "socketpair epoll set");
-        ExLoopT<true> local;
+        ExLoop local;
         local.srv_ = &server;
         local.self_ = io.self_;
+        if constexpr (ReadLocal) {
+            // The config refresh before SWAPDB publishes key-miss policy to
+            // the local executor even when the request itself cannot run there.
+            local.read_local_.impl = std::make_unique<ReadLocalExImpl>();
+            io.self_->publish_read_local_parked(server.read_local_epoch());
+        }
         io.fused_executor_ = &local;
         const auto parse = [&](Client* client) {
             (void)io.template parse_and_dispatch<false, Fused ? kGenthreadIfidBatchOps : 0>(client);
@@ -72,14 +79,14 @@ struct CoreConcurrencyTest {
             "*3\r\n$6\r\nSWAPDB\r\n$1\r\n0\r\n$1\r\n1\r\n"
             "*3\r\n$6\r\nSWAPDB\r\n$1\r\n0\r\n$1\r\n1\r\n";
         unsigned windows = 0;
-        for (const auto stage :
-             {FlipStage::DatabaseIoDrain, FlipStage::DatabaseExDrain, FlipStage::DatabaseRun}) {
+        for (const auto stage : {BoundaryStage::DatabaseIoDrain, BoundaryStage::DatabaseExDrain,
+                                 BoundaryStage::DatabaseRun}) {
             for (bool direct : {false, true}) {
                 require(!server.database_boundary_begin(initiator, 0, 0),
                         "first swap holds boundary");
                 // Force each exact accept window, including after IO has acknowledged
                 // the drain. The execution/ack schedule is covered by run() below.
-                server.flip_stage_.store(stage, std::memory_order_release);
+                server.boundary_stage_.store(stage, std::memory_order_release);
                 int sockets[2];
                 require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
                                      sockets) == 0,
@@ -103,7 +110,7 @@ struct CoreConcurrencyTest {
                 require(client->rlen() == sizeof(request) - 1 && !client->closing(),
                         "both swap frames reached the live connection");
                 parse(client);
-                require(client->flip_backpressure() && client->rpos() == 0 &&
+                require(client->boundary_backpressure() && client->has_input() &&
                             client->rob().dispatch_id() == 0 && client->rob().quiesced(),
                         "admission cannot dispatch past another swap's execution boundary");
                 require(multidb_io_drained(*io.self_) &&
@@ -111,12 +118,12 @@ struct CoreConcurrencyTest {
                         "new unconsumed commands preserve the prior drain acknowledgement");
                 require(server.databases().swap(0, 1), "first swap publishes");
                 server.database_boundary_end(initiator, 0);
-                // This is the active-loop retry once Idle releases flip backpressure.
-                client->set_flip_backpressure(false);
+                // This is the active-loop retry once Idle releases boundary backpressure.
+                client->set_boundary_backpressure(false);
                 parse(client);
-                require(server.flip_stage() == FlipStage::DatabaseIoDrain &&
+                require(server.boundary_stage() == BoundaryStage::DatabaseIoDrain &&
                             server.databases().boundary_client.load() == client &&
-                            client->rpos() == 0 && client->rob().quiesced(),
+                            client->has_input() && client->rob().quiesced(),
                         "surviving swapper starts its own boundary from the same frame");
                 io.close_client(client);
                 require(!client->dead(), "boundary reference holds the disconnect");
@@ -132,64 +139,92 @@ struct CoreConcurrencyTest {
                 ++windows;
             }
         }
-        // FLIP now retains successful accepts, including old-generation CQEs.
-        // A frozen owner must still defer Client allocation until the admission
-        // epoch opens; Planning/Idle have no frozen client set and admit directly.
-        std::string listener_error;
-        require(fliplisten_reserve(server, listener_error), "reserve real FLIP descriptor state");
-        unsigned retained = 0;
-        for (auto stage : {FlipStage::Planning, FlipStage::IoDrain, FlipStage::IoPrepare,
-                           FlipStage::ExDrain, FlipStage::ClientPrepare, FlipStage::ClientCommit,
-                           FlipStage::ClientInstall, FlipStage::RoleReady, FlipStage::ShardCommit,
-                           FlipStage::ExInstall, FlipStage::Rollback, FlipStage::Idle}) {
-            server.flip_stage_.store(stage, std::memory_order_release);
-            for (bool direct : {false, true}) {
-                if (stage == FlipStage::Idle && direct) continue;
-                const bool frozen = stage != FlipStage::Planning && stage != FlipStage::Idle;
-                if (frozen) server.flip_epoch_.fetch_add(1, std::memory_order_acq_rel);
-                int sockets[2];
-                require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
-                                     sockets) == 0,
-                        "role fence socketpair");
-                accepted(sockets[0], direct, io.accept_generation_ + (stage == FlipStage::Idle));
-                char byte;
-                require(::recv(sockets[1], &byte, 1, MSG_DONTWAIT) == -1 &&
-                            (errno == EAGAIN || errno == EWOULDBLOCK),
-                        "role-transition/stale accept preserves the descriptor");
-                if (frozen) {
-                    require(server.live_clients() == 0 && io.self_->clients().empty(),
-                            "frozen handover retains fd without allocating a Client");
-                    require(!io.fliplisten_finish(true), "new admission epoch opens before resume");
-                    io.fliplisten_resume();
-                    ++retained;
-                }
-                require(server.live_clients() == 1 && io.self_->clients().size() == 1,
-                        "open admission installs retained or immediate fd exactly once");
-                if (frozen) {
-                    io.fliplisten_resume();
-                    require(server.live_clients() == 1 && io.self_->clients().size() == 1,
-                            "second resume cannot admit the same retained fd twice");
-                }
-                server.flip_stage_.store(FlipStage::Idle, std::memory_order_release);
-                io.close_client(io.self_->clients().front());
-                io.reap_dead();
-                io.reap_dead();
-                require(::recv(sockets[1], &byte, 1, MSG_DONTWAIT) == 0 &&
-                            server.live_clients() == 0 && io.self_->clients().empty(),
-                        "accepted descriptor closes exactly once at ordinary teardown");
-                ::close(sockets[1]);
-                server.flip_stage_.store(stage, std::memory_order_release);
-            }
+        // First reservation below the eventual accepted fd. These are process-local
+        // soft limits. Never touch the hard limit or any parent's limits.
+        rlimit original{};
+        require(!getrlimit(RLIMIT_NOFILE, &original) && original.rlim_cur >= 1024,
+                "descriptor test needs 1024 usable fds");
+        std::string error;
+        for (rlim_t next : {rlim_t(256), rlim_t(512), original.rlim_cur}) {
+            rlimit limit{next, original.rlim_max};
+            require(!setrlimit(RLIMIT_NOFILE, &limit), "set fixture soft limit");
+            require(listener_reserve(server, error) && error.empty(), "reservation or reuse");
         }
+        // CONFIG cancellation is synchronous. Exercise both observations of
+        // its disarm relative to the old generation's terminal completion.
+        unsigned stale = 0;
+        for (auto stage : {BoundaryStage::Idle, BoundaryStage::DatabaseIoDrain,
+                           BoundaryStage::DatabaseExDrain, BoundaryStage::DatabaseRun}) {
+            for (bool direct : {false, true})
+                for (bool cancel_first : {false, true}) {
+                    server.boundary_stage_.store(stage, std::memory_order_release);
+                    int sockets[2];
+                    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                                         sockets) == 0,
+                            "stale accept socketpair");
+                    const int high = ::fcntl(sockets[0], F_DUPFD_CLOEXEC, 768);
+                    require(high >= 768 && !::close(sockets[0]), "high descriptor");
+                    io.accept_armed_ = true;
+                    if (cancel_first) io.accept_armed_ = false;
+                    const uint64_t generation = io.accept_generation_ + 1;
+                    accepted(high, direct, generation);
+                    if (!direct) {
+                        require(io.accept_armed_ == !cancel_first, "MORE preserves disarm state");
+                        io_uring_cqe terminal{};
+                        terminal.res = -ECANCELED;
+                        terminal.user_data =
+                            ur_tag(UrKind::Accept, reinterpret_cast<void*>(generation));
+                        io.template on_accept<true, Fused>(&terminal, UrKind::Accept);
+                        require(io.accept_armed_ == !cancel_first,
+                                "stale terminal cannot clear or revive the replacement arm");
+
+                        // Quiescing prevents resubmission so the current generation's
+                        // terminal transition is directly observable without a ring.
+                        io.accept_quiescing_ = true;
+                        io.accept_armed_ = true;
+                        terminal.user_data =
+                            ur_tag(UrKind::Accept, reinterpret_cast<void*>(io.accept_generation_));
+                        const auto errors = io.self_->sig().accept_err;
+                        io.template on_accept<true, Fused>(&terminal, UrKind::Accept);
+                        require(!io.accept_armed_ && io.self_->sig().accept_err == errors + 1,
+                                "matching terminal clears its own arm and records the error");
+                        require(std::count_if(
+                                    io.deferred_timers_.begin(), io.deferred_timers_.end(),
+                                    [&](const auto& t) {
+                                        return t.kind == IoLoop::DeferredTimerKind::AcceptRetry &&
+                                               t.op_id == uint64_t(UrKind::Accept) &&
+                                               t.slow_started_ns == io.accept_generation_;
+                                    }) == 1,
+                                "one generation-bound backoff timer for the listener");
+                        io.accept_quiescing_ = false;
+                    }
+                    if (!cancel_first) io.accept_armed_ = false;
+                    ++stale;
+                    char byte;
+                    require(::recv(sockets[1], &byte, 1, MSG_DONTWAIT) == -1 &&
+                                (errno == EAGAIN || errno == EWOULDBLOCK),
+                            "stale accept preserves the descriptor");
+                    require(server.live_clients() == 1 && io.self_->clients().size() == 1,
+                            "stale successful accept installs exactly one client");
+                    server.boundary_stage_.store(BoundaryStage::Idle, std::memory_order_release);
+                    io.close_client(io.self_->clients().front());
+                    io.reap_dead();
+                    io.reap_dead();
+                    require(::recv(sockets[1], &byte, 1, MSG_DONTWAIT) == 0 &&
+                                server.live_clients() == 0 && io.self_->clients().empty(),
+                            "accepted descriptor closes exactly once at ordinary teardown");
+                    ::close(sockets[1]);
+                }
+        }
+        require(stale == 16, "all stale disposition windows");
+        std::puts("PASS high-fd stale acceptance, two raises, 16 disposition windows");
         require(windows == 6, "every database-stage/accept-entry window armed");
-        require(retained == 20, "every frozen stage and both accept entries retained an fd");
         command_bind_server(nullptr);
         std::printf("PASS multidb accept boundary %s read-local=%u atomic=1: %u forced windows\n",
                     Fused ? "1s" : "2s", ReadLocal, windows);
     }
     template <bool Fused>
-    static void stamp_at_boundary(Server& server, std::array<ExLoopT<Fused>, 8>& owners,
-                                  IoLoop& io) {
+    static void stamp_at_boundary(Server& server, std::array<ExLoop, 8>& owners, IoLoop& io) {
         Client initiator(-1), writer(-1);
         writer.set_id(98);
         writer.set_ifid_thread(0);
@@ -207,10 +242,11 @@ struct CoreConcurrencyTest {
         };
         require(!find(0) && !find(1), "fresh key for stamp/publication window");
         require(!server.database_boundary_begin(initiator, 0, 0), "stamp fixture boundary starts");
-        server.flip_stage_.store(FlipStage::DatabaseRun, std::memory_order_release);
+        server.boundary_stage_.store(BoundaryStage::DatabaseRun, std::memory_order_release);
         unsigned releases = 0, stamps = 0;
         const auto finish_swap = [&] {
-            require(server.flip_stage() == FlipStage::DatabaseRun, "swap publication window armed");
+            require(server.boundary_stage() == BoundaryStage::DatabaseRun,
+                    "swap publication window armed");
             require(server.databases().swap(0, 1), "publish swap during parser schedule");
             server.database_boundary_end(initiator, 0);
             ++releases;
@@ -228,16 +264,16 @@ struct CoreConcurrencyTest {
         };
         parse();
         if (server.database_boundary_active()) {
-            require(writer.flip_backpressure() && writer.rpos() == 0 && writer.rob().quiesced(),
+            require(writer.boundary_backpressure() && writer.has_input() && writer.rob().quiesced(),
                     "parser holds the new command until its map may be captured");
             finish_swap();
-            writer.set_flip_backpressure(false);
+            writer.set_boundary_backpressure(false);
             parse();
         }
         after_database_stamp = {};
-        require(releases == 1 && stamps == 1 && writer.rob().dispatch_id() == 1 &&
-                    writer.rpos() == writer.rlen(),
-                "one map capture and one dispatch across the forced window");
+        require(
+            releases == 1 && stamps == 1 && writer.rob().dispatch_id() == 1 && !writer.has_input(),
+            "one map capture and one dispatch across the forced window");
         unsigned executed = 0;
         for (unsigned tid = 0; tid < 8; ++tid)
             server.thread(tid).drain_tasks_unmasked([&](const Task& task) {
@@ -269,14 +305,13 @@ struct CoreConcurrencyTest {
         Config cfg;
         cfg.databases = 16;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.thread_mode = ThreadMode::Fused;
+        cfg.key_lb = cfg.client_lb = 0;
         require(server.prepare_boot(cfg) && server.init(cfg), "fixture initialization");
         require(server.nthreads() == 8, "exact eight-core fixture");
         command_bind_server(&server);
-        std::array<ExLoopT<Fused>, 8> owners;
+        std::array<ExLoop, 8> owners;
         std::array<IoLoop, 8> ios;
         for (unsigned tid = 0; tid < 8; ++tid) {
             auto& thread = server.thread(tid);
@@ -297,10 +332,7 @@ struct CoreConcurrencyTest {
         }
         auto control = [&] {
             for (auto tid : server.placement().ifid_threads())
-                (void)ios[tid].template flip_control_pass<false>();
-            if constexpr (!Fused)
-                for (auto tid : server.placement().ex_threads())
-                    (void)owners[tid].flip_control_pass();
+                (void)ios[tid].template boundary_control_pass<false>();
         };
         stamp_at_boundary<Fused>(server, owners, ios[0]);
         Client swapper(-1);
@@ -345,7 +377,7 @@ struct CoreConcurrencyTest {
             require(!server.database_boundary_begin(swapper, 0, swapper.rob().dispatch_id()),
                     "starts with a drain");
             for (unsigned pass = 0; pass < 3; ++pass) control();
-            require(server.flip_stage() == FlipStage::DatabaseIoDrain,
+            require(server.boundary_stage() == BoundaryStage::DatabaseIoDrain,
                     "delayed stamped writes hold boundary");
             require(server.databases().capture().epoch == map.epoch, "no premature map publish");
             ++witnessed;
@@ -371,13 +403,13 @@ struct CoreConcurrencyTest {
                 }
                 control();
                 if (index != 31)
-                    require(server.flip_stage() == FlipStage::DatabaseIoDrain,
+                    require(server.boundary_stage() == BoundaryStage::DatabaseIoDrain,
                             "every old operation must execute");
             }
-            for (unsigned pass = 0; pass < 16 && server.flip_stage() != FlipStage::DatabaseRun;
-                 ++pass)
+            for (unsigned pass = 0;
+                 pass < 16 && server.boundary_stage() != BoundaryStage::DatabaseRun; ++pass)
                 control();
-            require(server.flip_stage() == FlipStage::DatabaseRun,
+            require(server.boundary_stage() == BoundaryStage::DatabaseRun,
                     "owners drained without waiting for replies to retire");
             for (auto& c : writers)
                 require(!multidb_dispatch_allowed(server, c), "foreign dispatch stays fenced");
@@ -419,9 +451,7 @@ struct CoreConcurrencyTest {
 }
 int main() {
     tomo::CoreConcurrencyTest::require(tomo::command_registry_init(false), "command registry");
-    tomo::CoreConcurrencyTest::accept_during_boundary<false, false>();
     tomo::CoreConcurrencyTest::accept_during_boundary<true, false>();
     tomo::CoreConcurrencyTest::accept_during_boundary<true, true>();
-    tomo::CoreConcurrencyTest::run<false>();
     tomo::CoreConcurrencyTest::run<true>();
 }

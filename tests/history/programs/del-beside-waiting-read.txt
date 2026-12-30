@@ -1,0 +1,12 @@
+# The same with XREADGROUP BLOCK, DEL of the stream and XLEN.
+# modes: strict strict-readlocal
+# tries: 1000
+place 0:0 1:0
+start XGROUP CREATE k0 g 0 MKSTREAM
+c1 +0 XREADGROUP GROUP g x COUNT 2 BLOCK 0 STREAMS k0 >
+c2 +60 DEL k0 k1
+c3 +60 XLEN k0
+c3 +0 XLEN k0
+c3 +0 XLEN k0
+c4 +70 XLEN k0
+c4 +0 XLEN k0

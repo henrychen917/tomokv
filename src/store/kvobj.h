@@ -9,8 +9,9 @@
 // are copied between keys, never shared; a cross-thread refcount would add a shared-line write.
 // Read-local readers can borrow eligible strings under QSBR, and sends can borrow value bytes;
 // replacement and reclamation must respect those lifetimes. Header/key embedding avoids separate small-value
-// allocations. FlatStore's slot stores the 15-bit hash tag; KvObj stores no hash. Optional LRU/LFU
-// metadata shares the flags byte, with atomic access because foreign readers can touch it.
+// allocations. FlatStore's slot stores the 15-bit hash tag; KvObj stores no hash. Beside the layout
+// flags in one byte stand five bits for the eviction policy: the step of the last use (use_steps.h)
+// or an LFU count. Only the owner writes them.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -64,12 +65,22 @@ enum class Enc : uint8_t {
     Compact = 3,  // collection metadata and packed bytes live in the KvObj tail
 };
 
-// Preserve the candidate fast path without size computation.
-inline constexpr uint32_t kEmbedThreshold = 192;
-// Bound header-rebuild copies and batch prefetch.
-inline constexpr uint32_t kEmbedCap = 1024;
-// Four allocator classes per doubling: allow one class of overhead.
-inline constexpr unsigned kEmbedBudgetDivisor = 4;
+// The setting `embed-max`, in bytes: a string of up to that many lives in the block of its key's
+// object, a longer one in a block of its own. One block saves an allocation and, for a read, the
+// miss behind a pointer. A block of its own is written anew without the key. Where the two cross in
+// cost depends on the machine and on the commands, so it is a setting, 0 for never in one block.
+// It decides for the values that are built from now on. An object's header says where its value is,
+// so every layout can be read whatever the setting is, and nothing that is saved depends on it.
+// Every SET reads it and only CONFIG SET writes it, so it has a cache line to itself.
+inline constexpr uint32_t kEmbedMaxDefault = 1024;
+struct alignas(64) EmbedMax {
+    std::atomic<uint32_t> bytes{kEmbedMaxDefault};
+};
+inline constinit EmbedMax g_embed_max;
+// An empty value has no bytes to put elsewhere, so it always lives in its object's block.
+inline bool string_embeds(uint32_t length) {
+    return length <= g_embed_max.bytes.load(std::memory_order_relaxed);
+}
 
 struct KvObjFlags {
     // Physical layout bit: an eight-byte deadline slot follows klen_ext.  PERSIST writes -1 into
@@ -85,12 +96,12 @@ struct KvObjFlags {
     static constexpr uint8_t LayoutMask = HasTtl | KeyExt | OwnsExtern;
 };
 
-// Eviction touches share this byte with layout flags. Even a layout-only owner read conflicts
-// with a foreign reader's whole-byte CAS, so make every access atomic by construction. Relaxed
-// loads suffice for fixed published layout bits; publication still belongs to the table slot/QSBR.
-// It owns one byte, not an object lifetime. Assignment/compound assignment use relaxed loads and
-// stores, not atomic read-modify-write; callers must serialize layout changes. Foreign eviction
-// accounting instead uses KvObj's one-shot CAS and tolerates a lost approximate touch.
+// Layout and the eviction score share this byte. Readers can load it
+// during capture but never update the object: they report what they read, and
+// the owner writes the score. The table slot publishes the object
+// and QSBR protects the allocation. Relaxed flag loads suffice for immutable
+// published layout bits. Compound assignments are relaxed load/store pairs
+// and require owner serialization.
 class KvObjFlagByte {
     friend struct KvObj;
     uint8_t value_;
@@ -124,7 +135,7 @@ static_assert(sizeof(KvObjFlagByte) == 1 && alignof(KvObjFlagByte) == 1);
 struct KvObj {
     uint8_t type;         // Type
     uint8_t enc;          // Enc
-    KvObjFlagByte flags;  // KvObjFlags + concurrent eviction touches
+    KvObjFlagByte flags;  // KvObjFlags and eviction score
     uint8_t klen8;        // short DB-0 length, or namespace-1 when KeyExt is set (255 = DB 0)
     uint32_t vlen;        // inline value length, or external length when Enc::Extern
 
@@ -141,30 +152,16 @@ struct KvObj {
     void set_eviction_meta(uint8_t meta) {
         flags = static_cast<uint8_t>((flags & KvObjFlags::LayoutMask) | ((meta & 0x1f) << 3));
     }
-    // Foreign fused readers use atomic flag loads because the owner may update the five eviction
-    // bits in place. Layout bits remain immutable for a published read-local-eligible string.
+    // Foreign fused readers load the byte atomically and use only its layout bits, which never
+    // change on a published object. Their score changes reach the owner through LocalAccessLog.
     uint8_t read_local_flags() const { return __atomic_load_n(&flags.value_, __ATOMIC_ACQUIRE); }
+    // Owner only, on a published object: the five score bits change in place.
     void set_eviction_meta_atomic(uint8_t meta) {
-        const uint8_t current = __atomic_load_n(&flags.value_, __ATOMIC_RELAXED);
-        const uint8_t updated =
-            static_cast<uint8_t>((current & KvObjFlags::LayoutMask) | ((meta & 0x1f) << 3));
-        __atomic_store_n(&flags.value_, updated, __ATOMIC_RELEASE);
+        const uint8_t layout =
+            __atomic_load_n(&flags.value_, __ATOMIC_RELAXED) & KvObjFlags::LayoutMask;
+        __atomic_store_n(&flags.value_, static_cast<uint8_t>(layout | ((meta & 0x1f) << 3)),
+                         __ATOMIC_RELEASE);
     }
-    void store_flags_atomic(uint8_t value) {
-        __atomic_store_n(&flags.value_, value, __ATOMIC_RELEASE);
-    }
-    // Access accounting by a FOREIGN reader (the fused read-local lane): one CAS from the flags
-    // byte that reader already observed. Layout bits are immutable for a published read-local
-    // string, so the only concurrent writers are the owner's meta stores above and other readers'
-    // touches, and losing the race to either loses one approximate touch -- which LRU/LFU tolerate
-    // by construction. Never retried, so a contended byte costs one failed CAS and no spin.
-    void touch_eviction_meta_foreign(uint8_t observed, uint8_t meta) {
-        const uint8_t updated =
-            static_cast<uint8_t>((observed & KvObjFlags::LayoutMask) | ((meta & 0x1f) << 3));
-        __atomic_compare_exchange_n(&flags.value_, &observed, updated, false, __ATOMIC_RELEASE,
-                                    __ATOMIC_RELAXED);
-    }
-
     // ---- layout arithmetic -------------------------------------------------------------------
     // Everything after the header is optional and positional, so all offsets are computed rather
     // than stored. Kept in one place: get these wrong and every accessor is wrong together.
@@ -330,7 +327,7 @@ inline size_t kvobj_alloc_size(KeyIdentity key_identity, uint32_t vlen, bool has
 // Callers serialize mutations and provide sufficient tail capacity; memcpy accessors tolerate
 // the key-dependent unaligned position. No bounds checks or publication operations are supplied.
 // Hash/list/set/zset/stream share this one-allocation form. aux0/aux1 carry hash logical bytes/PRNG,
-// set small-encoding metadata, or stream last-id components; list and zset leave them zero.
+// set small-encoding metadata, or stream last-live ID components; list and zset leave them zero.
 struct EmbeddedCompact {
     // val_ptr() follows a variable-length key and is not naturally aligned. Keep the metadata as
     // bytes and use memcpy loads/stores, just like KvObj's TTL and external pointer accessors.
@@ -401,25 +398,16 @@ public:
 
     // Borrows the same representation as its view. Dereference/advance require a current,
     // non-end position; construction of a temporary view does not extend the backing lifetime.
+    // As in Compact::Iterator the entry under the cursor is decoded once, on arrival, and serves
+    // both the read and the step past it.
     class Iterator {
     public:
         Iterator() = default;
-        Entry operator*() const {
-            Entry entry;
-            if (external_)
-                external_->at_known_offset(logical_, index_, entry);
-            else
-                CompactView(embedded_, capacity_).decode_inline(logical_, index_, entry);
-            return entry;
-        }
+        const Entry& operator*() const { return entry_; }  // as Compact::Iterator
         Iterator& operator++() {
-            Entry entry;
-            if (external_)
-                external_->at_known_offset(logical_, index_, entry);
-            else
-                CompactView(embedded_, capacity_).decode_inline(logical_, index_, entry);
-            logical_ += entry.span;
+            logical_ += entry_.span;
             index_++;
+            arrive();
             return *this;
         }
         bool operator==(const Iterator& rhs) const {
@@ -435,12 +423,23 @@ public:
               embedded_(embedded),
               capacity_(capacity),
               index_(index),
-              logical_(logical) {}
+              logical_(logical) {
+            arrive();
+        }
+        // At the end, or on bytes that do not decode, the entry is empty with a zero span.
+        void arrive() {
+            const bool decoded =
+                external_
+                    ? external_->at_known_offset(logical_, index_, entry_)
+                    : CompactView(embedded_, capacity_).decode_inline(logical_, index_, entry_);
+            if (!decoded) entry_ = Entry{};
+        }
         Compact* external_ = nullptr;
         EmbeddedCompact* embedded_ = nullptr;
         uint32_t capacity_ = 0;
         uint32_t index_ = 0;
         uint32_t logical_ = 0;
+        Entry entry_;
     };
 
     CompactView() = default;
@@ -451,6 +450,13 @@ public:
     uint32_t size() const { return external_ ? external_->size() : embedded_->entries(); }
     uint64_t payload_bytes() const {
         return external_ ? external_->payload_bytes() : embedded_->payload_bytes();
+    }
+    // As Compact::listpack_bytes; an embedded value is short enough to be counted each time.
+    uint64_t listpack_bytes() const {
+        if (external_) return external_->listpack_bytes();
+        uint64_t bytes = Compact::kListpackFrame;
+        for (const Entry& entry : *this) bytes += Compact::listpack_entry_bytes(entry.value);
+        return bytes;
     }
     size_t encoded_bytes() const {
         return external_ ? external_->encoded_bytes() : embedded_->encoded_bytes();
@@ -487,6 +493,10 @@ public:
         return decode_inline(current.offset, current.index, checked) &&
                checked.span == current.span &&
                decode_inline(current.offset + current.span, current.index + 1, out);
+    }
+    bool at_known_offset(uint32_t logical, uint32_t index, Entry& out) const {
+        return external_ ? external_->at_known_offset(logical, index, out)
+                         : decode_inline(logical, index, out);
     }
     bool at_offset(uint32_t logical_offset, Entry& out) const {
         if (external_) return external_->at_offset(logical_offset, out);
@@ -692,7 +702,9 @@ public:
     uint64_t payload_bytes() const {
         return embedded_ ? embedded_->payload_bytes() : external_->payload_bytes();
     }
-    CompactView compact() const {
+    // Inlined, so that the three words of the view stay in registers: a lookup among a few members
+    // would wait for them on their way through memory.
+    [[gnu::always_inline]] CompactView compact() const {
         return embedded_ ? CompactView(embedded_, embedded_compact_capacity(object_))
                          : CompactView(&external_->mutable_compact());
     }
@@ -804,20 +816,6 @@ inline const char* string_encoding_name(const KvObj* object) {
     return object->encoding() == Enc::Extern ? "raw" : "embstr";
 }
 
-// The size rule at the default budget. maxmemory: the store has a memory limit, so only strings
-// of at most kEmbedThreshold are embedded (FlatStore::string_should_embed).
-inline bool string_embed_fits(KeyIdentity key, uint32_t length, bool ttl, bool maxmemory) {
-    if (length <= kEmbedThreshold) return true;
-    if (maxmemory) return false;
-#ifndef TOMO_EMBEDFIT_NEG_CAP
-    if (length > kEmbedCap) return false;
-#endif
-    const size_t one = good_size(kvobj_alloc_size(key, length, ttl, Enc::Raw));
-    const size_t two = good_size(kvobj_alloc_size(key, length, ttl, Enc::Extern)) +
-                       good_size(length);
-    return one <= two || one - two <= two / kEmbedBudgetDivisor;
-}
-
 // Initialize the complete positional header before any TTL/key/value pointer is decoded.
 // KeyExt is determined by identity, not length: a short namespaced key also needs
 // klen_ext, with namespace-1 in klen8 (255 denotes namespace zero for long keys).
@@ -877,13 +875,13 @@ inline Slice kvobj_string_value(const KvObj* object, KvObjRawReadBuffer&) {
 }
 
 // Initialize an unpublished raw string in caller-owned mem, sized for the header, optional
-// TTL/extended key and copied key/value. Returns nullptr above kEmbedCap or for null mem;
+// TTL/extended key and copied key/value. Returns nullptr for null mem;
 // no allocation or publication occurs. The caller must supply non-overlapping source bytes and
 // keep mem private until insertion. Forced inlining avoids an extra call on first insertion.
 __attribute__((always_inline)) inline KvObj* /* TOMO_TOOL_BIND kvobj_init_raw_string */
 kvobj_init_raw_string(void* mem, Slice key, Slice val, int64_t expire_at_ms = -1,
                       bool reserve_ttl_slot = false) {
-    if (!mem || val.n > kEmbedCap) return nullptr;
+    if (!mem) return nullptr;
     const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
     auto* o = static_cast<KvObj*>(mem);
     o->type = static_cast<uint8_t>(Type::String);
@@ -899,7 +897,7 @@ kvobj_init_raw_string(void* mem, Slice key, Slice val, int64_t expire_at_ms = -1
     }
     if (has_ttl_slot) o->set_expire_at_ms(expire_at_ms);
     // Copy the key through the short-copy helper (which falls back for long keys). The value
-    // uses library memcpy for the complete payload, bounded here by kEmbedCap.
+    // uses library memcpy for the complete payload in the checked allocation.
     if (key.n) bytes_copy(o->key_ptr(), key.p, key.n);
     if (val.n) std::memcpy(o->val_ptr(), val.p, val.n);
     return o;
@@ -929,17 +927,15 @@ inline KvObj* /* TOMO_TOOL_BIND kvobj_init_int */ kvobj_init_int(void* mem, Slic
     return o;
 }
 
-// Allocate a class-rounded object. The default encoding decision is the legacy threshold;
-// an explicit owner decision selects fit embedding. force_raw always selects an external
-// value block (an empty value needs no extra allocation). Allocation failure returns nullptr
+// Allocate a class-rounded object, laid out as by an owner's SET (embed-max).
+// force_raw requests external storage for special commands. Allocation can fail
 // without throwing, freeing any partial allocation; callers can report OOM without unwinding.
 inline KvObj* /* TOMO_TOOL_BIND kvobj_new_string */ kvobj_new_string(Slice key, Slice val,
                                                                      int64_t expire_at_ms = -1,
                                                                      bool reserve_ttl_slot = false,
-                                                                     bool force_raw = false, int embed = -1) {
+                                                                     bool force_raw = false) {
     const bool has_ttl_slot = reserve_ttl_slot || expire_at_ms >= 0;
-    const Enc enc = (!force_raw && (embed < 0 ? val.n <= kEmbedThreshold : embed != 0))
-                        ? Enc::Raw : Enc::Extern;
+    const Enc enc = !force_raw && string_embeds(val.n) ? Enc::Raw : Enc::Extern;
     // Request the class-rounded size explicitly. try_overwrite may use good_size(request) bytes;
     // allocators that do not round like jemalloc (including ASAN) must still reserve that space.
     // Requesting just the raw size can let a class-slack overwrite exceed the allocation.
@@ -973,7 +969,7 @@ inline KvObj* /* TOMO_TOOL_BIND kvobj_new_string */ kvobj_new_string(Slice key, 
         free_sized(mem, n);
         return nullptr;
     }
-    std::memcpy(ext, val.p, val.n);
+    if (val.n) std::memcpy(ext, val.p, val.n);
     std::memcpy(o->val_ptr(), &ext, sizeof(void*));
     return o;
 }
@@ -1148,12 +1144,12 @@ inline KvObj* kvobj_adopt_zset(Slice key, ZsetVal*& value, int64_t expire_at_ms 
 
 inline KvObj* kvobj_adopt_stream(Slice key, StreamVal*& value, int64_t expire_at_ms = -1,
                                  bool reserve_ttl_slot = false) {
-    KvObj* object = value->encoding() == CollectionEncoding::Compact &&
-                            value->compact().encoded_bytes() <= kCollectionEmbedMax
-                        ? kvobj_new_embedded_typeval(
-                              key, Type::Stream, value->compact(), value->header.last_id.ms,
-                              value->header.last_id.seq, expire_at_ms, reserve_ttl_slot)
-                        : kvobj_new_stream(key, value, expire_at_ms, reserve_ttl_slot);
+    KvObj* object =
+        value->encoding() == CollectionEncoding::Compact &&
+                value->compact().encoded_bytes() <= kCollectionEmbedMax
+            ? kvobj_new_embedded_typeval(key, Type::Stream, value->compact(), value->last_live.ms,
+                                         value->last_live.seq, expire_at_ms, reserve_ttl_slot)
+            : kvobj_new_stream(key, value, expire_at_ms, reserve_ttl_slot);
     if (!object) return nullptr;
     if (static_cast<Enc>(object->enc) == Enc::Compact) delete value;
     value = nullptr;
@@ -1164,18 +1160,16 @@ inline KvObj* kvobj_adopt_stream(Slice key, StreamVal*& value, int64_t expire_at
 // slot; later changes retain it even when the logical deadline becomes -1. Strings are copied
 // because their bytes may be borrowed by a zero-copy send. Collections are single-owner and move
 // their external ownership in FlatStore::rewrite_expire().
-inline KvObj* /* TOMO_TOOL_BIND kvobj_reheader */ kvobj_reheader(
-    KvObj* src, int64_t expire_at_ms, int embed = -1) {
+inline KvObj* /* TOMO_TOOL_BIND kvobj_reheader */ kvobj_reheader(KvObj* src, int64_t expire_at_ms) {
     const Type type = static_cast<Type>(src->type);
     const bool reserve_ttl_slot = src->has_ttl_slot();
     KvObj* replacement = nullptr;
     if (type == Type::String) {
         KvObjRawReadBuffer raw;
-        replacement =
-            src->is_int()
-                ? kvobj_new_int(src->key(), src->int_value(), expire_at_ms, reserve_ttl_slot)
-                : kvobj_new_string(src->key(), kvobj_string_value(src, raw), expire_at_ms,
-                                   reserve_ttl_slot, embed < 0 && src->encoding() == Enc::Extern, embed);
+        replacement = src->is_int() ? kvobj_new_int(src->key(), src->int_value(), expire_at_ms,
+                                                    reserve_ttl_slot)
+                                    : kvobj_new_string(src->key(), kvobj_string_value(src, raw),
+                                                       expire_at_ms, reserve_ttl_slot);
     } else if (static_cast<Enc>(src->enc) == Enc::Compact) {
         const EmbeddedCompact* embedded = embedded_compact(src);
         const Slice key = src->key();
@@ -1233,6 +1227,12 @@ template <bool Retiring = false>
 inline size_t kvobj_external_bytes(const KvObj* o, const void* store = nullptr,
                                    const KvObj* replacement = nullptr) {
     if (static_cast<Enc>(o->enc) != Enc::Extern) return 0;
+    if constexpr (Retiring) {
+        if (o->is_type(Type::Stream) && blocking_stream_removed)
+            blocking_stream_removed(store, o->key(), replacement);
+        if (!o->is_type(Type::String))
+            return static_cast<const CompactValue*>(o->external_ptr())->charged.bytes;
+    }
     switch (static_cast<Type>(o->type)) {
         case Type::String:
             return good_size(o->vlen);
@@ -1249,8 +1249,6 @@ inline size_t kvobj_external_bytes(const KvObj* o, const void* store = nullptr,
             return static_cast<ZsetVal*>(o->external_ptr())->allocation_bytes() +
                    good_size(sizeof(ZsetVal)) - sizeof(CompactValue);
         case Type::Stream:
-            if constexpr (Retiring)
-                if (blocking_stream_removed) blocking_stream_removed(store, o->key(), replacement);
             return static_cast<StreamVal*>(o->external_ptr())->allocation_bytes() +
                    good_size(sizeof(StreamVal)) - sizeof(CompactValue) +
                    stream_groups_allocation_bytes(
@@ -1262,6 +1260,22 @@ inline size_t kvobj_external_bytes(const KvObj* o, const void* store = nullptr,
 // Real footprint, for the store's resident estimate: the size CLASS, not the request, plus any
 // external value block.
 inline size_t kvobj_size(const KvObj* o) { return kvobj_capacity(o) + kvobj_external_bytes(o); }
+
+// Install or settle a resident. Only the external payload can change
+// without a slot exchange. The immutable header supplies the other part.
+inline size_t kvobj_charge(KvObj* o) {
+    const size_t external = kvobj_external_bytes(o);
+    if (o->encoding() == Enc::Extern && !o->is_type(Type::String))
+        static_cast<CompactValue*>(o->external_ptr())->charged.bytes = external;
+    return kvobj_capacity(o) + external;
+}
+
+inline size_t kvobj_charged_size(const KvObj* o) {
+    if (o->encoding() == Enc::Extern && !o->is_type(Type::String))
+        return kvobj_capacity(o) +
+               static_cast<const CompactValue*>(o->external_ptr())->charged.bytes;
+    return kvobj_size(o);
+}
 
 // `capacity` is kvobj_capacity(o), the class this block was requested at. The store computes it
 // for accounting on every retire; handing it back here saves decoding the header a second time on
@@ -1297,6 +1311,23 @@ inline void kvobj_free_with_capacity(KvObj* o, size_t capacity) {
 inline void kvobj_free(KvObj* o) {
     if (!o) return;
     kvobj_free_with_capacity(o, kvobj_capacity(o));  // compute BEFORE the value block is released
+}
+
+// A raw string of `length` bytes in its final block, for the caller to fill before anybody sees it.
+// A command that composes a value from an old one and a change needs no buffer of its own.
+inline KvObj* kvobj_new_raw_string(Slice key, uint32_t length, int64_t expire_at_ms,
+                                   bool reserve_ttl_slot) {
+    KvObj* o = kvobj_new_string(key, Slice("", 0), expire_at_ms, reserve_ttl_slot, true);
+    if (!o || !length) return o;
+    void* bytes = alloc_raw(good_size(length));
+    if (!bytes) {
+        kvobj_free(o);
+        return nullptr;
+    }
+    o->init_nonraw_length(length);
+    o->flags |= KvObjFlags::OwnsExtern;
+    std::memcpy(o->val_ptr(), &bytes, sizeof(bytes));
+    return o;
 }
 
 template <typename Sink>

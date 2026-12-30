@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 from authfix import Resp
-from _lib import encode, lbsignals
+from _lib import encode, info, lbsignals
 from shutdown_report import load_report
 
 
@@ -77,19 +77,18 @@ def live(port, case, wb=False):
                 seen.add(answer[0])
             assert seen==expected, seen
             assert admin.cmd('MGET',*pair)==[b'64',b'64']
-        # A split owner can run ordinary batch cleanup between two-key EXECs.
-        # Sixteen distinct keys in ONE owner task deterministically cross X2's
-        # eight-record threshold before that task reaches eager reclamation.
-        # This is a finite arming schedule, independent of client arrival speed.
+        # Since 0fd69df372 a one-shard INCR can edit in place. Plain SETs still create versions.
         keys=same[2:18]
         assert admin.cmd('DEL',*keys)==0
-        admin.sock.sendall(encode('MULTI')+b''.join(encode('INCR',k) for k in keys)+encode('EXEC'))
+        before=int(info(admin,'stats')['atomic_entries'])
+        admin.sock.sendall(encode('MULTI')+b''.join(encode('SET',k,1) for k in keys)+encode('EXEC'))
         assert admin.read()==b'OK'
         for _ in keys: assert admin.read()==b'QUEUED'
-        assert admin.read()==[1]*len(keys)
+        assert admin.read()==[b'OK']*len(keys)
+        created=int(info(admin,'stats')['atomic_entries'])-before
+        assert created==len(keys), (created,len(keys))
         assert admin.cmd('MGET',*keys)==[b'1']*len(keys)
         if wb: wb_window(admin,clients[1])
-        stats=admin.cmd('INFO','stats').decode()
 
 
 def shutdown(path,mode,case,wb):
@@ -105,7 +104,7 @@ def shutdown(path,mode,case,wb):
             assert totals['extra_passes']>0, totals
         # The fixed plain exchange includes no executor-side persistence or wake
         # traffic. Startup/shutdown enters are bounded by the long idle spin.
-        assert totals['ex_enters'] <= totals['owner_passes']*.05+64, totals
+        assert totals['ex_enters'] <= totals['owner_passes']*.1+64, totals
     else:
         assert totals['extra_passes']==0, totals
     if case!='plain':

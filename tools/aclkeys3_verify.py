@@ -42,7 +42,7 @@ def main():
     for round_number in range(1, args.rounds + 1):
         first = len(rows)
         for namespace, name in (('db16', 'aclkeys-wake-unit'), ('db0', 'aclkeys-wake-db0-unit')):
-            for mode in ('split', 'fused'):
+            for mode in ('fused', 'fused-rl0'):
                 for atomic in (0, 1):
                     for case in cases:
                         label = f'round-{round_number}-{namespace}-{mode}-a{atomic}-{case}'
@@ -56,7 +56,7 @@ def main():
              'exact admitted/revoked blocking reply'),
             ('no-hold', ['window'], 'owner registration really held')):
             for namespace, name in (('db16', 'aclkeys-wake-unit'), ('db0', 'aclkeys-wake-db0-unit')):
-                for mode in ('split', 'fused'):
+                for mode in ('fused', 'fused-rl0'):
                     for atomic in (0, 1):
                         for case in cases:
                             run(ROOT / 'build/aclkeys3' / control / name, mode, atomic, case,

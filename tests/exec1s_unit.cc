@@ -14,7 +14,7 @@ struct CoreConcurrencyTest {
             require(server.thread(tid).init_task_inbox_local_fused(), "fused fixture inbox");
         auto& self = server.thread(0);
         FusedExLoop owner;
-        require(owner.init(&server, &self, true), "dormant fused owner initialized");
+        require(owner.init(&server, &self), "dormant fused owner initialized");
         owner.activate_fused();
         Ring peer;
         peer.track_owned_completions();
@@ -67,7 +67,14 @@ struct CoreConcurrencyTest {
         loop.srv_ = &server;
         loop.self_ = &server.thread(server.worker_of_shard(task.shard));
         loop.cached_now_ms_ = now_realtime_ms();
+        Client* completed = nullptr;
+        loop.bind_fused_completion(&completed, [](void* ctx, Client* client) {
+            auto& seen = *static_cast<Client**>(ctx);
+            require(!seen, "publication completion delivered once");
+            seen = client;
+        });
         require(loop.execute(task), "standalone owner task progressed");
+        require(completed == task.client, "publication completed on the local owner");
     }
 };
 }
@@ -223,7 +230,8 @@ void participants(Server& server) {
     const auto watched = key_on(server, 2, "exec1s-watch-order:");
     state = allocate_state(server, client, 0, MultiStateKind::Execute);
     require(state, "watched map allocated");
-    state->watched.push_back({watched, FlatStore::hash_key(Slice(watched)), 2});
+    state->watched.push_back(
+        watch_list_one(2, Slice(watched), 0, &client, client.watch_generation()));
     std::vector<MultiQueuedCommand> watched_queue(1);
     require(
         queued_copy(one.op, watched_queue[0]) && prepare_commands(server, *state, watched_queue),
@@ -289,8 +297,10 @@ void reuse_check(Server& server) {
             require(actual == expected, "newest ownership controls reuse");
             // The constructed prefix has exactly this length. Requiring the
             // positive count also rejects a missing/disabled visit witness.
-            require(counter.record_visits - before == maximum,
-                    "reuse visits the exact newest prefix");
+            // An index of the pending records can skip unrelated ones.
+            const auto visits = counter.record_visits - before;
+            require(visits <= maximum && (visits || !maximum),
+                    "reuse visits no more than the newest prefix");
             bool oracle = false;
             store.atomic_visit_unit_records(hash, key, false, [&](AtomicEntry& e) {
                 oracle = e.plain() && e.group_epoch == &parent.decision.epoch &&
@@ -348,9 +358,12 @@ void blind_group_check(Server& server) {
     auto cancel = [&](ScatterRun& run, MultiExecState* parent = nullptr) {
         if (parent) parent->decision.aborted.store(true);
         run.state->aborted.store(true);
-        for (unsigned i = 0; i < run.state->owner_slots; ++i)
-            while (run.state->owner_record_refs[i].remaining)
-                complete_owner_record_wave(*run.state, i);
+        // Only the slots of participants are constructed.
+        for (unsigned g = 0; g < run.state->nsub; ++g) {
+            const auto owner = server.worker_of_shard(run.state->groups[g].shard);
+            while (run.state->owner_record_refs[server.executor_slot(owner)].remaining)
+                complete_owner_record_wave(*run.state, owner);
+        }
         // Ordinary reclamation, while both the scatter and pending sidecar
         // remain alive. Shutdown would destroy the counter we need to inspect.
         for (unsigned sid = 0; sid < server.nshards(); ++sid)
@@ -373,26 +386,6 @@ void blind_group_check(Server& server) {
         require(run.state->epoch.load() == 0, "MSET group remains undecided");
         witnessed();
         cancel(run, &parent);
-        group_count(server.shard(0).store(), 0);
-    }
-    {
-        ScatterRun run(
-            server,
-            {"EVAL", "redis.call('SET',KEYS[1],'s'); return redis.call('GET',KEYS[2])", "2", a, b});
-        run.phase(ScriptPhase::Pin);
-        run.state->script_cut = server.atomic_snapshot();
-        run.phase(ScriptPhase::Read);
-        run.phase(ScriptPhase::Run);
-        run.state->script_ticket = server.atomic_commit_reserve();
-        run.phase(ScriptPhase::Validate);
-        require(!run.state->script_conflict.load(), "script validates");
-        run.state->script_apply_after_unpin = true;
-        run.phase(ScriptPhase::Unpin);
-        run.phase(ScriptPhase::Apply);
-        require(!run.state->aborted.load(), "script installed its candidate");
-        witnessed();
-        server.atomic_commit_publish();
-        cancel(run);
         group_count(server.shard(0).store(), 0);
     }
     {
@@ -488,9 +481,15 @@ void reclaim_check(Server& server, bool pinned, unsigned snapshot_stage = 0,
         auto client = std::make_unique<Client>(-1);
         client->set_id(910000 + n);
         require(multi_io(server, *client, {"MULTI"}) == "+OK\r\n", "MULTI accepted");
-        require(multi_io(server, *client, {"INCR", a}) == "+QUEUED\r\n" &&
-                    multi_io(server, *client, {"INCR", b}) == "+QUEUED\r\n",
-                "two writes queued");
+        // An EXEC that edits runs in place and leaves no version (0fd69df372) unless a foreign reader
+        // needs one (retirement). A plain SET always leaves one: it copies nothing.
+        const auto value = std::to_string(n);
+        for (const auto& key : {a, b})
+            require(
+                multi_io(server, *client,
+                         retirement ? std::vector<std::string>{"INCR", key}
+                                    : std::vector<std::string>{"SET", key, value}) == "+QUEUED\r\n",
+                "write queued");
         Request request({"EXEC"});
         MultiExecState* state = nullptr;
         require(multi_handle_io(server, *client, request.op, 0, state) == MultiIoAction::Dispatch &&
@@ -511,9 +510,9 @@ void reclaim_check(Server& server, bool pinned, unsigned snapshot_stage = 0,
         require(result == MultiTaskResult::Final, "one-shard EXEC completed without retry");
         CoreConcurrencyTest::reclaim(server, server.shard(0));
         set_state_reply(*state, request.op);
-        require(
-            request.reply() == "*2\r\n:" + std::to_string(n) + "\r\n:" + std::to_string(n) + "\r\n",
-            "exact RYOW result");
+        require(request.reply() == (retirement ? "*2\r\n:" + value + "\r\n:" + value + "\r\n"
+                                               : "*2\r\n+OK\r\n+OK\r\n"),
+                "exact RYOW result");
         if (!pinned)
             require(server.shard(0).store().atomic_live_records() < 8,
                     "decided prefix stays below threshold");
@@ -542,11 +541,14 @@ void reclaim_check(Server& server, bool pinned, unsigned snapshot_stage = 0,
                 require(store.snapshot_mark(0, now), "wave10 capture window opened");
                 server.publish_atomic_read_floor(0, UINT64_MAX);
                 const auto collapses = exec1s_counters[tid].eager_collapses;
-                CoreConcurrencyTest::reclaim(server, server.shard(0));
-                require(store.snapshot_active() && store.atomic_live_records() == pending &&
-                            exec1s_counters[tid].eager_collapses == collapses &&
+                // The capture keeps no version: the mark was taken of settled tables. Eviction
+                // changes keys, and stays out.
+                for (unsigned i = 0; i < 32 && store.atomic_live_records() >= 8; ++i)
+                    CoreConcurrencyTest::reclaim(server, server.shard(0));
+                require(store.snapshot_active() && store.atomic_live_records() < 8 &&
+                            exec1s_counters[tid].eager_collapses > collapses &&
                             store.evict_over_limit() == 0 && store.size() == 2,
-                        "wave10 active capture excludes eager collapse and eviction");
+                        "wave10 cleanup goes on during an active capture, eviction does not");
             } else {
                 server.publish_atomic_read_floor(0, UINT64_MAX);
                 for (unsigned i = 0; i < 32 && store.atomic_live_records() >= 8; ++i)
@@ -624,9 +626,7 @@ void publication_check(Server& server) {
     auto* carrier = client.rob().acquire();
     require(carrier, "publication carrier");
     carrier->spec = request.op.spec;
-    // No actual IO thread consumes this fixture's Done. Keep notification on
-    // the already-queued path, while executing the real owner wrapper.
-    client.retire_queued().store(true);
+    client.set_ifid_thread(server.worker_of_shard(0));
     CoreConcurrencyTest::execute_without_batch(server, multi_make_task(&client, 0, 0, state));
     require(carrier->state.load() == OpState::Done, "expiry EXEC completed outside a task batch");
     require(shard.store().size() == 1 && shard.store().expire_count() == 1,
@@ -648,14 +648,12 @@ int main(int argc, char** argv) {
     }
     require(command_registry_init(false), "registry");
     Config cfg;
-    cfg.wb_policy = 1;  // owner-turn fixture, without policy-2 transport wakeups
     cfg.databases = 1;
     cfg.shards = argc > 4 ? std::atoi(argv[4]) : 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
-    cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.atomic = std::atoi(argv[3]);
     if (name == "incoming") {
         cfg.thread_mode = ThreadMode::Fused;
@@ -664,6 +662,8 @@ int main(int argc, char** argv) {
     Wave10Retirement retirement;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "production topology");
+    fixed_window(
+        server);  // some cases hold 64 transactions open, and no worker loop looks for the room
     command_bind_server(&server);
     if (name.ends_with("-rl")) retirement.arm(server.shard(0).store());
     std::string error;

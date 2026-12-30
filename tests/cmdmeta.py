@@ -173,7 +173,7 @@ def run():
     expect("unknown qualified name control", connection.cmd("COMMAND", "INFO", "nope|nope"),
            [None])
 
-    # Every row below was byte-different before this lane except the explicitly labelled controls.
+    # Every row below was byte-different before this change except the explicitly labelled controls.
     flagged(connection, ["ZADD", "z", "1", "m"], [("z", ["RW", "update"])])
     flagged(connection, ["DEL", "a", "b"],
             [("a", ["RM", "delete"]), ("b", ["RM", "delete"])])

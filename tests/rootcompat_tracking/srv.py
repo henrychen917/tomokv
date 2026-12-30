@@ -12,7 +12,7 @@ SERIAL = 0
 
 
 def geometry_text(name):
-    return {'name': name, **GEOMETRY, 'cores': RUN.args.cores, 'ratio': RUN.args.ratio}
+    return {'name': name, **GEOMETRY, 'cores': RUN.args.cores}
 
 
 class Server:

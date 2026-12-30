@@ -194,7 +194,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
     parser.add_argument("port", type=int)
-    parser.add_argument("--mode", choices=("1s", "2s"), default="2s")
+    parser.add_argument("--mode", choices=('1s',), default='1s')
     parser.add_argument("--pre", action="store_true")
     parser.add_argument("--only")
     args = parser.parse_args()
@@ -202,7 +202,7 @@ def main():
     try:
         assert _lib.thread_mode(battery.admin) == args.mode
         assert battery.atomic() == 1, "txngroup battery requires an atomic-1 boot"
-        for knob in ("key-lb", "client-lb", "flip-auto"):
+        for knob in ("key-lb", "client-lb"):
             assert battery.admin.must("CONFIG", "GET", knob)[1] == b"0", knob
         battery.script_intents_before = battery.counter("script_intents_live")
         for name in ("SMOVE", "LMOVE", "PFMERGE", "RPOPLPUSH-source", "RENAME-source"):

@@ -98,7 +98,7 @@ static void strict3mget_core(const std::string& row) {
     if (row == "strict3mget" || row == "strict3mget-gap") {
         Strict3 s; auto& r = s.client();
         s.parse(r, {{"MGET", s.keys[0], s.keys[1]}, {"SET", s.keys[0], "1"}});
-        require(r.rob().dispatch_id() == 1 && r.rpos() < r.rlen(),
+        require(r.rob().dispatch_id() == 1 && r.has_input(),
                 "MGET-one-instant-gap younger write held ARMED");
         strict3mget_pump(s); strict3mget_reply(s, r, r.rob().at(0));
         require(std::string(r.rob().at(0).reply.data(), r.rob().at(0).reply.size()) ==
@@ -139,7 +139,7 @@ static void strict3mget_core(const std::string& row) {
         Strict3 s; s.pin(0); auto& r = s.client(); auto& w = s.client();
         const auto lean_retries = order::test_strict_lean_retries.load();  // MKOPT lean wave
         s.parse(r, {{"MGET", s.keys[0], s.keys[1]}, {"GET", s.keys[0]}});
-        require(r.rob().dispatch_id() == 1 && r.rpos() < r.rlen(), "retry keeps younger same-key position ARMED");
+        require(r.rob().dispatch_id() == 1 && r.has_input(), "retry keeps younger same-key position ARMED");
         // MKOPT: the lean reader validates when its last fragment completes: a's owner reads
         // first, the write lands, then the other owner completes the wave and round 2 fails.
         s.f.loops[0].drain_tasks(true);

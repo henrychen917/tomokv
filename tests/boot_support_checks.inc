@@ -59,7 +59,7 @@ void presentation() {
     Topology topo;
     require(topo.declare(cpus.c_str()), "resolved topology");
     unsigned cells = 0;
-    for (auto mode : {ThreadMode::Fused, ThreadMode::Split})
+    for (auto mode : {ThreadMode::Fused})
         for (bool armed : {false, true})
             for (unsigned requested : {0u, 1u})
                 for (int reorder : {0, 1})
@@ -81,7 +81,7 @@ void presentation() {
                                         "/fixture.sock";  // configured does not imply bound
                                     const bool fused = mode == ThreadMode::Fused;
                                     require(fused ? state.placed.build_fused(topo, nullptr)
-                                                  : state.placed.build_even(topo, 6, 2),
+                                                  : state.placed.build_fused(topo, nullptr),
                                             "mode placement resolved");
                                     for (unsigned tid = 0; tid < 8; ++tid)
                                         state.workers[tid].owned.resize(fused ? 2
@@ -140,7 +140,7 @@ void presentation() {
                                         "only configured TCP/TLS and actually bound Unix announced");
                                     ++cells;
                                 }
-    require(cells == 256, "complete resolved presentation matrix entered");
+    require(cells == 128, "complete resolved presentation matrix entered");
     std::printf("boot presentation: %u resolved cells, eight placement witnesses each\n", cells);
 }
 
@@ -158,7 +158,7 @@ void probes() {
                         ++opens;
                         require(addr == cfg.bind_addr && p == port && backlog == 37 && defer == tls,
                                 "probe forwarded bind/port/backlog/TLS exactly");
-                        errno = EADDRINUSE;
+                        errno = EACCES;
                         return result;
                     },
                     [&](int fd) {
@@ -172,14 +172,26 @@ void probes() {
                         "success closes once; failure closes nothing");
                 require(ok == (port == 0 || result >= 0),
                         "probe failure returned to original unwind");
-                if (port && result < 0)
-                    require(errno == EADDRINUSE, "probe failure errno retained");
+                if (port && result < 0) require(errno == EACCES, "probe failure errno retained");
             }
+    // A port that is still in use, by a process that has just been killed, is asked for again.
+    for (unsigned busy : {3u, 1000000u}) {
+        unsigned opens = 0;
+        const bool ok = probe_boot_listener(
+            cfg, 16379, false,
+            [&](const char*, uint32_t, uint32_t, bool) {
+                errno = EADDRINUSE;
+                return ++opens > busy ? 43 : -1;
+            },
+            [](int) { return 0; });
+        require(ok == (busy == 3) && (ok ? opens == 4 : opens > 10 && errno == EADDRINUSE),
+                "a port in use is asked for again, and not for ever");
+    }
 }
 
 void stop_gates() {
     // This proves the real rendezvous primitive, not the live caller. Live worker
-    // activation, signal handling and descriptor cleanup are separate mainline proofs.
+    // activation, signal handling and descriptor cleanup are separate maintainer proofs.
     for (bool ready : {false, true}) {
         FusedBootGate gate(8);
         std::atomic<bool> stop{false};

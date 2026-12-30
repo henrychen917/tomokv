@@ -26,7 +26,10 @@ def policy_unit(a):
     source = r'''
 #include <src/net/idle_buffers.h>
 #include <cassert>
-namespace tomo { void multi_session_destroy(MultiSession* p) { assert(!p); } }
+namespace tomo {
+void multi_session_destroy(MultiSession* p) { assert(!p); }
+bool multi_release_idle(MultiSession* p) { assert(!p); return false; }
+}
 int main() {
     tomo::Client c(-1);
     tomo::IdleBuffers policy;
@@ -65,6 +68,38 @@ int main() {
     assert(c.rcap() >= 65536); // cancellation acknowledgement is not a pointer fence
     assert(!policy.visit(c, 121001, false, false));
     assert(c.rcap() == tomo::kRbufInitial);
+    // The slots of 40 commands keep their replies' heaps for the next ones, up to 4 KB each, while the client is
+    // active. They go back when it is silent and nothing of it is under way.
+    auto commands = [&](unsigned count, bool leave) {
+        for (unsigned i = 0; i < count; ++i) {
+            auto* op = c.rob().acquire();
+            op->sink().reserve(1500);
+            op->sink().advance(1500);
+            c.rob().publish();
+            if (!leave || i + 1 < count) op->state.store(tomo::OpState::Done, std::memory_order_release);
+        }
+        c.rob().drain([](tomo::Op&) {});
+    };
+    c.set_last_interaction_s(130);
+    commands(40, false);
+    policy.visit(c, 131000, false, false);
+    assert(c.rob().retained_reply_heap_bytes() >= 40 * 1500);
+    policy.visit(c, 135000, false, true); // a pinned output is no moment for it
+    assert(c.rob().retained_reply_heap_bytes() >= 40 * 1500);
+    policy.visit(c, 135001, false, false);
+    assert(!c.rob().retained_reply_heap_bytes());
+    commands(40, true); // the last one still runs
+    policy.visit(c, 140000, false, false);
+    c.rob().at(c.rob().dispatch_id() - 1).state.store(tomo::OpState::Done, std::memory_order_release);
+    c.rob().drain([](tomo::Op&) {});
+    assert(c.rob().retained_reply_heap_bytes() >= 40 * 1500);
+    // An unpublished frame also has a Free slot. Its argv must survive the visit.
+    auto* frame = c.rob().acquire();
+    for (unsigned i = 0; i < 32; ++i) assert(frame->push_arg(tomo::Slice("arg", 3)));
+    frame->sink().reserve(1500);
+    assert(frame->argument_allocation() && frame->reply.cap() >= 1500);
+    policy.visit(c, 140001, false, false);
+    assert(frame->argument_allocation() && frame->arg(31).n == 3);
 }
 '''
     binary = a.output / 'policy-unit'

@@ -1,9 +1,16 @@
-// CD4.9. Included after multi.inc; no changes to command ordering or claim lifetimes.
+// Included after multi.inc; no changes to command ordering or claim lifetimes.
 namespace tomo {
 namespace {
 thread_local WatchMutationScope* watch_mutation_scope = nullptr;
 thread_local WatchEffectScope* watch_effect_scope = nullptr;
+constinit thread_local bool* log_effect = nullptr;  // of the command that runs, with the log on
 }
+void log_record_effect() {
+    if (log_effect) *log_effect = true;
+}
+bool log_effect_wanted() { return log_effect; }
+LogEffectScope::LogEffectScope(bool* changed) : previous_(log_effect) { log_effect = changed; }
+LogEffectScope::~LogEffectScope() { log_effect = previous_; }
 WatchEffectScope::WatchEffectScope(Shard& shard, bool& modified)
     : shard_(&shard), modified_(&modified), previous_(watch_effect_scope) {
     watch_effect_scope = this;
@@ -35,6 +42,7 @@ WatchMutationScope::~WatchMutationScope() {
     watch_mutation_scope = previous_;
 }
 void watch_record_modified(Shard& shard, Slice key) {
+    log_record_effect();
     if (watch_effect_scope && watch_effect_scope->shard_ == &shard)
         *watch_effect_scope->modified_ = true;
     if (!shard.has_watches()) return;
@@ -43,12 +51,13 @@ void watch_record_modified(Shard& shard, Slice key) {
         shard.watch_write_committed(key);
         return;
     }
-    if (scope->token_) {
+    if (scope->token_ && scope->epoch_) {
+        shard.watch_prune_stale(watch_key_name(key));
         shard.watch_reserve_write(key, scope->writer_, 0, scope->token_, scope->epoch_,
                                   scope->aborted_, scope->refs_);
         return;
     }
-    shard.watch_write_committed(key);
+    shard.watch_write_committed(key, scope->token_);
 }
 void watch_execute_handler(Shard& shard, Op& op) {
     WatchMutationScope scope(shard);
@@ -56,14 +65,13 @@ void watch_execute_handler(Shard& shard, Op& op) {
 }
 ScatterTaskResult watch_execute_scatter(const Task& task, Shard& shard, Op& op, uint32_t owner) {
     ScatterState& state = *task.scatter;
-    // CD5.5: a bare atomic pop changes its selected key live in phase two and draws a commit
-    // ticket only when AOF records it, so a reservation tied to its epoch could never decide (a
-    // lost update, and a reservation that outlives every watcher). Like LPOP, its WATCH effect
-    // is immediate. EXEC children still decide with their parent.
-    const bool deferred =
-        state.multi_child || (state.atomic_group && !(state.atomic_pop && state.phase == 2));
-    WatchMutationScope scope(shard, deferred ? &state : nullptr, publish_epoch(state),
-                             publish_aborted(state), &state.watch_refs, task.client);
+    // A pop over several keys changes the one that it takes from as LPOP does, at once, and so is its
+    // effect on WATCH: also when it holds claims. EXEC children still decide with their parent.
+    const bool at_once = state.atomic_pop && !state.multi_child;
+    const bool unit = state.multi_child || state.atomic_group;
+    WatchMutationScope scope(shard, unit ? &state : nullptr,
+                             at_once ? nullptr : publish_epoch(state), publish_aborted(state),
+                             &state.watch_refs, task.client);
     const auto result = xshard_execute(task, shard, op, owner);
     if (result != ScatterTaskResult::Complete) return result;
     // MSET's hot install loop stays unchanged. Its per-owner completion status

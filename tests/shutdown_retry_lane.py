@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shutdown write into an exited worker's TLS through its EXEC retry lane (found by lane onewave11).
+"""Shutdown write into an exited worker's TLS through its EXEC retry lane (found by regression).
 
 Every worker publishes the address of its thread-local multi_retry_signal.pending in its retry lane
 once (multi_bind_retry_lane) and never withdraws it. In the single-database image

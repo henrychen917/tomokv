@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build-only source mutants and bounded serverless assertions; never start a server."""
+import source_tokens as cpp
 import argparse
 from pathlib import Path
 import re
@@ -8,8 +9,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = {
-    'scope': ('src/core/ex_loop.h', 'client_work.emplace(*loop->srv_, loop->self_->id());',
-              '(void)loop;', 'scope', 'cmdtax R7 timed batch owns client scope'),
+    'scope': ('src/core/reorder.cc', '\n    Server::ClientWorkScope client_work(*srv_, self_->id());',
+              '', 'scope', 'cmdtax R7 timed batch owns client scope'),
     'retire': ('src/net/wb.h', 'if (TrackOutput || (limit_refresh && output_limit_armed(c)))',
                'if (TrackOutput)', 'retire', 'cmdtax retirement limit refresh closes before send'),
     'stale': ('src/net/wb.h', 'const uint8_t armed = limit_armed_->load',
@@ -23,8 +24,8 @@ MUTANTS = {
     'escalate': ('src/core/ex_loop.h', 'loop->slowlog_state_.escalate_batches = kSlowlogEscalateBatches;',
                  'loop->slowlog_state_.escalate_batches = 0;', 'slowlog',
                  'cmdtax slow multi batch escalates without retrospective entries'),
-    'local': ('src/core/io_loop.h', 'if (read_local_enabled) {\n                    read_local_demotion.emplace();',
-              'if (true) {\n                    read_local_demotion.emplace();', 'local',
+    'local': ('src/core/read_local_parse.inc', 'if (read_local_enabled) {',
+              'if (true) {', 'local',
               'cmdtax local off constructs no plan'),
 }
 
@@ -37,7 +38,7 @@ if a.action == 'emit':
     shutil.copytree(ROOT / 'src', target / 'src', dirs_exist_ok=True)
     file, old, new, _, _ = MUTANTS[a.name]
     path = target / file
-    text = path.read_text()
+    text = str(cpp.original(path))
     assert text.count(old) == 1, (a.name, text.count(old))
     path.write_text(text.replace(old, new))
 else:

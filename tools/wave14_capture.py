@@ -36,7 +36,6 @@ def undefined_symbol(obj, role):
 p = argparse.ArgumentParser()
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--objects', type=Path, default=ROOT/'build')
-p.add_argument('--split', action='store_true')
 p.add_argument('--symbols-only', action='store_true', help='validate linker anchors without compiling')
 a = p.parse_args()
 a.output = a.output.resolve(); a.objects = a.objects.resolve()
@@ -47,8 +46,8 @@ if a.symbols_only:
         print(ns, undefined_symbol(prefix/'src/snapshot/snapshot.o', 'function_snapshot_save'),
               undefined_symbol(prefix/'src/cmd/functions.o', 'append_function_journal'))
     raise SystemExit(0)
-image = a.objects / ('tomokv-split' if a.split else 'tomokv')
-recipe = subprocess.check_output(['make', '-n', 'TOMO_SPLIT_BUILD='+str(int(a.split)), 'BUILD_ROOT='+str(a.objects),
+image = a.objects / 'tomokv'
+recipe = subprocess.check_output(['make', '-n', 'BUILD_ROOT='+str(a.objects),
     '-W', str(a.objects/'src/main.o'), 'all'], text=True)
 link = shlex.split(next(line for line in recipe.splitlines()
     if ' -o '+str(image)+' ' in line))
@@ -64,7 +63,6 @@ for ns in ('normal', 'db0'):
                str(ROOT/'tests/wave14_capture_hook.cc'), '-o', str(obj)]
     command += ['-DTOMO_WAVE14_SAVE_SYMBOL=' + json.dumps(symbol),
                 '-DTOMO_WAVE14_JOURNAL_SYMBOL=' + json.dumps(journal)]
-    if a.split: command += ['-DTOMO_SPLIT_BUILD=1']
     if ns == 'db0': command += ['-DTOMO_SINGLE_DATABASE=1', '-Dtomo=tomo_db0']
     subprocess.run(command, check=True); commands.append(command)
     link += [str(obj), '-Wl,--wrap='+symbol]

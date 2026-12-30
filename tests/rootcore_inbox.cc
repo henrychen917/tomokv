@@ -1,6 +1,7 @@
 // Real producer/take races. The copied header exposes storage for setup and
 // observation only; posting and masked drains are the production methods.
 #include "src/core/thread.h"
+#include "tests/post_from.h"
 #include <barrier>
 #include <cassert>
 #include <thread>
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
     const bool transfer = kind == "transfer", client = kind == "client";
     auto owner = std::make_unique<ThreadCtx>();
     owner->init(1, Role::Ifid, 2, 0);
-    if (!owner->init_task_inbox_local_fused()) return 2;
+    if (!owner->init_task_inbox_local_fused() || !owner->prepare_transfer_mapping()) return 2;
     auto& mask = client     ? owner->client_notify_
                  : transfer ? owner->transfer_notify_
                             : owner->task_notify_;
@@ -47,7 +48,7 @@ int main(int argc, char** argv) {
             for (unsigned k = 0; k < (i % 64); ++k) pressure[k * 8] = i;
             bool ok = false;
             if (client)
-                ok = owner->post_client(0, nullptr, ring, signals);
+                ok = post_from<Door::Client>(*owner, 0, nullptr, ring, signals);
             else if (transfer)
                 ok = owner->post_client_transfer(0, ClientTransfer{}, ring, signals);
             else if (kind == "task")

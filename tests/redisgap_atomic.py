@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Manual regression for `git show v1.0:FIXREDIS.md`; requires a fresh DEBUG-enabled split server.
+"""Manual FIXREDIS.md regression for a fresh DEBUG-enabled fused server.
 
-Geometry: eight server cores, --shards 16 --ratio 6:2 --atomic 1.
-The foreign-guard arm reproduces the old abandonment row's false positive; the
-same-connection guard must force rejection. The final arm proves a candidate
-was installed before abandonment and stays invisible to both readers.
+Use eight workers, --shards 16 --atomic 1 --read-local 0 --key-lb 0 --client-lb 0.
+A foreign read can miss a guard above the safe watermark. MSETNX now tests
+the latest value under key claims and must refuse either writer's guard.
+Also prove success without the guard and invisibility after installation
+and abandonment.
 
 Run directly against an owned server; this script never starts or stops one.
 Every window has a bounded fresh-state arming budget. A missing witness fails.
@@ -21,6 +22,41 @@ if len(sys.argv) != 3:
     raise SystemExit("usage: redisgap_atomic.py <host> <port>")
 host, port = sys.argv[1], int(sys.argv[2])
 admin = _lib.Conn(host, port, timeout=15)
+
+def worker(conn):
+    return conn.must('DEBUG', 'IO-THREAD')
+
+def client(clients, wanted):
+    conn = _lib.landed(lambda: _lib.Conn(host, port, timeout=15), worker, wanted)
+    clients.append(conn)
+    return conn
+
+def placement(prefix, block_guard):
+    # COMMIT-DELAY stalls one whole worker. Keep INFO on a different one.
+    # For a read cut leave both data owners free. For an abandonment block
+    # only the guard owner so the other can install before the veto.
+    control = worker(admin)
+    topo = _lib.topology(admin)
+    buckets = {}
+    prefix = f'{prefix}:{time.time_ns()}'
+    for key, shard, owner in _lib.probe_keys(admin, prefix, topo):
+        if owner == control:
+            continue
+        buckets.setdefault(owner, {}).setdefault(shard, []).append(key)
+        if len(buckets) < (2 if block_guard else 3) or len(buckets[owner]) < 2:
+            continue
+        keys = [k for group in buckets[owner].values() for k in group]
+        if block_guard and len(keys) < 3:
+            continue
+        hold = [group[0] for group in buckets[owner].values()][:2]
+        others = [next(iter(groups.values()))[0] for tid, groups in buckets.items() if tid != owner]
+        guard = next(k for k in keys if k not in hold) if block_guard else others[1]
+        geometry = _lib.shards_of(admin, [guard, others[0]] + hold)
+        (_, a), (_, b), (s, h), (t, h2) = geometry
+        assert a != b and s != t and h == h2 and h != b and (h == a) == block_guard, geometry
+        assert control not in (a, b, h), geometry
+        return [guard, others[0]], hold, geometry
+    raise AssertionError('no independent workers for the guard, candidate and commit delay')
 
 def release(clients, *commands):
     # Attempt every disarm and close even if one cleanup command fails.
@@ -49,19 +85,11 @@ def installed_abort():
         row = {'trial': trial, 'case': 'installed-aborted'}
         try:
             before = drain()
-            buckets = _lib.owner_buckets(admin, 'audit-abort:%d' % time.time_ns(), per_owner=64)
-            owners = sorted(owner for owner, keys in buckets.items() if len(keys) >= 64)[:2]
-            a, b = [buckets[owner] for owner in owners]
-            ap = _lib.shards_of(admin, a)
-            guard, candidate = a[0], b[0]
-            hold = [a[1], next(a[i] for i in range(2, len(a)) if ap[i][0] != ap[1][0])]
-            geometry = _lib.shards_of(admin, [guard, candidate] + hold)
-            assert geometry[0][1] != geometry[1][1]
-            assert geometry[2][1] == geometry[3][1] == geometry[0][1]
-            assert geometry[2][0] != geometry[3][0]
+            (guard, candidate), hold, geometry = placement('audit-abort', block_guard=True)
             row['geometry'] = geometry
-            holder, writer, foreign = [_lib.Conn(host, port, timeout=15) for _ in range(3)]
-            clients += [holder, writer, foreign]
+            holder = client(clients, geometry[2][1])
+            writer = client(clients, geometry[1][1])
+            foreign = client(clients, geometry[1][1])
             assert writer.must('SET', guard, 'guard') == b'OK'
             admin.must('DEBUG', 'ATOMIC-COMMIT-DELAY', 1000000)
             holder.send('MSET', hold[0], 'holder', hold[1], 'holder')
@@ -111,8 +139,9 @@ def installed_abort():
 
 try:
     server = _lib.info(admin, 'server')
-    assert (server['thread_mode'], server['shards'], server['io_threads'],
-            server['ex_threads']) == ('2s', '16', '6', '2'), server
+    assert server['thread_mode'] == '1s' and server['shards'] == '16', server
+    for field in ('fused_threads', 'client_threads', 'owner_threads'):
+        assert server[field] == '8', (field, server[field])
     assert admin.must('CONFIG', 'GET', 'maxmemory') == [b'maxmemory', b'0']
     assert admin.must('CONFIG', 'GET', 'maxmemory-policy') == [b'maxmemory-policy', b'noeviction']
     admin.must('CONFIG', 'SET', 'atomic', 1)
@@ -126,19 +155,17 @@ try:
             row = {'own_guard': own_guard, 'trial': trial}
             try:
                 before = drain()
-                buckets = _lib.owner_buckets(admin, 'audit-cut:%d' % time.time_ns(), per_owner=64)
-                owners = sorted(owner for owner, keys in buckets.items() if len(keys) >= 64)[:2]
-                a, b = [buckets[owner] for owner in owners]
-                bp = _lib.shards_of(admin, b)
-                keys = [a[0], b[0]]
-                hold = [b[1], next(b[i] for i in range(2, len(b)) if bp[i][0] != bp[1][0])]
-                geometry = _lib.shards_of(admin, keys + hold)
-                assert geometry[0][1] != geometry[1][1]
-                assert geometry[2][1] == geometry[3][1] == geometry[1][1]
-                assert geometry[2][0] != geometry[3][0]
+                keys, hold, geometry = placement('audit-cut', block_guard=False)
                 row['geometry'] = geometry
-                reader, holder, writer = [_lib.Conn(host, port, timeout=15) for _ in range(3)]
-                clients += [reader, holder, writer]
+                reader = client(clients, worker(admin))
+                holder = client(clients, geometry[2][1])
+                writer = client(clients, geometry[0][1])
+                busy = {worker(admin), *(owner for _, owner in geometry)}
+                witness = client(clients, lambda tid: tid not in busy)
+                # The first fan-out on a fresh connection records all writes
+                # already drawn. Start that history before the delayed ticket.
+                for conn in (writer, witness):
+                    assert conn.must('MGET', *keys) == [None, None]
                 admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', 4000000)
                 reader.raw(_lib.encode('MGET', *keys) + _lib.encode('PING'))
                 time.sleep(.03)
@@ -157,6 +184,8 @@ try:
                     row.update(outcome='clean-miss', reason='old cut did not retain DEL')
                     print('ATOMIC_CUT ' + json.dumps(row), flush=True)
                     continue
+                # The first snapshot retains its captured deadline.
+                admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', 0)
                 admin.must('DEBUG', 'ATOMIC-COMMIT-DELAY', 1000000)
                 windows = pinned['atomic_commit_windows']
                 holder.send('MSET', hold[0], 'holder', hold[1], 'holder')
@@ -165,23 +194,24 @@ try:
                 t = time.monotonic()
                 assert target.must('SET', keys[0], 'guard') == b'OK'
                 row['guard_set_seconds'] = time.monotonic() - t
+                # Only the read takes a finite cut. The write checks the
+                # guard under claims even when that cut cannot see it yet.
+                cut = witness.must('MGET', *keys)
                 guarded = stats()
                 row['windows_delta'] = guarded['atomic_commit_windows'] - windows
+                row['commit_holds_delta'] = guarded['atomic_commit_holds'] - pinned['atomic_commit_holds']
                 row['pinned_before_holder'] = pinned['atomic_pending_entries']
                 row['guarded_pending'] = guarded['atomic_pending_entries']
-                # The holder owns B only; the guard owner must finish a ticket while B holds
-                # the safe watermark back. A miss is discarded only after complete cleanup.
-                if not row['windows_delta']:
+                if not row['windows_delta'] or not row['commit_holds_delta']:
                     row['outcome'] = 'clean-miss'
                     print('ATOMIC_CUT ' + json.dumps(row), flush=True)
                     continue
-                assert target.must('GET', keys[0]) == b'guard'
+                assert cut == [None, None], (row, cut)
                 value = b'candidate:' + b'x' * 512
                 writer.raw(_lib.encode('MSETNX', keys[0], value, keys[1], value) +
                            _lib.encode('MGET', *keys))
-                # Retain the first snapshot's captured deadline but avoid delaying this MGET.
-                admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', 0)
                 verdict, values = writer.read(), writer.read()
+                assert target.must('GET', keys[0]) == b'guard'
                 assert holder.read() == b'OK'
                 assert reader.read() == [None, None]
                 assert reader.read() == b'PONG'
@@ -189,13 +219,14 @@ try:
                 after = stats()
                 row.update(reply=verdict, values=[None if v is None else v[:32].decode() for v in values],
                            final=[None if v is None else v[:32].decode() for v in final],
-                           commit_holds_delta=after['atomic_commit_holds']-guarded['atomic_commit_holds'],
                            evicted_delta=after['evicted_keys']-before['evicted_keys'])
-                assert row['commit_holds_delta'] > 0 and row['evicted_delta'] == 0, row
-                if own_guard:
-                    assert verdict == 0 and values == [b'guard', None] and final == values, row
-                else:
-                    assert verdict == 1 and values == [value, value] and final == values, row
+                assert row['evicted_delta'] == 0, row
+                assert verdict == 0 and values == [b'guard', None] and final == values, row
+                # Refusing every MSETNX would also pass the two guarded cases.
+                admin.must('DEBUG', 'ATOMIC-COMMIT-DELAY', 0)
+                assert writer.must('DEL', keys[0]) == 1
+                assert writer.must('MSETNX', keys[0], value, keys[1], value) == 1
+                assert writer.must('MGET', *keys) == [value, value] == admin.must('MGET', *keys)
                 row['outcome'] = 'witnessed'
                 row['seconds'] = time.monotonic() - started
                 rows.append(row)
@@ -207,6 +238,6 @@ try:
                 release(clients, ('ATOMIC-COMMIT-DELAY', 0), ('ATOMIC-FANOUT-DEFER', 0))
         assert witnessed, ('cut window never witnessed', own_guard)
     installed_abort()
-    print('ATOMIC_CUT PASS foreign successful commit, own rejection, installed-aborted invisibility', flush=True)
+    print('ATOMIC_CUT PASS foreign cut, both guard rejections, unguarded commit, installed-aborted invisibility', flush=True)
 finally:
     release([admin], ('TRIPWIRE', 'DISARM'))

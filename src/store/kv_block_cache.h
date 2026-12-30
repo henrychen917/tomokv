@@ -3,17 +3,20 @@
 // be replaced rather than overwritten; its displaced storage becomes reusable after QSBR grace.
 // Each physical owner's cache serves all its shards. take uses the executing owner's sink, and
 // reclaim offers blocks to the cache in the store's current sink (read_local_cache_put). A handoff
-// therefore rebinds the sink only after the source's deferred queue is empty: flip_quiesced gates
-// LB/FLIP ExDrain acknowledgement. No old-owner retirement may survive to splice the destination's
+// therefore rebinds the sink only after the source's deferred queue is empty: owner_quiesced gates
+// LB ExDrain acknowledgement. No old-owner retirement may survive to splice the destination's
 // free list from the wrong thread. Cached memory is unreachable by readers before any FreeBlock write.
 //
 // A per-owner cache shares its head array and byte gauge across the owner's shards, matching
 // jemalloc's thread-local reuse scope. It owns no live KvObj and does not shorten reader lifetimes.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <new>
 #include "../base/alloc.h"
 #include "kvobj.h"
 #include "read_local_reclaim.h"
@@ -45,6 +48,11 @@ inline uint32_t kv_block_class(size_t allocation) {
 // corruption and an admitted duplicate of the class head abort. Relaxed byte-gauge stores allow INFO samples,
 // but do not publish list contents. Call release_all before destroying this aggregate.
 struct KvBlockCache {
+    // Optional sidecar on a physical owner. Legacy synchronous test sinks
+    // have no deferred byte debt and keep their one-slot availability hook.
+    // `lifted`: the memory limit does not apply (FlatStore::memory_limit_lifted).
+    bool (*preflight)(void*, uint32_t slots, size_t bytes, bool lifted) = nullptr;
+
     // The list node is written OVER the retired object; a block is either a live KvObj or a node,
     // never both. 16 bytes, so any class this cache accepts can hold one.
     struct FreeBlock {
@@ -56,12 +64,22 @@ struct KvBlockCache {
     // to the allocator, including large collection headers or strings with huge keys.
     static constexpr uint32_t kClasses = 48;
 
-    // Two blocks per retired external string. 8 MiB absorbs a full 4096-entry
-    // wave at 1 KiB plus headers, with room for rotation overlap. Larger classes
-    // remain eligible but share this hard owner bound.
+    // Standalone sinks still use the legacy admission ceiling. Bound owners
+    // additionally enforce the graced byte window and their available credit.
     static constexpr uint32_t kMaxNodesPerClass = 2 * kReadLocalRetireRingCapacity;
     static constexpr size_t kMaxBytes = 8 * 1024 * 1024;
-    enum Counter { AllocObject, AllocExternal, Takes, Puts, RejectBound, Frees, WriteHints, StringReclaims, KeyHints, Count };
+    enum Counter {
+        AllocObject,
+        AllocExternal,
+        Takes,
+        Puts,
+        RejectBound,
+        Frees,
+        WriteHints,
+        StringReclaims,
+        KeyHints,
+        Count
+    };
     std::atomic<uint64_t> counters[Count]{};
     uint64_t owner_counters[Count]{};
     void count(Counter c) { ++owner_counters[c]; }
@@ -89,30 +107,175 @@ struct KvBlockCache {
         count(Frees);
         free_sized(block, allocation);
     }
-    // Retirement metadata is owner-private, bounded by the retire ring plus the one
-    // producer which can force that ring to drain. No published object is modified.
+    // These records are named by the auxiliary field of outstanding entries.
+    // Extend in stable slabs before admitting a larger ring. The base spare
+    // covers a post-unlink handoff from a caller without a preflight.
     struct StringRetirement {
-        size_t capacity = 0;
+        // Free records have no capacity. The space this saves on the
+        // base slab pays for the whole direct return path below.
+        union {
+            size_t capacity = 0;
+            StringRetirement* next;
+        };
         void* external = nullptr;
         size_t external_bytes = 0;
         const char* borrow = nullptr;
         KvBlockCache* cache = nullptr;
-        uint32_t next = UINT32_MAX;
+    };
+
+    // The first graced blocks of each class stay in owner-local descriptors.
+    // Avoid writing a link into a cold value and chasing it again at SET.
+    // Overflow remains intrusive. LIFO makes the representation a function
+    // of depth, with identical class checks, eviction and prefetch order.
+    struct Direct : FreeBlock {
+        void* memory;
+    };
+    static constexpr size_t kDirect =
+        kReadLocalRetireRingCapacity * sizeof(void*) / (kClasses * sizeof(Direct));
+    Direct ready[kClasses][kDirect];
+    static_assert(sizeof(ready) <= sizeof(void*) * kReadLocalRetireRingCapacity);
+
+    void* address(FreeBlock* block, uint32_t depth) const {
+        return history && depth <= kDirect ? static_cast<Direct*>(block)->memory : block;
+    }
+    FreeBlock* top(uint32_t cls) const {
+        return heads[cls] ? static_cast<FreeBlock*>(address(heads[cls], class_nodes[cls]))
+                          : nullptr;
+    }
+    void link(uint32_t cls, void* memory, size_t allocation) {
+        if (history && !heads[cls]) {
+            last_use[cls] = completed + 1;
+            const auto expiry = last_use[cls] + window;
+            if (expiry < next_expiry) next_expiry = expiry;
+        }
+        FreeBlock* block;
+        if (history && class_nodes[cls] < kDirect) {
+            auto& cell = ready[cls][class_nodes[cls]];
+            cell.memory = memory;
+            block = &cell;
+        } else {
+            block = static_cast<FreeBlock*>(memory);
+        }
+        block->next = heads[cls];
+        block->allocation = allocation;
+        heads[cls] = block;
+        ++class_nodes[cls];
+    }
+
+    struct Extension {
+        std::unique_ptr<StringRetirement[]> records;
+        std::unique_ptr<Extension> older;
     };
     StringRetirement string_retirements[kReadLocalRetireRingCapacity + 1]{};
-    uint32_t retirement_used = 0, retirement_free = UINT32_MAX;
+    uint32_t retirement_used = 0;
+    StringRetirement* retirement_free = nullptr;
+    StringRetirement* acquired = nullptr;
+    std::unique_ptr<Extension> extensions;
     StringRetirement* acquire_retirement() {
-        uint32_t i = retirement_free;
-        if (i != UINT32_MAX) retirement_free = string_retirements[i].next;
-        else {
+        if (retirement_free) {
+            acquired = retirement_free;
+            retirement_free = acquired->next;
+        } else {
             if (retirement_used == kReadLocalRetireRingCapacity + 1) std::abort();
-            i = retirement_used++;
+            acquired = &string_retirements[retirement_used++];
         }
-        return &string_retirements[i];
+        return acquired;
+    }
+    size_t retirement_bytes(size_t auxiliary) {
+        if (!acquired || auxiliary != reinterpret_cast<size_t>(acquired)) return auxiliary;
+        const auto* record = acquired;
+        acquired = nullptr;
+        return record->capacity + (record->external ? record->external_bytes : 0);
     }
     void release_retirement(StringRetirement* record) {
+        if (record == acquired) acquired = nullptr;
         record->next = retirement_free;
-        retirement_free = static_cast<uint32_t>(record - string_retirements);
+        retirement_free = record;
+    }
+
+    // The queue owns this optional cache. INFO reads gauges only. Pending
+    // objects, detached tables and already reusable storage are disjoint.
+    std::atomic<size_t> pending_bytes{0}, resize_bytes{0};
+    std::atomic<uint64_t> pending_since_ns{0};
+    std::atomic<uint32_t> capacity{kReadLocalRetireRingCapacity};
+    std::atomic<uint64_t> denied_growth{0};
+    size_t base_history[kReadLocalRetireRingCapacity]{};
+    std::unique_ptr<size_t[]> larger_history;
+    size_t* history = nullptr;
+    size_t current_bytes = 0, graced_bytes = 0, headroom = kMaxBytes;
+    uint32_t window = kReadLocalRetireRingCapacity;
+    uint64_t completed = 0;
+    uint64_t last_use[kClasses]{};
+    uint64_t next_expiry = UINT64_MAX;
+
+    void bind_ring() { history = base_history; }
+    bool double_window() {
+        auto extra = std::unique_ptr<Extension>(new (std::nothrow) Extension);
+        if (!extra) return false;
+        extra->records.reset(new (std::nothrow) StringRetirement[window]);
+        std::unique_ptr<size_t[]> sizes(new (std::nothrow) size_t[2 * window]{});
+        if (!extra->records || !sizes) return false;
+        for (uint32_t i = 0; i < window; ++i) {
+            const auto ordinal = completed - 1 - i;
+            sizes[ordinal % (2 * window)] = history[ordinal % window];
+            release_retirement(&extra->records[i]);
+        }
+        extra->older = std::move(extensions);
+        extensions = std::move(extra);
+        larger_history = std::move(sizes);
+        history = larger_history.get();
+        window *= 2;
+        capacity.store(window, std::memory_order_relaxed);
+        return true;
+    }
+    void reset_empty_window() {
+        if (acquired) std::abort();
+        release_all();
+        extensions.reset();
+        retirement_free = nullptr;
+        retirement_used = 0;
+        larger_history.reset();
+        history = base_history;
+        window = kReadLocalRetireRingCapacity;
+        for (auto& n : base_history) n = 0;
+        maintenance_passes = 0;
+        graced_bytes = completed = 0;
+        next_expiry = UINT64_MAX;
+        capacity.store(window, std::memory_order_relaxed);
+    }
+    size_t byte_limit() const {
+        if (!history) return kMaxBytes;
+        return graced_bytes < headroom ? graced_bytes : headroom;
+    }
+    void trim_credit(size_t available) {
+        headroom = available;
+        const auto limit = byte_limit();
+        for (uint32_t i = kClasses; i && bytes.load(std::memory_order_relaxed) > limit;)
+            release_class(--i);
+    }
+    // Charge a completed retirement once, even if both a header and a
+    // separately allocated value are offered, or neither can be cached.
+    void begin_reclaim() {
+        auto& oldest = history[completed & (window - 1)];
+        graced_bytes -= oldest;
+        oldest = 0;
+        current_bytes = 0;
+    }
+    void end_reclaim() {
+        history[completed & (window - 1)] = current_bytes;
+        ++completed;
+        if (bytes.load(std::memory_order_relaxed) > byte_limit()) trim_credit(headroom);
+        if (completed >= next_expiry) {
+            next_expiry = UINT64_MAX;
+            for (uint32_t i = 0; i < kClasses; ++i) {
+                if (!heads[i]) continue;
+                const auto expiry = last_use[i] + window;
+                if (expiry <= completed)
+                    release_class(i);
+                else if (expiry < next_expiry)
+                    next_expiry = expiry;
+            }
+        }
     }
     // Pop-time lookahead preserves the intrusive list's exact LIFO order. Warm the
     // next header while the caller initializes the block just taken. No extra probe.
@@ -136,6 +299,13 @@ struct KvBlockCache {
     // Sample owner-private totals and class activity here, never on individual takes.
     // A class without a successful take for two 1024-pass windows expires.
     void maintain() {
+        if (history) {
+            if (maintenance_passes++ == window - 1) {
+                maintenance_passes = 0;
+                publish_counters();
+            }
+            return;
+        }
         if (++maintenance_passes != 1024) return;
         maintenance_passes = 0;
         for (uint32_t cls = 0; cls < kClasses; ++cls) {
@@ -151,10 +321,10 @@ struct KvBlockCache {
         while (FreeBlock* block = heads[cls]) {
             heads[cls] = block->next;
 #ifdef TOMO_RL_CACHE_DEBUG
-            dbg_leave(block, block->allocation, cls);
+            dbg_leave(address(block, class_nodes[cls]), block->allocation, cls);
 #endif
             remaining -= block->allocation;
-            dispose(block, block->allocation);
+            dispose(address(block, class_nodes[cls]--), block->allocation);
         }
         class_nodes[cls] = 0;
         bytes.store(remaining, std::memory_order_relaxed);
@@ -229,7 +399,7 @@ struct KvBlockCache {
         dbg_walk_countdown = 1023;
         uint32_t seen = 0;
         for (FreeBlock* b = heads[cls]; b; b = b->next) {
-            if (!dbg_resident.count(b)) {
+            if (!dbg_resident.count(address(b, class_nodes[cls] - seen))) {
                 std::fprintf(stderr,
                              "\nRLCACHE-VIOLATION %s: class %u list holds non-resident block %p at "
                              "depth %u (cache %p)\n",
@@ -282,25 +452,72 @@ struct KvBlockCache {
         const size_t cached_bytes = bytes.load(std::memory_order_relaxed);
         if (block->allocation != allocation || !class_nodes[cls] || cached_bytes < allocation)
             std::abort();
+        void* memory = address(block, class_nodes[cls]);
 #ifdef TOMO_RL_CACHE_DEBUG
-        dbg_leave(block, allocation, cls);
+        dbg_leave(memory, allocation, cls);
 #endif
         heads[cls] = block->next;
-        hint_next(heads[cls], allocation);
         class_nodes[cls]--;
+        hint_next(top(cls), allocation);
         bytes.store(cached_bytes - allocation, std::memory_order_relaxed);
+        if (history) last_use[cls] = completed;
         ++class_takes[cls];
-        return block;
+        return memory;
+    }
+
+    // A graced string returns one header and optionally one payload.
+    // Share one byte check only when BOTH blocks would be admitted by
+    // put(), in payload-then-header order. link() also arms idle expiry
+    // on first use, identically for single and paired returns.
+    bool return_string(void* header, const StringRetirement& r, size_t ceiling) {
+        if (!history || !ceiling || !eligible(r.capacity)) return false;
+        const auto h = kv_block_class(r.capacity);
+        if (h >= kClasses || class_nodes[h] >= 2 * window) return false;
+        const size_t ext = r.external ? r.external_bytes : 0;
+        const auto v = kv_block_class(ext);
+        if (r.external &&
+            (!eligible(ext) || v == h || v >= kClasses || class_nodes[v] >= 2 * window))
+            return false;
+        const auto held = bytes.load(std::memory_order_relaxed);
+        const auto total = r.capacity + ext;
+        if (held > graced_bytes || held + total > std::min(ceiling, headroom)) return false;
+        if (top(h) == header || (r.external && top(v) == r.external)) std::abort();
+#ifdef TOMO_RL_CACHE_DEBUG
+        dbg_check_owner("return_string");
+        if (r.external) {
+            dbg_walk(v, ext, "return-payload");
+            dbg_enter(r.external, ext, v);
+        }
+        dbg_walk(h, r.capacity, "return-header");
+        dbg_enter(header, r.capacity, h);
+#endif
+        if (r.external) link(v, r.external, ext);
+#ifdef TOMO_RLWRITE_RECLAIM_STORE_WITNESS
+        if (class_nodes[h] >= kDirect) TOMO_RLWRITE_RECLAIM_STORE_WITNESS(header, r.capacity);
+#endif
+        link(h, header, r.capacity);
+        current_bytes += total;
+        graced_bytes += total;
+        bytes.store(held + total, std::memory_order_relaxed);
+        owner_counters[Puts] += 1 + unsigned(r.external != nullptr);
+        return true;
     }
 
     // Post-grace return. `ceiling` is the caller's own admission clause (see kMaxBytes above);
     // false leaves ownership with the caller, which must free or otherwise retain the block.
     bool put(void* memory, size_t allocation, size_t ceiling) {
+        if (history) {
+            current_bytes += allocation;
+            graced_bytes += allocation;
+        }
         if (!eligible(allocation)) return false;
         const uint32_t cls = kv_block_class(allocation);
         if (cls >= kClasses) return false;
-        if (class_nodes[cls] == kMaxNodesPerClass) { count(RejectBound); return false; }
-        const size_t limit = ceiling < kMaxBytes ? ceiling : kMaxBytes;
+        if (class_nodes[cls] >= 2 * window) {
+            count(RejectBound);
+            return false;
+        }
+        const size_t limit = ceiling < byte_limit() ? ceiling : byte_limit();
         const size_t cached_bytes = bytes.load(std::memory_order_relaxed);
         if (allocation > limit - (cached_bytes < limit ? cached_bytes : limit)) {
             count(RejectBound);
@@ -309,17 +526,13 @@ struct KvBlockCache {
         // An immediate double-return would splice the list into a self-loop, which take() would
         // notice later when class_nodes reaches zero with a non-null head. Detect that duplicate
         // immediately on reclamation, before writing the intrusive node.
-        if (heads[cls] == memory) std::abort();
+        if (top(cls) == memory) std::abort();
 #ifdef TOMO_RL_CACHE_DEBUG
         dbg_check_owner("put");
         dbg_walk(cls, allocation, "put-entry");
         dbg_enter(memory, allocation, cls);
 #endif
-        auto* block = reinterpret_cast<FreeBlock*>(memory);
-        block->next = heads[cls];
-        block->allocation = allocation;
-        heads[cls] = block;
-        class_nodes[cls]++;
+        link(cls, memory, allocation);
         bytes.store(cached_bytes + allocation, std::memory_order_relaxed);
         count(Puts);
         return true;

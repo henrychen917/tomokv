@@ -50,7 +50,7 @@ def unknown_or_wrong(subcommand, container):
         subcommand.encode(), container.encode())
 
 
-# Every row below was byte-different from Redis 7.4 before this lane. Keep the odd-looking
+# Every row below was byte-different from Redis 7.4 before this change. Keep the odd-looking
 # generic errors for ACL CAT/GENPASS/LOG and SLOWLOG GET: those subcommands have variadic command
 # metadata in Redis and reject their upper bound inside the container handler.
 CASES = [

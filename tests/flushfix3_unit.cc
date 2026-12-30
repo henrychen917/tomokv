@@ -89,8 +89,9 @@ static void work_case(uint32_t later) {
     const uint64_t visits = atomic_flush_counters.slow_work.load() - before;
     std::printf("WORK slots=%u residents=%u P=%u visits=%llu completed=1\n", slots, residents,
                 later, (unsigned long long)visits);
-    need(visits >= slots + later && visits <= 96ull * (slots + later),
-         "linear work envelope for the fixed-key disjoint family");
+    // The old table is detached whole. What is left is the work for the records after the flush.
+    need(visits >= later && visits <= 96ull * later,
+         "work envelope for the fixed-key disjoint family");
     need(atomic_flush_counters.slow_collapses.load() == collapsed + 1, "one slow collapse");
     need(s.size() == 0, "all old physical values removed");
     s.atomic_flush_release(range);

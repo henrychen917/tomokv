@@ -67,10 +67,14 @@ def main():
     witness=None; after=None
     try:
         deadline=time.monotonic()+35
+        workers=int(before['lb_fused_threads']); first=sorted(seed_shards)[0]
+        owner=next(tid for sid,tid in placement if sid==first)
         while time.monotonic()<deadline and not stop.is_set():
+            # The balancer moves a shard when that pays. This row needs a move for sure.
+            c.cmd('DEBUG','HANDOFF',first,(owner+1)%workers)
             time.sleep(.25); after=_lib.info(c,'all'); now=_lib.shards_of(c,hot)
             moved=[(key,old,new) for key,old,new in zip(hot,placement,now) if old!=new]
-            if moved and int(after['tomokv_keylb_bucket_moves'])>int(before['tomokv_keylb_bucket_moves']):
+            if moved and int(after.get('handoff_moved',0))>int(before.get('handoff_moved',0)):
                 assert int(after['read_local_hash_view_count'])>0, 'hash views disappeared during movement'
                 assert int(after['read_local_hash_hits'])>int(before['read_local_hash_hits']), 'no local hash reads during movement'
                 witness=dict(moved=moved,views=int(after['read_local_hash_view_count']),
@@ -114,7 +118,7 @@ def main():
     assert isinstance(response,Exception), ('fused FLIP unexpectedly accepted',response)
     assert c.must('CONFIG','GET','thread-mode') == [b'thread-mode',b'1s']
     print(json.dumps(dict(status='PASS',witness=witness,workers=rows,
-                         bucket_moves=int(after['tomokv_keylb_bucket_moves'])-int(before['tomokv_keylb_bucket_moves']),
+                         shard_moves=int(after['handoff_moved'])-int(before.get('handoff_moved',0)),
                          local_hash_hits=int(after['read_local_hash_hits'])-int(before['read_local_hash_hits']),
                          moved_key_checks=moved_checks,moved_key_local_hits=moved_hits,
                          fused_flip_rejection=str(response))))

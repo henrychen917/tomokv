@@ -3,7 +3,7 @@
 
 Usage: atomic_plain.py HOST PORT --atomic 0|1 [--case movers|blocking]
        atomic_plain.py --self-test  (serverless harness controls)
-Boot with --atomic MODE --enable-debug-command yes --key-lb 0 --client-lb 0 --flip-auto 0.
+Boot with --atomic MODE --enable-debug-command yes --key-lb 0 --client-lb 0.
 These settings are verified with CONFIG GET; the battery never changes configuration.
 The gate row also runs atomic-survivors-unit plain_0/plain_1: that serverless arm drives
 every caller, including LMPOP/ZMPOP's single-owner phase two (which OFF-HOP cannot park).
@@ -73,7 +73,7 @@ def stale_zero(admin):
 
 def verify_boot(admin, atomic):
     for knob, value in (("atomic", atomic), ("key-lb", "0"),
-                        ("client-lb", "0"), ("flip-auto", "0")):
+                        ("client-lb", "0")):
         reply = admin.must("CONFIG", "GET", knob)
         require(isinstance(reply, list) and len(reply) == 2 and reply[0] == knob.encode(),
                 "CONFIG GET " + knob)
@@ -102,6 +102,17 @@ def witnessed(opened, label):
         raise WindowMiss(label)
 
 
+def commit_overlap(observer, before, blocker, holder):
+    # The probe and INFO are separate connections. INFO can overtake the
+    # probe, so check both pending replies *after* observing its read cut.
+    try:
+        wait_for(lambda: stat(observer, "atomic_commit_holds") > before, True,
+                 "probe never saw a reserved ticket")
+    except WindowMiss:
+        return False
+    return pending(blocker) and pending(holder)
+
+
 def queued(conn, commands):
     expect(conn.must("MULTI"), b"OK", "MULTI")
     for command in commands:
@@ -118,6 +129,9 @@ class Race:
         self.b = next(s for s in sorted(topo.shard_owner)
                       if topo.shard_owner[s] != topo.shard_owner[self.a])
         self.owners = (topo.shard_owner[self.a], topo.shard_owner[self.b])
+        # A shard of a third worker, for a transaction that two workers have to commit together.
+        self.c = next((s for s in sorted(topo.shard_owner) if topo.shard_owner[s] not in self.owners), None)
+        self.uninvolved = set(topo.owners) - set(self.owners) - {topo.shard_owner.get(self.c)}
         self.prefix = "atomicplain:" + str(time.time_ns())
         self.serial = 0
 
@@ -198,7 +212,12 @@ class Race:
         key, other = self.key(self.a), self.key(self.b)
         require(_lib.shards_of(admin, [key, other]) ==
                 [(self.a, self.owners[0]), (self.b, self.owners[1])], "blocking owner geometry")
-        waiter, writer, blocker = self.conn(), self.conn(), self.conn()
+        # The last owner of the unrelated EXEC stalls inside COMMIT-DELAY.
+        # Observe from the writer, away from that delay and the waking pop.
+        # The first request on the probe connection must be the snapshot itself.
+        writer = _lib.landed(self.conn, lambda conn: conn.must("DEBUG", "IO-THREAD"),
+                             lambda tid: tid in self.uninvolved or not self.uninvolved and tid == self.owners[0])
+        waiter, blocker, probe = self.conn(), self.conn(), self.conn()
         is_list = verb in ("BLPOP", "BRPOP", "BLMPOP")
         high = verb in ("BRPOP", "BZPOPMAX")
         with self.held_exec([key, other]) as holder:
@@ -213,16 +232,20 @@ class Race:
             waiter.send(*command)
             wait_for(lambda: stat(admin, "blocked_clients", "CLIENTS"), 1,
                      "waiter did not register")
-            queued(blocker, [("SET", other, "unrelated")])
-            before = stat(admin, "atomic_commit_windows")
+            # On one worker an EXEC edits in place and has no commit of its own to hold open.
+            third = [("SET", self.key(self.c), "unrelated")] if getattr(self, "c", None) is not None else []
+            queued(blocker, [("SET", other, "unrelated"), *third])
+            # A read over two workers sees a ticket that is drawn and not decided, and counts it.
+            probed = ("MGET", self.key(self.a), self.key(self.b))
+            before = stat(admin, "atomic_commit_holds")
             debug(admin, "ATOMIC-COMMIT-DELAY", 600000)
             blocker.send("EXEC")
             time.sleep(0.03)
             push = (("RPUSH", key, "wake", "kept") if is_list else
                     ("ZADD", key, 1, "wake", 2, "kept"))
             expect(writer.must(*push), 2, "wake push acknowledged")
-            opened = (pending(blocker) and pending(holder) and
-                      stat(admin, "atomic_commit_windows") > before)
+            probe.send(*probed)
+            opened = commit_overlap(writer, before, blocker, holder)
             debug(admin, "ATOMIC-COMMIT-DELAY", 0)
             consumed, left, score = (b"kept", b"wake", b"2") if high else (b"wake", b"kept", b"1")
             wanted = ([key.encode(), [consumed]] if verb == "BLMPOP" else
@@ -230,7 +253,8 @@ class Race:
                       [key.encode(), consumed] if is_list else [key.encode(), consumed, score])
             expect(waiter.read(), wanted,
                    f"AT2: {verb} consumes the acknowledged wake push instead of re-parking")
-            expect(blocker.read(), [b"OK"], "unrelated EXEC completed")
+            expect(blocker.read(), [b"OK"] * (1 + len(third)), "unrelated EXEC completed")
+            expect(probe.read(), [None, None], "the probe of the window")
             expect(admin.must("LRANGE" if is_list else "ZRANGE", key, 0, -1), [left],
                    "AT2: unconsumed acknowledged element survives")
             stale_zero(admin)
@@ -299,7 +323,7 @@ def self_test():
 
     class Admin:
         def __init__(self, atomic="0"):
-            self.config = {"atomic": atomic, "key-lb": "0", "client-lb": "0", "flip-auto": "0"}
+            self.config = {"atomic": atomic, "key-lb": "0", "client-lb": "0"}
             self.calls = []
             self.closed = False
             self.reject_debug = False
@@ -338,7 +362,7 @@ def self_test():
                 self.assertIn(f"{count} witnessed races", self.output.getvalue())
 
         def test_wrong_boot_is_a_failure_before_any_race(self):
-            for knob in ("atomic", "key-lb", "client-lb", "flip-auto"):
+            for knob in ("atomic", "key-lb", "client-lb"):
                 admin = Admin()
                 admin.config[knob] = "1"
                 with self.subTest(knob=knob), mock.patch.object(_lib, "Conn", return_value=admin), \
@@ -368,6 +392,14 @@ def self_test():
                     mock.patch.object(time, "sleep"):
                 with self.assertRaisesRegex(WindowMiss, "counter never advanced"):
                     wait_for(lambda: False, True, "counter never advanced")
+
+        def test_commit_overlap_needs_a_live_window_when_the_probe_lands(self):
+            with mock.patch.object(module, "stat", side_effect=[0, 1, 1, 1]), \
+                    mock.patch.object(module, "pending", side_effect=[True, True, False, True, False]), \
+                    mock.patch.object(time, "sleep"):
+                self.assertTrue(commit_overlap(None, 0, None, None))
+                self.assertFalse(commit_overlap(None, 0, None, None))
+                self.assertFalse(commit_overlap(None, 0, None, None))
 
         def attempts(self, failures):
             instances = []
@@ -432,9 +464,15 @@ def self_test():
                             race = Race.__new__(Race)
                             race.admin = mock.Mock()
                             race.a, race.b, race.owners = 0, 1, (6, 7)
-                            race.key = mock.Mock(side_effect=("source", "target"))
+                            race.key = mock.Mock(side_effect=("source", "target", "probe-a", "probe-b"))
                             waiter, writer, blocker, holder = (mock.Mock() for _ in range(4))
-                            race.conn = mock.Mock(side_effect=(waiter, writer, blocker))
+                            probe = mock.Mock()
+                            probe.read.return_value = [None, None]
+                            if method == "blocking":
+                                stack.enter_context(mock.patch.object(_lib, "landed", return_value=writer))
+                                race.conn = mock.Mock(side_effect=(waiter, blocker, probe))
+                            else:
+                                race.conn = mock.Mock(side_effect=(waiter, writer))
 
                             @contextlib.contextmanager
                             def held(keys):
@@ -472,6 +510,9 @@ def self_test():
                                      absent == "holder" and conn is holder)))
                             stack.enter_context(mock.patch.object(module, "stat", side_effect=(
                                 0, 1, 0, 0 if absent == "commit counter" else 1)))
+                            if absent == "commit counter":
+                                # Registration succeeds, then the commit probe times out.
+                                stack.enter_context(mock.patch.object(time, "monotonic", side_effect=(0, 0, 0, 0, 1)))
                             stack.enter_context(mock.patch.object(time, "sleep"))
                             if absent is None:
                                 getattr(race, method)(verb)

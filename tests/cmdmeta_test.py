@@ -23,7 +23,7 @@ import gen_cmdmeta as generator
 import gen_cmddocs as docs_generator
 import cmdmeta_coverage as coverage_check
 
-REDIS = Path(os.environ.get("REDIS74_ROOT", "/tmp/claude-1000/redis74"))
+REDIS = Path(os.environ.get("REDIS74_ROOT", "/opt/redis74"))
 
 
 def surface_fixture():
@@ -34,7 +34,6 @@ def surface_fixture():
         rows.update((child[0], child) for child in parent[9])
     registry = {name.lower().encode() for name in coverage_check.registered_commands()}
     target = {name: row for name, row in rows.items() if name.split(b"|", 1)[0] in registry}
-    target[b"flip"] = generator.local_commands()[0]
     return target, rows
 
 

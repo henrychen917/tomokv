@@ -12,14 +12,18 @@ def instrument(source, output):
     anchor = 'namespace tomo {'
     assert text.count(anchor) == 1
     text = text.replace(anchor, anchor + '\nuint64_t storesize_walk_slots = 0, storesize_walk_objects = 0;\n', 1)
-    for name in ('uint64_t multidb_size(', 'void multidb_stats('):
-        start, _, end = cpp.function_span(text, name.split()[-1][:-1])
+    # Where the walk of each function begins, and the start of what it does with an object.
+    for name, first, visit in (
+            ('multidb_size', 'if constexpr (kSingleDatabase) {\n        shard.store().for_each(count);',
+             'const auto count = [&](KvObj* object) {'),
+            ('multidb_stats', 'shard.store().for_each([&](KvObj* object) {', 'shard.store().for_each([&](KvObj* object) {')):
+        start, _, end = cpp.function_span(text, name)
         body = text[start:end]
-        walk = 'shard.store().for_each([&](KvObj* object) {'
-        assert body.count(walk) == 1, name
-        body = body.replace(walk,
-            'storesize_walk_slots += shard.store().capacity();\n    ' + walk +
-            '\n        ++storesize_walk_objects;', 1)
+        assert body.count(first) == body.count(visit) == 1, name
+        body = body.replace(visit, visit + '\n        ++storesize_walk_objects;', 1)
+        body = body.replace(first.split('\n')[0] if first != visit else visit,
+                            'storesize_walk_slots += shard.store().capacity();\n    ' +
+                            (first.split('\n')[0] if first != visit else visit), 1)
         text = text[:start] + body + text[end:]
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     Path(output).write_text(text)

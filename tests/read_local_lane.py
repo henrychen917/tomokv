@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Armed local-read LANE ADMISSION battery (P128.md).
+"""Armed local-read LANE ADMISSION battery.
 
 Usage: read_local_lane.py HOST PORT
   RL1: read_local_lane.py HOST PORT --mget-fence (also needs --atomic 1)
   boot: --thread-mode 1s --read-local 1 --enable-debug-command yes
-  serverless: read_local_lane.py --self-test [transient|delayed-drain|never-drains|leak-full|leak-quota]
-  RL1 harness: read_local_lane.py --self-test mget-fence[-old|-unarmed|-stale]
+  serverless: read_local_lane.py --self-test [transient|delayed-drain|never-drains|leak-full]
+  RL1 harness: read_local_lane.py --self-test mget-fence[-pending|-old|-unarmed|-stale|-early|-demoted|-wrong]
 
 The fused thread's local-read lane holds kInboxSlots (1024) entries. A connection may pipeline up
 to kRobWindow (64) ops, so a thread that has accepted more than 16 deep-pipelining connections can
@@ -38,7 +38,6 @@ Checks (all counter deltas over this battery's own traffic -- the vacuous-valida
                                                 other check here would be vacuous
   no demote  clean traffic completes 100% locally; the serverless core route fixture also
              observes actual owner publication (zero), independent of telemetry
-  fair share read_local_defer_quota      > 0   the pressure window armed and divided the lane
   local      clean GETs: exact hit count and zero fallbacks; separate mixed-write traffic keeps
              the original >=95% shared-GET floor for legitimate RYOW/sequence fallbacks
   order      every connection receives every reply, in order, with the expected value; the SET
@@ -63,11 +62,12 @@ DRAIN_DEADLINE_S = 2.0
 DRAIN_POLL_S = 0.01
 DRAIN_QUIET_S = 0.05
 REMOVED_KEYS = ("read_local_fallback_lane_full", "read_local_mget_fallback_lane_full",
-                "read_local_mget_generation_retries")
+                "read_local_mget_generation_retries", "read_local_defer_quota",
+                "read_local_fallback_order_fence", "read_local_order_fence_opens",
+                "read_local_hash_fallback_order_fence")
 COUNTERS = ("read_local_hits", "read_local_fallbacks",
-            "read_local_defer_lane_full", "read_local_defer_quota")
-DEFERRALS = ("read_local_defer_lane_full", "read_local_defer_quota")
-FENCE_COUNTERS = ("read_local_fallback_order_fence", "read_local_order_fence_opens")
+            "read_local_defer_lane_full")
+DEFERRALS = ("read_local_defer_lane_full",)
 
 
 def assert_retired_keys_absent(table):
@@ -90,7 +90,66 @@ def counters(conn, names=COUNTERS):
 
 MGET_COUNTERS = ("read_local_mget_local_hits", "read_local_mget_fallbacks",
                  "read_local_mget_fallback_inflight_write",
+                 "read_local_mget_fallback_atomic_pending",
                  "atomic_inflight")
+
+
+def mget_packet():
+    """One send, small enough for loopback. Count recv calls on the wire, before RESP buffering."""
+    from _rlhash import warm
+
+    host, port = _lib.host_port()
+    c = _lib.Conn(host, port, timeout=ROUND_DEADLINE_S)
+    try:
+        keys = ["rl:packet:a", "rl:packet:b"]
+        values = [b"left", b"right"]
+        for key, value in zip(keys, values):
+            c.must("SET", key, value)
+        # read_local_hits includes both MGET and hash commands.
+        names = ("read_local_mget_local_hits", "read_local_hits", "read_local_hash_hits",
+                 "read_local_mget_fallbacks", "read_local_fallbacks", "read_local_hash_fallbacks")
+
+        def check(label, payload, expected, hits):
+            before = counters(c, names)
+            c.sock.sendall(payload)
+            data, pieces = b"", 0
+            while len(data) < len(expected):
+                part = c.sock.recv(len(expected) - len(data))
+                if not part:
+                    raise AssertionError("closed during MGET batch")
+                data += part
+                pieces += 1
+            after = counters(c, names)
+            changes = tuple(after[k] - before[k] for k in names)
+            if data != expected or pieces > 2 or changes != hits + (0, 0, 0):
+                raise AssertionError(f"{label}: {pieces} pieces, {changes} delta, wire={data!r}")
+            print(f"{label}: {pieces} pieces, {hits} local hits")
+
+        for width in (1, 2):
+            payload = b"".join(_lib.encode("MGET", *(keys * 2)[i:i + width]) for i in (0, 1))
+            expected = b"".join(_lib.encode(*(values * 2)[i:i + width]) for i in (0, 1))
+            check(f"MGET {width} x 32", payload * 16, expected * 16, (32, 32, 0))
+
+        # A slow receiver can coalesce separate sends. Independently prove
+        # that the parser attempted to queue a second MGET before draining.
+        c.must("DEBUG", "READ-LOCAL-LANE-CAP", 1)
+        try:
+            before = counters(c, DEFERRALS)
+            c.raw(payload * 16)
+            assert [c.read() for _ in range(32)] == [values, values[::-1]] * 16
+            assert counters(c, DEFERRALS)[DEFERRALS[0]] > before[DEFERRALS[0]], "no queued MGET"
+        finally:
+            c.must("DEBUG", "READ-LOCAL-LANE-CAP", 0)
+
+        key = "rl:packet:hash"
+        c.must("HSET", key, "field", "ok")
+        warm(c, key)
+        pair = _lib.encode("MGET", *keys)
+        payload = pair + _lib.encode("HGET", key, "field") + pair + _lib.encode("GET", keys[0])
+        expected = _lib.encode(*values) + b"$2\r\nok\r\n" + _lib.encode(*values) + b"$4\r\nleft\r\n"
+        check("MGET HGET MGET GET x 8", payload * 8, expected * 8, (16, 32, 8))
+    finally:
+        c.close()
 
 
 def mget_fence():
@@ -98,7 +157,9 @@ def mget_fence():
 
     N disjoint MGETs must complete on the lane BEFORE that MSET can retire. Old RL1 code
     stops at one hit indefinitely; a final N-hit count after reading the replies would not
-    discriminate it. The last MGET conflicts with the held write and must demote for RYOW.
+    discriminate it. Now own_writes_open leaves the conflicting MGET at the parser until
+    the MSET finishes. Its new versions may still be on the pending-key filter while
+    the owners clean up. Only that filter may send the resumed read to the owners.
     No timing race: the latch stays armed through the counter and no-reply assertions.
     """
     host, port = _lib.host_port()
@@ -138,6 +199,7 @@ def mget_fence():
             for attempt in range(3):
                 c = _lib.Conn(host, port, timeout=ROUND_DEADLINE_S, buffering=1 << 16)
                 try:
+                    identity = c.must("CLIENT", "ID")
                     for key in writes:
                         ctl.must("SET", key, b"old")
                     # No writes on c before its first read: prove that the connection arms
@@ -161,8 +223,11 @@ def mget_fence():
                     new = b"new:%d:%d" % (depth, attempt)
                     payload = _lib.encode("MSET", writes[0], new, writes[1], new)
                     payload += b"".join(frames)
-                    payload += _lib.encode("MGET", *writes, shared[0])
-                    expected = [b"OK"] + replies + [[new, new, values[0]]]
+                    # Longer than a clean frame, so the preceding command alone cannot
+                    # account for the final MGET's bytes in CLIENT LIST.
+                    conflict = _lib.encode("MGET", *writes, *shared)
+                    payload += conflict
+                    expected = [b"OK"] + replies + [[new, new, *values]]
                     entered = False
                     with _lib.armed(ctl, "ATOMIC-COMMIT-HOLD", 1):
                         c.sock.sendall(payload)
@@ -174,9 +239,12 @@ def mget_fence():
                             entered |= pending and hits > 0
                             if select.select([c.sock], [], [], 0)[0]:
                                 raise AssertionError("held MSET must prevent every ROB reply retirement")
-                            ryow = (now["read_local_mget_fallback_inflight_write"] -
-                                    base["read_local_mget_fallback_inflight_write"])
-                            if (hits == depth and ryow == 1) or time.monotonic() >= deadline:
+                            parked = False
+                            if hits == depth and pending:
+                                row = ctl.must("CLIENT", "LIST", "ID", identity)
+                                fields = dict(pair.split(b"=", 1) for pair in row.split())
+                                parked = fields[b"cmd"] == b"mget" and int(fields[b"qbuf"]) == len(conflict)
+                            if parked or hits > depth or time.monotonic() >= deadline:
                                 break
                             time.sleep(DRAIN_POLL_S)
                         if entered:
@@ -185,16 +253,25 @@ def mget_fence():
                             if hits != depth:
                                 raise AssertionError("RL1: N MGET lane hits before ROB retirement: "
                                                      "got %d, want %d" % (hits, depth))
-                            if (ryow != 1 or now["read_local_mget_fallbacks"] -
-                                    base["read_local_mget_fallbacks"] != 1):
-                                raise AssertionError("only the conflicting trailing MGET must demote for RYOW")
+                            if not parked:
+                                raise AssertionError("conflicting MGET did not wait at the parser")
+                            if now["read_local_mget_fallbacks"] != base["read_local_mget_fallbacks"]:
+                                raise AssertionError("MGET demoted while the write was held")
                     got = [c.read() for _ in expected]
                     if got != expected:
                         raise AssertionError("MGET pipeline replies/order/RYOW: got %r want %r"
                                              % (got, expected))
                     if entered:
+                        after = counters(ctl, MGET_COUNTERS)
+                        moved = {k: after[k] - base[k] for k in MGET_COUNTERS}
+                        fallbacks = moved["read_local_mget_fallbacks"]
+                        if (fallbacks not in (0, 1) or
+                                moved["read_local_mget_local_hits"] != depth + 1 - fallbacks or
+                                moved["read_local_mget_fallback_atomic_pending"] != fallbacks or
+                                moved["read_local_mget_fallback_inflight_write"] or moved["atomic_inflight"]):
+                            raise AssertionError("unexpected path for resumed MGET: %r" % moved)
                         rep.check("p%d: N lane hits with retirement blocked; ordered replies + RYOW"
-                                  % depth, True, "hits=%d; RYOW demotions=%d" % (hits, ryow))
+                                  % depth, True, "held hits=%d, pending filter=%d" % (hits, fallbacks))
                         break
                 finally:
                     c.close()
@@ -215,7 +292,8 @@ def mget_fence_self_test(trace):
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    if trace not in ("mget-fence", "mget-fence-old", "mget-fence-unarmed", "mget-fence-stale"):
+    if trace not in ("mget-fence", "mget-fence-old", "mget-fence-unarmed", "mget-fence-stale",
+                     "mget-fence-early", "mget-fence-demoted", "mget-fence-pending", "mget-fence-wrong"):
         raise AssertionError("unknown MGET fence trace: %s" % trace)
     stats = dict.fromkeys(MGET_COUNTERS, 0)
     data, clients = {}, []
@@ -231,6 +309,10 @@ def mget_fence_self_test(trace):
             clients.append(self)
 
         def cmd(self, *args):
+            if args == ("CLIENT", "ID"):
+                return len(clients)
+            if args[:3] == ("CLIENT", "LIST", "ID"):
+                return b"cmd=mget qbuf=%d\r\n" % state["qbuf"]
             if args[:2] == ("CONFIG", "GET"):
                 return [args[2].encode(), b"1"]
             if args == ("INFO", "server"):
@@ -243,6 +325,11 @@ def mget_fence_self_test(trace):
                 state["held"] = bool(int(args[2]))
                 if not state["held"]:
                     stats["atomic_inflight"] = 0
+                    if trace in ("mget-fence-pending", "mget-fence-wrong") and state["late_hits"]:
+                        state["late_hits"] -= 1
+                        stats["read_local_mget_fallbacks"] += 1
+                        reason = "atomic_pending" if trace == "mget-fence-pending" else "inflight_write"
+                        stats["read_local_mget_fallback_" + reason] += 1
                     stats["read_local_mget_local_hits"] += state["late_hits"]
                     state["late_hits"] = 0
                 return b"OK"
@@ -274,10 +361,14 @@ def mget_fence_self_test(trace):
                 self.replies[-1][0] = b"old"
             depth = len(reads) - 1
             hits = 1 if trace == "mget-fence-old" else depth
+            if trace == "mget-fence-early":
+                hits += 1
             stats["read_local_mget_local_hits"] += hits
             stats["atomic_inflight"] = 0 if trace == "mget-fence-unarmed" else 1
-            state["late_hits"] = depth - hits
-            if hits == depth:
+            state["qbuf"] = len(_lib.encode(*reads[-1]))
+            state["late_hits"] = len(reads) - hits
+            if trace == "mget-fence-demoted":
+                state["late_hits"] = 0
                 stats["read_local_mget_fallbacks"] += 1
                 stats["read_local_mget_fallback_inflight_write"] += 1
 
@@ -349,7 +440,7 @@ def wait_for_lane_drain(ctl):
     """Return the baseline after both deferral counters stay unchanged for a quiet interval.
 
     All settle replies have already arrived. INFO stability observes the remaining accounting;
-    it cannot prove that an idle lane's cap/quota state is correct. The next measured burst must
+    it cannot prove that an idle lane's cap state is correct. The next measured burst must
     still match the control exactly. A busy counter restarts only the quiet interval, never the
     absolute deadline, and even an INFO read is bounded by the time left.
     """
@@ -443,7 +534,7 @@ def main():
     values = [b"v%d" % i for i in range(DEPTH)]
     for key, value in zip(shared, values):
         ctl.must("SET", key, value)
-    # Retry only an unentered capacity/quota window, on fresh connections each time.
+    # Retry only an unentered capacity window, on fresh connections each time.
     # A reply, liveness or locality failure is immediately fatal; no relaxed tolerance.
     for attempt in range(3):
         conns = [_lib.Conn(host, port, timeout=ROUND_DEADLINE_S, buffering=1 << 16)
@@ -468,18 +559,17 @@ def main():
                                      % (cap, d, reads))
             phases.append(d)
         control, capped, restored = phases
-        if (capped["read_local_defer_lane_full"] > control["read_local_defer_lane_full"]
-                and capped["read_local_defer_quota"] > 0):
+        if capped["read_local_defer_lane_full"] > control["read_local_defer_lane_full"]:
             break
         for c in conns:
             c.close()
     else:
-        raise AssertionError("capacity/quota window never opened after 3 fresh arms: %r" % phases)
+        raise AssertionError("capacity window never opened after 3 fresh arms: %r" % phases)
 
     rep.check("removed INFO keys absent (not zero-valued)", True, ", ".join(REMOVED_KEYS))
     rep.check("clean GETs: exact local completions, zero fallbacks, ordered replies and liveness",
               True, "%d reads in each of control/cap/reset" % reads)
-    rep.check("the CAP fired: capped deferrals > uncapped, fair-share quota > 0", True,
+    rep.check("the CAP fired: capped deferrals > uncapped", True,
               "control=%r capped=%r" % (control, capped))
     restored_pressure = all(restored[k] == control[k] for k in DEFERRALS)
     reset_detail = "control=%r restored=%r" % (control, restored)
@@ -502,19 +592,18 @@ def main():
               "slowest=%.3fs" % slow)
     # Disjoint shared reads stay local while the own-key GET follows its SET.
     rlyow_gets = len(conns) * ROUNDS
-    missing = [k for k in FENCE_COUNTERS if k not in base_table or k not in now_table]
-    fence = int(now_table.get(FENCE_COUNTERS[0], 0)) - int(base_table.get(FENCE_COUNTERS[0], 0))
-    # Diagnostics only (the verdict is unchanged): name the reason of every fallback in this
-    # window. strict3live regression-1 failed with hits=6129 fallbacks=111, i.e. 15 of this
-    # battery's own shared GETs went to their owners, and only the aggregate was recorded.
+    assert_retired_keys_absent(now_table)
+    # The reason of every fallback in this window. A shared GET that meets a SET of another connection in
+    # the same shard while it reads goes to the owner (seq_churn). That is in order, and how often it
+    # happens is a matter of timing, so it does not count here: the share of local reads limits it.
     reasons = {key[len("read_local_fallback_"):]: delta for key, delta in
                ((key, int(now_table[key]) - int(base_table.get(key, 0))) for key in now_table
                 if key.startswith("read_local_fallback_") and now_table[key].isdigit()) if delta}
-    rep.check("mixed key order: shared GETs local >= 95%; no order fence; fallbacks == RYOW GETs",
-              ok and not missing and d["read_local_hits"] >= 0.95 * shared_gets
-              and fence == 0 and d["read_local_fallbacks"] == rlyow_gets,
-              "hits=%d sent=%d order_fence=%d fallbacks=%d RYOW=%d reasons=%s" %
-              (d["read_local_hits"], shared_gets, fence, d["read_local_fallbacks"], rlyow_gets,
+    rep.check("mixed key order: shared GETs local >= 95%; no order fence; other fallbacks == RYOW GETs",
+              ok and d["read_local_hits"] >= 0.95 * shared_gets
+              and d["read_local_fallbacks"] - reasons.get("seq_churn", 0) == rlyow_gets,
+              "hits=%d sent=%d fallbacks=%d RYOW=%d reasons=%s" %
+              (d["read_local_hits"], shared_gets, d["read_local_fallbacks"], rlyow_gets,
                ",".join("%s:%d" % item for item in sorted(reasons.items())) or "none"))
     ctl.must("DEBUG", "READ-LOCAL-LANE-CAP", "0")
     base = counters(ctl)
@@ -540,9 +629,9 @@ def self_test(trace):
         return mget_fence_self_test(trace)
     from unittest.mock import patch
 
-    if trace not in ("transient", "delayed-drain", "never-drains", "leak-full", "leak-quota"):
+    if trace not in ("transient", "delayed-drain", "never-drains", "leak-full"):
         raise AssertionError("unknown serverless trace: %s" % trace)
-    stats = dict.fromkeys(COUNTERS + FENCE_COUNTERS, 0)
+    stats = dict.fromkeys(COUNTERS, 0)
     data = {}
     clock = [0.0]
     state = {"cap": 0, "residue": False, "reset": False, "settled": False}
@@ -572,7 +661,7 @@ def self_test(trace):
                         stats[DEFERRALS[0]] += 1
                     while late_updates and clock[0] >= late_updates[0]:
                         late_updates.pop(0)
-                        stats[DEFERRALS[1]] += 1
+                        stats[DEFERRALS[0]] += 1
                     polls.append((clock[0], tuple(stats[k] for k in DEFERRALS)))
                 return "".join("%s:%d\r\n" % item for item in stats.items()).encode()
             if args[:2] == ("DEBUG", "READ-LOCAL-LANE-CAP"):
@@ -611,8 +700,8 @@ def self_test(trace):
                 stats[key] += 7
             state["residue"] = False
         if state["reset"] and not mixed:
-            if trace in ("leak-full", "leak-quota"):
-                stats[DEFERRALS[trace == "leak-quota"]] += rounds
+            if trace == "leak-full":
+                stats[DEFERRALS[0]] += rounds
             if not state["settled"]:
                 state["settled"] = True
                 if trace == "delayed-drain":
@@ -644,6 +733,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         self_test(sys.argv[2] if len(sys.argv) > 2 else "transient")
     elif len(sys.argv) == 4 and sys.argv[3] == "--mget-fence":
+        mget_packet()
         mget_fence()
     else:
         main()

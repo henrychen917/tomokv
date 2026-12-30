@@ -227,12 +227,12 @@ def inventory(root, path):
     required = set()
     # Overlap is retired; its retained receipt column must stay zero. Keep an
     # independent cross product so deleting a current geometry still fails.
-    for mode, rl, ro in product(("1s", "2s"), (0, 1), (0, 1)):
+    for mode, rl, ro in product(("1s",), (0, 1), (0, 1)):
         for op, depth in product(("GET", "SET"), (1, 32)):
             required.add((mode, rl, 0, ro, op, depth, 512, 1, "-"))
         for op, depth in product(("MGET", "MSET"), (1, 8, 32)):
             required.add((mode, rl, 0, ro, op, depth, 512, 1, "-"))
-    for mode in ("1s", "2s"):
+    for mode in ("1s",):
         for rl in (0, 1):
             required.add((mode, rl, 0, 1, "MIX", 1, 512, 1, "7:1"))
             required.add((mode, rl, 0, 1, "GET", 32, 2048, 1, "-"))
@@ -241,18 +241,14 @@ def inventory(root, path):
             required.add((mode, 1, 0, 1, op, 8, 512, 0, "-"))
         for ro in (0, 1):
             required.add((mode, 0, 0, ro, "REORDER", 8, 512, 1, "8:2"))
-    # Split cells retain their workload coverage with both fused-only knobs off.
-    required = {(mode, 0 if mode == "2s" else rl, ov, 0 if mode == "2s" else ro,
-                 op, depth, conns, atomic, mix)
-                for mode, rl, ov, ro, op, depth, conns, atomic, mix in required}
     if path.name == "netio_cells.txt":
-        # The companion is the exact 32-cell transport product, not the full
+        # The companion is the exact 16-cell transport product, not the full
         # headline cross product. Compare DATA bytes, retaining independent pins.
         originals = [line for line in (root / "tests/headline_cells.txt").read_text().splitlines()
-                     if line.split(" |", 1)[0] in {f"h{i:02}" for i in range(1, 33)}]
+                     if line.split(" |", 1)[0] in {f"h{i:02}" for i in range(1, 17)}]
         expected = [line.replace(" |", "-epoll |", 1) + " | srv=--net-io epoll" for line in originals]
         lines = [line for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
-        require(len(expected) == 32 and lines == expected, "epoll inventory is not the exact 32-cell product")
+        require(len(expected) == 16 and lines == expected, "epoll inventory is not the exact 16-cell product")
     else:
         require(required <= actual, f"full inventory retired {len(required - actual)} required cell geometries")
     for cell in cells:
@@ -998,7 +994,7 @@ def self_test():
         def test_full_product_retains_and_replays_both_passes(self):
             self.receipt = finish(self.root, self.finish_args)
             retained = read_json(self.receipt.parent / "evidence.json")
-            self.assertEqual([len(row["report"]["cells"]) for row in retained["product"]["passes"]], [181, 32])
+            self.assertEqual([len(row["report"]["cells"]) for row in retained["product"]["passes"]], [92, 16])
             from gate_product_evidence import validate_product
             valid = retained["product"]
             mutations = {

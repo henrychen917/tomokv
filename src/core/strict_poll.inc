@@ -124,10 +124,10 @@ bool strict_reported_live() const {
            st.entries[st.reported].generation == st.reported_generation;
 }
 void strict_parked_snapshot(bool force = false) {
-    // The owner clock is already sampled once per pass. Diagnostics name the oldest deferred
+    // The periodic check shares the maintenance clock. Diagnostics name the oldest deferred
     // task on their own cadence; forced only when the set gains its first task or loses it.
     if (!force && cached_now_ms_ < strict_diag_next_ms_) return;
-    strict_diag_next_ms_ = cached_now_ms_ + 1000;
+    strict_diag_next_ms_ = pass_now_ms() + 1000;
     if (!strict_gated_) srv_->strict_iop().parked(self_->id(), 0);
     else {
         auto& st = *strict_state_;
@@ -135,7 +135,7 @@ void strict_parked_snapshot(bool force = false) {
         st.reported = st.oldest; st.reported_generation = entry.generation;
         const auto& op = entry.task.client->rob().at(entry.task.op_id);
         srv_->strict_iop().parked(self_->id(), st.count, entry.task.client->id(), entry.task.op_id,
-                                 uint32_t(entry.parked_us), op.spec ? op.spec->name : "none");
+                                 entry.parked_us, op.spec ? op.spec->name : "none");
     }
     srv_->strict_iop().watchdog(self_->id());
 }
@@ -384,6 +384,7 @@ bool strict_entry_waits(uint32_t e, uint64_t* target) {
 // ---- the gate ----
 // Defers task on this owner. Owner-local only: the poll re-evaluates it every pass.
 bool strict_defer(const Task& task, Op& op) {
+    cost_gap();
     {
         TOMO_STRICT_ALLOC_SCOPE();
         if (!strict_state_) strict_state_ = std::make_unique<StrictState>();
@@ -501,106 +502,12 @@ bool strict_take_runnable(uint32_t c, Task* batch, uint32_t& n, uint32_t cap, ui
     }
     return took;
 }
-// The batched poll: every chain's runnable prefix rides exec_batch, the pass's batched
-// dispatch path. Chains that released work are evaluated again after their batch executed
-// (within-pass chaining) until no chain releases anything.
-template <bool IofusedPrivateQueue = false>
-uint32_t strict_poll_batched(uint64_t& now, uint64_t& polls) {
-    static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_destructible_v<Task>);
-    alignas(Task) std::byte storage[sizeof(Task) * kExecBatch];
-    auto& batch = *reinterpret_cast<Task(*)[kExecBatch]>(storage);
-    auto& st = *strict_state_;
-    const bool holds = srv_->strict_iop().holds_armed();
-    uint32_t n = 0, work = 0;
-    auto flush = [&] {
-        if (!n) return;
-        const uint32_t ran = n;
-        n = 0;
-        exec_batch<IofusedPrivateQueue>(batch, ran);
-        work += ran;
-    };
-    auto visit = [&](uint32_t c) {
-        auto& chain = st.chains[c];
-        if (!chain.live) return;
-        while (strict_take_runnable(c, batch, n, kExecBatch, now, polls, holds)) {
-            if (!st.chains[c].repoll && st.chains[c].size) {
-                st.chains[c].repoll = true;
-                TOMO_STRICT_ALLOC_SCOPE();
-                st.repoll_next.push_back(c);
-            }
-            if (n < kExecBatch) break;
-            flush();  // a full batch: run it, then continue with this chain
-        }
-        if (!st.chains[c].size) {
-            TOMO_STRICT_ALLOC_SCOPE();
-            strict_chain_close(c);  // execution only appends chains: closing c is safe here
-        }
-    };
-    // First round: every chain, in creation order. Execution only appends chains, so the
-    // successor index stays valid across a flush.
-    for (uint32_t c = st.first; c != kStrictNone;) {
-        const uint32_t next = st.chains[c].next;
-        visit(c);
-        c = next;
-    }
-    flush();
-    // Within-pass chaining: chains that released work, until none releases anything.
-    while (!st.repoll_next.empty()) {
-        st.repoll.swap(st.repoll_next);
-        st.repoll_next.clear();
-        for (const uint32_t c : st.repoll) {
-            if (!st.chains[c].live || !st.chains[c].repoll) continue;
-            st.chains[c].repoll = false;
-            visit(c);
-        }
-        flush();
-    }
-    return work;
-}
-// While a snapshot is in progress, released tasks honour the freeze and pre-image capture
-// through the snapshot scheduler, one at a time (R7).
-template <bool IofusedPrivateQueue = false>
-uint32_t strict_poll_snapshot(uint64_t& now, uint64_t& polls) {
-    auto& st = *strict_state_;
-    const bool holds = srv_->strict_iop().holds_armed();
-    uint32_t work = 0;
-    for (uint32_t c = st.first; c != kStrictNone;) {
-        for (uint32_t e = st.chains[c].head; e != kStrictNone;) {
-            ++polls;
-#ifdef TOMO_CORE_CONCURRENCY_TEST
-            ++st.probes;
-#endif
-#ifdef TOMO_STRICT5POLL_NC_EARLY_RELEASE
-            const bool waits = false;  // negative-control (see strict_take_runnable)
-#else
-            const bool waits = strict_entry_waits(e, nullptr);
-#endif
-            if (waits) {
-                if (!holds) break;
-                e = st.entries[e].next;
-                continue;
-            }
-            const Task task = strict_release(e, now);
-            const bool complete = execute_snapshot_task<IofusedPrivateQueue>(task, true);
-            if (!complete) xshard_retries_.push_back(task);
-            ++work;
-            e = st.chains[c].head;  // execution may have deferred again: start from the head
-        }
-        const uint32_t next = st.chains[c].next;  // execution only appends chains
-        if (!st.chains[c].size) {
-            TOMO_STRICT_ALLOC_SCOPE();
-            strict_chain_close(c);
-        }
-        c = next;
-    }
-    return work;
-}
+#include "strict_capture_poll.inc"
 // Every pass: one progress word per connection with deferred work. Busy owners receive no
 // messages; the doorbell is rung only for an owner that registered before sleeping (and by M
 // for the blocking serves armed on it, and by DEBUG hold releases).
 template <bool IofusedPrivateQueue = false>
 uint32_t strict_service_held() {
-    strict_parked_snapshot();
     // Consume the doorbell while frozen, retaining its work in owner state.
     // Freeze completion already wakes the owner; a true doorbell must not spin it.
     if (snapshot_blocks_tasks()) { strict_suspend_wake(); return 0; }
@@ -608,11 +515,20 @@ uint32_t strict_service_held() {
     strict_frozen_wake_ = false;
     if (strict_wake_.load(std::memory_order_relaxed)) woke |= strict_wake_.exchange(false, order::sc);
     uint32_t work = 0;
-    if (woke && srv_->blocking_waiters())
-        work += blocking_owner_cycle(*srv_, *self_, ring_, cached_now_ms_, false);
+    // The next owner front renews M and spends a dirty debit. Keep the
+    // worker awake if the doorbell arrived after this turn was captured.
+    if (woke && srv_->blocking_waiters()) ++work;
     if (!strict_gated_ || strict_servicing_) return work;
+    // A retry leaves an unexecuted FIFO suffix. It can contain a younger
+    // same-key task that has not checked R6 yet. Unlinking its predecessor
+    // here could put it at the *back* of that suffix (exec_batch can also
+    // hit a retry partway through). Keep the predecessor indexed until the
+    // suffix drains. Its tasks enter the gate as usual, before fresh input.
+    if (!ordered_deferred_.empty()) return work;
     auto& st = *strict_state_;
-    if (st.registered) strict_unregister_sleeps();  // awake: a busy owner takes no messages
+    // Awake: a busy owner takes no messages. Under the check after a timer return it counts as asleep.
+    if (st.registered && srv_->idle_stats(self_->id()).audit_state() == IdleStats::Off)
+        strict_unregister_sleeps();
     strict_servicing_ = true;
     uint64_t now = 0, polls = 0;
     if (__builtin_expect(snapshot_owner_state_ != SnapshotOwnerState::None, false))
@@ -631,7 +547,7 @@ uint32_t strict_service_held() {
 // ---- sleeping ----
 void strict_bind_sleeper() {
     srv_->strict_iop().bind_sleeper(self_->id(), [](void* loop) {
-        return static_cast<ExLoopT*>(loop)->strict_prepare_sleep();
+        return static_cast<ExLoop*>(loop)->strict_prepare_sleep();
     }, this);
 }
 // Iop::prepare_park calls this on the owner's park path, after arm_blocked. The owner registers

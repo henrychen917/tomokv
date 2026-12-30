@@ -17,7 +17,7 @@ crash). Otherwise `.release`, read the replies and try the next attempt (holders
 writer's thread). PASS (--expect clean): no attempt shows a violation. --expect violation (the
 negative-control): some attempt shows one. Servers: LC_ALL=C, CPU-pinned, stopped by their own PID
 (SIGTERM) or the hook's SIGKILL.
-rel21 (owner decision 3): the hold is a strict-engine guarantee. The default engine holds a write's
+rel21: the hold is a strict-engine guarantee. The default engine holds a write's
 completion under appendfsync always only (as before bugs15), so a default-engine row with --fsync everysec
 or no is INFORMATION ONLY: its violations are reported (status INFO, exit 0) and never gated, whatever
 --expect says. Strict rows (any policy) and default always rows stay gated.
@@ -260,7 +260,7 @@ def main():
                          | dict(attempts=len(row.get('attempts', [])))), flush=True)
     errors = [r for r in rows if r.get('violation') is None]
     violations = [r for r in rows if r.get('violation')]
-    # rel21 (owner decision 3): only the strict engine holds everysec/no completions; a default-engine
+    # rel21: only the strict engine holds everysec/no completions; a default-engine
     # everysec/no row is information only (reported, never gated), whatever --expect says.
     gated = a.strict != 0 or a.fsync == 'always'
     ok = not errors and (not violations if a.expect == 'clean' else bool(violations))

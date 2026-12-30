@@ -48,7 +48,7 @@ class LruClockBattery(unittest.TestCase):
                     meta[key] = tick
                 return b'v' * (100 if key.startswith('lruold:') else 1)
             if args == ('DBSIZE', 'NOW'):
-                return b':7488'  # 9002 accepted writes minus 1514 evictions.
+                return b':13488'  # 15002 accepted writes minus 1514 evictions.
             self.fail('unexpected command %r' % (args,))
 
         def cmd_on(conn, file, *args):
@@ -61,8 +61,8 @@ class LruClockBattery(unittest.TestCase):
 
         def fill(prefix, count, **kwargs):
             nonlocal pressure
-            if prefix == 'lruold':
-                meta.update(('lruold:%d' % i, 0) for i in range(count))
+            if prefix != 'lrunew':
+                meta.update(('%s:%d' % (prefix, i), 0) for i in range(count))
             else:
                 pressure += count
             return 0
@@ -113,7 +113,7 @@ class LruClockBattery(unittest.TestCase):
             self.run_section(fallback_attempts=3)
 
     def test_unchanged_clock_cannot_arm(self):
-        with self.assertRaisesRegex(AssertionError, 'never armed in an old bucket'):
+        with self.assertRaisesRegex(AssertionError, 'fresh re-read cohort is not old'):
             self.run_section(clock_advanced=False)
 
     def test_eviction_counter_publication_can_lag_but_count_must_converge(self):

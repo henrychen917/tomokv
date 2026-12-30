@@ -15,7 +15,7 @@ import sys
 
 from lottery_runner import DEFAULT_HITS, registry, write_json
 
-# Pause-point primitives from `git show v1.0:docs/flakeaudit2/remaining-v2.md`, by family.
+# Pause-point primitives, by family.
 PAUSE_POINT = {
     'spinprobe': 'W10 parser-park publication + hold',
     'atomic_torn': 'W2 held read cut / lead fragment',
@@ -33,7 +33,6 @@ PAUSE_POINT = {
     'debug': 'W7 DEBUG SLEEP entered/release latch',
     'snapshot capture/reload': 'W8 capture-cut hold',
     'snapshot groups': 'W9 APPLY-fragment hold',
-    'flip saturated': 'W11 held admitted backlog',
     'TLS partial handshake/teardown': 'W12 per-connection TLS stage hold',
     'differential matrix': 'W3/W13/W14/W15 (per missing leg)',
 }

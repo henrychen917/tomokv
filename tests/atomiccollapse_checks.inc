@@ -1,11 +1,25 @@
 // Extends the existing admission survivor row; never starts a server or worker.
 // Every fixture constructs its window deterministically. Controls are generated
-// from this same source and the production header by `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tests/atomiccollapse_controls.py`.
+// from this same source and the production header.
 namespace tomo {
 struct FlatStoreRegressionTest {
     static AtomicPendingState* pending(FlatStore& s) { return s.atomic_pending_; }
+    static StoreReclaimState& state(FlatStore& s) { return *s.storesize_state(); }
     static size_t versions(const FlatStore& s) { return s.atomic_version_bytes_; }
+    static bool indexed(const FlatStore& s) { return s.atomic_index_ready() != nullptr; }
+    static size_t elections(const FlatStore& s) { return s.atomic_collapse_keys_.size(); }
     static size_t losers(const FlatStore& s) { return s.atomic_collapse_retire_.size(); }
+    // Blocks as large as a version of a value of `bytes`, asked for and given back: a record if `record`.
+    static void* take_spare(FlatStore& s, bool record, size_t bytes) {
+        return record ? static_cast<void*>(s.atomic_alloc_entry(0, bytes))
+                      : s.atomic_acquire_value_block(bytes);
+    }
+    static void give_spare(FlatStore& s, bool record, void* block, size_t bytes) {
+        if (record)
+            s.atomic_free_entry(static_cast<AtomicEntry*>(block));
+        else if (!s.atomic_cache_value_block(block, good_size(bytes)))
+            free_sized(block, good_size(bytes));
+    }
 };
 }  // namespace tomo
 
@@ -93,6 +107,9 @@ struct CollapseFixture {
                 "collapse transaction prepared");
         d.entry = static_cast<AtomicEntry*>(prepared);
         KvObj* o = text ? value(text, deadline) : nullptr;
+        // A command asks the store for the block that it builds its value in, and only sizes that
+        // are asked for are kept.
+        if (o) free_sized(s().atomic_acquire_value_block(kvobj_capacity(o)), kvobj_capacity(o));
         KvObj* installed = o;
         require(s().atomic_admit(k(), o), "collapse transaction admitted");
         s().atomic_install_transaction(hash(), k(), prepared, o);
@@ -161,7 +178,74 @@ void collapse_boundaries(Server& server, bool armed, uint8_t ns) {
     b.epoch.store(6);
     require(f.s().atomic_sweep(7, 6, 1) == 1, "decided boundary: later pass completes cleanup");
     f.winner("last");
-    f.empty(2, 2, kvobj_size(final));
+    f.empty(2, 2, kvobj_charged_size(final));
+    f.drain();
+}
+
+// The first same-key suffix record is undecided and the second newer.
+// Only the last suffix record makes this indexed split illegal.
+void collapse_indexed_tickets(Server& server, bool armed, uint8_t ns) {
+    CollapseDecision prefix[AtomicKeyIndex::kInline], wait, newer, older;
+    CollapseFixture f(server, armed, ns);
+    const auto key = f.key;
+    size_t live = 0;
+    for (unsigned i = 0; i < AtomicKeyIndex::kInline; ++i) {
+        if (i) f.key = key + std::to_string(i);
+        auto* o = f.install(prefix[i], "prefix", 11, 5);
+        if (i) live += kvobj_charged_size(o);
+    }
+    f.key = key;
+    f.install(wait, "open", 12, 0);
+    live += kvobj_charged_size(f.install(newer, "new", 13, 7));
+    f.install(older, "old", 14, 4);
+    require(FlatStoreRegressionTest::indexed(f.s()), "ticket boundary requires a live index");
+    ScatterState caller;
+    unsigned reads = 0;
+    auto defer = [&](uint64_t conn) {
+        return f.s().atomic_group_has_own_undecided(
+            &caller, 1, conn, atomic_membership_bit(f.hash()),
+            [&](uint32_t) { return RouteKey{f.hash()}; },
+            [&](const RouteKey&) {
+                ++reads;
+                return f.k();
+            });
+    };
+    require(!defer(13) && !defer((uint64_t{1} << 32) + 12) && !reads,
+            "decided and foreign records need no argument, even with identical low IDs");
+    require(defer(12) && reads == 1, "own undecided record requires exact key comparison");
+    require(!f.s().atomic_sweep(6, 5, AtomicKeyIndex::kInline) && !f.freed && !f.deferred,
+            "older ticket beyond newer and undecided suffix occurrences blocks split");
+    wait.aborted.store(true);
+    require(f.s().atomic_sweep(8, 7, UINT32_MAX), "full indexed retry");
+    f.winner("new");
+    f.empty(AtomicKeyIndex::kInline + 3, AtomicKeyIndex::kInline + 3, live);
+    f.drain();
+}
+
+void collapse_sparse_winners(Server& server, bool armed, uint8_t ns) {
+    CollapseDecision a, b, singles[AtomicKeyIndex::kInline], tail;
+    CollapseFixture f(server, armed, ns);
+    const auto key = f.key;
+    f.seed();
+    size_t live = kvobj_charged_size(f.install(a, "first", 21, 6));
+    f.install(b, "second", 22, 5);
+    for (unsigned i = 0; i < AtomicKeyIndex::kInline; ++i) {
+        f.key = key + std::to_string(i);
+        f.seed();
+        live += kvobj_charged_size(f.install(singles[i], "only", 23, 7));
+    }
+    f.install(tail, "uncommitted", 24, 0);
+    require(FlatStoreRegressionTest::indexed(f.s()), "sparse election requires a live index");
+    require(f.s().atomic_sweep(8, 7, UINT32_MAX) &&
+                FlatStoreRegressionTest::elections(f.s()) == 1 &&
+                FlatStoreRegressionTest::losers(f.s()) == 2 && tail.refs == 1,
+            "only the inverted pair needs election, even with a successor for a singleton");
+    tail.aborted.store(true);
+    require(f.s().atomic_sweep(1, 0, 1), "undo successor of directly retired singleton");
+    f.winner("only");
+    f.key = key;
+    f.winner("first");
+    f.empty(AtomicKeyIndex::kInline + 3, AtomicKeyIndex::kInline + 3, live);
     f.drain();
 }
 
@@ -172,7 +256,7 @@ void collapse_winners(Server& server, bool armed, uint8_t ns, bool same_conn, bo
     KvObj* base = f.seed();
     f.install(a, "left", 11, 5, abort, expire ? 99 : -1);
     KvObj* final = f.install(b, "last", same_conn ? 11 : 12, 4, abort);
-    const size_t final_size = kvobj_size(final), final_capacity = kvobj_capacity(final);
+    const size_t final_size = kvobj_charged_size(final), final_capacity = kvobj_capacity(final);
     if (duplicate) {
         // Synthetic duplicate predecessor, charged once per occurrence. This
         // attacks the defensive unique(), without inventing a production path
@@ -199,6 +283,12 @@ void collapse_winners(Server& server, bool armed, uint8_t ns, bool same_conn, bo
                 "aborted boundary: rollback ignores epoch/cutoff");
         f.winner(expected);
     }
+    // E3 retains the expired winner until the calendar processes its deadline.
+    if (!expected) {
+        require(f.s().expire_count() == 1, "expired winner still scheduled");
+        f.s().active_expire(f.s().capacity());
+        require(!f.s().size() && !f.s().expire_count(), "calendar removes expired winner");
+    }
     const auto live_bytes = expected ? final_size : 0;
     f.empty(boundary ? 3 : 2, boundary ? 3 : 2, live_bytes);
     if (duplicate)
@@ -211,53 +301,64 @@ void collapse_winners(Server& server, bool armed, uint8_t ns, bool same_conn, bo
 }
 
 void collapse_allocation(Server& server, bool armed, uint8_t ns) {
-    unsigned refusals = 0;
-    bool complete = false;
-    for (int budget = 0; budget < 12 && !complete; ++budget) {
+    // Four work arrays are mandatory before election. After it, only the direct
+    // pool may allocate, for the pointers to the two losers of the same size.
+    // Failing that growth returns the first block to the allocator. The second
+    // loser tries again. Neither may undo or repeat the committed election.
+    constexpr int scratch = 4;
+    const int allocations = scratch + !armed;
+    for (int budget = 0; budget <= allocations; ++budget) {
         CollapseDecision a, b;
         CollapseFixture f(server, armed, ns);
         f.seed();
-        f.install(a, "left", 11, 5);
-        f.install(b, "last", 12, 4);
+        const auto live = kvobj_charged_size(f.install(a, "left", 11, 5));
+        const auto block = kvobj_capacity(f.install(b, "last", 12, 4));
         const auto bytes = f.s().object_bytes();
         allocation_failed = false;
         fail_new_after = budget;
         const auto result = f.s().atomic_sweep(7, 6, 1);
         fail_new_after = -1;
-        if (allocation_failed) {
-            ++refusals;
+        require(allocation_failed == (budget < allocations),
+                "allocation window: refuse each work array and direct pool growth, then succeed");
+        if (budget < scratch) {
             require(
                 result == 0 && f.s().atomic_pending_entries() == 2 && a.refs == 1 && b.refs == 1 &&
                     f.s().object_bytes() == bytes && !f.freed && !f.promotions && !f.deferred,
                 "allocation refusal: all entries, ownership, accounting and retire state preserved");
             require(f.s().atomic_sweep(7, 6, 1) == 1, "allocation refusal: fresh retry completes");
         } else
-            complete = true;
+            require(result == 1, "allocation: spare storage is optional after election");
+        require(!a.refs && !b.refs && f.deferred == (armed ? 2u : 0u),
+                "allocation: each reference and loser released once through the right path");
+        f.empty(2, 2, live);
+        const auto cached = armed ? 0u : (budget == scratch ? 1u : 2u);
+        require(FlatStoreRegressionTest::pending(f.s())->cached_value_bytes == cached * block,
+                "allocation: only blocks with a place in the pool are charged");
         f.winner("left");
         f.drain();
     }
-    require(refusals == 4 && complete,
-            "allocation window: all four scratch allocations refused, then success");
 }
 
 void collapse_snapshot_teardown(Server& server, bool armed, uint8_t ns) {
-    CollapseDecision a;
+    CollapseDecision a, open;
     CollapseFixture f(server, armed, ns);
     f.seed();
     f.install(a, "last", 11, 5);
     require(f.s().snapshot_prepare(1, 100) == FlatStore::SnapshotWriteResult::Ready &&
                 f.s().snapshot_mark(0, 100) && f.s().snapshot_active(),
-            "snapshot refusal: capture really active");
-    require(!f.s().atomic_sweep(6, 5, 1) && f.s().atomic_pending_entries() == 1 && a.refs == 1 &&
-                !f.freed && !f.deferred,
-            "snapshot refusal: eligible entry retained without reclamation");
+            "snapshot: capture really active");
+    // A save marks settled tables, so a capture is no reason to keep a version (docs/design/versions.md).
+    require(f.s().atomic_sweep(6, 5, 1) == 1 && !f.s().atomic_pending_entries() && a.refs == 0 &&
+                f.freed == 1 && f.s().snapshot_active(),
+            "snapshot: cleanup goes on during the capture");
+    f.winner("last");
     f.s().snapshot_cancel();
-    a.epoch.store(0);
+    f.install(open, "open", 11, 0);
     f.drain();
     const unsigned calls = f.deferred;
     f.store.reset();  // Actual FlatStore destructor disarms before shutdown collapse.
     require(
-        a.aborted && a.refs == 0 && f.freed == 1 && f.deferred == calls,
+        open.aborted && open.refs == 0 && f.freed == 2 && f.deferred == calls,
         "teardown: undecided record aborted and directly reclaimed after disarm, no sink callback");
 }
 
@@ -304,7 +405,7 @@ void collapse_intent(Server& server, bool armed, uint8_t ns) {
     f.s().atomic_script_unpin(f.hash(), f.k());
     require(f.intents == 0 && f.activity == 0,
             "intent collapse: final unpin releases activity exactly once");
-    f.empty(1, 1, kvobj_size(final));
+    f.empty(1, 1, kvobj_charged_size(final));
     f.drain();
 }
 
@@ -314,20 +415,19 @@ void atomiccollapse_checks(const std::string& selection = "all") {
                 selection == "winners" || selection == "allocation" ||
                 selection == "snapshot_teardown" || selection == "intent",
             "known collapse assertion group");
-    for (ThreadMode mode : {ThreadMode::Fused, ThreadMode::Split}) {
+    for (ThreadMode mode : {ThreadMode::Fused}) {
         for (unsigned databases : {1u, 3u}) {
 #if TOMO_SINGLE_DATABASE
             if (databases != 1) continue;
 #endif
             Config cfg;
             cfg.shards = 16;
-            cfg.even_ifid = 6;
-            cfg.even_ex = 2;
+
             cfg.thread_mode = mode;
             cfg.databases = databases;
             cfg.read_local = 1;
             cfg.key_lb = cfg.client_lb = 0;
-            cfg.flip_auto = 0;
+
             cfg.save.clear();
             Server server;
             require(server.prepare_boot(cfg) && server.init(cfg),
@@ -335,8 +435,12 @@ void atomiccollapse_checks(const std::string& selection = "all") {
             const uint8_t ns = databases == 1 ? 0 : 2;
             for (bool armed : {false, true}) {
                 if (selected("pinned")) collapse_pinned(server, armed, ns);
-                if (selected("boundaries")) collapse_boundaries(server, armed, ns);
+                if (selected("boundaries")) {
+                    collapse_boundaries(server, armed, ns);
+                    collapse_indexed_tickets(server, armed, ns);
+                }
                 if (selected("winners")) {
+                    collapse_sparse_winners(server, armed, ns);
                     collapse_winners(server, armed, ns, false, false, false, false, false);
                     collapse_winners(server, armed, ns, true, false, false, false, false);
                     collapse_winners(server, armed, ns, false, true, false, false, false);

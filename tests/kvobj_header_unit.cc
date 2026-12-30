@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
                     ++checked;
                 }
                 if (wants("string")) {
-                    const std::string value(kEmbedCap + 1, 'v');
+                    const std::string value(kEmbedMaxDefault + 1, 'v');
                     auto* o = kvobj_new_string(key, Slice(value), deadline, reserved);
                     compare("string", o, key, Type::String, Enc::Extern, value.size(), ttl,
                             KvObjFlags::OwnsExtern, deadline);

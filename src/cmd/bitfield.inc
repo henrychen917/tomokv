@@ -294,13 +294,46 @@ void bitfield_generic(Shard& shard, Op& op, bool ro_variant) {
     static_assert(kProtoMaxBulkLenRepresentable + 8 <= UINT32_MAX);
     const uint32_t new_length =
         static_cast<uint32_t>(std::max<uint64_t>(old.n, (highest_write_offset >> 3) + 1));
-    uint8_t* image = static_cast<uint8_t*>(std::malloc(new_length));
-    if (!image) {
-        reply_err(op.sink(), "ERR out of memory");
+    // Parsing has completed, and executing the operations cannot fail.
+    // An empty patch at the new end checks the ordinary SETRANGE ownership,
+    // loan, cut, class and budget guards and zeroes any extension. Never
+    // apply a patch to a different version from the one we just read.
+    auto& store = shard.store();
+    auto status = FlatStore::OverwriteResult::NotPossible;
+    if (object && object->encoding() == Enc::Extern &&
+        store.find_resident(op.hash, op.key()) == object)
+        status =
+            store.try_external_patch(op.hash, op.key(), Slice("", 0), new_length, new_length, true);
+    if (status == FlatStore::OverwriteResult::MaxmemoryOom) {
+        reply_maxmemory_oom(op);
         return;
     }
-    if (old.n) std::memcpy(image, old.p, old.n);
-    if (new_length > old.n) std::memset(image + old.n, 0, new_length - old.n);
+    const bool inplace = status == FlatStore::OverwriteResult::Updated;
+    const auto deadline = object ? store.deadline(op.hash, object) : -1;
+    const bool reserve_ttl = object && object->has_ttl_slot();
+    KvObj* replacement = nullptr;
+    uint8_t* image;
+    if (inplace) {
+        image = static_cast<uint8_t*>(object->external_ptr());
+    } else {
+        // QSBR readers and outstanding wire loans retain their old bytes.
+        replacement = kvobj_new_raw_string(op.key(), new_length, deadline, reserve_ttl);
+        if (!replacement) {
+            reply_err(op.sink(), "ERR out of memory");
+            return;
+        }
+        replacement->set_eviction_meta(object ? store.eviction_score(object) : 0);
+        image = static_cast<uint8_t*>(replacement->external_ptr());
+        if (old.n) std::memcpy(image, old.p, old.n);
+        std::memset(image + old.n, 0, new_length - old.n);
+    }
+
+    // Paused readers of the value (keep_text): the question above was about no bytes yet.
+    const auto keep = [&](const BitfieldOperation& operation) {
+        if (inplace)
+            store.keep_text(reinterpret_cast<const char*>(image), operation.offset / 8,
+                            (operation.offset + operation.bits + 7) / 8, old.n);
+    };
 
     reply_array_header(op.sink(), operations.size());
     uint32_t changes = 0;
@@ -324,11 +357,12 @@ void bitfield_generic(Shard& shard, Op& op, bool ro_variant) {
             const SignedBitfieldResult result =
                 signed_bitfield_result(base, increment, operation.bits, operation.overflow);
             if (result.overflow && operation.overflow == BitfieldOverflow::Fail) {
-                reply_nil(op.sink());
+                reply_null(op.sink(), op.resp3());
                 continue;
             }
             reply_int(op.sink(),
                       operation.opcode == BitfieldOpcode::Set ? old_value : result.value);
+            keep(operation);
             set_unsigned_bitfield(image, operation.offset, operation.bits,
                                   static_cast<uint64_t>(result.value));
             if (grew || old_value != result.value) changes++;
@@ -343,26 +377,27 @@ void bitfield_generic(Shard& shard, Op& op, bool ro_variant) {
             const UnsignedBitfieldResult result =
                 unsigned_bitfield_result(base, increment, operation.bits, operation.overflow);
             if (result.overflow && operation.overflow == BitfieldOverflow::Fail) {
-                reply_nil(op.sink());
+                reply_null(op.sink(), op.resp3());
                 continue;
             }
             reply_int(op.sink(), operation.opcode == BitfieldOpcode::Set
                                      ? static_cast<int64_t>(old_value)
                                      : static_cast<int64_t>(result.value));
+            keep(operation);
             set_unsigned_bitfield(image, operation.offset, operation.bits, result.value);
             if (grew || old_value != result.value) changes++;
         }
     }
 
-    const int64_t expire_at_ms = object ? shard.store().deadline(op.hash, object) : -1;
-    const Slice replacement(reinterpret_cast<const char*>(image), new_length);
-    const XshardStringStoreResult stored =
-        store_mutable_string(shard, op.key(), op.hash, replacement, expire_at_ms,
-                             object && object->has_ttl_slot(), kNotify);
-    std::free(image);
-    if (stored != XshardStringStoreResult::Stored) {
-        reply_bitfield_store_error(op, stored);
-        return;
+    if (replacement) {
+        const auto result = shard.store_insert<kNotify>(op.hash, replacement);
+        if (result != FlatStore::InsertResult::Inserted) {
+            store.discard_set_value(replacement);
+            reply_bitfield_store_error(op, result == FlatStore::InsertResult::MaxmemoryOom
+                                               ? XshardStringStoreResult::Maxmemory
+                                               : XshardStringStoreResult::InsertFailed);
+            return;
+        }
     }
     if constexpr (kNotify)
         if (changes) notify_record(shard, op, NOTIFY_STRING, NotifyEventId::Setbit, op.key());

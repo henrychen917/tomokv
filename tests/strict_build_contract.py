@@ -89,7 +89,7 @@ def main():
         assert differing == [], differing
         rows.append(dict(name='default compile commands identical to the two-executable build', status='PASS',
                          compared=len(old), differing=differing,
-                         note='includes the selector (its source changed; strict_boot_align.py no longer runs)'))
+                         note='includes the selector (its source changed; the old alignment pass was removed)'))
 
     install = recipe('-W', 'Makefile', 'install', 'DESTDIR=/nonexistent-destdir')
     assert install.returncode == 0, install.stderr

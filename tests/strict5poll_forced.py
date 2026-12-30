@@ -22,7 +22,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = [('strict5poll', 8), ('strict5poll-nc-early', 1), ('strict5poll-nc-sleep', 1)]
+CORE = [('strict5poll', 9), ('strict5poll-nc-early', 1), ('strict5poll-nc-sleep', 1)]
 FIX = ('-std=c++20 -O1 -g -Wall -Wextra -march=native -pthread -fno-omit-frame-pointer -no-pie '
        '-DTOMO_MDBQSBR_TEST -DTOMO_CORE_CONCURRENCY_TEST -I. -DTOMO_STRICT_BUILD=1 -Dtomo=tomo_strict -O2')
 # (macro, witness selector, expected failure text)

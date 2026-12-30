@@ -31,7 +31,7 @@ static std::string run(Server& server, Shard& shard, uint8_t db,
     op.mark_no_borrow();
     if (prebuild) {
         const auto* original = op.spec;
-        l4prebuild_prepare_set(op);
+        l4prebuild_prepare_set(op, 0, 1);
         require(op.spec != original && op.zc_ptr, "large SET actually selects L4 prebuild");
         const auto* candidate = reinterpret_cast<const KvObj*>(op.zc_ptr);
         require(candidate->encoding() == Enc::Extern && !candidate->has_ttl_slot() &&
@@ -133,7 +133,7 @@ static void prebuilt_ttl(bool armed) {
 static void layout_and_store(bool armed) {
     static_assert(sizeof(Slice) == 16);
     static_assert(sizeof(Op) == 384);
-    static_assert(sizeof(Client) == 1984);
+    static_assert(sizeof(Client) == 2048);
     static_assert(sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440);
     static_assert(sizeof(FlatStore) == 944);
@@ -181,9 +181,18 @@ static void layout_and_store(bool armed) {
                     "foreign read resolves exact namespace without a retry");
             }
             require(object->has_ttl_slot() == false, "no namespace TTL alias");
-            require(kvobj_request_size(object) == sizeof(KvObj) + key.size() + value.size() +
-                                                      ((db || key.size() >= 255) ? 4 : 0),
-                    "exact DB 0 allocation layout");
+            // Only the key extension can differ between these namespace headers. The length alone
+            // decides whether the value lives in the object's block (embed-max).
+            const bool external = object->encoding() == Enc::Extern;
+            const size_t request = sizeof(KvObj) + key.size() +
+                                   ((db || key.size() >= 255) ? 4 : 0) +
+                                   (external ? sizeof(void*) : value.size());
+            require((external || object->encoding() == Enc::Raw) &&
+                        external != string_embeds(value.size()) &&
+                        kvobj_request_size(object) == request &&
+                        kvobj_size(object) ==
+                            good_size(request) + (external ? good_size(value.size()) : 0),
+                    "namespace header and payload geometry");
         }
     }
     require(run(server, shard, 1, {"HSET", "hash", "field", "one"}) == ":1\r\n", "hash db1");
@@ -251,11 +260,16 @@ static void diagnostic_hook(Server& server) {
 }
 static std::string local(Server& server, uint8_t db, std::initializer_list<std::string> args) {
     Request r(server, db, args);
-    std::vector<CommandKeyMetadata> keys;
-    command_metadata_collect_keys(r.op, 0, *command_metadata_resolve(r.op, 0), keys);
-    require(!keys.empty(), "local command has a key");
-    r.op.hash = FlatStore::hash_key(r.op.arg(keys[0].argument));
-    r.op.shard = server.router().shard_of(r.op.hash);
+    if (r.op.spec->flags & CmdFlags::ScriptRoute) {
+        // After DB stamping the script route reuses the destination DB bytes for the caller's ACL slot.
+        require(command_prepare_script_route(server, r.op), "local script route");
+    } else {
+        std::vector<CommandKeyMetadata> keys;
+        command_metadata_collect_keys(r.op, 0, *command_metadata_resolve(r.op, 0), keys);
+        require(!keys.empty(), "local command has a key");
+        r.op.hash = FlatStore::hash_key(r.op.arg(keys[0].argument));
+        r.op.shard = server.router().shard_of(r.op.hash);
+    }
     Shard& shard = server.shard(r.op.shard);
     const bool write = r.op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite);
     if (write) require(multi_plain_write_ready(shard, r.op), "plain WATCH readiness");
@@ -301,16 +315,37 @@ static std::string scatter(Server& server, uint8_t db, std::initializer_list<std
         const unsigned count = state.nsub;
         std::vector<bool> completed(count, false);
         bool advanced = false;
-        for (unsigned retry = 0; !final && !advanced && retry < 1000; ++retry) {
+        // A cold S3 walk can visit just one bucket per issue. Several shards
+        // on the same owner serialize behind the retrying group.
+        uint64_t turns = 1000;
+        if (r.op.arg(0).key_eq(Slice("KEYS")) || r.op.arg(0).key_eq(Slice("RANDOMKEY"))) {
+            turns = 0;
+            for (unsigned i = 0; i < count; ++i)
+                turns += 1 + server.shard(state.groups[i].shard).store().capacity();
+        }
+        for (uint64_t retry = 0; !final && !advanced && retry < turns; ++retry) {
+            // A flush waits for the tables it detached, which the workers' upkeep releases.
+            for (unsigned id = 0; id < server.nshards(); ++id) {
+                auto& store = server.shard(id).store();
+                if (store.reclaim_due()) store.reclaim_step();
+            }
             bool parked[kMaxThreads]{};
-            for (unsigned i = 0; i < count && !final && !advanced; ++i) {
+            // Like a worker's queue, a turn starts behind the task that waited in the last one: the
+            // shards of a claiming group arrive one by one.
+            for (unsigned n = 0; n < count && !final && !advanced; ++n) {
+                const unsigned i = (n + retry) % count;
                 if (completed[i]) continue;
                 const int s = state.groups[i].shard;
                 const auto owner = server.worker_of_shard(s);
                 if (parked[owner]) continue;
+                const auto before = state.groups[i].scan_cursor;
                 auto result =
                     xshard_execute(Task{&client, 0, s, &state}, server.shard(s), r.op, owner);
                 if (result == ScatterTaskResult::Retry) {
+                    if (r.op.arg(0).key_eq(Slice("KEYS")))
+                        require(
+                            state.groups[i].scan_cursor && state.groups[i].scan_cursor != before,
+                            "each KEYS retry advances its shard cursor");
                     parked[owner] = true;
                     continue;
                 }
@@ -343,7 +378,7 @@ static std::string transaction(Server& server, Client& client,
     if (boundary) {
         // This driver has no outstanding IO/owner work. The dedicated boundary
         // unit exercises both real control tails and delayed old-epoch pipelines.
-        server.flip_set_stage(FlipStage::DatabaseRun);
+        server.boundary_set_stage(BoundaryStage::DatabaseRun);
         action = multi_handle_io(server, client, r.op, 0, state);
     }
     if (action == MultiIoAction::LocalDone) return r.reply();
@@ -530,10 +565,9 @@ static void owners() {
     Config cfg;
     cfg.databases = 16;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
+
     cfg.key_lb = cfg.client_lb = 0;
-    cfg.flip_auto = 0;
+
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "16 shards / 6 IO / 2 owners");
     command_bind_server(&server);
@@ -541,7 +575,7 @@ static void owners() {
     std::string error;
     require(acl_initialize(server, cfg, error), "ACL initialize");
     for (unsigned s = 0; s < server.nshards(); ++s)
-        server.shard(s).set_cached_now_ms(now_realtime_ms(), 0);
+        server.shard(s).set_cached_now_ms(now_realtime_ms());
     Client client(-1);
     client.set_id(71);
     require(local(server, 0, {"SET", "k", "zero"}) == "+OK\r\n", "initial db0");
@@ -575,6 +609,9 @@ static void owners() {
     require(scatter(server, 1, {"SWAPDB", "0", "1"}) == "+OK\r\n", "all-owner SWAPDB");
     require(local(server, 0, {"GET", "k"}) == "$3\r\none\r\n", "SWAPDB first mapping");
     require(local(server, 1, {"GET", "k"}) == "$4\r\nzero\r\n", "SWAPDB second mapping");
+    require(local(server, 1, {"EVAL_RO", "return redis.call('GET',KEYS[1])", "1", "k"}) ==
+                "$4\r\nzero\r\n",
+            "script bridge follows the swapped namespace");
     require(transaction(server, client, {"WATCH", "k"}) == "+OK\r\n", "WATCH logical DB");
     require(local(server, 1, {"SET", "k", "elsewhere"}) == "+OK\r\n", "other DB writer");
     require(transaction(server, client, {"MULTI"}) == "+OK\r\n", "watched MULTI");

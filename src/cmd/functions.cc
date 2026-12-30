@@ -4,15 +4,17 @@
 // sandbox, the undo log, the eviction guard, the RESP converter — belongs to scripting.cc and is
 // reached through the narrow seam in scripting.h. This file owns the *library registry*: process-
 // wide control-plane state (like ACL users), a cold-path mutex, and a generation counter. Executor
-// threads never touch that map on the hot side of a call: each thread synchronizes library
-// revisions after a registry change and answers FCALL out of a Lua registry table. Unchanged
-// libraries keep their closures and mutable upvalues. State is still per executor; process-wide
-// state also needs the scatter commit/retry protocol (docs/scriptfix/single-state-design.md).
+// threads never touch that map on the hot side of a call: each thread synchronizes its list of
+// libraries after a registry change, runs a library's body when one of its functions is first
+// called, and answers FCALL out of a Lua registry table. Unchanged libraries keep their closures
+// and mutable upvalues. State is still per executor; process-wide state also needs the scatter
+// commit/retry protocol.
 //
 // The Lua amalgamation is compiled exactly once, in scripting.cc. This translation unit includes
 // only the vendored public headers and links against those definitions.
 #include "command.h"
 #include "notify.h"
+#include "script_source_cache.h"
 #include "scripting.h"
 
 #include <algorithm>
@@ -21,11 +23,13 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/server.h"
@@ -46,8 +50,6 @@ namespace {
 constexpr uint32_t kLibraryMaxBytes = 1024 * 1024;
 constexpr const char* kFunctionChunkName = "@user_function";
 constexpr const char* kRegistryFunctions = "tomo_functions";
-constexpr const char* kRegistryGeneration = "tomo_fn_generation";
-constexpr const char* kRegistryRevisions = "tomo_fn_revisions";
 constexpr char kDumpMagic[8] = {'T', 'O', 'M', 'O', 'F', 'U', 'N', '1'};
 
 // Redis 7 function flags. no-writes implies OOM admission; allow-oom permits writes
@@ -71,7 +73,6 @@ constexpr FlagName kFlagNames[] = {
     {"allow-cross-slot-keys", kFlagAllowCrossSlot},
 };
 
-std::atomic<uint64_t> g_calls{0};
 std::atomic<uint64_t> g_thread_rebuilds{0};
 std::atomic<uint64_t> g_ro_rejections{0};
 
@@ -87,8 +88,11 @@ struct LibraryDef {
     std::string name;
     std::string code;
     std::vector<FunctionDef> functions;  // sorted by name: FUNCTION LIST must be deterministic
-    uint64_t revision = 0;               // identity changes even for REPLACE of identical source
+    uint64_t callback_bytes = 0;         // what its callbacks hold in each interpreter
 };
+// The registry, its readers and the workers that run a library share one definition. Its address
+// is its revision: REPLACE enters a new one even for identical source.
+using LibraryRef = std::shared_ptr<const LibraryDef>;
 
 // Function identifiers are ASCII case-insensitive; retain the registered spelling
 // for introspection and diagnostic tags.
@@ -98,6 +102,25 @@ std::string function_key(std::string_view name) {
         if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     return result;
 }
+
+// The same comparison without a copy.
+struct FunctionNameHash {
+    static constexpr unsigned char fold(unsigned char ch) {
+        return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+    }
+    size_t operator()(std::string_view name) const {
+        size_t hash = 14695981039346656037ull;
+        for (const unsigned char ch : name) hash = (hash ^ fold(ch)) * 1099511628211ull;
+        return hash;
+    }
+};
+struct FunctionNameEqual {
+    bool operator()(std::string_view a, std::string_view b) const {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+            return FunctionNameHash::fold(x) == FunctionNameHash::fold(y);
+        });
+    }
+};
 
 bool valid_function_name(std::string_view name) {
     return !name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char ch) {
@@ -135,22 +158,31 @@ void reply_bulk_string(Op& op, const std::string& value) {
 
 // ---- the process-wide library registry ---------------------------------------------------------
 
-// Held: the final shutdown snapshot already copied the registry (see final_cut).
-enum class AddResult { Ok, LibraryExists, FunctionExists, Oom, Held };
+// Held: the final shutdown snapshot already copied the registry (see final_cut). Full: memory
+// refuses what the libraries would add. Oom: an allocation failed.
+enum class AddResult { Ok, LibraryExists, FunctionExists, Full, Oom, Held };
+
+// An interpreter with no library in it. They all start alike, so the first FUNCTION LOAD measures it.
+std::atomic<uint64_t> g_interpreter_bytes{0};
+
+// The calling worker, whose configuration mailbox a memory check may read.
+uint32_t current_worker() {
+    const ThreadCtx* thread = command_local_thread();
+    return thread ? thread->id() : 0;
+}
 
 thread_local bool t_function_replay = false;
 
 class FunctionRegistry {
 public:
     uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
-
-    // Adds one library. `replace` allows overwriting a library of the same name. Function-name
-    // collisions are global across libraries, exactly as Redis defines them. On a collision
-    // `detail` receives the offending library / function name.
-    AddResult add(LibraryDef&& library, bool replace, std::string& detail) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (final_cut_locked()) return AddResult::Held;
-        return add_locked(std::move(library), replace, detail);
+    // Counts the libraries that were deleted, replaced or flushed.
+    uint64_t dropped() const { return dropped_.load(std::memory_order_acquire); }
+    // Takes no lock: add() gets here through the server's memory check.
+    uint64_t bytes() const {
+        return Size{registry_bytes_.load(std::memory_order_relaxed),
+                    interpreter_bytes_.load(std::memory_order_relaxed)}
+            .total();
     }
 
     bool remove(Slice name, bool& held) {
@@ -159,8 +191,12 @@ public:
         if (held) return false;
         const auto it = libraries_.find(std::string(name.p, name.n));
         if (it == libraries_.end()) return false;
+        size_ -= size_of(*it->second);
+        forget(owners_, *it->second);
         libraries_.erase(it);
-        bump();
+        ++dropped_;
+        resize();
+        publish_registry();
         return true;
     }
 
@@ -168,42 +204,63 @@ public:
     bool flush(bool respect_cut = false) {
         std::lock_guard<std::mutex> lock(mu_);
         if (respect_cut && final_cut_locked()) return false;
-        libraries_.clear();
+        clear();
+        resize();
         ++flush_generation_;
-        bump();
+        publish_registry();
         return true;
     }
 
-    // Replaces the whole set atomically (FUNCTION RESTORE): either every library in `incoming`
-    // lands or the registry is untouched.
-    AddResult replace_all(std::vector<LibraryDef>&& incoming, bool flush_first, bool replace,
-                          std::string& detail, bool respect_cut = false) {
+    // Enters a whole set (FUNCTION LOAD's one library, FUNCTION RESTORE): either every library in
+    // `incoming` lands or the registry is untouched. `replace` allows overwriting a library of the
+    // same name. Function-name collisions are global across libraries, exactly as Redis defines
+    // them. On a collision `detail` receives the offending library / function name. A command also
+    // needs memory for what it adds. Boot and replay restore what was once admitted.
+    AddResult add(std::vector<LibraryDef>&& incoming, bool flush_first, bool replace,
+                  std::string& detail, bool command = false) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (respect_cut && final_cut_locked()) return AddResult::Held;
-        std::map<std::string, LibraryDef> saved;
+        if (command && final_cut_locked()) return AddResult::Held;
         try {
-            saved = libraries_;
+            Libraries libraries;
+            Owners owners;
+            Size size = flush_first ? Size{} : size_;
+            for (LibraryDef& library : incoming) {
+                const AddResult result = stage(libraries, owners, size, std::move(library),
+                                               flush_first, replace, detail);
+                if (result != AddResult::Ok) return result;
+            }
+            const uint64_t held = bytes();
+            const bool any = !libraries.empty() || (!flush_first && !libraries_.empty());
+            const uint64_t total = with_interpreter(size, any).total();
+            Server* server = command_server();
+            if (command && server && total > held &&
+                multi_library_oom(*server, current_worker(), total - held))
+                return AddResult::Full;
+            owners_.reserve(owners_.size() + owners.size());
+            // From here on nothing allocates.
+            if (flush_first) clear();
+            for (const auto& [name, library] : libraries) {
+                const auto replaced = libraries_.find(name);
+                if (replaced == libraries_.end()) continue;
+                forget(owners_, *replaced->second);
+                libraries_.erase(replaced);
+                ++dropped_;
+            }
+            libraries_.merge(libraries);
+            owners_.merge(owners);
+            size_ = size;
+            resize();
         } catch (const std::bad_alloc&) {
             return AddResult::Oom;
         }
-        if (flush_first) libraries_.clear();
-        for (LibraryDef& library : incoming) {
-            const AddResult result = add_locked(std::move(library), replace, detail,
-                                                /*defer_bump=*/true);
-            if (result != AddResult::Ok) {
-                libraries_ = std::move(saved);
-                return result;
-            }
-        }
-        bump();
+        publish_registry();
         return AddResult::Ok;
     }
 
-    // Copies every library out for a per-thread materialization pass, together with the
-    // generation the copy was taken at (read under the same lock, so the stamp cannot race ahead
-    // of the contents it describes).
-    bool snapshot(std::vector<LibraryDef>& out, uint64_t& stamp,
-                  uint64_t* flush_generation = nullptr) const {
+    // Lists every library for a worker or a dump, together with the generation the list was taken
+    // at (read under the same lock, so the stamp cannot race ahead of the contents it describes).
+    bool snapshot(std::vector<LibraryRef>& out, uint64_t& stamp,
+                  uint64_t* flush_generation = nullptr, uint64_t* dropped = nullptr) const {
         try {
             std::lock_guard<std::mutex> lock(mu_);
             out.clear();
@@ -211,13 +268,14 @@ public:
             for (const auto& entry : libraries_) out.push_back(entry.second);
             stamp = generation_.load(std::memory_order_relaxed);
             if (flush_generation) *flush_generation = flush_generation_;
+            if (dropped) *dropped = dropped_.load(std::memory_order_relaxed);
             return true;
         } catch (const std::bad_alloc&) {
             return false;
         }
     }
 
-    bool list(Slice library_name, bool by_name, std::vector<LibraryDef>& out) const {
+    bool list(Slice library_name, bool by_name, std::vector<LibraryRef>& out) const {
         try {
             std::lock_guard<std::mutex> lock(mu_);
             out.clear();
@@ -238,7 +296,7 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         libraries = libraries_.size();
         functions = 0;
-        for (const auto& entry : libraries_) functions += entry.second.functions.size();
+        for (const auto& entry : libraries_) functions += entry.second->functions.size();
     }
 
     // The final shutdown snapshot copies the registry once, at its cut. Registry commands are
@@ -255,26 +313,112 @@ public:
     }
 
     bool writes(Slice name, bool unknown) const {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (const auto& entry : libraries_)
-            for (const FunctionDef& function : entry.second.functions)
-                if (function.callable &&
-                    function_key(std::string_view(name.p, name.n)) == function_key(function.name))
-                    return !(function.flags & kFlagNoWrites);
-        return unknown;
+        const Declared function = declared(name);
+        return function.known ? !(function.flags & kFlagNoWrites) : unknown;
     }
 
     bool deny_oom(Slice name) const {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (const auto& entry : libraries_)
-            for (const FunctionDef& function : entry.second.functions)
-                if (function.callable &&
-                    function_key(std::string_view(name.p, name.n)) == function_key(function.name))
-                    return !(function.flags & (kFlagAllowOom | kFlagNoWrites));
-        return false;
+        const Declared function = declared(name);
+        return function.known && !(function.flags & (kFlagAllowOom | kFlagNoWrites));
     }
 
 private:
+    using Libraries = std::map<std::string, LibraryRef>;
+    // What libraries hold, here and in one worker's interpreter. Every worker may run every
+    // library, and does so without asking for memory again.
+    struct Size {
+        uint64_t registry = 0, interpreter = 0;
+        uint64_t total() const {
+            const Server* server = command_server();
+            return registry + (server ? server->nthreads() : 1) * interpreter;
+        }
+        Size& operator+=(const Size& other) {
+            registry += other.registry;
+            interpreter += other.interpreter;
+            return *this;
+        }
+        Size& operator-=(const Size& other) {
+            registry -= other.registry;
+            interpreter -= other.interpreter;
+            return *this;
+        }
+    };
+    // Every registered name, folded, and the library it belongs to, whose own strings it borrows.
+    using Owners = std::unordered_map<std::string_view, const LibraryDef*, FunctionNameHash,
+                                      FunctionNameEqual>;
+    static Size size_of(const LibraryDef& library) {
+        Size size{sizeof(LibraryDef) + 2 * library.name.size() + library.code.size(),
+                  library.callback_bytes};
+        for (const FunctionDef& function : library.functions)
+            size.registry += sizeof(function) + function.name.size() + function.description.size();
+        return size;
+    }
+    static Size with_interpreter(Size size, bool any) {
+        if (any) size.interpreter += g_interpreter_bytes.load(std::memory_order_relaxed);
+        return size;
+    }
+    void resize() {
+        const Size size = with_interpreter(size_, !libraries_.empty());
+        registry_bytes_.store(size.registry, std::memory_order_relaxed);
+        interpreter_bytes_.store(size.interpreter, std::memory_order_relaxed);
+    }
+    static void forget(Owners& owners, const LibraryDef& library) {
+        for (const FunctionDef& function : library.functions) owners.erase(function.name);
+    }
+    void clear() {
+        owners_.clear();
+        libraries_.clear();
+        size_ = {};
+        ++dropped_;
+    }
+    static const LibraryDef* owner(const Owners& owners, std::string_view name) {
+        const auto found = owners.find(name);
+        return found == owners.end() ? nullptr : found->second;
+    }
+    const FunctionDef* callable(Slice name) const {
+        const std::string_view wanted(name.p, name.n);
+        if (const LibraryDef* library = owner(owners_, wanted))
+            for (const FunctionDef& function : library->functions)
+                if (function.callable && FunctionNameEqual{}(function.name, wanted))
+                    return &function;
+        return nullptr;
+    }
+    struct Declared {
+        bool known = false;
+        uint32_t flags = 0;
+    };
+    // What a function declares is asked for at the routing of its calls, by every worker. Each
+    // remembers its recent answers for as long as the registry has not changed: a change becomes
+    // visible by its generation, inside the mutex, and an answer keeps the generation it was
+    // read at. Nothing here refers to a library, so a deleted one is not kept.
+    Declared declared(Slice name) const {
+        struct Answer {
+            uint64_t generation = UINT64_MAX;
+            uint32_t size = 0;
+            Declared function;
+            char name[40];
+        };
+        static constexpr size_t kAnswers = 16;
+        static thread_local Answer answers[kAnswers];
+        const std::string_view wanted(name.p, name.n);
+        Answer* answer = nullptr;
+        if (wanted.size() <= sizeof(Answer::name)) {
+            answer = &answers[FunctionNameHash{}(wanted) % kAnswers];
+            if (answer->generation == generation() &&
+                std::string_view(answer->name, answer->size) == wanted)
+                return answer->function;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        Declared result;
+        if (const FunctionDef* function = callable(name)) result = {true, function->flags};
+        if (answer) {
+            answer->generation = generation_.load(std::memory_order_relaxed);
+            answer->size = static_cast<uint32_t>(wanted.size());
+            answer->function = result;
+            if (!wanted.empty()) std::memcpy(answer->name, wanted.data(), wanted.size());
+        }
+        return result;
+    }
     void bump();
     bool final_cut_locked() const {
         if (!final_cut_epoch_) return false;
@@ -283,34 +427,53 @@ private:
                server->snapshot().epoch() == final_cut_epoch_;
     }
 
-    AddResult add_locked(LibraryDef&& library, bool replace, std::string& detail,
-                         bool defer_bump = false) {
-        const auto existing = libraries_.find(library.name);
-        if (existing != libraries_.end() && !replace) {
+    // Called under the registry mutex, once for a successful batch.
+    void publish_registry() {
+        bump();
+        if (auto* server = command_server()) server->invalidate_dispatch();
+    }
+    // Enters one library into `libraries` and `owners`, which add() then merges, after checking it
+    // against them and against the registry. `size` follows.
+    AddResult stage(Libraries& libraries, Owners& owners, Size& size, LibraryDef&& library,
+                    bool flush_first, bool replace, std::string& detail) const {
+        const auto staged = libraries.find(library.name);
+        const auto standing = flush_first ? libraries_.end() : libraries_.find(library.name);
+        if (!replace && (staged != libraries.end() || standing != libraries_.end())) {
             detail = library.name;
             return AddResult::LibraryExists;
         }
-        for (const auto& entry : libraries_) {
-            if (entry.first == library.name) continue;
-            for (const FunctionDef& theirs : entry.second.functions)
-                for (const FunctionDef& mine : library.functions)
-                    if (function_key(theirs.name) == function_key(mine.name)) {
-                        detail = mine.name;
-                        return AddResult::FunctionExists;
-                    }
+        for (const FunctionDef& mine : library.functions) {
+            const LibraryDef* theirs = owner(owners, mine.name);
+            if (!theirs && !flush_first) {
+                theirs = owner(owners_, mine.name);
+                if (theirs && libraries.contains(theirs->name)) theirs = nullptr;  // on its way out
+            }
+            if (theirs && theirs->name != library.name) {
+                detail = mine.name;
+                return AddResult::FunctionExists;
+            }
         }
-        try {
-            library.revision = generation_.load(std::memory_order_relaxed) + 1;
-            libraries_[library.name] = std::move(library);
-        } catch (const std::bad_alloc&) {
-            return AddResult::Oom;
+        LibraryRef entered = std::make_shared<LibraryDef>(std::move(library));
+        if (staged != libraries.end()) {
+            size -= size_of(*staged->second);
+            forget(owners, *staged->second);
+            libraries.erase(staged);
+        } else if (standing != libraries_.end()) {
+            size -= size_of(*standing->second);
         }
-        if (!defer_bump) bump();
+        size += size_of(*entered);
+        for (const FunctionDef& function : entered->functions)
+            owners.emplace(function.name, entered.get());
+        libraries.emplace(entered->name, entered);
         return AddResult::Ok;
     }
 
     mutable std::mutex mu_;
-    std::map<std::string, LibraryDef> libraries_;
+    Libraries libraries_;
+    Owners owners_;
+    Size size_;  // of all libraries, without the interpreter itself
+    std::atomic<uint64_t> registry_bytes_{0}, interpreter_bytes_{0};  // with it
+    std::atomic<uint64_t> dropped_{0};
     std::atomic<uint64_t> generation_{0};
     uint64_t flush_generation_ = 0;  // guarded by mu_; published with the library snapshot
     uint64_t final_cut_epoch_ = 0;   // guarded by mu_; the shutdown save that copied us
@@ -330,7 +493,18 @@ void note_function_change() {
 // save stops the server, and the connection closes without an acknowledgement, as Redis never
 // runs a command during its final save. A failed save clears the cut and the caller retries.
 // A fused IO thread keeps its own executor's capture progressing while it waits.
+//
+// A FUNCTION child of EXEC runs on an owner, inside a task of that owner's executor: it cannot
+// drive the executor from there, and the connection is not its to close. It leaves the wait to
+// its caller, which returns to the child later (function_exec_child).
+constinit thread_local bool t_function_exec_child = false;
+constinit thread_local bool t_function_exec_held = false;
+
 bool function_cut_wait() {
+    if (t_function_exec_child) {
+        t_function_exec_held = true;
+        return false;
+    }
     Server* server = command_server();
     ThreadCtx* thread = command_local_thread();
     while (g_functions.frozen()) {
@@ -524,7 +698,7 @@ int fn_register(lua_State* state) {
         sink->defs->push_back(std::move(def));
     }
 
-    if (sink->store_callbacks) {
+    if (sink->store_callbacks) {  // into the table function_worker_load collects them in
         lua_getfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
         lua_pushlstring(state, lookup.data(), lookup.size());
         lua_createtable(state, 0, 3);
@@ -730,11 +904,22 @@ bool compile_library(Slice source, LibraryDef& library, std::string& error, uint
         error = "out of memory";
         return false;
     }
+    // Keep the callbacks as a worker does, to measure what each interpreter will hold.
+    const auto held = [state] {
+        lua_gc(state, LUA_GCCOLLECT, 0);
+        return uint64_t(lua_gc(state, LUA_GCCOUNT, 0)) * 1024 + lua_gc(state, LUA_GCCOUNTB, 0);
+    };
+    lua_newtable(state);
+    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+    uint64_t empty = g_interpreter_bytes.load(std::memory_order_relaxed);
+    if (!empty) g_interpreter_bytes.store(empty = held(), std::memory_order_relaxed);
     RegisterSink sink;
     sink.defs = &library.functions;
+    sink.store_callbacks = true;
     bool compile_failed = false;
     std::string body_error;
     const bool ok = run_library_body(state, source, sink, compile_failed, body_error, timeout_ms);
+    if (ok) library.callback_bytes = std::max(held(), empty) - empty;
     lua_close(state);
     if (!ok) {
         error = compile_failed ? "Error compiling function: " + body_error
@@ -756,94 +941,139 @@ bool compile_library(Slice source, LibraryDef& library, std::string& error, uint
     return true;
 }
 
-// ---- per-thread materialization ------------------------------------------------------------------
+// ---- one worker's libraries ----------------------------------------------------------------------
 
-// Registry stamps are opaque eight-byte strings, not Lua doubles: revisions must remain exact
-// beyond 2^53. They never cross the wire or escape to Lua code.
-void push_revision(lua_State* state, uint64_t revision) {
-    lua_pushlstring(state, reinterpret_cast<const char*>(&revision), sizeof(revision));
-}
+// A library's body runs in a worker's interpreter when one of its functions is first called there.
+// If it fails, only that library is without callbacks on that worker.
+struct WorkerLibrary {
+    LibraryRef library;
+    bool ready = false;     // its callbacks are in kRegistryFunctions
+    std::string error;      // the last run failed with this
+    uint64_t retry_ns = 0;  // and its next one is due from here
+    uint64_t pause_ns = 0;
+};
+struct WorkerFunctions {
+    std::map<std::string, WorkerLibrary> libraries;
+    std::unordered_map<std::string, WorkerLibrary*> owners;  // by function_key
+};
+thread_local WorkerFunctions t_functions;
+constinit thread_local uint64_t t_functions_generation = UINT64_MAX;
+constinit thread_local uint64_t t_functions_dropped = 0;
 
-bool matches_revision(lua_State* state, int index, uint64_t revision) {
-    if (lua_type(state, index) != LUA_TSTRING) return false;
-    size_t length = 0;
-    const char* bytes = lua_tolstring(state, index, &length);
-    return length == sizeof(revision) && !std::memcmp(bytes, &revision, sizeof(revision));
-}
-
-// Publish a new name/revision index after a registry mutation, retaining callbacks for every
-// unchanged library. Stage the entire index so a failed materialization cannot destroy existing
-// closure state. SCRIPT FLUSH only drops EVAL chunks and never invalidates these registry roots.
-bool function_thread_sync(lua_State* state, std::string& error) {
-    const uint64_t current = g_functions.generation();
-    lua_getfield(state, LUA_REGISTRYINDEX, kRegistryGeneration);
-    const bool synced = matches_revision(state, -1, current);
+// Moves the entry of one callable function between two tables on the stack. The registered
+// spelling is a key of its own; any other one is folded at each call, so that no number of
+// spellings grows the table.
+void copy_function(lua_State* state, int from, int to, const FunctionDef& function) {
+    const std::string lookup = function_key(function.name);
+    lua_pushlstring(state, lookup.data(), lookup.size());
+    lua_rawget(state, from);
+    for (const std::string& key : {lookup, function.name}) {
+        lua_pushlstring(state, key.data(), key.size());
+        lua_pushvalue(state, -2);
+        lua_rawset(state, to);
+    }
     lua_pop(state, 1);
-    if (synced) return true;
+}
 
-    std::vector<LibraryDef> libraries;
-    uint64_t stamp = 0, flush_generation = 0;
-    if (!g_functions.snapshot(libraries, stamp, &flush_generation)) {
+// Follows a registry change without running any library: an unchanged library keeps its callbacks
+// and their state, the callbacks of a replaced or deleted one become garbage. SCRIPT FLUSH only
+// drops EVAL chunks and never invalidates these registry roots.
+bool function_worker_sync(lua_State* state, std::string& error) {
+    if (t_functions_generation == g_functions.generation()) return true;
+    const int base = lua_gettop(state);
+    try {
+        std::vector<LibraryRef> libraries;
+        uint64_t stamp = 0, flush_generation = 0, dropped = 0;
+        if (!g_functions.snapshot(libraries, stamp, &flush_generation, &dropped))
+            throw std::bad_alloc();
+        WorkerFunctions next;
+        lua_getfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+        lua_newtable(state);
+        for (const LibraryRef& library : libraries) {
+            WorkerLibrary& entry = next.libraries[library->name];
+            const auto known = t_functions.libraries.find(library->name);
+            if (known != t_functions.libraries.end() && known->second.library == library)
+                entry = known->second;
+            else
+                entry.library = library;
+            for (const FunctionDef& function : library->functions) {
+                if (!function.callable) continue;
+                next.owners[function_key(function.name)] = &entry;
+                if (entry.ready) copy_function(state, base + 1, base + 2, function);
+            }
+        }
+        lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+        script_sync_function_helpers(state, flush_generation);
+        for (const auto& [name, entry] : t_functions.libraries) {
+            const auto kept = next.libraries.find(name);
+            if (entry.ready && (kept == next.libraries.end() || !kept->second.ready))
+                script_collect_functions();
+        }
+        t_functions = std::move(next);
+        t_functions_generation = stamp;
+        t_functions_dropped = dropped;
+    } catch (const std::bad_alloc&) {
+        lua_settop(state, base);
         error = "out of memory";
         return false;
     }
-
-    const int base = lua_gettop(state);
-    lua_getfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
-    const int previous_functions = lua_gettop(state);
-    lua_getfield(state, LUA_REGISTRYINDEX, kRegistryRevisions);
-    const int previous_revisions = lua_gettop(state);
-    lua_newtable(state);
-    const int functions = lua_gettop(state);
-    lua_pushvalue(state, functions);
-    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
-    lua_newtable(state);
-    const int revisions = lua_gettop(state);
-    RegisterSink sink;
-    sink.store_callbacks = true;
-    for (const LibraryDef& library : libraries) {
-        bool reuse = false;
-        if (lua_istable(state, previous_revisions)) {
-            lua_pushlstring(state, library.name.data(), library.name.size());
-            lua_rawget(state, previous_revisions);
-            reuse = matches_revision(state, -1, library.revision);
-            lua_pop(state, 1);
-        }
-        if (reuse) {
-            for (const FunctionDef& fn : library.functions) {
-                const std::string lookup = function_key(fn.name);
-                lua_pushlstring(state, lookup.data(), lookup.size());
-                lua_pushvalue(state, -1);
-                lua_rawget(state, previous_functions);
-                lua_rawset(state, functions);
-            }
-        } else {
-            bool compile_failed = false;
-            std::string body_error;
-            const Slice code(library.code.data(), static_cast<uint32_t>(library.code.size()));
-            // Materialization re-runs a registered body on this thread at its first FCALL.
-            // Bound it like LOAD so a library body can never occupy a worker without limit.
-            if (!run_library_body(state, code, sink, compile_failed, body_error,
-                                  kFunctionLoadTimeoutMs)) {
-                error = "Error materializing library " + library.name + ": " + body_error;
-                lua_pushvalue(state, previous_functions);
-                lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
-                lua_settop(state, base);
-                return false;
-            }
-        }
-        lua_pushlstring(state, library.name.data(), library.name.size());
-        push_revision(state, library.revision);
-        lua_rawset(state, revisions);
-    }
-    lua_pushvalue(state, revisions);
-    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryRevisions);
-    push_revision(state, stamp);
-    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryGeneration);
-    script_sync_function_helpers(state, flush_generation);
     lua_settop(state, base);
     g_thread_rebuilds.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+// Runs the library that owns `lookup`, unless it has already run here.
+bool function_worker_load(lua_State* state, const std::string& lookup, std::string& error) {
+    const auto owner = t_functions.owners.find(lookup);
+    if (owner == t_functions.owners.end()) {
+        error = "Function not found";
+        return false;
+    }
+    WorkerLibrary& entry = *owner->second;
+    if (entry.ready) return true;
+    if (entry.pause_ns && now_ns() < entry.retry_ns) {
+        error = entry.error;
+        return false;
+    }
+    const LibraryDef& library = *entry.library;
+    const int base = lua_gettop(state);
+    lua_getfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+    lua_newtable(state);
+    lua_pushvalue(state, -1);
+    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+    RegisterSink sink;
+    sink.store_callbacks = true;
+    bool compile_failed = false;
+    std::string body_error;
+    // No deadline. Every library of the registry has a body that ran to its end, and a body sees
+    // nothing but its own source and the registration table: it ends here as it ended there,
+    // after the same instructions. A deadline of its own measured the worker instead, and a
+    // library that had loaded in most of LOAD's time answered a timeout wherever the worker was
+    // slower than the thread that loaded it: a shared core, a busy machine.
+    const uint64_t began = now_ns();
+    const bool ran = run_library_body(
+        state, Slice(library.code.data(), static_cast<uint32_t>(library.code.size())), sink,
+        compile_failed, body_error, 0);
+    if (ran) {
+        for (const FunctionDef& function : library.functions)
+            if (function.callable) copy_function(state, base + 2, base + 1, function);
+        entry.ready = true;
+        entry.error.clear();
+        entry.pause_ns = 0;
+    } else {
+        // What is left is a run that was killed or found no memory. Every caller gets this answer
+        // until the worker has spent as long on other work as the failed run took, and twice as
+        // long after each further failure. A replacement is a new library and starts afresh.
+        error = entry.error = "Error materializing library " + library.name + ": " + body_error;
+        entry.pause_ns =
+            entry.pause_ns ? 2 * entry.pause_ns : std::max<uint64_t>(now_ns() - began, 1);
+        entry.retry_ns = now_ns() + entry.pause_ns;
+        script_collect_functions();
+    }
+    lua_pushvalue(state, base + 1);
+    lua_setfield(state, LUA_REGISTRYINDEX, kRegistryFunctions);
+    lua_settop(state, base);
+    return ran;
 }
 
 // ---- FCALL --------------------------------------------------------------------------------------
@@ -862,7 +1092,7 @@ bool invoke_fcall(Shard& shard, Op& op, Prepare&& prepare) {
         return true;
     }
     std::string error;
-    if (!function_thread_sync(state, error)) {
+    if (!function_worker_sync(state, error)) {
         reply_err_string(op, error);
         return true;
     }
@@ -874,15 +1104,13 @@ bool invoke_fcall(Shard& shard, Op& op, Prepare&& prepare) {
     if (lua_isnil(state, -1)) {
         lua_pop(state, 1);
         const std::string lookup = function_key(std::string_view(name.p, name.n));
+        if (!function_worker_load(state, lookup, error)) {
+            lua_settop(state, 0);
+            reply_err_string(op, error);
+            return true;
+        }
         lua_pushlstring(state, lookup.data(), lookup.size());
         lua_rawget(state, -2);
-        if (lua_istable(state, -1)) {
-            // Normalize each spelling only on insertion. Revision sync rebuilds
-            // this table, so aliases can never retain an old callback or flags.
-            lua_pushlstring(state, name.p, name.n);
-            lua_pushvalue(state, -2);
-            lua_rawset(state, -4);
-        }
     }
     if (!lua_istable(state, -1)) {
         lua_settop(state, 0);
@@ -931,12 +1159,10 @@ bool invoke_fcall(Shard& shard, Op& op, Prepare&& prepare) {
         call.style = ScriptArgStyle::Params;
         // no-writes makes the function read-only for EVERY caller, not only FCALL_RO (Redis 7).
         call.readonly = kReadonly || (flags & kFlagNoWrites) != 0;
-        // WATCH invokes handler_notify on a clean spec too. Its mutation
-        // observer is independent of IO-selected notification/monitor routing.
-        call.notify = kNotify && (op.spec->flags & CmdFlags::NotifySelected);
+        call.notify = kNotify && script_reports(shard, op);
         call.chunk = "user_function";
         call.tag = Slice(registered_name, registered_length);
-        g_calls.fetch_add(1, std::memory_order_relaxed);
+        scriptcost::script_cost_note(7);
         script_execute(shard, op, call);
     };
     if constexpr (std::is_same_v<Prepare, std::nullptr_t>) {
@@ -957,6 +1183,8 @@ bool invoke_fcall(Shard& shard, Op& op, Prepare&& prepare) {
 
 template <bool kNotify, bool kReadonly>
 void cmd_fcall(Shard& shard, Op& op) {
+    if constexpr (!kNotify)
+        if (script_reports(shard, op)) return op.spec->handler_notify(shard, op);
     (void)invoke_fcall<kNotify, kReadonly>(shard, op, nullptr);
 }
 
@@ -1019,13 +1247,13 @@ void function_list(Op& op) {
         reply_text_error(op, "ERR", text, false);
         return;
     }
-    std::vector<LibraryDef> libraries;
+    std::vector<LibraryRef> libraries;
     if (!g_functions.list(library_name, by_name, libraries)) {
         reply_text_error(op, "ERR", "out of memory");
         return;
     }
     reply_array_header(op.sink(), libraries.size());
-    for (const LibraryDef& library : libraries) reply_function_entry(op, library, with_code);
+    for (const LibraryRef& library : libraries) reply_function_entry(op, *library, with_code);
 }
 
 void reply_function_stats(Op& op) {
@@ -1080,7 +1308,7 @@ void put_u32(std::string& out, uint32_t value) {
 }
 
 void function_dump(Op& op) {
-    std::vector<LibraryDef> libraries;
+    std::vector<LibraryRef> libraries;
     uint64_t stamp = 0;
     if (!g_functions.snapshot(libraries, stamp)) {
         reply_text_error(op, "ERR", "out of memory");
@@ -1088,9 +1316,9 @@ void function_dump(Op& op) {
     }
     std::string payload(kDumpMagic, sizeof(kDumpMagic));
     put_u32(payload, static_cast<uint32_t>(libraries.size()));
-    for (const LibraryDef& library : libraries) {
-        put_u32(payload, static_cast<uint32_t>(library.code.size()));
-        payload.append(library.code);
+    for (const LibraryRef& library : libraries) {
+        put_u32(payload, static_cast<uint32_t>(library->code.size()));
+        payload.append(library->code);
     }
     const uint64_t checksum =
         snapshot_checksum(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
@@ -1111,8 +1339,8 @@ void FunctionRegistry::bump() {
             std::string payload(kDumpMagic, sizeof(kDumpMagic));
             put_u32(payload, static_cast<uint32_t>(libraries_.size()));
             for (const auto& [name, library] : libraries_) {
-                put_u32(payload, static_cast<uint32_t>(library.code.size()));
-                payload.append(library.code);
+                put_u32(payload, static_cast<uint32_t>(library->code.size()));
+                payload.append(library->code);
             }
             uint8_t trailer[8];
             snapshot_put_u64(trailer,
@@ -1195,8 +1423,8 @@ void function_restore(Op& op) {
     }
     std::string detail;
     for (;;)
-        switch (g_functions.replace_all(std::move(incoming), flush_first, replace, detail,
-                                        /*respect_cut=*/true)) {
+        switch (g_functions.add(std::move(incoming), flush_first, replace, detail,
+                                /*command=*/true)) {
             case AddResult::Held:
                 if (function_cut_wait()) continue;
                 return;
@@ -1212,10 +1440,21 @@ void function_restore(Op& op) {
             case AddResult::FunctionExists:
                 reply_err_string(op, "Function " + detail + " already exists");
                 return;
+            case AddResult::Full:
+                reply_maxmemory_oom(op);
+                return;
             case AddResult::Oom:
                 reply_text_error(op, "ERR", "out of memory");
                 return;
         }
+}
+
+// LOAD and RESTORE are deny-oom commands: Redis refuses them before their handler runs.
+bool function_refuse_full(Op& op) {
+    Server* server = command_server();
+    if (!server || !multi_library_oom(*server, current_worker())) return false;
+    reply_maxmemory_oom(op);
+    return true;
 }
 
 // Our own wording: the subcommand set is ours and the Redis help block is source we do not copy.
@@ -1246,6 +1485,17 @@ void reply_function_help(Op& op) {
     for (const char* line : lines) reply_simple(op.sink(), line);
 }
 
+}  // namespace
+
+// The forms that change the libraries, each of which writes a record.
+bool function_logs(const Op& op) {
+    if (op.argc() < 2 || !op.cmd_name().eq_icase("function")) return false;
+    const Slice subcommand = op.arg(1);
+    return subcommand.eq_icase("load") || subcommand.eq_icase("delete") ||
+           subcommand.eq_icase("flush") || subcommand.eq_icase("restore");
+}
+
+namespace {
 void cmd_function(Shard&, Op& op) {
     const Slice subcommand = op.arg(1);
     if (subcommand.eq_icase("load")) {
@@ -1253,6 +1503,7 @@ void cmd_function(Shard&, Op& op) {
             reply_wrong_args(op, "load");
             return;
         }
+        if (function_refuse_full(op)) return;
         bool replace = false;
         uint32_t code_arg = 2;
         for (; code_arg + 1 < op.argc(); ++code_arg) {
@@ -1265,15 +1516,17 @@ void cmd_function(Shard&, Op& op) {
             }
             replace = true;
         }
-        LibraryDef library;
+        std::vector<LibraryDef> library(1);
         std::string error;
-        if (!compile_library(op.arg(code_arg), library, error, kFunctionLoadTimeoutMs)) {
+        if (!compile_library(op.arg(code_arg), library[0], error, kFunctionLoadTimeoutMs)) {
             reply_err_string(op, error);
             return;
         }
-        const std::string name = library.name;
+        const std::string name = library[0].name;
         std::string detail;
-        for (;;) switch (g_functions.add(std::move(library), replace, detail)) {
+        for (;;)
+            switch (g_functions.add(std::move(library), /*flush_first=*/false, replace, detail,
+                                    /*command=*/true)) {
                 case AddResult::Held:
                     if (function_cut_wait()) continue;
                     return;
@@ -1286,6 +1539,9 @@ void cmd_function(Shard&, Op& op) {
                     return;
                 case AddResult::FunctionExists:
                     reply_err_string(op, "Function " + detail + " already exists");
+                    return;
+                case AddResult::Full:
+                    reply_maxmemory_oom(op);
                     return;
                 case AddResult::Oom:
                     reply_text_error(op, "ERR", "out of memory");
@@ -1347,14 +1603,15 @@ void cmd_function(Shard&, Op& op) {
         return;
     }
     if (subcommand.eq_icase("restore")) {
+        if (op.argc() < 3) {
+            reply_wrong_args(op, "restore");
+            return;
+        }
+        if (function_refuse_full(op)) return;
         if (op.argc() > 4) {
             reply_err_string(op, "unknown subcommand or wrong number of arguments for '" +
                                      script_clean_error(subcommand.p, subcommand.n) +
                                      "'. Try FUNCTION HELP.");
-            return;
-        }
-        if (op.argc() < 3) {
-            reply_wrong_args(op, "restore");
             return;
         }
         function_restore(op);
@@ -1398,12 +1655,12 @@ void function_final_cut(uint64_t epoch) { g_functions.final_cut(epoch); }
 bool /* TOMO_TOOL_BIND function_snapshot_save */ function_snapshot_save(std::vector<uint8_t>& image,
                                                                         std::string& error) {
     try {
-        std::vector<LibraryDef> libraries;
+        std::vector<LibraryRef> libraries;
         uint64_t stamp = 0;
         if (!g_functions.snapshot(libraries, stamp)) throw std::bad_alloc();
         std::vector<std::string> sources;
         sources.reserve(libraries.size());
-        for (auto& library : libraries) sources.push_back(std::move(library.code));
+        for (const auto& library : libraries) sources.push_back(library->code);
         if (encode_function_records(sources, image)) return true;
         error = "function library image too large";
     } catch (const std::bad_alloc&) {
@@ -1431,7 +1688,7 @@ bool function_snapshot_load(Slice image, bool flush, bool replace, std::string& 
             if (flush) g_functions.flush();
             return true;
         }
-        return g_functions.replace_all(std::move(incoming), flush, replace, error) == AddResult::Ok;
+        return g_functions.add(std::move(incoming), flush, replace, error) == AddResult::Ok;
     } catch (const std::bad_alloc&) {
         error = "out of memory loading functions";
         return false;
@@ -1461,18 +1718,28 @@ bool function_restore_journal(Slice payload, std::string& error) {
         ReplayScope() { t_function_replay = true; }
         ~ReplayScope() { t_function_replay = previous; }
     } scope;
-    if (g_functions.replace_all(std::move(incoming), true, true, error) != AddResult::Ok) {
+    if (g_functions.add(std::move(incoming), true, true, error) != AddResult::Ok) {
         if (error.empty()) error = "could not restore AOF FUNCTION registry";
         return false;
     }
     return true;
 }
 
+uint64_t function_library_bytes() { return g_functions.bytes(); }
+
+void function_worker_refresh(lua_State* state) {
+    // Callbacks of a library that has gone are garbage at once. A new library can wait for the
+    // next call.
+    if (t_functions_dropped == g_functions.dropped()) return;
+    std::string error;
+    (void)function_worker_sync(state, error);  // without memory for the list, the next call retries
+}
+
 FunctionStats function_stats() {
     FunctionStats stats;
     g_functions.counts(stats.libraries, stats.functions);
     stats.generation = g_functions.generation();
-    stats.calls = g_calls.load(std::memory_order_relaxed);
+    stats.calls = scriptcost::script_cost_total(7);
     stats.thread_rebuilds = g_thread_rebuilds.load(std::memory_order_relaxed);
     stats.ro_rejections = g_ro_rejections.load(std::memory_order_relaxed);
     return stats;
@@ -1491,9 +1758,20 @@ bool function_metadata_deny_oom(const Op& op) {
     return op.argc() > 1 && g_functions.deny_oom(op.arg(1));
 }
 
+bool function_exec_child(Shard& shard, Op& op) {
+    // Before the body of a LOAD is compiled and run for nothing.
+    if (g_functions.frozen()) return false;
+    t_function_exec_child = true;
+    t_function_exec_held = false;
+    cmd_function(shard, op);
+    t_function_exec_child = false;
+    // The cut came between the test above and the change: nothing was changed or answered.
+    return !t_function_exec_held;
+}
+
 bool function_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*)) {
     auto before_callback = [&] { return prepare(context); };
-    const bool notify = (op.spec->flags & CmdFlags::NotifySelected) != 0;
+    const bool notify = script_reports(shard, op);
     const bool readonly = op.cmd_name().eq_icase("fcall_ro");
     if (readonly)
         return notify ? invoke_fcall<true, true>(shard, op, before_callback)

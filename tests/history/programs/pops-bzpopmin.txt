@@ -1,0 +1,7 @@
+# BZPOPMIN over keys of two workers looks at them at two moments.
+# modes: default strict
+# tries: 1500
+place 0:0 1:0
+start ZADD k1 11 a
+c1 +0 BZPOPMIN k0 k1 0
+c2 +0 COPY k1 k0

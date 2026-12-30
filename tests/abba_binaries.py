@@ -16,7 +16,7 @@ import stat
 import sys
 
 
-DISK_GUARD_FLOOR = 40 * 1024**3  # /home/user/Projects/{ops/,}disk-guard.sh
+DISK_GUARD_FLOOR = 40 * 1024**3
 # Controls + calibration + null + holdout, including retained receipt copies.
 # A budget, not a claim to have measured the new campaign. Check free space
 # again before every cell because other writers can consume this reservation.

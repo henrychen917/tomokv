@@ -9,14 +9,15 @@
 // window that only the EXEC's publication can close never closes. With snapstall11's 10 s drain
 // bound the save fails; without it (the 1.1 release, v1.0) it never returns.
 //
-// One connection, no timing: the production IO multi hook (multi_dispatch_entry), the IO's
+// No timing: the production IO multi hook (multi_dispatch_entry), the IO's
 // backpressure release (script_window_resume), the cut drain and production-order owner passes.
-// Asserts: the refused EXEC holds its admission lease but no apply window; with the barrier armed
+// Asserts: the refused EXEC holds neither an admission credit nor an apply window; with the barrier armed
 // the bounded cut drain returns; the EXEC stays unpublished until the barrier clears, then
-// publishes, opens and closes its window and replies with both values. 2s and 1s fixtures, 1 and
-// 16 databases, atomic 0 and 1 (EXEC force-admits at both settings).
+// publishes, opens and closes its window and replies with both values. Exercise both refusals:
+// no cut slot at publication, or no room at admission because another client's MGET holds it.
+// EXEC force-admits at either atomic setting.
 template <bool Fused>
-static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
+static void snapstall12_pending_exec(unsigned databases, unsigned atomic, bool cuts) {
     const char* mode = Fused ? "1s" : "2s";
     Fixture<Fused> f(false, 8, 16, databases, 6, false, -1, atomic);
     command_bind_server(&f.server);
@@ -46,34 +47,58 @@ static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
     };
     // The parser's MULTI/EXEC hook on the connection's current ROB slot. A refused frame leaves the
     // slot unpublished; the parser re-reads the same frame into the same slot later.
-    auto txn = [&](std::initializer_list<Slice> args) -> Op& {
+    auto txn = [&](std::initializer_list<Slice> args, uint32_t bytes = 0) -> Op& {
         auto* op = client.rob().acquire<false>();
         require(op != nullptr, "transaction ROB slot");
         for (auto arg : args) require(op->push_arg(arg), "transaction argument");
         op->spec = command_lookup(op->arg(0));
-        require(multi_dispatch_entry(f.io, client, *op, 0), "transaction dispatch");
+        require(multi_dispatch_entry(f.io, client, *op, bytes), "transaction dispatch");
         return *op;
     };
-    // Eight cross-owner reads in flight on this IO hold one read cut each: the window is full.
-    SnapshotCut reads[8];
-    for (auto& cut : reads) {
-        cut.snapshot = f.server.atomic_snapshot();
-        require(f.io.scatter_pool_.register_snapshot(f.server, &cut, f.io_id),
-                "register an in-flight read's cut");
-    }
-    require(!f.io.scatter_pool_.can_register_snapshot(), "this IO's read-cut window is full");
-
     txn({Slice("MULTI")});
     txn({Slice("GET"), slice(k1)});
     txn({Slice("GET"), slice(k2)});
+    auto& pool = f.io.scatter_pool_;
+    const auto prior = pool.snapshot_window;
+    SnapshotCut reads[ScatterArenaPool::kStrictSnapshotWindow];
+    Client reader(-1);
+    ScatterDispatch scatter;
+    const auto& local = f.io.self_->atomic_admission_state();
+    constexpr char wire[] = "*1\r\n$4\r\nEXEC\r\n";
+    constexpr uint32_t bytes = sizeof(wire) - 1;
+    if (cuts) {
+        pool.snapshot_window = std::size(reads);
+        for (auto& cut : reads) {
+            cut.snapshot = f.server.atomic_snapshot();
+            require(pool.register_snapshot(f.server, &cut, f.io_id), "register an in-flight read's cut");
+        }
+        require(!pool.can_register_snapshot(), "this IO's read-cut window is full");
+    } else {
+        fixed_window(f.server, 2);
+        reader.set_id(2);
+        reader.set_ifid_thread(f.io_id);
+        auto& get = prepare(reader, {Slice("MGET"), slice(k1), slice(k2)}, f.server);
+        ScatterRoom room;
+        require(xshard_prepare_head(f.server, reader, get, pool, f.io_id, scatter, 0, room) ==
+                    ScatterPrepare::Ready && !room.full && local.keys == 2 && local.reads == 1 &&
+                    !f.server.atomic_window_room(f.io_id) && pool.can_register_snapshot(),
+                "the MGET fills the worker window and leaves cut slots free");
+        size_t space;
+        auto* dst = client.read_space(bytes, space, true);
+        require(dst && space >= bytes, "pin the EXEC frame for the capacity line");
+        std::memcpy(dst, wire, bytes);
+        client.commit_read(bytes);
+    }
     const uint64_t refusals = f.server.atomic_cut_window_refusals();
+    const uint64_t stalls = f.server.atomic_window_stalls();
     const uint64_t exec_id = client.rob().dispatch_id();
-    txn({Slice("EXEC")});
-    // Admitted (the lease is held), refused at publication by the cut window, frame held back.
-    require(f.server.atomic_inflight() == 1 && client.atomic_backpressure() &&
+    txn({Slice("EXEC")}, cuts ? 0 : bytes);
+    require(f.server.atomic_inflight() == 0 && client.atomic_backpressure() &&
                 client.rob().dispatch_id() == exec_id &&
-                f.server.atomic_cut_window_refusals() == refusals + 1,
-            "the read-only cross-owner EXEC is admitted, refused at publication and unpublished");
+                f.server.atomic_cut_window_refusals() == refusals + cuts &&
+                f.server.atomic_window_stalls() == stalls + !cuts &&
+                client.capacity_wait() == !cuts && local.keys == (cuts ? 0u : 2u),
+            "the read-only cross-owner EXEC is refused once and unpublished with no credit");
     const uint64_t pending_windows = f.server.atomic_apply_inflight();
     // A save arms the snapshot barrier; its cut drain (bounded here, unbounded before snapstall11)
     // must not wait for an EXEC that has installed nothing.
@@ -94,8 +119,14 @@ static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
                 "while the barrier is armed: the save's cut drain cannot return");
     }
     // The reads finish. While the barrier is armed the EXEC still stays back: no window, no slot.
-    for (auto& cut : reads) f.io.scatter_pool_.unregister_snapshot(f.server, &cut, f.io_id);
-    require(f.io.scatter_pool_.can_register_snapshot(), "the read-cut window has room again");
+    if (cuts) {
+        for (auto& cut : reads) pool.unregister_snapshot(f.server, &cut, f.io_id);
+    } else {
+        xshard_abandon_unpublished(scatter.state, pool, f.io_id);
+        require(!local.keys && !local.reads && !f.io.capacity_credit_ready(),
+                "returning a read during a save leaves the waiting EXEC barred");
+    }
+    require(pool.can_register_snapshot(), "the read-cut window has room again");
     script_window_resume(f.server, f.io.scatter_pool_, f.io_id, client);
     require(client.atomic_backpressure() && client.rob().dispatch_id() == exec_id &&
                 f.server.atomic_apply_inflight() == 0,
@@ -104,7 +135,15 @@ static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
     f.server.set_snapshot_atomic_barrier(false);
     script_window_resume(f.server, f.io.scatter_pool_, f.io_id, client);
     require(!client.atomic_backpressure(), "the barrier's release frees the EXEC frame");
-    Op& exec = txn({Slice("EXEC")});
+    if (cuts) txn({Slice("EXEC")});
+    else {
+        require(f.io.capacity_credit_ready() && f.io.capacity_wait_retry([&](Client* head) {
+                    require(head == &client, "the refused EXEC is at the head");
+                    txn({Slice("EXEC")}, bytes);
+                }) == 1 && !client.capacity_wait() && !client.has_input() && !local.queued,
+                "the line consumes the pinned EXEC after the save");
+    }
+    Op& exec = client.rob().at(exec_id);
     require(client.rob().dispatch_id() == exec_id + 1 && f.server.atomic_apply_inflight() == 1,
             "the EXEC publishes and opens its apply window at publication");
     unsigned passes = 0;
@@ -131,7 +170,8 @@ static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
         }
         multi_owner_reap_entry(f.io);
     }
-    require(f.server.atomic_inflight() == 0, "the EXEC's admission lease is retired");
+    require(f.server.atomic_inflight() == 0 && !local.keys, "the EXEC's admission lease is retired");
+    pool.snapshot_window = prior;
     for (unsigned shard = 0; shard < f.server.nshards(); ++shard)
         f.server.shard(shard).store().atomic_shutdown_release_records();
     f.io.scatter_pool_.reap_deferred();
@@ -139,6 +179,6 @@ static void snapstall12_pending_exec(unsigned databases, unsigned atomic) {
     f.server.thread(f.io_id).release_wb_slot(client.wb_slot());
     acl_shutdown();
     command_bind_server(nullptr);
-    std::printf("ARMED snapstall12 pending-exec %s db%u atomic%u passes=%u\n", mode, databases,
-                atomic, passes);
+    std::printf("ARMED snapstall12 pending-exec %s db%u atomic%u window=%s passes=%u\n", mode,
+                databases, atomic, cuts ? "cut" : "room", passes);
 }

@@ -18,9 +18,9 @@ int main() {
     cfg.databases = 1;
     cfg.enable_debug_command = DebugCommandMode::Yes;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owner setup");
     command_bind_server(&server);

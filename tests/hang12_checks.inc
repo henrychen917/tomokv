@@ -1,5 +1,5 @@
 // Included in CoreConcurrencyTest after hot8hang11_checks.inc.
-// hang12 (TomoKV 1.1.1 release candidate): the whole server stopped answering under lane bench15's
+// hang12 (TomoKV 1.1.1 release candidate): the whole server stopped answering under the load test's
 // T3 pressure program (GET/SET/MGET/MSET and EXEC units, read-local 1; also released 1.1 and v1.0).
 //
 // The plain-cut FIFO (stallfix) queues unconsumed FRAMES. A member is (connection, ROB dispatch id)
@@ -20,7 +20,7 @@
 // eight registered cuts fill the window (as stallfix does) and each lane MGET carries a recorded
 // fallback reason (preserve_local_read_fallback, the partial plan's own marker), so the drain must
 // lower it. `frame` selects the waiter: a fresh cross-shard MGET frame of another connection
-// (owner-routed while latency tracking vetoes lane admission) or another lane MGET with a local GET
+// (owner-routed because it has more than a batch of keys for every worker) or another lane MGET with a local GET
 // queued behind it. `r7` binds the reordered parser's demotion entry instead of the plain one.
 static void hang12_cycle(bool frame, bool r7) {
     const char* variant = frame ? "frame" : "lane";
@@ -46,7 +46,6 @@ static void hang12_cycle(bool frame, bool r7) {
     f.io.fused_executor_ = &reader;
     f.io.refresh_notify_config();
     f.server.thread(f.io_id).set_read_local_lane_active(true);
-    f.server.thread(f.io_id).publish_read_local_tick(f.server.read_local_epoch());
     if (r7)
         reader.bind_read_local_demotion(
             &f.io, [](void* p, Client* c, const uint64_t* ids, const ReadLocalFallbackReason* why,
@@ -132,6 +131,15 @@ static void hang12_cycle(bool frame, bool r7) {
     const std::string mget = wire({"MGET", k1, k2});
     const std::string both = "*2\r\n$" + std::to_string(k1.size() + 2) + "\r\nv-" + k1 + "\r\n$" +
                              std::to_string(k2.size() + 2) + "\r\nv-" + k2 + "\r\n";
+    // An MGET with more than a batch of keys for every worker is an owner-routed frame on every parse
+    // (READLOCAL.9): the same two keys again and again.
+    const uint32_t pairs = f.server.nthreads() * kReadLocalDrainChunkOps / 2 + 1;
+    std::string wide = "*" + std::to_string(2 * pairs + 1) + "\r\n$4\r\nMGET\r\n";
+    std::string wide_reply = "*" + std::to_string(2 * pairs) + "\r\n";
+    for (uint32_t i = 0; i < pairs; ++i) {
+        for (const auto& key : {k1, k2}) wide += "$" + std::to_string(key.size()) + "\r\n" + key + "\r\n";
+        wide_reply += both.substr(4);
+    }
     auto local_mget = [&](Client& c) {
         input(c, mget);
         parse(c);
@@ -144,7 +152,7 @@ static void hang12_cycle(bool frame, bool r7) {
 
     // 1. A full window: active atomic work and eight registered cuts on the reader IO.
     uint64_t admission = 0;
-    require(f.server.atomic_try_admit(f.io_id, admission), "hang12 active atomic work");
+    require(f.server.atomic_try_admit(f.io_id, admission, 1), "hang12 active atomic work");
     auto& pool = f.io.scatter_pool_;
     SnapshotCut cuts[8];
     for (auto& cut : cuts) {
@@ -180,11 +188,7 @@ static void hang12_cycle(bool frame, bool r7) {
     Client& z = connect(23);
     uint64_t yid = 0, zid = 0;
     if (frame) {
-        // Latency tracking vetoes lane admission, so Y's MGET is an owner-routed frame on every
-        // parse (it stays on through the liveness loop below, which re-parses a refused frame).
-        f.server.set_latency_tracking(true);
-        f.io.refresh_notify_config();
-        input(y, mget);
+        input(y, wide);
         parse(y);
         require(!y.rob().has_pending_read_local(), "hang12 Y's MGET is an owner-routed frame");
     } else {
@@ -211,10 +215,6 @@ static void hang12_cycle(bool frame, bool r7) {
         if (!frame)
             for (auto& s : retire(z)) z_replies.push_back(s);
     }
-    if (frame) {
-        f.server.set_latency_tracking(false);
-        f.io.refresh_notify_config();
-    }
     if (y_replies.empty() || (!frame && z_replies.empty()))
         std::fprintf(stderr,
                      "hang12 %s %s: after %u passes y_replies=%zu z_replies=%zu cut_waiting=%d "
@@ -225,7 +225,7 @@ static void hang12_cycle(bool frame, bool r7) {
     require(!y_replies.empty(),
             frame ? "hang12 a fresh read frame waited behind an idle connection's lowered MGET"
                   : "hang12 a lane MGET's lowering waited behind an idle connection's lowered MGET");
-    require(y_replies == std::vector<std::string>{both}, "hang12 the waiter's reply");
+    require(y_replies == std::vector<std::string>{frame ? wide_reply : both}, "hang12 the waiter's reply");
     if (!frame) {
         require(z_replies == std::vector<std::string>{"$" + std::to_string(k1.size() + 2) +
                                                        "\r\nv-" + k1 + "\r\n"},
@@ -239,6 +239,8 @@ static void hang12_cycle(bool frame, bool r7) {
     for (unsigned i = 2; i < 8; ++i) pool.unregister_snapshot(f.server, &cuts[i], f.io_id);
     f.server.atomic_retire_group(f.io_id, admission);
     for (auto& c : clients) script_window_forget(f.server, f.io_id, *c);
+    for (auto& c : clients) command_client_disconnected(c.get());
+    f.leave_read_local();
     for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
         f.loops[tid].read_local_impl().deferred.drain_shutdown();
         for (Shard* shard : f.server.thread(tid).shards())
@@ -289,7 +291,6 @@ static void hang12_head(bool gate, bool r7) {
     f.io.fused_executor_ = &reader;
     f.io.refresh_notify_config();
     f.server.thread(f.io_id).set_read_local_lane_active(true);
-    f.server.thread(f.io_id).publish_read_local_tick(f.server.read_local_epoch());
     if (r7)
         reader.bind_read_local_demotion(
             &f.io, [](void* p, Client* c, const uint64_t* ids, const ReadLocalFallbackReason* why,
@@ -343,7 +344,7 @@ static void hang12_head(bool gate, bool r7) {
     // backpressure), then the parse, which starts with the lane parse gate.
     auto visit = [&](Client& c) {
         if (c.atomic_backpressure()) script_window_resume(f.server, pool, f.io_id, c);
-        if (!c.parse_backpressure() && c.rpos() < c.rlen())
+        if (!c.parse_backpressure() && c.has_input())
             (void)f.io.parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c);
     };
     auto owners = [&] {
@@ -371,10 +372,6 @@ static void hang12_head(bool gate, bool r7) {
         });
         return replies;
     };
-    auto tracking = [&](bool on) {  // latency tracking vetoes lane admission: owner-routed frames
-        f.server.set_latency_tracking(on);
-        f.io.refresh_notify_config();
-    };
     Client& setter = connect(30);
     for (const auto& key : {k1, k2}) {
         input(setter, wire({"SET", key, "v-" + key}));
@@ -385,13 +382,22 @@ static void hang12_head(bool gate, bool r7) {
     const std::string mget = wire({"MGET", k1, k2});
     const std::string both = "*2\r\n$" + std::to_string(k1.size() + 2) + "\r\nv-" + k1 + "\r\n$" +
                              std::to_string(k2.size() + 2) + "\r\nv-" + k2 + "\r\n";
+    // An MGET with more than a batch of keys for every worker is an owner-routed frame on every parse
+    // (READLOCAL.9): the same two keys again and again.
+    const uint32_t pairs = f.server.nthreads() * kReadLocalDrainChunkOps / 2 + 1;
+    std::string wide = "*" + std::to_string(2 * pairs + 1) + "\r\n$4\r\nMGET\r\n";
+    std::string wide_reply = "*" + std::to_string(2 * pairs) + "\r\n";
+    for (uint32_t i = 0; i < pairs; ++i) {
+        for (const auto& key : {k1, k2}) wide += "$" + std::to_string(key.size()) + "\r\n" + key + "\r\n";
+        wide_reply += both.substr(4);
+    }
     auto value = [](const std::string& key) {
         return "$" + std::to_string(key.size() + 2) + "\r\nv-" + key + "\r\n";
     };
 
     // 1. A full window: active atomic work and eight registered cuts on the reader IO.
     uint64_t admission = 0;
-    require(f.server.atomic_try_admit(f.io_id, admission), "hang12 head active atomic work");
+    require(f.server.atomic_try_admit(f.io_id, admission, 1), "hang12 head active atomic work");
     SnapshotCut cuts[8];
     for (auto& cut : cuts) {
         cut.snapshot = f.server.atomic_snapshot();
@@ -401,13 +407,11 @@ static void hang12_head(bool gate, bool r7) {
 
     // 2. F's owner-routed frame is refused and waits, unparsed, at the FIFO head.
     Client& fc = connect(31);
-    tracking(true);
-    input(fc, mget);
+    input(fc, wide);
     visit(fc);
     require(fc.atomic_backpressure() && lane_state.cut_waiting && fc.rob().in_flight() == 0 &&
-                fc.rpos() < fc.rlen(),
+                fc.has_frame() && fc.has_input(),
             "hang12 head a refused frame waits in the FIFO, unparsed");
-    tracking(false);
 
     // 3. G's lane MGET (already published) with a recorded fallback; `gate` queues H1/H2's local
     //    GETs behind it until the lane reaches its parse gate.
@@ -430,11 +434,10 @@ static void hang12_head(bool gate, bool r7) {
                 "hang12 head two local GETs queue behind G's MGET");
         const auto& lane = reader.read_local_impl();
         const uint32_t mark = std::max<uint32_t>(
-            1, std::min<uint32_t>(lane.lane_admit_cap, kReadLocalDemotionBudget) / 2);
+            1, lane.lane_admit_cap / 2);  // historical half-lane arming mark
         require(lane.lane_count >= mark || lane.lane_demotion_demand >= mark,
                 "hang12 head the lane reaches its parse gate");
     }
-    tracking(true);  // F's re-parse stays an owner-routed frame
 
     // 4. One cut retires: room for exactly one more.
     pool.unregister_snapshot(f.server, &cuts[0], f.io_id);
@@ -477,7 +480,6 @@ static void hang12_head(bool gate, bool r7) {
         for (auto& s : retire(h1)) h1_replies.push_back(s);
         for (auto& s : retire(h2)) h2_replies.push_back(s);
     }
-    tracking(false);
     if (!done())
         std::fprintf(stderr,
                      "hang12 head %s %s: after %u passes f=%zu g=%zu h1=%zu h2=%zu cut_waiting=%d "
@@ -488,7 +490,7 @@ static void hang12_head(bool gate, bool r7) {
     require(done(), gate ? "hang12 head the frame head, the lane parse gate and the lowering wait "
                            "for each other"
                          : "hang12 head the queued frame is admitted after the lowering's cut");
-    require(f_replies == std::vector<std::string>{both} && g_replies == std::vector<std::string>{both},
+    require(f_replies == std::vector<std::string>{wide_reply} && g_replies == std::vector<std::string>{both},
             "hang12 head F's and G's replies");
     if (gate)
         require(h1_replies == std::vector<std::string>{value(k1)} &&
@@ -505,6 +507,8 @@ static void hang12_head(bool gate, bool r7) {
         reader.read_local_impl().lane_admit_cap = static_cast<uint16_t>(kInboxSlots);
     }
     for (auto& c : clients) script_window_forget(f.server, f.io_id, *c);
+    for (auto& c : clients) command_client_disconnected(c.get());
+    f.leave_read_local();
     for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
         f.loops[tid].read_local_impl().deferred.drain_shutdown();
         for (Shard* shard : f.server.thread(tid).shards())

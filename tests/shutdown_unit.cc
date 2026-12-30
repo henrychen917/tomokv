@@ -59,12 +59,11 @@ extern "C" SnapshotManager::StartResult snapshot_stub(SnapshotManager* manager, 
 struct Fixture {
     Server server;
     Ring ring;  // never initialized: no io_uring, network, or owner loop
-    Fixture(ThreadMode mode = ThreadMode::Split, const char* directory = ".") {
+    Fixture(ThreadMode mode = ThreadMode::Fused, const char* directory = ".") {
         Config cfg;
         cfg.databases = 1;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
+
         cfg.thread_mode = mode;
         cfg.dir = directory;
         cfg.net_io = NetIoEngine::Epoll;
@@ -109,7 +108,7 @@ struct CoreConcurrencyTest {
         auto& snapshot = server.snapshot();
         f.reset();
         if (capped)
-            server.set_shutdown_timeout(10); // the CONFIG SET policy setter
+            server.set_shutdown_timeout(10);  // the CONFIG SET policy setter
         else
             require(cfg_shutdown_timeout(Config{}) == 0 && server.shutdown_save_deadline(1) == 0,
                     "fresh shutdown timeout defaults to unlimited");
@@ -158,21 +157,24 @@ struct CoreConcurrencyTest {
         const bool stall = stall_phase != Phase::Idle;
         char path[] = "build/shutdown-owner-XXXXXX";
         require(::mkdtemp(path), "private snapshot directory");
-        auto f = std::make_unique<Fixture>(Fused ? ThreadMode::Fused : ThreadMode::Split, path);
-        if (stall) f->server.set_shutdown_timeout(10); // bounded-refusal fixture
+        auto f = std::make_unique<Fixture>(Fused ? ThreadMode::Fused : ThreadMode::Fused, path);
+        if (stall) f->server.set_shutdown_timeout(10);  // bounded-refusal fixture
         auto& server = f->server;
         auto& writer = server.thread(server.placement().ifid_threads().front());
         g_ring_epoll_mode = true;
         require(f->ring.init(64), "serverless writer mailbox");
         struct Driver {
-            std::vector<std::unique_ptr<ExLoopT<Fused>>> owners;
+            std::vector<std::unique_ptr<ExLoop>> owners;
             SnapshotManager* snapshot;
             Phase stall_phase;
             unsigned stalled_passes = 0;
             unsigned passes = 0;
             uint32_t progress() {
                 require(++passes <= 4096, "snapshot owner simulation makes bounded progress");
+                // Preparing also covers asynchronous file creation. Stall only the owners,
+                // once the file is open and the writer can enforce their deadline.
                 if (stall_phase != Phase::Idle && snapshot->phase() == stall_phase &&
+                    snapshot->fd_ >= 0 &&
                     (stall_phase != Phase::Capture || snapshot->frame_count_ != 0)) {
                     require(++stalled_passes <= 4,
                             "shutdown snapshot yields on stalled saving owner");
@@ -188,7 +190,7 @@ struct CoreConcurrencyTest {
             }
         } driver{{}, &server.snapshot(), stall_phase};
         for (auto tid : server.placement().ex_threads()) {
-            auto owner = std::make_unique<ExLoopT<Fused>>();
+            auto owner = std::make_unique<ExLoop>();
             owner->srv_ = &server;
             owner->self_ = &server.thread(tid);
             require(owner->ring_.init(64), "serverless executor mailbox");
@@ -319,12 +321,12 @@ struct CoreConcurrencyTest {
     }
     template <bool Fused>
     static void shutdown_hold(Server& server) {
-        auto loop = std::make_unique<ExLoopT<Fused>>();
+        auto loop = std::make_unique<ExLoop>();
         ThreadCtx owner;
         loop->srv_ = &server;
         loop->self_ = &owner;
         loop->snapshot_manager_ = &server.snapshot();
-        using State = typename ExLoopT<Fused>::SnapshotOwnerState;
+        using State = typename ExLoop::SnapshotOwnerState;
         loop->snapshot_owner_state_ = State::Capturing;
         server.set_shutdown_snapshot_active(true);
         // This is the same pass that posts the final chunk. It must not expose
@@ -353,7 +355,7 @@ struct CoreConcurrencyTest {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
     static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     require(command_registry_init(false), "command registry");
@@ -362,9 +364,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && (std::strcmp(argv[1], "--cap-default") == 0 ||
                       std::strcmp(argv[1], "--uncap-explicit") == 0)) {
         auto f = std::make_unique<Fixture>();
-        CoreConcurrencyTest::busy_snapshot(*f, std::strcmp(argv[1], "--uncap-explicit") == 0,
-                                          true);
-        return 0; // the gate must reject a surviving negative control
+        CoreConcurrencyTest::busy_snapshot(*f, std::strcmp(argv[1], "--uncap-explicit") == 0, true);
+        return 0;  // the gate must reject a surviving negative control
     }
     require(argc == 1, "shutdown-unit arguments");
     for (bool epoll : {false, true})

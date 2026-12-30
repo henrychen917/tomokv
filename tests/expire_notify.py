@@ -88,7 +88,13 @@ def run(a):
                             after=after, replies=replies, early=early))
                 finally:
                     assert c.cmd('DEBUG', 'ATOMIC-COMMIT-HOLD', 0) == b'OK'
-                assert group.read() == b'OK'
+                # What a RENAME moves has to be alive when it is decided (docs/CORRECTNESS.md, rule 5).
+                reply = group.read()
+                if kind == 'RENAME' and armed:
+                    assert reply.startswith(b'-ERR no such key'), reply
+                    assert c.cmd('MGET', ka, kb) == [b'old', None]
+                else:
+                    assert reply == b'OK' or kind == 'RENAME', reply
                 if armed:
                     break
             else:
@@ -106,7 +112,7 @@ def run(a):
 
         # Isolate each class: expired uses the existing keyless transport while
         # keymiss rides the command batch. Their relative delivery order is a
-        # separate PRE concern (`git show v1.0:docs/compat2/notification_order.py`).
+        # separate PRE concern.
         positive = ka + ':positive'
         assert c.cmd('CONFIG', 'SET', 'notify-keyspace-events', 'Ex') == b'OK'
         events(sub)

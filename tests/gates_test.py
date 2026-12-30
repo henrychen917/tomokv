@@ -28,30 +28,30 @@ import feature_gate as feature
 import perf_gate as perf
 
 
-def feature_evidence():
-    knobs = {'thread-mode': '2s', 'read-local': 1, 'reorder': 1,
-             'flip-auto': 1, 'atomic': 1, 'key-lb': 1, 'client-lb': 1}
+def feature_evidence(reorder=1):
+    knobs = {'thread-mode': 'fused', 'read-local': 1, 'reorder': reorder,
+             'atomic': 1, 'key-lb': 1, 'client-lb': 1}
     keys = ('atomic_groups',
-            'tomokv_keylb_ticks', 'tomokv_keylb_bucket_moves', 'tomokv_clientlb_moves',
-            'flipctl_forced_triggers', 'flipctl_triggers')
+            'tomokv_keylb_ticks', 'tomokv_keylb_bucket_moves', 'tomokv_clientlb_moves')
+    if reorder:
+        keys += ('reorder_batches', 'reorder_multi_client_runs', 'reorder_permuted_runs')
     before = {key: '0' for key in keys}
-    before.update(reorder='0', reorder_retired='1', read_local_active_threads='1',
-                  tomokv_keylb_bucket_weight_spread_current='0',
-                  tomokv_clientlb_weight_spread_current='0',
-                  read_local_thread_0='role=ifid,shards=0,active=1,hits_total=0,mget_hits_total=0',
-                  read_local_thread_1='role=ex,shards=16,active=0,hits_total=0,mget_hits_total=0')
+    if reorder:
+        before.update(reorder_max_batch='32', schedule_stats_threads='2')
+    before.update(reorder=str(reorder), read_local_active_threads='2',
+                  read_local_thread_0='role=unified,shards=8,active=1,hits_total=0,mget_hits_total=0',
+                  read_local_thread_1='role=unified,shards=8,active=1,hits_total=0,mget_hits_total=0')
     after = dict(before, **{key: '10' for key in keys})
-    after['read_local_thread_0'] = 'role=ifid,shards=0,active=1,hits_total=9,mget_hits_total=8'
-    after['tomokv_keylb_bucket_weight_spread_current'] = '3'
-    after['tomokv_clientlb_weight_spread_current'] = '4'
+    after['read_local_thread_0'] = 'role=unified,shards=8,active=1,hits_total=9,mget_hits_total=8'
+    after['read_local_thread_1'] = 'role=unified,shards=8,active=1,hits_total=4,mget_hits_total=3'
     return before, after, knobs
 
 
 def perf_evidence():
-    row = dict(thread_mode='2s', read_local='0', atomic='1', flip_auto='0', reorder='0',
+    row = dict(thread_mode='1s', read_local='0', atomic='1', reorder='0',
                keyspace_misses='0', rejected_connections='0', send_errors='0', peer_aborts='0',
                read_local_hits='0', read_local_mget_local_hits='0', cmdstat_get='calls=100')
-    thread = dict(role='ex', clients=0, ops=100, busy_ns=1000, idle_ns=1000)
+    thread = dict(role='fused', clients=0, ops=100, busy_ns=1000, idle_ns=1000)
     before = dict(info=row, lb={'threads': {0: thread}}, dbsize=1000,
                   midpoint_ns=1000000000, collection_ns=1000)
     after = copy.deepcopy(before)
@@ -62,24 +62,34 @@ def perf_evidence():
 
 
 class FeatureFailures(unittest.TestCase):
+    def test_retired_diagnostics_and_live_pinned_blocks(self):
+        live = {'recv_blocks_thread_3': 'pinned_bytes=8', 'idle_thread_3': 'parks=4'}
+        feature.check_info_fields(live)
+        for name, value in [('lb_thread_mode', '1s'), ('wb_rule', 'arrival_groups'), ('ex_weave_gate_skips', '0'),
+                            ('wb_thread_3_partial_byte_escape', '0'),
+                            ('recv_ring_thread_3', 'pending=0,pinned_bytes=0'),
+                            ('idle_thread_3', 'spin_passes=0'), ('reorder_shadow', '1'),
+                            ('reorder_retired', '0')]:
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, 'retired INFO'):
+                feature.check_info_fields({**live, name: value})
+
     def test_r7_requires_fresh_permutations_and_disabled_storage_is_absent(self):
         b, a, knobs = feature_evidence()
         fields = ('reorder_batches', 'reorder_multi_client_runs', 'reorder_permuted_runs')
-        for row, value in ((b, '0'), (a, '10')):
-            row.update(reorder='1', reorder_retired='0', reorder_max_batch='32', schedule_stats_threads='2')
-            row.update({field: value for field in fields})
         feature.check_activity(b, a, knobs, 2, True)
         for field in fields:
+            with self.subTest(missing=field), self.assertRaisesRegex(AssertionError, 'missing mandatory counter'):
+                feature.check_activity({k: v for k, v in b.items() if k != field}, a, knobs, 2, True)
             broken = dict(a, **{field: b[field]})
             with self.subTest(field=field), self.assertRaises(AssertionError):
                 feature.check_activity(b, broken, knobs, 2, True)
         with self.assertRaises(AssertionError):
             feature.check_activity(b, a, dict(knobs, reorder=0), 2, True)
         from abba_workloads import require_workload_witness
-        cell = SimpleNamespace(op='REORDER', reorder=0, mode='2s')
+        cell = SimpleNamespace(op='REORDER', reorder=0, mode='1s')
         before = {'cmdstat_get': 'calls=10', 'cmdstat_bitcount': 'calls=10'}
         after = {'cmdstat_get': 'calls=100', 'cmdstat_bitcount': 'calls=20'}
-        off = dict(reorder='0', reorder_retired='0')
+        off = dict(reorder='0')
         evidence = require_workload_witness(cell, before, after, off, off)
         self.assertEqual(evidence['reorder_witness'], 'R7 disabled, FIFO')
         with self.assertRaises(RuntimeError):
@@ -90,24 +100,22 @@ class FeatureFailures(unittest.TestCase):
             require_workload_witness(cell, before, after, off, off)
 
     def test_full_inventory_and_values(self):
-        feature.inventory('8-15', '6:2')
-        self.assertEqual(len(feature.CELLS), 23)
+        feature.inventory('8-15')
+        self.assertEqual(len(feature.CELLS), 17)
         self.assertEqual(sum(cell.endswith('-1') and cell.startswith('1s-')
                              for cell in feature.MATRIX), 8)
         saved = feature.MATRIX
         try:
             feature.MATRIX = saved[:-1]
-            with self.assertRaisesRegex(AssertionError, 'lost a row'):
-                feature.inventory('8-15', '6:2')
+            with self.assertRaisesRegex(AssertionError, 'feature pairs incomplete'):
+                feature.inventory('8-15')
         finally:
             feature.MATRIX = saved
 
     def test_every_enabled_witness_must_fire(self):
         b, a, knobs = feature_evidence()
         feature.check_activity(b, a, knobs, 2, True)
-        for key in ('atomic_groups',
-                    'tomokv_keylb_ticks', 'flipctl_forced_triggers',
-                    'tomokv_keylb_bucket_weight_spread_current', 'tomokv_clientlb_weight_spread_current'):
+        for key in ('atomic_groups', 'tomokv_keylb_ticks'):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 feature.check_activity(b, dict(a, **{key: '0'}), knobs, 2, True)
 
@@ -120,20 +128,23 @@ class FeatureFailures(unittest.TestCase):
                 feature.check_activity(b, dict(a, **{key: '0'}), knobs, 2, True)
 
     def test_reorder_off_has_no_schedule_storage(self):
-        b, a, knobs = feature_evidence()
-        knobs.update({'reorder': 0})
+        b, a, knobs = feature_evidence(reorder=0)
         feature.check_activity(b, a, knobs, 2, True)
         with self.assertRaisesRegex(AssertionError, 'schedule counters'):
             feature.check_activity(b, dict(a, schedule_stats_threads='2'), knobs, 2, True)
+        with self.assertRaisesRegex(AssertionError, 'disabled reorder'):
+            feature.check_activity(dict(b, reorder_held_peak='0'), a, knobs, 2, True)
         missing = dict(a)
-        del missing['reorder_retired']
-        with self.assertRaisesRegex(AssertionError, 'missing reorder capability'):
+        del missing['reorder']
+        with self.assertRaisesRegex(AssertionError, 'wrong effective reorder mode'):
             feature.check_activity(b, missing, knobs, 2, True)
         from abba_workloads import require_workload_witness
         tail = SimpleNamespace(op='REORDER', reorder=0, mode='1s')
         calls_before = {'cmdstat_get': 'calls=10', 'cmdstat_bitcount': 'calls=10'}
         calls_after = {'cmdstat_get': 'calls=100', 'cmdstat_bitcount': 'calls=20'}
-        witness = require_workload_witness(tail, calls_before, calls_after, b, a)
+        # ABBA can compare a historical arm whose boot switch was retired.
+        retired = dict(reorder='0', reorder_retired='1')
+        witness = require_workload_witness(tail, calls_before, calls_after, retired, retired)
         self.assertEqual(witness['reorder_witness'], 'retired, no-op')
         with self.assertRaisesRegex(RuntimeError, 'live legacy'):
             require_workload_witness(tail, calls_before, calls_after, {}, {})
@@ -147,13 +158,13 @@ class FeatureFailures(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(AssertionError):
                 feature.check_activity(b, poisoned, knobs, 2, True)
         poisoned = dict(a)
-        poisoned['read_local_thread_1'] = poisoned['read_local_thread_1'].replace('hits_total=0', 'hits_total=1')
-        with self.assertRaisesRegex(AssertionError, 'nonreader'):
+        poisoned['read_local_thread_1'] = poisoned['read_local_thread_1'].replace('role=unified', 'role=ex')
+        with self.assertRaisesRegex(AssertionError, 'role/reader mismatch'):
             feature.check_activity(b, poisoned, knobs, 2, True)
 
     def test_disabled_features_cannot_fire(self):
         b, a, knobs = feature_evidence()
-        for key in ('atomic', 'key-lb', 'client-lb', 'flip-auto'):
+        for key in ('atomic', 'key-lb', 'client-lb'):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 feature.check_activity(b, a, dict(knobs, **{key: 0}), 2, True)
 
@@ -161,17 +172,17 @@ class FeatureFailures(unittest.TestCase):
 class PerformanceFailures(unittest.TestCase):
     def test_saturation_is_per_thread_and_p32_only(self):
         b, a = perf_evidence()
-        result = perf.summarize_window(b, a, 'GET-p32-2s-rl0', 1000)
-        result.update(cell='GET-p32-2s-rl0', instances=2, generator_max_cpu=.2)
+        result = perf.summarize_window(b, a, 'GET-p32-1s-rl0', 1000)
+        result.update(cell='GET-p32-1s-rl0', instances=2, generator_max_cpu=.2)
         perf.capacity(result)
         # A busy peer must not hide an idle executor in a role-average percentage.
         b['lb']['threads'][1] = dict(b['lb']['threads'][0])
         a['lb']['threads'][1] = dict(a['lb']['threads'][0], busy_ns=1001000, idle_ns=999001000)
-        result = perf.summarize_window(b, a, 'GET-p32-2s-rl0', 1000)
-        result.update(cell='GET-p32-2s-rl0', instances=2, generator_max_cpu=.2)
+        result = perf.summarize_window(b, a, 'GET-p32-1s-rl0', 1000)
+        result.update(cell='GET-p32-1s-rl0', instances=2, generator_max_cpu=.2)
         with self.assertRaisesRegex(AssertionError, 'could not saturate'):
             perf.capacity(result)
-        result['cell'] = 'GET-p1-2s-rl0'
+        result['cell'] = 'GET-p1-1s-rl0'
         perf.capacity(result)  # p1 must NOT inherit the p32 assertion.
         result['generator_max_cpu'] = .5
         perf.p1_validity(result, 64)
@@ -193,7 +204,7 @@ class PerformanceFailures(unittest.TestCase):
             else:
                 del a['lb']['threads'][0]['busy_ns']
             with self.subTest(mutation=mutation), self.assertRaises((AssertionError, KeyError)):
-                perf.summarize_window(b, a, 'GET-p32-2s-rl0', 1000)
+                perf.summarize_window(b, a, 'GET-p32-1s-rl0', 1000)
 
     def test_null_derivation_rejects_noisy_or_non_null_experiments(self):
         samples = [dict(rate=1000000 + i % 2 * 1000, instances=2,
@@ -202,9 +213,9 @@ class PerformanceFailures(unittest.TestCase):
         self.assertGreater(bound['loss_fraction'], .0009)
         self.assertLess(bound['loss_fraction'], .002)
         reference = dict(rate=1000000, bound=bound)
-        perf.compare_rate('GET-p32-2s-rl0', 1000000, reference)
+        perf.compare_rate('GET-p32-1s-rl0', 1000000, reference)
         with self.assertRaisesRegex(AssertionError, 'regression'):
-            perf.compare_rate('GET-p32-2s-rl0', 980000, reference)
+            perf.compare_rate('GET-p32-1s-rl0', 980000, reference)
         samples[3]['rate'] *= .9
         with self.assertRaisesRegex(AssertionError, '2% box law'):
             perf.null_bound(samples)
@@ -222,7 +233,7 @@ class PerformanceFailures(unittest.TestCase):
     def test_ladder_requires_both_saturation_and_plateau(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / 'build') as tmp:
             for case in ('idle', 'gaining', 'p1'):
-                cell = 'GET-p1-2s-rl0' if case == 'p1' else 'GET-p32-2s-rl0'
+                cell = 'GET-p1-1s-rl0' if case == 'p1' else 'GET-p32-1s-rl0'
                 args = SimpleNamespace(output=str(Path(tmp) / case), max_instances=4)
                 reference = dict(rate=1000000, bound=dict(log_bound=.001, loss_fraction=.001))
                 def fake_trial(args, cell, instances, tag):
@@ -263,27 +274,24 @@ class CorrectnessBudgetWiring(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         gate = (root / 'tests/gate.sh').read_text()
         helpers = gate[gate.index('say(){'):gate.index('\nledger_labels(){')]
-        labels = ['Redis 7.4 differential matrix',
+        labels = ['Redis 7.4 differential matrix (unarmed fused, both atomic modes)',
                   'Redis 7.4 differential matrix (armed fused + read-local)',
                   'mode equivalence part (all execution modes and knobs)', 'torture battery']
         labels += [f'Redis 7.4 differential part ({mode}, atomic {atomic})'
-                   for mode in ('split', 'armed fused') for atomic in (0, 1)]
+                   for mode in ('unarmed fused', 'armed fused') for atomic in (0, 1)]
         cases = [(label, '') for label in labels]
         cases.append(('ABBA comparison + saturation negative controls', 'with-scheduler-controls'))
         cases.append(('at412 T6', ''))
         cases.append(('strictfix: every seeded defect fails its exact negative-control witness', ''))
+        cases.append(('build dependency: make build/rl12strictfix/negative-build', ''))
         release_budgets = {
             'ASAN build': (1260,
                 'gatefix28-rel12-5f7be975fc-2026-12-12-1907-898.94s-plus-40pct-rounded-'
                 'includes-split-asan-since-gatefix23-B6'),
             'ACLKEYS3 last-owner-task wake': (1020,
                 'gatefix28-rel12-5f7be975fc-2026-12-12-1907-710.85s-plus-40pct-rounded'),
-            'strict default: function diff to the pre-split default 504a9967e1 '
-            '(every changed function listed), negative-control; I-2 layouts, I-3 wire and INFO': (1020,
+            'fused c1 function, layout, wire and INFO identity with negative controls': (1020,
                 'gatefix28-rel12-5f7be975fc-2026-12-12-1907-694.32s-plus-40pct-rounded'),
-            'build dependency: make build/rl12strictfix/negative-build': (1560,
-                'gatefix28-proof-2026-12-13-gate-run.mr4JRj-960.87s-cold-build-plus-40pct-'
-                'rounded-1380s-max-consumer-1113.87s-end-to-end-1560s-floor'),
         }
         cases.extend((label, '') for label in release_budgets)
         stub = r'''
@@ -305,6 +313,8 @@ row_begin "$FIXTURE_LABEL" "$FIXTURE_CONTEXT"
                             expected = 2400
                         if label.startswith('strictfix: every seeded defect'):
                             expected = 1560
+                        if label.startswith('build dependency: ') and basis != 'fixture':
+                            expected = 2700
                         if label in release_budgets:
                             expected = release_budgets[label][0]
                         plan = dict(schema=1, defaults=dict(fallback_seconds=900), rows={label: dict(
@@ -334,7 +344,7 @@ class LedgerWiring(unittest.TestCase):
                           'tests/gate_process_test.py', 'tests/gates_test.py', 'tests/gate_subset_test.py',
                           'tests/negative_build_cache_test.py', 'tests/blockfix4_arming_test.py',
                           'tests/redis_tcl_test.py',
-                          'tests/wb_policy.py', 'tests/lb_stationary.py', 'tests/netio.py',
+                          'tests/lb_stationary.py', 'tests/netio.py',
                           'tests/gateprod.py', 'tests/tailgen_stall.py')
 
     def run_block(self, kind, rc=0, abba_rc=0, abba_helper='', cells=None):
@@ -378,7 +388,7 @@ py(){
   # New control helpers must not accidentally inherit the feature-cell verdict.
   case "$1" in
     tests/feature_gate.py) return "$WIRE_RC";;
-    tests/abbagate.py|tests/gate_quiet.py|tests/gate_measurements.py|tests/gate_receipt.py|tests/abba_instrument.py|tests/background_environment_test.py|tests/gate_history.py|tests/gate_process_test.py|tests/gates_test.py|tests/gate_subset_test.py|tests/negative_build_cache_test.py|tests/blockfix4_arming_test.py|tests/redis_tcl_test.py|tests/wb_policy.py|tests/lb_stationary.py|tests/netio.py|tests/gateprod.py|tests/tailgen_stall.py)
+    tests/abbagate.py|tests/gate_quiet.py|tests/gate_measurements.py|tests/gate_receipt.py|tests/abba_instrument.py|tests/background_environment_test.py|tests/gate_history.py|tests/gate_process_test.py|tests/gates_test.py|tests/gate_subset_test.py|tests/negative_build_cache_test.py|tests/blockfix4_arming_test.py|tests/redis_tcl_test.py|tests/lb_stationary.py|tests/netio.py|tests/gateprod.py|tests/tailgen_stall.py)
       printf '%s\\n' "$1" >> "$WIRE_CONTROLS"
       if [ -z "$WIRE_ABBA_HELPER" ] || [ "$1" = "$WIRE_ABBA_HELPER" ]; then
         return "$WIRE_ABBA_RC"
@@ -434,18 +444,57 @@ say(){ :; }
                 return []
             return [line.split('\t') for line in ledger.read_text().splitlines()]
 
+    def test_rlrelax_rearms_only_a_missing_local_read(self):
+        gate = Path(__file__).with_name('gate.sh').read_text()
+        start = gate.index('job_rlrelax(){')
+        job = gate[start:gate.index('\n}', start) + 2]
+        fixtures = r"""
+row_begin(){ :; }
+stop(){ :; }
+ok(){ echo ok; }
+bad(){ echo bad; }
+boot_fused(){ echo "boot $*"; }
+py(){
+  [[ "$1" = tests/rlorder_probe.py && "$cell" = same-mget ]] || return 0
+  echo "$*" >> "$TMPDIR/attempts"
+  echo '{}' > "$TMPDIR/$cell.json"
+  if [[ "$ARM" = violation ]]; then echo VIOLATION; return 1; fi
+  if [[ "$ARM" = floor ]]; then echo 'rlorder probe: VACUOUS: below floor'; return 2; fi
+  if [[ "$ARM" = opened && "$attempt" = 2 ]]; then return 0; fi
+  echo 'rlorder probe: VACUOUS: no read was served locally'; return 2
+}
+"""
+        for arm, count, verdict in [('opened', 2, 'ok'), ('missed', 3, 'bad'),
+                                    ('violation', 1, 'bad'), ('floor', 1, 'bad')]:
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / 'build') as directory:
+                run = subprocess.run(['bash', '-uc', fixtures + job + '\njob_rlrelax rlrelax-uring-0-1'],
+                    env=dict(os.environ, ARM=arm, TMPDIR=directory, CANDIDATE_BINARY='fixture', PORT='31100'),
+                    check=True, text=True, capture_output=True)
+                lines = run.stdout.splitlines()
+                self.assertEqual(lines, [lines[0]] * count + [verdict])
+                trials = (Path(directory) / 'attempts').read_text().splitlines()
+                self.assertEqual(len(trials), count)
+                for i, trial in enumerate(trials, 1):
+                    self.assertIn(f'--seed {i} ', trial)
+                    self.assertIn('--require-read-local 1 ', trial)
+
     def test_feature_rows_precede_quick_exit(self):
         for rc in (0, 1, 3):
             with self.subTest(rc=rc):
                 rows = self.run_block('feature', rc)
-                self.assertEqual([row[1] for row in rows[:-1]], ['feature ' + cell for cell in feature.CELLS])
-                self.assertEqual([row[0] for row in rows[:-1]], ['FAIL' if rc else 'ok'] * 23)
+                expected = []
+                for cell in feature.MATRIX:
+                    _, rl, client, reorder, action = cell.split('-')
+                    name = 'boot' if action == '0' else 'reject obsolete controller option'
+                    expected.append(f'feature fused rl={rl} client-lb={client} reorder={reorder} {name}')
+                self.assertEqual([row[1] for row in rows[:-1]], expected + ['feature fused-home-max-nopin'])
+                self.assertEqual([row[0] for row in rows[:-1]], ['FAIL' if rc else 'ok'] * len(feature.CELLS))
                 self.assertEqual(rows[-1][:2], ['ok', 'ABBA comparison + saturation negative controls'])
 
     def test_quick_abba_self_test_is_one_independent_failure_row(self):
         for rc in (1, 3):
             rows = self.run_block('feature', abba_rc=rc)
-            self.assertEqual([row[0] for row in rows], ['ok'] * 23 + ['FAIL'])
+            self.assertEqual([row[0] for row in rows], ['ok'] * len(feature.CELLS) + ['FAIL'])
             self.assertEqual(rows[-1][1], 'ABBA comparison + saturation negative controls')
 
     def test_multidb_rows_fail_independently(self):
@@ -472,7 +521,7 @@ py(){
   esac
 }
 '''
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             # The wake row boots afresh and does not depend on unit_ready or the
             # earlier scripts. BOOT_RC applies to both of the independent boots.
             for boot, multidb, serial, live, unit, wake, wanted in (
@@ -504,7 +553,7 @@ py(){
             for rc in (1, 3):
                 with self.subTest(helper=helper, rc=rc):
                     rows = self.run_block('feature', abba_rc=rc, abba_helper=helper)
-                    self.assertEqual([row[0] for row in rows], ['ok'] * 23 + ['FAIL'])
+                    self.assertEqual([row[0] for row in rows], ['ok'] * len(feature.CELLS) + ['FAIL'])
                     self.assertEqual(rows[-1][1], 'ABBA comparison + saturation negative controls')
 
     def test_headline_abba_emits_zero_scored_rows(self):
@@ -1064,7 +1113,7 @@ class SchedulerWiring(unittest.TestCase):
     # Enumerate the real collector loops, not a hand-maintained approximation of their inventory.
     # This invokes only collect_job stubs: no compiler, server, battery or benchmark is started.
     @classmethod
-    def setUpClass(cls):
+    def read_inventory(cls):
         root = Path(__file__).resolve().parent.parent
         gate = (root / 'tests/gate.sh').read_text()
         quick = gate[gate.index('\nstart_workers\n'):gate.index('\n# One correctness row, before the quick exit.')]
@@ -1073,7 +1122,7 @@ class SchedulerWiring(unittest.TestCase):
 start_workers(){ :; }
 collect_job(){
   case "$1" in
-    differ-split) printf '%s\\n' differ-split-0 differ-split-1 differ-equivalence;;
+    differ-owner) printf '%s\\n' differ-owner-0 differ-owner-1 differ-equivalence;;
     differ-armed) printf '%s\\n' differ-armed-0 differ-armed-1;;
     *) printf '%s\\n' "$1";;
   esac
@@ -1085,6 +1134,9 @@ collect_job(){
         if len(cls.canonical) != len(set(cls.canonical)):
             raise AssertionError('collector inventory repeats a job')
 
+    @classmethod
+    def setUpClass(cls):
+        cls.read_inventory()
         # Every scenario still executes the real scheduler over its COMPLETE
         # source-declared inventory. Prepare independent disposable fixtures on
         # disjoint CPU groups instead of serializing hundreds of Python starts
@@ -1114,7 +1166,7 @@ collect_job(){
         scenarios = [
             {}, dict(reverse=True), dict(slots=3, ordered=False),
             dict(slots=3, ordered=False, failure='core_tsan_build', behavior='before-affinity'),
-            *(dict(failure='flipctl', behavior=kind) for kind in ('empty', 'red', 'return')),
+            *(dict(failure='strictv_boot', behavior=kind) for kind in ('empty', 'red', 'return')),
             dict(failure=cls.canonical[-1], behavior='crash'),
             dict(slots=3, ordered=False, delayed_completion=True),
             dict(slots=3, ordered=False, delayed_completion=True, remove_atomic_publication=True),
@@ -1517,11 +1569,10 @@ printf '%s %s\\n' "$PASS" "$FAIL" > "$RUN_DIR/counts"
 
     def test_partial_jobs_use_the_real_scheduler_and_finalizers(self):
         result = self._run_scheduler(slots=2, ordered=False, only_jobs='debug-0 debug-1')
-        self.assertEqual(result['counts'], (4, 0), result['output'])
-        self.assertEqual(set(result['completion']), {'release', 'split_release', 'debug-0', 'debug-1'})
+        self.assertEqual(result['counts'], (3, 0), result['output'])
+        self.assertEqual(set(result['completion']), {'release', 'debug-0', 'debug-1'})
         self.assertEqual(result['helpers'], {'production_units'})
         self.assertEqual(result['ledger'], b'ok\tcorrectness family release\n'
-                         b'ok\tcorrectness family split_release\n'
                          b'ok\tcorrectness family debug-0\nok\tcorrectness family debug-1\n')
 
     def test_large_gate_script_avoids_single_argument_limit(self):
@@ -1591,23 +1642,24 @@ printf '%s %s\\n' "$PASS" "$FAIL" > "$RUN_DIR/counts"
     def test_empty_fragment_and_explicit_failure_cannot_turn_green(self):
         for behavior in ('empty', 'red'):
             with self.subTest(behavior=behavior):
-                result = self.run_scheduler(failure='flipctl', behavior=behavior)
+                result = self.run_scheduler(failure='strictv_boot', behavior=behavior)
                 self.assertEqual(result['counts'], (len(self.canonical) - 1, 1), result['output'])
-                self.assertIn(b'FAIL\tflip controller: ramp gate, hold, surge + mix re-maneuvers\n', result['ledger'])
+                self.assertIn(b'FAIL\tcorrectness family strictv_boot\n', result['ledger'])
 
     def test_worker_exit_before_done_is_a_failure(self):
-        # Last in completion order, so its deliberate exit cannot block another stub's barrier.
-        result = self.run_scheduler(failure=self.canonical[-1], behavior='crash')
+        # Full-only jobs now follow globcase. Check the same final job that exits.
+        failed = self.canonical[-1]
+        result = self.run_scheduler(failure=failed, behavior='crash')
         self.assertEqual(result['counts'], (len(self.canonical) - 1, 1), result['output'])
-        self.assertIn(b'FAIL\tcorrectness family globcase\n', result['ledger'])
+        self.assertIn(f'FAIL\tcorrectness family {failed}\n'.encode(), result['ledger'])
 
     def test_nonzero_worker_return_cannot_be_hidden_by_a_pass_fragment(self):
-        result = self.run_scheduler(failure='flipctl', behavior='return')
+        result = self.run_scheduler(failure='strictv_boot', behavior='return')
         # The observed green row remains evidence; the abnormal return adds its own
         # infrastructure failure instead of silently deleting the partial fragment.
         self.assertEqual(result['counts'], (len(self.canonical), 1), result['output'])
-        self.assertIn(b'ok\tflip controller: ramp gate, hold, surge + mix re-maneuvers\n', result['ledger'])
-        self.assertIn(b'FAIL\tflip controller: ramp gate, hold, surge + mix re-maneuvers\n', result['ledger'])
+        self.assertIn(b'ok\tcorrectness family strictv_boot\n', result['ledger'])
+        self.assertIn(b'FAIL\tcorrectness family strictv_boot\n', result['ledger'])
 
     def test_completion_is_not_visible_before_its_record_is_written(self):
         # Publication is independent of completion order, which has its own full-inventory
@@ -1810,18 +1862,17 @@ class PersistfixWiring(unittest.TestCase):
     def test_live_rows_receive_reaped_slot_and_private_artifacts(self):
         root = Path(__file__).resolve().parent.parent
         gate = (root / 'tests/gate.sh').read_text()
-        boot_helper = gate[gate.index('\ntxn_proof_boot(){'):
-                           gate.index('\nstop(){', gate.index('\ntxn_proof_boot(){'))]
         body = gate[gate.index('# ---- AOF sync policies,'):
                     gate.index('\nAOF_EVERY_DIR=')]
         stub = r'''set -eu
 CORES=112-119; GATE_RATIO=6:2; PORT=19000; CANDIDATE_BINARY=/unused-candidate
 owned=0; SRV=0
-boot(){ [ "$GATE_TXN_FUSED" = 0 ] && [ "$owned" = 0 ] || return 1; owned=1; SRV=1; }
-boot_fused(){ [ "$GATE_TXN_FUSED" = 1 ] && [ "$owned" = 0 ] || return 1; owned=1; SRV=1; }
+boot(){ [ "$owned" = 0 ] || return 1; owned=1; SRV=1; }
+boot_fused(){ return 1; }
 kill(){ [ "$owned" = 1 ]; }
 wait(){ [ "$owned" = 1 ]; owned=0; }
-stop(){ wait "$SRV"; SRV=0; }
+server_gone(){ wait "$1"; }
+stop(){ server_gone "$SRV"; SRV=0; }
 settle(){ :; }
 quiet_wait(){ :; }
 row_begin(){ :; }
@@ -1839,26 +1890,24 @@ python3(){
             directory = Path(temporary)
             for fused in ('0', '1'):
                 for engine in ('epoll', 'uring'):
-                    result = subprocess.run(['bash', '-c', stub + boot_helper + '\n' + body], cwd=root,
+                    result = subprocess.run(['bash', '-c', stub + body], cwd=root,
                         env=dict(os.environ, TMPDIR=temporary, NET_IO=engine, GATE_TXN_FUSED=fused),
                         text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
             calls = [shlex.split(line) for line in (directory / 'drivers').read_text().splitlines()]
-            expected = [['tests/splitroute.py', 'tests/persistfix.py', '--binary', '/unused-candidate', '--mode', mode,
+            expected = [['tests/persistfix.py', '--binary', '/unused-candidate', '--mode', mode,
                          '--case', case, '--net-io', engine, '--cores', '112-119',
-                         '--ratio', '6:2', '--port', '19000', '--artifacts', temporary + '/persistfix']
-                        for fused in ('0', '1') for engine in ('epoll', 'uring') for mode in ('2s', '1s')
+                         '--port', '19000', '--artifacts', temporary + '/persistfix']
+                        for fused in ('0', '1') for engine in ('epoll', 'uring') for mode in ('1s',)
                         for case in ('kill', 'term')]
             self.assertEqual(calls, expected)
-            for fused, before, after in [('0', '0) boot "$@"', '0) boot_fused "$@"'),
-                                         ('1', '1) boot_fused "$@"', '1) boot "$@"')]:
-                broken = boot_helper.replace(before, after)
-                self.assertNotEqual(broken, boot_helper)
-                result = subprocess.run(['bash', '-c', stub + broken + '\n' + body], cwd=root,
-                    env=dict(os.environ, TMPDIR=temporary, NET_IO='epoll', GATE_TXN_FUSED=fused),
-                    text=True, capture_output=True, timeout=5)
-                self.assertNotEqual(result.returncode, 0, 'wrong boot selector survived')
-                self.assertIn('AOF always purpose boot', result.stderr)
+            broken = body.replace('boot "$CANDIDATE_BINARY"', 'boot_fused "$CANDIDATE_BINARY"')
+            self.assertNotEqual(broken, body)
+            result = subprocess.run(['bash', '-c', stub + broken], cwd=root,
+                env=dict(os.environ, TMPDIR=temporary, NET_IO='epoll'),
+                text=True, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0, 'wrong boot selector survived')
+            self.assertIn('AOF always purpose boot', result.stderr)
 
     def test_unit_row_requires_build_and_success_in_its_own_job(self):
         root = Path(__file__).resolve().parent.parent
@@ -1998,7 +2047,7 @@ timeout(){
                 self.assertEqual([row[0] for row in rows], ['ok'] * 7 + ['FAIL'])
                 self.assertEqual(rows[-1:], [['FAIL', f'read-local topology demotion ({mode})']
                                             for mode in ('1s',)])
-                self.assertEqual([case for mode, case in calls if case in ('1s', '2s')],
+                self.assertEqual([case for mode, case in calls if case in ('1s',)],
                                  [] if failure == 'build' else ['1s'])
 
     def test_waits_keeps_existing_rows_and_adds_one_tsan_execution(self):
@@ -2039,7 +2088,7 @@ pausable(){ printf '%s\0' "$@" > "$RUN_DIR/argv"; return "$BUILD_RC"; }
                 flags = args[index + 3]
                 self.assertIn('-fsanitize=thread', flags)
                 self.assertIn('-DTOMO_CORE_CONCURRENCY_TEST', flags)
-                self.assertIn('-DTOMO_SPLIT_BUILD=1', flags)
+                self.assertNotIn('-DTOMO_SPLIT_BUILD', flags)
                 self.assertNotIn('-fsanitize=address', flags)
                 self.assertEqual(set(args[index + 5:]), expected)
                 self.assertFalse(any(arg.endswith('.o') for arg in args))
@@ -2085,7 +2134,8 @@ class CompleteTierDispatch(unittest.TestCase):
         topology = {cpu: frozenset((cpu, cpu + 1000)) for cpu in range(64)}
         topology.update({cpu + 1000: group for cpu, group in list(topology.items())})
         full_only = {'asan_batteries', 'replyoff', 'zc', 'rldbg', 'rlcache',
-                     'differ-split', 'differ-armed', 'globcase'}
+                     'differ-owner', 'differ-armed', 'globcase', 'gate_units',
+                     'balance_live', 'connections_live', 'keyspace_live'}
         stub = r'''
 GATE_SLOTS=0; PASS=0; FAIL=0; EXPECT_QUICK=419; GATE_STARTED=$SECONDS; JOINED=0
 GATE_PARTIAL=0
@@ -2101,7 +2151,7 @@ row_begin(){ :; }
 collect_job(){
   local required=("$1") child
   case "$1" in
-    differ-split) required=(differ-split-0 differ-split-1 differ-equivalence);;
+    differ-owner) required=(differ-owner-0 differ-owner-1 differ-equivalence);;
     differ-armed) required=(differ-armed-0 differ-armed-1);;
   esac
   for child in "${required[@]}"; do
@@ -2240,13 +2290,11 @@ exec(){ printf 'ABBA %s\\n' "$*" >> "$EVENTS"; }
 class ShutdownBootWiring(unittest.TestCase):
     def test_shutdown_live_geometry_and_explicit_save_overrides(self):
         from shutdown_persist import boot_argv
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             args = SimpleNamespace(binary=Path('/unused/tomokv'), cores='112-127', port=17991,
                                    mode=mode, net_io='epoll', ratio='6:2')
             argv = boot_argv(args, Path('/unused/data'))
-            self.assertEqual('--ratio' in argv, mode == '2s',
-                             'shutdown proof must omit --ratio in 1s')
-            if mode == '2s': self.assertEqual(argv[argv.index('--ratio') + 1], '6:2')
+            self.assertNotIn('--ratio', argv)
             self.assertNotIn('--save', argv, 'shutdown proof must exercise the default save schedule')
             for save in ('', '3600 1'):
                 self.assertEqual(boot_argv(args, Path('/unused/data'), save)[-2:], ['--save', save])
@@ -2254,7 +2302,7 @@ class ShutdownBootWiring(unittest.TestCase):
     def test_generic_boots_disable_save_but_keep_explicit_overrides(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        functions = gate[gate.index('boot_selects_split(){'):gate.index('boot_log_tail(){')]
+        functions = gate[gate.index('launch(){'):gate.index('boot_log_tail(){')]
         functions += gate[gate.index('boot(){'):gate.index('stop(){')]
         # Execute the real launch/boot argv construction. Stub process launch and port checks;
         # an empty seq suppresses the readiness loop, so there is no listener or socket access.
@@ -2276,7 +2324,8 @@ CORES=112-127; PORT=17991; GATE_RATIO=6:2
                     saves = [argv[i + 1] for i, word in enumerate(argv) if word == '--save']
                     self.assertEqual(saves, ['', '3600 1'] if '--save' in extra else [''],
                                      'generic boot disables save before row overrides')
-                    self.assertEqual('--ratio' in argv, boot == 'boot')
+                    self.assertNotIn('--ratio', argv)
+                    self.assertIn('fused', argv)
                     databases = [argv[i + 1] for i, word in enumerate(argv) if word == '--databases']
                     self.assertEqual(databases, ['16'] if '--databases' in extra else ['1'])
         for name in ('tlsboot', 'zcboot', 'reject_boot'):
@@ -2291,18 +2340,17 @@ class TlsBootGeometry(unittest.TestCase):
     def test_partial_mode_engine_defaults_allow_explicit_overrides(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        helper = gate[gate.index('boot_selects_split(){'):gate.index('launch(){')] + \
-                 gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
+        helper = gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
         with tempfile.TemporaryDirectory(dir=root / 'build') as directory:
             for args, mode, engine in [([], 'fused', 'epoll'),
-                    (['--thread-mode', '2s', '--net-io', 'uring'], '2s', 'uring')]:
+                    (['--thread-mode', '1s', '--net-io', 'uring'], '1s', 'uring')]:
                 script = '''
 quiet_wait(){ :; }
 guard_port(){ :; }
 seq(){ :; }
 taskset(){ printf '%s\\0' "$@" > "$TMPDIR/argv"; }
 CORES=8-15; PORT=21100; TLS_PORT=21101; GATE_RATIO=6:2
-CANDIDATE_BINARY=/unused/tomokv; SPLIT_BINARY=/unused/tomokv-split; ASAN=/unused/asan; SPLIT_ASAN=/unused/split-asan; TLS_DIR=/unused/tls
+CANDIDATE_BINARY=/unused/tomokv; ASAN=/unused/asan; TLS_DIR=/unused/tls
 ''' + helper + '\ntlsboot no "$@"\nwait "$SRV"\n'
                 run = subprocess.run(['bash', '-c', script, 'tlsboot', *args],
                     capture_output=True, text=True, timeout=5,
@@ -2312,30 +2360,24 @@ CANDIDATE_BINARY=/unused/tomokv; SPLIT_BINARY=/unused/tomokv-split; ASAN=/unused
                 values = lambda flag: [argv[i+1] for i, word in enumerate(argv) if word == flag]
                 self.assertEqual(values('--thread-mode')[-1], mode)
                 self.assertEqual(values('--net-io')[-1], engine)
-                self.assertEqual(values('--ratio'), ['6:2'] if mode == '2s' else [])
+                self.assertEqual(values('--ratio'), [])
 
-    def test_ratio_follows_thread_mode_value_and_preserves_other_arguments(self):
+    def test_tls_fused_argv_preserves_other_arguments(self):
         root = Path(__file__).resolve().parents[1]
         gate = (root / 'tests/gate.sh').read_text()
-        helper = gate[gate.index('boot_selects_split(){'):gate.index('launch(){')] + \
-                 gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
-        cases = [
-            (['yes'], True),
-            (['optional'], True),
-            (['no', '--tls-protocols', 'TLSv1.2 TLSv1.3', '--tls-ciphers',
-              'ECDHE-RSA-AES256-SHA384', '--tls-ciphersuites', 'TLS_AES_256_GCM_SHA384',
-              '--tls-prefer-server-ciphers', 'yes'], True),
-            (['no', '--requirepass', 'fused'], True),
-            (['no', '--requirepass', '1s'], True),
-            (['no', '--thread-mode', 'fused', '--thread-mode', '2s'], True),
-        ]
-        for mode in ('fused', '1s', '2s', 'split'):
+        helper = gate[gate.index('tlsboot(){'):].split('\n}', 1)[0] + '\n}\n'
+        cases = [['yes'], ['optional'],
+                 ['no', '--tls-protocols', 'TLSv1.2 TLSv1.3', '--tls-ciphers',
+                  'ECDHE-RSA-AES256-SHA384', '--tls-ciphersuites', 'TLS_AES_256_GCM_SHA384',
+                  '--tls-prefer-server-ciphers', 'yes'],
+                 ['no', '--requirepass', 'fused'], ['no', '--requirepass', '1s']]
+        for mode in ('fused', '1s'):
             for engine in ('uring', 'epoll'):
-                cases.append((['no', '--net-io', engine, '--thread-mode', mode,
-                               '--read-local', '1'], mode in ('2s', 'split')))
+                cases.append(['no', '--net-io', engine, '--thread-mode', mode,
+                              '--read-local', '1'])
         # Capture the real helper's argv without starting a server or opening sockets.
         with tempfile.TemporaryDirectory(dir=root / 'build') as directory:
-            for args, split in cases:
+            for args in cases:
                 with self.subTest(args=args):
                     script = '''
 quiet_wait(){ :; }
@@ -2343,18 +2385,16 @@ guard_port(){ :; }
 seq(){ :; }
 taskset(){ printf '%s\\0' "$@" > "$TMPDIR/argv"; }
 CORES=80-87; PORT=22800; TLS_PORT=22801; GATE_RATIO=6:2
-CANDIDATE_BINARY=/unused/tomokv; SPLIT_BINARY=/unused/tomokv-split; ASAN=/unused/asan; SPLIT_ASAN=/unused/split-asan; TLS_DIR=/unused/tls
+CANDIDATE_BINARY=/unused/tomokv; ASAN=/unused/asan; TLS_DIR=/unused/tls
 ''' + helper + '\ntlsboot "$@"\nwait "$SRV"\n'
                     result = subprocess.run(['bash', '-c', script, 'tlsboot', *args],
                                             capture_output=True, text=True, timeout=5,
                                             env=dict(os.environ, TMPDIR=directory))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     argv = (Path(directory) / 'argv').read_bytes().split(b'\0')[:-1]
-                    expected = ['-c', '80-87', '/unused/tomokv-split' if split else '/unused/tomokv', '--databases', '1',
+                    expected = ['-c', '80-87', '/unused/tomokv', '--databases', '1',
                                 '--port', '22800', '--tls-port', '22801', '--bind',
                                 '127.0.0.1', '--shards', '16']
-                    if split:
-                        expected += ['--ratio', '6:2']
                     expected += ['--protected-mode', 'no', '--dir', '/unused/tls',
                                  '--save', '', '--tls-cert-file', '/unused/tls/server.crt',
                                  '--tls-key-file', '/unused/tls/server.key',
@@ -2416,7 +2456,7 @@ class NetfixOracleWiringTests(unittest.TestCase):
         for name in ('query_stats', 'unix', 'config', 'tls', 'idle_buffers'):
             body = gate.split('job_netfix_' + name + '(){', 1)[1].split('\n}', 1)[0]
             self.assertIn('--tls-oracle "${GATE_TLS_ORACLE_BIN:-$REDIS74_TLS_ROOT/src/redis-server}"', body)
-        self.assertIn('REDIS74_TLS_ROOT:-/home/user/Projects/redis74-tls', gate)
+        self.assertIn('REDIS74_TLS_ROOT:-/opt/redis74-tls', gate)
 
     def test_missing_tls_oracle_names_path_without_tcp_fallback(self):
         import _netfix
@@ -2577,38 +2617,6 @@ class CandidateIdentityGuard(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stderr)
                 self.assertEqual(self.run_guard(directory, 'candidate_identity').stdout.strip(), 'FAIL')
-
-
-class SplitUnitCopyback(unittest.TestCase):
-    def test_only_requested_programs_leave_the_split_copy(self):
-        root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=root / 'build') as temp:
-            directory = Path(temp); (directory / 'tools').mkdir(); (directory / 'build').mkdir()
-            for name in ('split_units.sh', 'split_unit_outputs.py'):
-                shutil.copy2(root / 'tools' / name, directory / 'tools' / name)
-            (directory / 'Makefile').write_text(
-                'build/set: build/wanted build/control/unit build/unwanted\n\ttouch $@\n'
-                'build/wanted build/control/unit build/unwanted: build/strict_engine.ld\n'
-                '\tmkdir -p $(dir $@)\n\tcp /bin/true $@\n'
-                'build/strict_engine.ld:\n\tmkdir -p build\n\techo changed > $@\n')
-            sentinels = [directory / 'build' / name for name in ('tomokv', 'strict_engine.ld')]
-            for path in sentinels: path.write_bytes(b'original')
-            before = [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels]
-            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build', 'build/wanted'],
-                           cwd=directory, check=True, capture_output=True)
-            self.assertTrue((directory / 'build/wanted').is_file())
-            self.assertFalse((directory / 'build/unwanted').exists())
-            self.assertEqual(before, [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels])
-            wanted = directory / 'build/wanted'
-            wanted.write_bytes(b'default fixture must survive a split-local build')
-            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build-local', 'build/wanted'],
-                           cwd=directory, check=True, capture_output=True)
-            self.assertEqual(wanted.read_bytes(), b'default fixture must survive a split-local build')
-            self.assertNotEqual((directory / 'build/split-units/build/wanted').read_bytes(), wanted.read_bytes())
-            subprocess.run(['bash', str(directory / 'tools/split_units.sh'), 'build', 'build/set'],
-                           cwd=directory, check=True, capture_output=True)
-            self.assertTrue((directory / 'build/control/unit').is_file())
-            self.assertEqual(before, [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in sentinels])
 
 
 if __name__ == '__main__':

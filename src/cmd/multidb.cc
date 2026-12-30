@@ -1,5 +1,6 @@
 #include "multidb.h"
 #include "scripting.h"
+#include <climits>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -33,7 +34,6 @@ struct DatabaseMap::State {
         std::atomic<bool> exited{false};
         std::atomic<int> native_tid{0};
         int fd = -1;
-        uint64_t drain_epoch = 0;  // monitor (main thread) only: client-work epoch at its last tick
         ~Participant() {
             if (fd >= 0) ::close(fd);
         }
@@ -51,29 +51,21 @@ struct DatabaseMap::State {
     std::atomic<bool> stopping{false};
     std::atomic<uint64_t> boundary_since_ms{0};
     std::atomic<uint64_t> oldest_since_ms{0};
-    std::atomic<uint64_t> supervision_since_ms{0};
     std::atomic<uint32_t> exited{0};
-    // Cold watchdog state only. A snapshot can hold a worker inside SAVE rather
-    // than at its next database safe point. Leave one ordinary grace after the
-    // last observed persistence work, without restarting the caller's deadline.
-    std::atomic<uint64_t> persistence_seen_ms{0};
-    // Namespace-drain supervision. Draining IOs stamp the last time they still held an
-    // unfinished op; the monitor alone owns the boundary it last watched and the last time it
-    // saw a participant inside one pass across two of its ticks.
-    std::atomic<uint64_t> drain_waiting_ms{0};
-    uint64_t drain_watched_since = 0, drain_command_ms = 0;
+    // One wait as the monitor sees it (main thread only). `since` names the wait: a new value is
+    // progress and starts another one.
+    struct Watch {
+        uint64_t since = 0, seen_ms = 0;
+        bool reported = false;
+    };
+    Watch release_watch, drain_watch;
     std::mutex wait_mutex;
     std::condition_variable changed;
-
-    uint64_t wait_bound_ms(uint64_t ordinary_ms, uint64_t now) {
-        if (server && (server->snapshot().in_progress() || server->aof().rewrite_in_progress()))
-            persistence_seen_ms.store(now, std::memory_order_relaxed);
-        const uint64_t seen = persistence_seen_ms.load(std::memory_order_relaxed);
-        return seen && (now <= seen || now - seen <= ordinary_ms)
-                   ? std::max(ordinary_ms, Server::kShutdownSaveWaitNs / 1000000)
-                   : ordinary_ms;
-    }
 };
+
+// How long a wait may last before anyone is told, and how long a stop waits for idle workers. The
+// one bound the server already documents for work that has to finish at shutdown.
+static constexpr uint64_t kDatabaseLateMs = Server::kShutdownSaveWaitNs / 1000000;
 
 DatabaseMap::DatabaseMap() noexcept {
     // DB0 has no namespace grace. Its State holds only the worker exit count that
@@ -98,10 +90,8 @@ uint64_t DatabaseMapTest::acknowledged(const DatabaseMap& map, uint32_t tid) {
     return map.state_->participants[tid].acknowledged.load(std::memory_order_acquire);
 }
 void DatabaseMapTest::expire_deadline(DatabaseMap& map) {
-    const uint64_t since = now_ns() / 1000000 - map.grace_bound_ms() - 1;
-    map.state_->oldest_since_ms.store(since);
-    map.state_->supervision_since_ms.store(since);
-    map.state_->retired.front().since_ms = since;
+    map.state_->release_watch = {map.state_->oldest_since_ms.load(),
+                                 now_ns() / 1000000 - kDatabaseLateMs, false};
 }
 #endif
 
@@ -148,9 +138,11 @@ bool DatabaseMap::watch_wake(uint32_t tid, Ring& ring) {
     if (!sqe) return false;
     io_uring_prep_poll_add(sqe, fd, POLLIN);
     sqe->user_data = ur_tag(UrKind::DatabaseWake, nullptr);
-    // Submit on this ring's issuer at init/rearm. No foreign SINGLE_ISSUER SQ
-    // mutation, source ring capacity dependency, or delayed sender-side flush.
-    return ring.submit() >= 0;
+    // A transient enter leaves this exact poll queued on its issuer. Both
+    // worker roles recheck sq_ready() before sleeping. A permanent enter
+    // failure stops the issuer in submit(), before any tag can be reused.
+    ring.submit();
+    return true;
 }
 
 void DatabaseMap::consume_wake(uint32_t tid, Ring& ring) {
@@ -186,12 +178,6 @@ void DatabaseMap::wake_workers() {
     }
 }
 
-uint64_t DatabaseMap::grace_bound_ms() const {
-    // Two full wait/pass opportunities per physical worker plus the main-thread
-    // supervisor, serialized pessimistically. Namespace drain has three stages.
-    return 2ull * Ring::kWaitTimeoutMs * (state_ ? state_->count + 1 : 1);
-}
-
 void DatabaseMap::boundary_started() {
     if constexpr (!kSingleDatabase)
         if (state_ && state_->server) {
@@ -203,38 +189,6 @@ void DatabaseMap::boundary_started() {
 void DatabaseMap::boundary_finished() {
     if constexpr (!kSingleDatabase)
         if (state_) state_->boundary_since_ms.store(0, std::memory_order_release);
-}
-
-void DatabaseMap::note_drain_waiting() {
-    if constexpr (!kSingleDatabase)
-        if (state_) state_->drain_waiting_ms.store(now_ns() / 1000000, std::memory_order_relaxed);
-}
-
-// Redis runs SWAPDB after the command in progress: its single thread has nothing to time out.
-// Here DatabaseIoDrain waits for every in-flight op to be Done, so a long command legitimately
-// holds the boundary -- one pass that spans two monitor ticks (a long EVAL, SAVE), or an IO that
-// still holds an unfinished op (a KEYS walk sliced across passes, an appendfsync-always
-// durability wait). Either restarts the deadline, the rule worker shutdown already applies to a
-// command in flight. Only a boundary that shows neither for the whole bound is overdue.
-uint64_t DatabaseMap::drain_deadline_start(Server& server, uint64_t since, uint64_t now) {
-    auto& s = *state_;
-    if (s.drain_watched_since != since) {
-        s.drain_watched_since = since;
-        s.drain_command_ms = 0;
-        for (uint32_t tid = 0; tid < s.count; ++tid) s.participants[tid].drain_epoch = 0;
-    }
-    bool command = false;
-    for (uint32_t tid = 0; tid < s.count && tid < server.nthreads(); ++tid) {
-        auto& p = s.participants[tid];
-        const uint64_t epoch = server.client_work_epoch(tid);
-        command |= (epoch & 1) && epoch == p.drain_epoch;
-        p.drain_epoch = epoch;
-    }
-    if (command) s.drain_command_ms = now;
-    // An IO may stamp drain_waiting_ms after the caller sampled `now`: clamp, so the caller's
-    // `now - start` can never wrap around and report a fresh restart as overdue.
-    return std::min(now, std::max({since, s.drain_command_ms,
-                                   s.drain_waiting_ms.load(std::memory_order_relaxed)}));
 }
 
 bool DatabaseMap::stopping(Server& server) {
@@ -257,14 +211,11 @@ bool DatabaseMap::stopping(Server& server) {
     return stop;
 }
 
-[[noreturn]] void DatabaseMap::overdue(Server& server, const char* kind, uint64_t elapsed_ms) {
+void DatabaseMap::describe(Server& server, const char* what, uint64_t elapsed_ms) {
     auto& s = *state_;
-    const auto stage = server.flip_stage();
-    std::fprintf(stderr,
-                 "fatal: database %s timeout elapsed_ms=%llu grace_bound_ms=%llu "
-                 "stage=%u request=%llu\n",
-                 kind, (unsigned long long)elapsed_ms, (unsigned long long)grace_bound_ms(),
-                 unsigned(stage), (unsigned long long)s.requested.load(std::memory_order_acquire));
+    std::fprintf(stderr, "%s elapsed_ms=%llu stage=%u request=%llu\n", what,
+                 (unsigned long long)elapsed_ms, unsigned(server.boundary_stage()),
+                 (unsigned long long)s.requested.load(std::memory_order_acquire));
     for (uint32_t tid = 0; tid < s.count; ++tid) {
         const auto& p = s.participants[tid];
         std::fprintf(stderr, "  participant=t%u os_tid=%d ack=%llu exited=%u", tid,
@@ -273,47 +224,42 @@ bool DatabaseMap::stopping(Server& server) {
                      unsigned(p.exited.load(std::memory_order_acquire)));
         if (tid < server.nthreads()) {
             auto& worker = server.thread(tid);
-            std::fprintf(stderr,
-                         " role=%u parked=%u stop=%u client_epoch=%llu "
-                         "io_ack=%u ex_ack=%u",
+            std::fprintf(stderr, " role=%u parked=%u stop=%u client_epoch=%llu stage_ack=%u",
                          unsigned(worker.role()), unsigned(worker.parked()),
                          unsigned(worker.stop_flag().load(std::memory_order_relaxed)),
                          (unsigned long long)server.client_work_epoch(tid),
-                         unsigned(server.flip_acked(tid, FlipStage::DatabaseIoDrain)),
-                         unsigned(server.flip_acked(tid, FlipStage::DatabaseExDrain)));
+                         unsigned(server.boundary_acked(tid, server.boundary_stage())));
         }
         std::fputc('\n', stderr);
     }
     std::fflush(stderr);
-    std::abort();
 }
 
+// A worker can be late for good reasons: one long command, a SAVE, or no CPU. Lateness is never
+// taken for quiescence and never for a failure. An old map stays until every worker has acknowledged
+// it or has exited, and a swap waits for every worker, so late workers hold at most the maps of the
+// swaps that already completed. The log says once which worker a wait is for.
 void DatabaseMap::monitor(Server& server) {
     if constexpr (kSingleDatabase) return;
     if (!state_ || stopping(server)) return;
-    // Cold snapshot/AOF recovery can publish before workers start. The tick
-    // budget applies only once main reaches live supervision, never to boot IO.
-    uint64_t unarmed = 0;
-    state_->supervision_since_ms.compare_exchange_strong(unarmed, now_ns() / 1000000,
-                                                         std::memory_order_release);
     reclaim(server);
-    // This check must not depend on obtaining writer_: a stuck writer is also
-    // a failure. Recheck the ticket's age after the clock sample to avoid racing
-    // a completed grace followed by a new publication.
-    const uint64_t oldest = state_->oldest_since_ms.load(std::memory_order_acquire);
-    const uint64_t cut = now_ns() / 1000000;
-    const uint64_t supervised = state_->supervision_since_ms.load(std::memory_order_acquire);
-    const uint64_t age = cut - std::max(oldest, supervised);
-    if (reclamation_pending() && oldest && age > state_->wait_bound_ms(grace_bound_ms(), cut) &&
-        state_->oldest_since_ms.load(std::memory_order_acquire) == oldest && !stopping(server))
-        overdue(server, "retire acknowledgement", age);
-    const uint64_t since = state_->boundary_since_ms.load(std::memory_order_acquire);
     const uint64_t now = now_ns() / 1000000;
-    if (since &&
-        now - drain_deadline_start(server, since, now) >
-            state_->wait_bound_ms(3 * grace_bound_ms(), now) &&
-        state_->boundary_since_ms.load(std::memory_order_acquire) == since && !stopping(server))
-        overdue(server, "namespace drain", now - since);
+    const auto observe = [&](State::Watch& watch, uint64_t since, const char* what) {
+        if (watch.since != since) watch = {since, now, false};
+        if (!since || watch.reported || now - watch.seen_ms < kDatabaseLateMs) return;
+        watch.reported = true;
+        describe(server, what, now - watch.seen_ms);
+    };
+    observe(state_->release_watch, state_->oldest_since_ms.load(std::memory_order_acquire),
+            "database map release waits for a worker");
+    observe(state_->drain_watch, state_->boundary_since_ms.load(std::memory_order_acquire),
+            "database swap waits for a worker");
+}
+
+bool DatabaseMap::monitored() const {
+    if constexpr (kSingleDatabase) return false;
+    return state_ && (state_->oldest_since_ms.load(std::memory_order_acquire) ||
+                      state_->boundary_since_ms.load(std::memory_order_acquire));
 }
 
 void DatabaseMap::worker_entered(uint32_t tid) {
@@ -322,8 +268,8 @@ void DatabaseMap::worker_entered(uint32_t tid) {
     if (!state_) return;
     state_->participants[tid].native_tid.store(::gettid(), std::memory_order_relaxed);
 #ifdef TOMO_MDBQSBR_LIVE_PARK
-    std::fprintf(stderr, "mdbqsbr worker=t%u os_tid=%d tick_ms=%u grace_ms=%llu\n", tid, ::gettid(),
-                 Ring::kWaitTimeoutMs, (unsigned long long)grace_bound_ms());
+    std::fprintf(stderr, "mdbqsbr worker=t%u os_tid=%d tick_ms=%u\n", tid, ::gettid(),
+                 1000 / (state_->server ? state_->server->configured_hz() : ClientHz::kDefault));
 #endif
 }
 
@@ -356,20 +302,25 @@ void DatabaseMap::join_workers(Server& server, std::vector<std::thread>& workers
         // to glibc's stack cache (unmapped beyond 40 MiB), and workers hold each other's TLS
         // addresses: the retry lane signal (multi_bind_retry_lane) is stored through by any
         // worker that completes a unit of that IO's connection. One still running a long
-        // command at stop does so after the others have exited. Unbounded, like join itself.
+        // command at stop does so after the others have exited. Unbounded, like join itself, except
+        // that the log and a capture get the same supervision as in the other image.
         if (state_) {
             auto& s = *state_;
+            StopSupervisor persistence(server);
             std::unique_lock lock(s.wait_mutex);
-            s.changed.wait(lock, [&] {
+            while (!s.changed.wait_for(lock, std::chrono::milliseconds(Ring::kWaitTimeoutMs), [&] {
                 return s.exited.load(std::memory_order_acquire) >= workers.size();
-            });
+            })) {
+                lock.unlock();  // a report must not hold up an exiting worker
+                if (stopping(server)) (void)persistence.waiting(now_ns());
+                lock.lock();
+            }
         }
     } else {
         if (state_) {
             auto& s = *state_;
             uint64_t stop_since = 0;
-            uint64_t stop_bound = 3 * grace_bound_ms();
-            bool aof_wait_logged = false;
+            StopSupervisor persistence(server);
             // Last epoch seen per worker. An odd epoch is one pass in progress; the same odd
             // value on a later tick is one pass (one long command, as on Redis) still running.
             std::array<uint64_t, kMaxThreads> seen{};
@@ -388,24 +339,19 @@ void DatabaseMap::join_workers(Server& server, std::vector<std::thread>& workers
                         seen[tid] = epoch;
                     }
                     if (in_command) stop_since = now;
-                    if (server.aof().recording()) {
-                        stop_bound = std::max(stop_bound, Server::kShutdownSaveWaitNs / 1000000);
-                        if (!aof_wait_logged && now - stop_since >= 3 * grace_bound_ms()) {
-                            std::fprintf(stderr,
-                                         "shutdown: waiting for final AOF drain/sync bound_ms=%llu\n",
-                                         (unsigned long long)stop_bound);
-                            aof_wait_logged = true;
-                        }
+                    // The last drain ends at its device's pace, with a report and the operator's
+                    // deadline of its own.
+                    if (persistence.waiting(now * 1000000)) stop_since = now;
+                    // The one wait that has to end: a stop must finish even if a worker cannot. This
+                    // one has neither a device nor a command to wait for.
+                    if (now - stop_since >= Server::kShutdownSaveWaitNs / 1000000) {
+                        describe(server, "fatal: database worker shutdown timeout",
+                                 now - stop_since);
+                        std::abort();
                     }
-                    // Latch the extended grace: finalization becoming Idle must
-                    // not instantly expire a worker still leaving its save stack.
-                    // Only a command in flight moves stop_since, never a save/rewrite epoch.
-                    stop_bound = std::max(stop_bound, s.wait_bound_ms(3 * grace_bound_ms(), now));
-                    if (now - stop_since >= stop_bound)
-                        overdue(server, "worker shutdown", now - stop_since);
                 }
                 std::unique_lock lock(s.wait_mutex);
-                s.changed.wait_for(lock, std::chrono::milliseconds(Ring::kWaitTimeoutMs));
+                s.changed.wait_for(lock, std::chrono::milliseconds(1000 / server.configured_hz()));
             }
             (void)stopping(server);
         }
@@ -512,15 +458,7 @@ void DatabaseMap::reclaim([[maybe_unused]] Server& server) {
     s.retired.erase(s.retired.begin(), end);
     s.oldest_since_ms.store(s.retired.empty() ? 0 : s.retired.front().since_ms,
                             std::memory_order_release);
-    if (s.retired.empty())
-        grace_work_.store(0, std::memory_order_relaxed);
-    else if (s.server) {
-        const uint64_t supervised = s.supervision_since_ms.load(std::memory_order_acquire);
-        const uint64_t now = now_ns() / 1000000;
-        const uint64_t age = now - std::max(s.retired.front().since_ms, supervised);
-        if (supervised && age > s.wait_bound_ms(grace_bound_ms(), now) && !stopping(server))
-            overdue(server, "retire acknowledgement", age);
-    }
+    if (s.retired.empty()) grace_work_.store(0, std::memory_order_relaxed);
 }
 
 bool DatabaseMap::swap(uint8_t first, uint8_t second, AofProducer* journal, uint64_t client_id) {
@@ -543,6 +481,7 @@ bool DatabaseMap::swap(uint8_t first, uint8_t second, AofProducer* journal, uint
 #endif
         if (journal && !journal->record_database_map(next->data(), client_id)) return false;
         publish(std::move(next));
+        if (s.server) s.server->invalidate_dispatch();
         return true;
     } catch (const std::bad_alloc&) {
         return false;
@@ -612,6 +551,15 @@ bool DatabaseMap::restore(const uint8_t* bytes) {
     } catch (const std::bad_alloc&) {
         return false;
     }
+}
+
+bool DatabaseMap::loadable(const uint8_t* bytes) {
+    bool seen[kPayloadBytes]{};
+    for (unsigned i = 0; i < kPayloadBytes; ++i) {
+        if (seen[bytes[i]] || (kSingleDatabase && bytes[i] != i)) return false;
+        seen[bytes[i]] = true;
+    }
+    return true;
 }
 
 uint8_t DatabaseMap::logical(uint8_t physical) const {
@@ -694,15 +642,22 @@ void multidb_stamp(Server& server, Op& op, uint8_t logical, const DatabaseMap::M
     stamp(server, op, logical, map);
 }
 
+// Run one command alone: SWAPDB, or a DEBUG loader replacing the whole image. False leaves its
+// frame unread, to be offered again until every IO and owner has drained.
 bool Server::database_boundary_begin(Client& client, uint32_t owner, uint64_t op_id) {
-    if constexpr (kSingleDatabase) return true;
     std::lock_guard lock(shape_transition_mu_);
     if (database_boundary_active())
-        return flip_stage() == FlipStage::DatabaseRun &&
+        return boundary_stage() == BoundaryStage::DatabaseRun &&
                databases_.boundary_client.load() == &client &&
                databases_.boundary_op.load() == op_id;
-    if (flip_stage() != FlipStage::Idle || lb_stage() != LbStage::Idle || snapshot_.in_progress() ||
-        loading())
+    // CONFIG reserves the transition under this lock, then enables AOF with the workers
+    // parked. Exclude both the reservation and its resulting reply hold. Otherwise a write
+    // can wait for the initial rewrite while the rewrite waits for this drain.
+    // A shard on its way that nobody has claimed yet gives way to the boundary.
+    (void)handoff_withdraw();
+    if (boundary_stage() != BoundaryStage::Idle || lb_stage() != LbStage::Idle ||
+        snapshot_.in_progress() || loading() || cfgfix_control_busy(*this) ||
+        aof_.holding_replies())
         return false;
     // Reuse the Client's existing cold lifetime reference while its initiating
     // frame is still unconsumed (including disconnect during either drain).
@@ -710,50 +665,73 @@ bool Server::database_boundary_begin(Client& client, uint32_t owner, uint64_t op
     databases_.boundary_client.store(&client);
     databases_.boundary_op.store(op_id);
     databases_.boundary_owner.store(owner);
-    for (uint32_t tid = 0; tid < nthreads(); ++tid) flip_ack_[tid].store(0);
-    flip_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    for (uint32_t tid = 0; tid < nthreads(); ++tid) boundary_ack_[tid].store(0);
+    boundary_epoch_.fetch_add(1, std::memory_order_acq_rel);
     databases_.boundary_started();
-    flip_stage_.store(FlipStage::DatabaseIoDrain, std::memory_order_release);
+    boundary_stage_.store(BoundaryStage::DatabaseIoDrain, std::memory_order_release);
     databases_.wake_workers();
+    // DB0 workers watch no namespace eventfd: ring the parked ones from this IO. Once a worker has
+    // seen a stage it keeps passing until the boundary ends.
+    if constexpr (kSingleDatabase) wake_peers_from(owner, true);
     return false;
 }
 
 void Server::database_boundary_end(Client& client, uint64_t op_id) {
-    if constexpr (kSingleDatabase) return;
     std::lock_guard lock(shape_transition_mu_);
     if (!database_boundary_active() || databases_.boundary_client.load() != &client ||
         databases_.boundary_op.load() != op_id)
         return;
     databases_.boundary_client.store(nullptr);
     client.watch_unref();
-    flip_stage_.store(FlipStage::Idle, std::memory_order_release);
+    boundary_stage_.store(BoundaryStage::Idle, std::memory_order_release);
     databases_.boundary_finished();
+    // An owner takes a shard's dirty edge but serves no parked waiter while a boundary is open.
+    // Give the edge back, or a push that finished just before the drain leaves its waiter asleep.
+    if (blocking_waiters()) {
+        for (const auto& shard : shards_)
+            if (shard->has_blocking_waiters()) shard->set_blocking_dirty();
+        if constexpr (kSingleDatabase) wake_peers_from(databases_.boundary_owner.load(), true);
+    }
     databases_.wake_workers();
 }
 
 bool multidb_dispatch_allowed(Server& server, const Client& client) {
-    return server.flip_stage() == FlipStage::DatabaseRun &&
+    return server.boundary_stage() == BoundaryStage::DatabaseRun &&
            server.databases().boundary_client.load() == &client &&
            server.databases().boundary_op.load() == client.rob().dispatch_id();
 }
 
-bool multidb_io_drained(ThreadCtx& thread) {
-    for (Client* client : thread.clients()) {
-        const auto& rob = client->rob();
-        for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id) {
-            const Op& op = rob.at(id);
-            if (op.state.load(std::memory_order_acquire) == OpState::Done) continue;
-            if (op.has_blocking_state() && blocking_namespace_quiesced(op)) continue;
-            return false;
-        }
+bool multidb_client_drained(const Client& client) {
+    const auto& rob = client.rob();
+    for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id) {
+        const Op& op = rob.at(id);
+        if (op.state.load(std::memory_order_acquire) == OpState::Done) continue;
+        if (op.has_blocking_state() && blocking_namespace_quiesced(op)) continue;
+        // A parked WAIT or WAITAOF waits for time or for the log and touches no database. It is
+        // the last command before its own barrier; the writes before it still hold the swap.
+        if (id + 1 == rob.dispatch_id() && client.barrier_held_by(BarrierOwner::Wait) &&
+            client.blocked() && op.spec && (op.spec->flags & CmdFlags::DeferredLocal))
+            continue;
+        return false;
     }
+    return true;
+}
+
+bool multidb_io_drained(ThreadCtx& thread) {
+    for (const Client* client : thread.clients())
+        if (!multidb_client_drained(*client)) return false;
     return true;
 }
 
 void multidb_select(Server* server, Client* client, Op& op) {
     int64_t parsed = 0;
     if (!parse_i64_canonical(op.arg(1), parsed)) {
-        reply_err(op.sink(), "ERR invalid DB index");
+        reply_err(op.sink(), "ERR value is not an integer or out of range");
+        return;
+    }
+    if (parsed < INT_MIN || parsed > INT_MAX) {
+        reply_err(op.sink(),
+                  "ERR value is out of range, value must between -2147483648 and 2147483647");
         return;
     }
     if (parsed < 0 || uint64_t(parsed) >= (server ? server->cfg().databases : 1)) {
@@ -768,7 +746,6 @@ void multidb_select(Server* server, Client* client, Op& op) {
 
 uint64_t /* TOMO_TOOL_BIND multidb_size */ multidb_size(Shard& shard, uint8_t physical,
                                                         uint64_t cut) {
-#if TOMO_STRICT_BUILD
     // STRICT11INFO: the walk's count is the database's physical key count on this owner
     // (owner_database_keys), minus each record-named key's physical object, plus its visible
     // version (atomic_census_records), with no table walk. O(records) instead of O(keys); a linked
@@ -780,16 +757,22 @@ uint64_t /* TOMO_TOOL_BIND multidb_size */ multidb_size(Shard& shard, uint8_t ph
                 [&](KvObj* object) { kept += object->key_namespace() == physical; }))
             return shard.store().owner_database_keys(physical) - dropped + kept;
     }
-#endif
     uint64_t size = 0;
-    // Counts are physical: neither DBSIZE nor INFO may reap elapsed records.
-    // This owner-local walk also counts each slot exactly once during rehash.
-    shard.store().for_each([&](KvObj* object) {
-        Slice key = object->key();
+    // Counts are physical: neither DBSIZE nor INFO may reap elapsed records. Both walks are one
+    // step of the owner and count each key exactly once, also during a rehash.
+    const auto count = [&](KvObj* object) {
+        const Slice key = object->key();
         if (key.ns == physical &&
             shard.store().atomic_physical_key_visible(FlatStore::hash_key(key), key, cut))
             ++size;
-    });
+    };
+    if constexpr (kSingleDatabase) {
+        shard.store().for_each(count);
+    } else {
+        uint64_t cursor = 0;
+        do cursor = shard.store().scan_database(physical, cursor, UINT32_MAX, count, false);
+        while (cursor);
+    }
     shard.store().atomic_for_each_side_key(cut, [&](Slice key) {
         if (key.ns == physical) ++size;
     });
@@ -797,50 +780,26 @@ uint64_t /* TOMO_TOOL_BIND multidb_size */ multidb_size(Shard& shard, uint8_t ph
 }
 
 void multidb_flush(Shard& shard, uint8_t physical) {
-    // A SCAN count bounds homes, not keys: a single collision run may exceed it.
-    // Keep a fixed batch and revisit the same cursor if any matching key did not
-    // fit. The reverse-binary cursor also survives erase() starting/finishing a
-    // shrink between batches.
-    //
-    // Borrow identities only until this owner's immediate erase loop. No other
-    // command runs here, and rehash moves slots, not objects. Each remaining key
-    // stays alive until its own erase, including with snapshot/read-local armed.
-    // Unlike vector<string>, this materialisation cannot throw even at OOM and
-    // needs no extra allocation for an arbitrarily long key.
-    std::array<Slice, 256> keys;
-    uint64_t cursor = 0;
-    do {
-        size_t count = 0;
-        bool overflow = false;
-        const uint64_t next = shard.store().scan(
-            cursor, keys.size(),
-            [&](KvObj* object) {
-                if (object->key_namespace() != physical) return;
-                if (count == keys.size())
-                    overflow = true;
-                else
-                    keys[count++] = object->key();
-            },
-            false);
-        for (size_t i = 0; i < count; ++i) {
-            const Slice key = keys[i];
-            // FLUSH retires the namespace, including elapsed residents, without
-            // per-key expiry events, expiry statistics, or AOF delete records.
-            shard.store().erase_resident(FlatStore::hash_key(key), key);
-        }
-        if (overflow) continue;
-        cursor = next;
-        if (!cursor) break;
-    } while (true);
+    // Synchronous replay and direct handlers have no scatter continuation.
+    if constexpr (kSingleDatabase) {
+        if (!physical) shard.store().clear();
+    } else {
+        shard.store().erase_database(physical);
+    }
     shard.publish_size();
 }
 
 uint64_t multidb_random(uint64_t bound) {
     thread_local uint64_t state = 0xa0761d6478bd642fULL;
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    return bound ? state % bound : 0;
+    if (bound <= 1) return 0;
+    // The nonzero xorshift orbit need not be divisible by the population.
+    const uint64_t remainder = UINT64_MAX % bound;
+    do {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+    } while (state <= remainder);
+    return state % bound;
 }
 
 bool multidb_prepare_move(Server& server, Op& op) {
@@ -919,7 +878,7 @@ void /* TOMO_TOOL_BIND multidb_stats */ multidb_stats(Shard& shard, DatabaseStat
         const int64_t deadline = object->expire_at_ms();
         if (deadline >= 0) {
             ++row.expires;
-            row.ttl += std::max<int64_t>(0, deadline - shard.now_ms());
+            row.ttl += static_cast<__int128>(deadline) - shard.now_ms();
         }
     });
 }

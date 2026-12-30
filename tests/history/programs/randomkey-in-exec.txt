@@ -1,0 +1,9 @@
+# Only the key named by the current child can be chosen, even when a shard
+# has not published its count yet. A concurrent reader sees a legal cut.
+# modes: default strict readlocal reorder one-db strict-all
+# tries: 200
+place 0:0 1:0
+start SET k0 1
+c1 +0 MULTI ; RANDOMKEY ; DEL k0 ; RANDOMKEY ; SET k1 2 ; RANDOMKEY ; EXEC
+c2 +0 MULTI ; RANDOMKEY ; MGET k0 k1 ; RANDOMKEY ; EXEC
+c1 +0 MULTI ; DEL k1 ; RANDOMKEY ; SET k0 3 ; RANDOMKEY ; EXEC

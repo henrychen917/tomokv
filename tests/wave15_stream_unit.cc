@@ -9,16 +9,15 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.thread_mode = std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.thread_mode = ThreadMode::Fused;
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners");
     command_bind_server(&server);
     const auto key = key_on(server, 0, "deleted-");
     auto& shard = server.shard(0);
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     Request create({"XGROUP", "CREATE", key, "g", "$", "MKSTREAM"});
     create.op.hash = FlatStore::hash_key(slice(key));
     create.op.shard = 0;

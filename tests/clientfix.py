@@ -106,10 +106,7 @@ def server(args, atomic=0, read_local=0):
         if not args.oracle:
             command += ['--databases', '1', '--shards', '16', '--thread-mode', args.mode,
                         '--net-io', os.environ.get('GATE_NET_IO', 'uring'),
-                        '--read-local', str(read_local), '--atomic', str(atomic),
-                        '--flip-auto', '0', '--enable-debug-command', 'yes']
-            if args.mode == '2s':
-                command += ['--ratio', args.ratio]
+                        '--read-local', str(read_local), '--atomic', str(atomic), '--enable-debug-command', 'yes']
         command += getattr(args, 'extra_flags', [])
         log_path = Path(directory) / 'server.log'
         with log_path.open('w') as log:
@@ -188,8 +185,6 @@ def reply_skip(port, oracle=False):
                ('SCRIPT', 'EXISTS', 'a' * 40), ('FUNCTION', 'LIST'),
                ('BLPOP', 'clientfix:nolist', '.05'),
                ('XREAD', 'BLOCK', 50, 'STREAMS', 'clientfix:nostream', '$')]
-    if not oracle:
-        targets.append(('FLIP', 'invalid', 'invalid'))
     failures = []
     for target in targets:
         for shape in ('older', 'pipelined', 'separate'):
@@ -320,8 +315,7 @@ def main():
     parser.add_argument('--binary', required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
     parser.add_argument('--case', choices=CASES, required=True)
     parser.add_argument('--oracle', action='store_true')

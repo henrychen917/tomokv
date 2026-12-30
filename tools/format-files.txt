@@ -23,6 +23,7 @@ src/cmd/client_pause.h
 src/cmd/clientcompat.cc
 src/cmd/climon.cc
 src/cmd/climon.inc
+src/cmd/closing_client.inc
 src/cmd/cmdgap.cc
 src/cmd/cmdmeta.cc
 src/cmd/cmdmeta.h
@@ -31,8 +32,6 @@ src/cmd/commands.cc
 src/cmd/debug.h
 src/cmd/debug_sleep.h
 src/cmd/eviction.cc
-src/cmd/flip_liveness.inc
-src/cmd/flip_session.inc
 src/cmd/flush.inc
 src/cmd/functions.cc
 src/cmd/geo.cc
@@ -121,10 +120,6 @@ src/core/ex_execute.inc
 src/core/ex_loop.h
 src/core/ex_txn_chain.inc
 src/core/exec1s.h
-src/core/flip_policy.h
-src/core/flipctl.cc
-src/core/flipctl.h
-src/core/fliplisten.cc
 src/core/fused_boot_gate.h
 src/core/fused_owner_turn.inc
 src/core/genthread.cc
@@ -135,6 +130,7 @@ src/core/lbplanner.cc
 src/core/lbsignals.h
 src/core/lbstall.cc
 src/core/lbstall.h
+src/core/listener.cc
 src/core/live_config.h
 src/core/orthog.h
 src/core/placement.h
@@ -176,6 +172,7 @@ src/net/uring.h
 src/net/wb.h
 src/persist/aof.cc
 src/persist/aof.h
+src/persist/aof_check.cc
 src/persist/aof_frame_debug.cc
 src/persist/aof_stream_owner.h
 src/persist/routing_compat.h
@@ -193,7 +190,6 @@ src/store/flush.cc
 src/store/foreign_read_safety.h
 src/store/kv_block_cache.h
 src/store/kvobj.h
-src/store/object_idle.h
 src/store/read_local_reclaim.h
 src/store/resize_retirement.h
 src/store/store_ttl.h
@@ -225,7 +221,6 @@ tests/ccfix_unit.cc
 tests/cd13b_unit.cc
 tests/cdfix_oracle.c
 tests/cdfix_unit.cc
-tests/cfgfix2_alloc_fail.cc
 tests/clientcompat_pause_scope.cc
 tests/clientcompat_scope.cc
 tests/clientcompat_session_scope.cc
@@ -236,7 +231,6 @@ tests/cmdfix2_scope.cc
 tests/cmdlookup_unit.cc
 tests/config_parser_test.cc
 tests/core_concurrency_unit.cc
-tests/ctlfix_unit.cc
 tests/encodingfix_unit.cc
 tests/eoffix_aof.cc
 tests/eoffix_receive_scope.cc
@@ -254,18 +248,6 @@ tests/execfifo2_owner_scope.cc
 tests/execfifo3_scope.cc
 tests/execfix_unit.cc
 tests/expire_notify_unit.cc
-tests/flip_close_checks.inc
-tests/flipctl_unit.cc
-tests/flipfix5_checks.inc
-tests/flipfix5_control_scope.cc
-tests/flipfix6_checks.inc
-tests/flipfix6_command_scope.cc
-tests/flipfix6_control_scope.cc
-tests/flipfix6_s2_scope.cc
-tests/flipfix7_checks.inc
-tests/flipfix_checks.inc
-tests/flipreport_checks.inc
-tests/flipsettle_checks.inc
 tests/flushfix2_fixture.h
 tests/flushfix2_r3.cc
 tests/flushfix2_unit.cc
@@ -285,7 +267,6 @@ tests/lanefull_checks.inc
 tests/latencyfix_counts.cc
 tests/latencyfix_histogram_unit.cc
 tests/layout_placement.cc
-tests/lbplanner_unit.cc
 tests/list_namespace_unit.cc
 tests/lottery_hooks.h
 tests/lualibs_memory.cc
@@ -316,15 +297,12 @@ tests/persistfix_unit.cc
 tests/persistfmt_snapshot_scope.inc
 tests/probeadapter_checks.h
 tests/publishfix_unit.cc
-tests/r7shadow_instr.cc
-tests/r7shadow_split_unit.cc
 tests/r7shadow_unit.cc
 tests/r7shadow_witness.h
 tests/racefix_hook.h
 tests/read_local_ring_unit.cc
 tests/read_local_write_ring_unit.cc
 tests/rehash_waits_unit.cc
-tests/reorder_batch_fixture.h
 tests/reorder_engagement_unit.cc
 tests/reorder_unit.cc
 tests/reorderscan_paths.cc
@@ -387,7 +365,6 @@ tests/wave14_checks.inc
 tests/wave14_epoll_eof.cc
 tests/wave14_parser_scope.cc
 tests/wave15_error_scope.cc
-tests/wave15_flip_eof_unit.cc
 tests/wave15_idle_unit.cc
 tests/wave15_stream_unit.cc
 tests/wave5_dispatch_checks.inc
@@ -395,17 +372,8 @@ tests/wave5b_client.cc
 tests/wave8b_latency_unit.cc
 tests/wave8b_scope.cc
 tests/wave9_scope.cc
-tests/wb_rule_2s_cost.cc
-tests/wb_rule_codes.cc
-tests/wb_rule_completion_unit.cc
-tests/wb_rule_phase_unit.cc
-tests/wb_rule_unit.cc
-tests/wbknobs_cost.cc
-tests/wbland_clause_unit.cc
-tests/wbland_unit.cc
 tools/benchtxn.cc
 tools/crlffix_step.c
-tools/lbplanner_trace.cc
 tools/nsrun.c
 tools/scriptfix3_trace.cc
 tools/tailgen/config.h

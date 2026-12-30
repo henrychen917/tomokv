@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SORT key metadata and selected-DB regression; connects to mainline-owned servers only."""
+"""SORT key metadata and selected-DB regression; connects to maintainer-owned servers only."""
 import argparse
 import csv
 from pathlib import Path
@@ -94,9 +94,6 @@ def geometry(c, mode):
     expect(topo.mode, mode, "thread mode")
     expect(len(topo.roles), 8, "eight threads")
     expect(len(topo.shard_owner), 16, "sixteen shards")
-    if mode == "2s":
-        expect(list(topo.roles.values()).count("io"), 6, "six IO threads")
-        expect(list(topo.roles.values()).count("ex"), 2, "two executor threads")
 
 
 def main():
@@ -106,7 +103,7 @@ def main():
     parser.add_argument("--check", choices=("keys", "live", "all"), default="all")
     parser.add_argument("--oracle-host", default="127.0.0.1")
     parser.add_argument("--oracle-port", type=int)
-    parser.add_argument("--thread-mode", choices=("1s", "2s"), default="2s")
+    parser.add_argument("--thread-mode", choices=('1s',), default='1s')
     args = parser.parse_args()
     if args.check != "live" and args.oracle_port is None:
         parser.error("--oracle-port is required for keys/all")

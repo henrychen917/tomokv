@@ -28,9 +28,7 @@
     [[gnu::cold]] [[gnu::noinline]] bool script_busy_cqe_allowed(const io_uring_cqe& cqe) const {
         const auto kind = ur_kind(cqe.user_data);
         if (kind == UrKind::Accept || kind == UrKind::TlsAccept || kind == UrKind::UnixAccept) {
-            const auto generation = reinterpret_cast<uintptr_t>(ur_ptr<void>(cqe.user_data));
-            return cqe.res >= 0 && generation == accept_generation_ &&
-                   self_->role() == Role::Ifid && !accepts_paused();
+            return cqe.res >= 0 && cqe.user_data == accept_tag(kind);
         }
         if (kind != UrKind::Recv && kind != UrKind::TlsRecv && kind != UrKind::Send &&
             kind != UrKind::TlsSend && kind != UrKind::TlsReadPoll && kind != UrKind::TlsWritePoll &&
@@ -135,8 +133,9 @@
 
     [[gnu::cold]] [[gnu::noinline]] DispatchResult script_busy_parse(Client* c) {
         if (!script_busy_eligible(c)) return DispatchResult::Progress;
-        auto& rob = c->rob();
+        /* TOMO_TOOL_R7 busy_pos */auto& rob = c->rob();/* TOMO_TOOL_END busy_pos */
         bool remote_busy_wait = false;
+        auto admission = Server::DispatchPass(*srv_, self_->id());
         if (script_busy_active_) {
             script_busy_first_.try_emplace(c, rob.dispatch_id());
         } else {
@@ -162,12 +161,18 @@
             return DispatchResult::Error;
         }
         wblat::GroupScope wb_group(*c, wb_group_policy());
-        for (unsigned frames = 0; frames != kRobWindow; ++frames) {
+        PassVisit visit(*c, kRobWindow - rob.in_flight());
+        limit_wait_visit(c, visit);
+        while (c->has_input(visit.limit) && id_before(rob.dispatch_id(), visit.end)) {
             Op* op = rob.acquire<false>(c->op_route_flags());
-            if (!op) break;
-            op->wb_dispatch_us = wb_clock_.now_us;
-            op->wb_latency_sample = false;  // busy replies are local control work
-            if (wb_group_policy()) wblat::prepare(*op);
+            if (!op) {
+                if (!op && !rob.full() && c->has_input(visit.limit)) {
+                    force_close_client(c);
+                    return DispatchResult::Error;
+                }
+                break;
+            }
+            wblat::prepare(*op);
             // acquire<false> keeps a fused slot's reply code and arming from its previous use
             // (the ordinary fused parser acquires coded slots). This pass writes byte replies only:
             // a stale code would be retired as "+OK"/":n" in front of this reply and shift every
@@ -175,42 +180,52 @@
             op->clear_reply();
             op->reply_code_ok_ = 0;
             uint32_t pos = c->rpos();
-            op->rbuf_off = pos;
             const char* error = nullptr;
-            const auto security = srv_->security_flags();
+            const auto security = admission.controls().security;
             const bool preauth = (security & Server::kSecurityAuth) && !c->authenticated();
             ParseResult parsed;
-            if (c->multibulk_pending())
+            if (c->has_frame())
+                parsed = c->rebuild_frame(*op, &error, preauth ? 10 : 1024 * 1024,
+                                          preauth ? 16384 : admission.controls().live.proto_max_bulk_len);
+            else if (c->multibulk_pending())
                 parsed = c->resume_multibulk(pos, *op, &error, preauth ? 10 : 1024 * 1024,
-                                             preauth ? 16384 : proto_max_bulk_len_);
-            else if (pos < c->rlen() && c->rbuf()[pos] != '*')
-                parsed = resp_parse_inline(c->rbuf(), c->rlen(), pos, *op, &error,
+                                             preauth ? 16384 : admission.controls().live.proto_max_bulk_len, visit.limit);
+            else if (pos < visit.limit && c->rbuf()[pos] != '*')
+                parsed = resp_parse_inline(c->rbuf(), visit.limit, pos, *op, &error,
                                            c->inline_scanned());
             else
-                parsed = resp_parse_t<true, true>(c->rbuf(), c->rlen(), pos, *op, &error,
+                parsed = resp_parse_t<true, true>(c->rbuf(), visit.limit, pos, *op, &error,
                                                   preauth ? 10 : 1024 * 1024,
-                                                  preauth ? 16384 : proto_max_bulk_len_,
+                                                  preauth ? 16384 : admission.controls().live.proto_max_bulk_len,
                                                   &c->multibulk_frontier());
             if (parsed == ParseResult::Empty) {
                 c->advance_parse(pos - c->rpos());
                 continue;
             }
             if (parsed == ParseResult::Incomplete) {
-                if (c->rpos() < c->rlen() && c->rbuf()[c->rpos()] == '*') c->suspend_multibulk();
-                return DispatchResult::NeedInput;
+                if (c->rpos() < visit.limit && c->rbuf()[c->rpos()] == '*') c->suspend_multibulk();
+                c->note_partial(visit.limit);
+                visit.incomplete = true;
+                return visit.limit == c->rlen() ? DispatchResult::NeedInput : DispatchResult::Progress;
             }
+            if (visit.pass) ++visit.pass->used;
             if (parsed == ParseResult::Error) {
                 multi_mark_queue_error(*c);
                 if (!op->reply.size()) reply_err(op->sink(), error ? error : "ERR protocol error");
-                c->advance_parse(c->rlen() - c->rpos());
+                c->advance_parse(visit.limit - c->rpos());
                 script_busy_finish(c, *op);
                 c->mark_closing();
                 return DispatchResult::Error;
             }
-            const uint32_t consumed = pos - c->rpos();
+            const uint32_t consumed = c->frame_at(pos);
             const CommandSpec* spec = command_lookup(op->cmd_name());
+            if (!spec && command_is_cross_protocol(*op)) {
+                close_cross_protocol(c);
+                return DispatchResult::Error;
+            }
+            if (TOMO_TEST_BLOCKED(busy_commit, !admission.current())) break;
             op->spec = spec;
-            const bool busy_escape = command_is_busy_escape(*op);
+            /* TOMO_TOOL_R7 busy_check */const bool busy_escape = command_is_busy_escape(*op);/* TOMO_TOOL_END busy_check */
             if (remote_busy_wait && !busy_escape) return DispatchResult::NeedInput;
 #ifndef TOMO_BROAD_ORDER_NEGATIVE_CONTROL
             // AUTH/HELLO and other broad session work still join the prefix.
@@ -221,18 +236,27 @@
 #endif
             // Consume only reply suppression state. The ordinary armed gate can
             // feed MONITOR, track keys or pause commands and is not re-entrant.
-            const auto* receipt = climon_conn_find(c->id());
+            auto* receipt = climon_conn_find(c->id());
             if (receipt && receipt->gate_op_id == rob.dispatch_id()) {
                 if (receipt->gate_reply_skip) op->mark_reply_skip();
+                tracking_give_up(*receipt, *op);
             } else climon_mark_reply(c, *op);
+            bool refused = true;  // answered by one of the checks that come before a handler
             if (!spec) {
                 multi_mark_queue_error(*c);
-                reply_err(op->sink(), "ERR unknown command");
+                command_reply_unknown(*op);
+            } else if (command_reply_child_error(*op, *spec)) {
+                multi_mark_queue_error(*c);
             } else if (!command_arity_ok(*spec, op->argc())) {
                 multi_mark_queue_error(*c);
                 std::string name(spec->name);
                 for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-                const std::string message = "ERR wrong number of arguments for '" + name + "' command";
+                // EXEC ends its transaction also when it is refused for its arguments, and says so.
+                const bool exec = (spec->flags & CmdFlags::Transaction) && name == "exec";
+                if (exec && c->multi_session()) multi_exec_refused_entry(*this, *c, spec);
+                const std::string message =
+                    std::string(exec ? "EXECABORT Transaction discarded because of: wrong" : "ERR wrong") +
+                    " number of arguments for '" + name + "' command";
                 reply_err(op->sink(), message.c_str());
             } else if ((spec->flags & (CmdFlags::SubcmdRoute | CmdFlags::ClientCommandName)) &&
                        command_reply_container_subcommand_arity(*op, *spec, c)) {
@@ -241,6 +265,14 @@
                 // ACL rejection already published this frame through the normal local helper.
                 continue;
             } else {
+                refused = false;
+            }
+            // Nothing below keeps this frame for a later pass, so its bytes are consumed here,
+            // before any handler runs, as the ordinary parser does. A handler may end the
+            // connection (QUIT): Client::mark_closing then forgets the framed mark, and an advance
+            // after it moved the cursor a second time, past the end of the buffer.
+            c->advance_parse(consumed);
+            if (!refused) {
                 const auto name = op->cmd_name();
                 const bool kill = (name.eq_icase("script") || name.eq_icase("function")) &&
                                   op->argc() == 2 && op->arg(1).eq_icase("kill");
@@ -260,11 +292,11 @@
                     }
                     shutdown = nosave || abort || !known;
                 }
-                // RESET is local only when there is no owner-routed WATCH,
-                // subscription or observer cleanup to perform.
-                const bool reset = name.eq_icase("reset") && !c->multi_session() &&
+                // RESET is local only when there is no subscription or observer cleanup to
+                // perform. A transaction and its watches it gives up as on the ordinary path.
+                const bool reset = name.eq_icase("reset") &&
                                    pubsub_local_.find(c->id()) == pubsub_local_.end() &&
-                                   !climon_conn_find(c->id());
+                                   !climon_conn_find(c->id()) && multi_abandon_entry(*this, *c);
                 // Redis ALLOW_BUSY commands this pass can run without an owner. Inside MULTI they
                 // are queued instead (multi_busy_local), as Redis queues them.
                 const bool allow_busy = name.eq_icase("auth") || name.eq_icase("hello") || kill ||
@@ -277,7 +309,14 @@
                 command_set_local_context(c, self_);
                 snapshot_bind_io(self_, &ring_);
                 const MultiBusy transaction =
-                    multi_busy_local(*srv_, *c, *op, self_->id(), allow_busy, busy);
+                    multi_busy_local(*this, *srv_, *c, *op, self_->id(), allow_busy, busy);
+                // Every command but CLIENT ends the CACHING choice, a refused one too, unless it
+                // stands in an open transaction (Redis's resetClient).
+                if (!(spec->flags & CmdFlags::PreserveCaching) && !multi_session_active(*c))
+                    if (auto* tracking = climon_conn_find(c->id())) {
+                        tracking->caching_armed = false;
+                        tracking_exec_end(*c);
+                    }
                 if (transaction == MultiBusy::Done) {
                 } else if (local && transaction == MultiBusy::Pass) {
                     spec->handler(srv_->shard(0), *op); // audited handlers never read shard 0
@@ -292,7 +331,6 @@
             if (strict_order_ && !kStrictBuild && busy_escape && !broad_all_finished(rob) &&
                 !c->barrier_held_by(BarrierOwner::BusyEscape))
                 barrier_arm(c, BarrierOwner::BusyEscape);
-            c->advance_parse(consumed);
             script_busy_finish(c, *op);
             if (c->closing() || self_->stop_flag().load(std::memory_order_relaxed)) break;
         }
@@ -323,8 +361,7 @@
         // Older completed commands retain the ordinary gate. Already-staged bytes
         // crossed that gate before they were staged by the ordinary serving phase.
         const bool local_only = first != script_busy_first_.end() && rob.flush_id() >= first->second;
-        return local_only || !srv_->aof().configured() ||
-               srv_->aof().reply_gate_ready(srv_->aof().posted_sequence());
+        return local_only || !srv_->aof().configured() || !aof_shows_uncovered(*c);
     }
 
     template <bool kEp>
@@ -346,13 +383,13 @@
         srv_->script_busy_pass(self_->id());
         cached_now_s_ = static_cast<uint32_t>(now_ns() / 1000000000ull);
         if constexpr (kEp) {
-            epoll_event events[EpollSet::kMaxEvents];
-            const int count = ep_.wait_into(events, EpollSet::kMaxEvents);
+            EpollSet::Batch events;
+            const int count = ep_.wait_into(events);
             for (int i = 0; i != count; ++i) {
                 const auto& ev = events[i];
                 const auto kind = ur_kind(ev.data.u64);
                 if (kind == UrKind::Accept || kind == UrKind::TlsAccept || kind == UrKind::UnixAccept) {
-                    epoll_accept<true, false>(kind);
+                    if (ev.data.u64 == accept_tag(kind)) epoll_accept<true, false>(kind);
                 } else if (kind == UrKind::Recv) {
                     auto* c = ur_ptr<Client>(ev.data.u64);
                     if (c == script_busy_client_) {
@@ -367,7 +404,7 @@
                     }
                     // Ordinary epoll ignores dead/foreign/migrating clients too.
                     // Do not extend stale Client pointers past their reaping grace.
-                } else if (!script_busy_listener_epoll(ev.data.u64)) {
+                } else {
                     script_busy_defer_epoll(ev);
                 }
             }
@@ -376,7 +413,6 @@
             // until a GETEVENTS entry. Reap without waiting before inspecting CQ.
             ring_.submit_and_reap();
             ring_.for_each_cqe_filtered([&](io_uring_cqe* cqe) {
-                if (script_busy_listener_cqe(cqe)) return true;
                 if (!script_busy_cqe_allowed(*cqe)) return false;
                 const auto kind = ur_kind(cqe->user_data);
                 if (kind == UrKind::Accept || kind == UrKind::TlsAccept || kind == UrKind::UnixAccept) {
@@ -390,7 +426,7 @@
             });
             msr_publish();
         }
-        if (srv_->cfg().unixsocket || srv_->cfg().accept_balance != 0) {
+        {
             // Ordinary client-channel callbacks never run an EVAL/FCALL body:
             // plain UNIX adoption only arms input; completion callbacks mark ready.
             // Thus this consumer cannot be re-entering an active client-lane pop.
@@ -400,7 +436,11 @@
         // Snapshot the list: accepts can grow it and transport callbacks can mark
         // active, but close_client never removes or frees a client inside this pass.
         const auto clients = self_->clients();
-        for (Client* c : clients) {
+        auto* pass = pass_requests_local;
+        const size_t start = pass && !clients.empty() ? pass->cursor % clients.size() : 0;
+        for (size_t i = 0; i < clients.size(); ++i) {
+            const size_t idx = (start + i) % clients.size();
+            Client* c = clients[idx];
             if (!script_busy_eligible(c)) continue;
             TlsConn* tls = tls_engine(c);
             if (!c->rob().full() && !c->blocked() && !c->busy_service_barrier() && !c->parse_backpressure()) {
@@ -410,9 +450,14 @@
                 } else if constexpr (kEp) {
                     if (!c->recv_armed()) arm_recv<true>(c);
                 }
-                if (!c->closing() && c->rpos() < c->rlen()) script_busy_parse_entry(c);
+                if (!c->closing() && c->has_input() && (!pass || !pass->full())) {
+                    const auto before = pass ? pass->used : 0;
+                    script_busy_parse_entry(c);
+                    if (pass && pass->used != before) pass->cursor = idx + 1;
+                }
             }
             if (!script_busy_eligible(c) && !c->closing()) continue;
+            receive_frontier<kEp>(c, tls);
             if (script_busy_can_serve(c)) {
                 if (climon_reply_suppressed(c)) {
                     bool submit_allowed = true;
@@ -440,12 +485,13 @@
             }
         }
         if constexpr (!kEp) {
+            if (recv_ring_controls[self_->id()]) msr_ring_pass(0);
             // SQ starvation must not introduce a dependency on returning to the
             // ordinary loop before a fresh killer can be accepted.
-            if (!accepts_paused()) {
-                if (accept_pending_) fliplisten_retry_accept(UrKind::Accept);
-                if (tls_accept_pending_) fliplisten_retry_accept(UrKind::TlsAccept);
-                if (unix_accept_pending_) fliplisten_retry_accept(UrKind::UnixAccept);
+            {
+                if (accept_pending_) listener_retry_accept(UrKind::Accept);
+                if (tls_accept_pending_) listener_retry_accept(UrKind::TlsAccept);
+                if (unix_accept_pending_) listener_retry_accept(UrKind::UnixAccept);
             }
             ring_.submit_and_reap();
         }

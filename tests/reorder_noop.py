@@ -30,7 +30,7 @@ def canonical(name):
     for match in reversed(matches):
         method = match[1]
         owner = name[:match.start()]
-        if 'ExLoopT<' not in owner and 'IoLoop' not in owner: continue
+        if 'ExLoopT<' not in owner and '::ExLoop' not in owner and 'IoLoop' not in owner: continue
         end = match.end(); depth = 1; parens = brackets = braces = 0; parts=[]; begin=end
         while end < len(name) and depth:
             if name[end] == '<': depth += 1
@@ -121,7 +121,7 @@ def category(name):
     if any(n in name for n in ['wb_retire_prepare<','collect_retire_work<']): return 'retire'
     if re.search(r'::cmd_(get|set)(?:<|\(|_tls\(|_notify\()',name): return 'commands'
     if any(n in name for n in ['xshard_prepare(', 'xshard_execute(', 'xshard_retire(', 'prepare_captured_local_mget(', 'cmd_xshard_only(']): return 'multi-key commands'
-    if 'ExLoopT<' in name and any(n in name for n in [
+    if ('ExLoopT<' in name or '::ExLoop::' in name) and any(n in name for n in [
         '::drain_tasks<','::drain_tasks_capped<','::drain_tasks_unmasked_capped<',
         '::drain_tasks_read_local_interleaved<',
         '::exec_batch<','::exec_batch_prefetched<','::execute<','::fused_pass_impl<',
@@ -151,7 +151,7 @@ def require_policies(names):
             methods.remove('fused_baseline_sweep')
             methods.add('fused_owner_turn')
         for method in sorted(methods):
-            owner = r'ExLoopT<[^>]+>' if method.startswith('fused_') or method == 'run' else 'IoLoop'
+            owner = r'ExLoop(?:T<[^>]+>)?' if method.startswith('fused_') or method == 'run' else 'IoLoop'
             pattern = re.compile(re.escape(ns) + r'::' + owner + r'::' + method + r'(?:<|\()')
             if not any(pattern.search(name) for name in names):
                 raise ValueError(f'missing policy symbol: {ns}::{method}')

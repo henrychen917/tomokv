@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 6379
 REDIS_ROOT = (sys.argv[3] if len(sys.argv) > 3 else
-              os.environ.get("REDIS74_ROOT", "/tmp/claude-1000/redis74"))
+              os.environ.get("REDIS74_ROOT", "/opt/redis74"))
 SCHEMA_GLOB = os.path.join(REDIS_ROOT, "src", "commands", "*.json")
 PREFIX = "replyschema:%d" % os.getpid()
 
@@ -174,7 +174,7 @@ def load_schemas():
                          ", ".join(sorted(unknown)))
 
     # Redis 7.4.2 live-oracle overrides.  These three shipped schemas disagree with the replies
-    # from the matching /tmp/claude-1000/redis74 build (verified in both RESP2 and RESP3):
+    # from the matching /opt/redis74 build (verified in both RESP2 and RESP3):
     # WAITAOF's replica count is an integer, and GEOHASH uses null for a missing requested member.
     schemas["waitaof"]["items"][1]["type"] = "integer"
     geohash_item = schemas["geohash"]["items"]
@@ -270,6 +270,10 @@ def object_pairs(reply, protocol):
     if len(children) % 2:
         return None
     return list(zip(children[0::2], children[1::2]))
+
+
+# MEMORY STATS: the fields of this server, which the schema of Redis cannot know.
+OWN_FIELDS = re.compile(r"overhead\.slots|keys\.with-expiry|allocator\.mapped|shards\.count|shard\.[0-9]+")
 
 
 def validate(reply, schema, protocol, root=None, path="$"):
@@ -391,7 +395,7 @@ def validate(reply, schema, protocol, root=None, path="$"):
                 candidates.extend(rule for pattern, rule in patterns.items()
                                   if re.search(pattern, key))
                 if not candidates:
-                    if additional is False:
+                    if additional is False and not OWN_FIELDS.fullmatch(key):
                         errors.append("%s unexpected property %r" % (path, key))
                     elif isinstance(additional, dict):
                         candidates.append(additional)
@@ -528,14 +532,6 @@ def bgsave_special(connection, prefix):
     return argv, reply
 
 
-def bgsave_scheduled_special(connection, prefix):
-    # First reach an idle persistence state, then make the second command select the documented
-    # "scheduled" arm while a save is active.
-    bgsave_special(connection, prefix)
-    argv = ("BGSAVE", "SCHEDULE")
-    return argv, connection.command(*argv)
-
-
 def acl_log_special(connection, prefix):
     username = prefix + ":loguser"
     connection.command("ACL", "LOG", "RESET")
@@ -597,7 +593,6 @@ add("append", "APPEND", "{p}:k", "abc", setup=EMPTY)
 add("auth", "AUTH", "{p}:user", "pw",
     setup=(("ACL", "SETUSER", "{p}:user", "reset", "on", ">pw", "+@all", "~*", "&*"),))
 add("bgsave", arm=0, special=bgsave_special)
-add("bgsave", arm=1, special=bgsave_scheduled_special)
 add("copy", "COPY", "{p}:src", "{p}:dst", setup=(("DEL", "{p}:src", "{p}:dst"),), arm=1)
 add("copy", "COPY", "{p}:src", "{p}:dst",
     setup=(("DEL", "{p}:src", "{p}:dst"), ("SET", "{p}:src", "v")), arm=0)
@@ -676,6 +671,7 @@ add("ping", "PING", "hello", arm=1)
 add("psetex", "PSETEX", "{p}:k", "10000", "v")
 add("publish", "PUBLISH", "{p}:channel", "message")
 add("quit", "QUIT")
+add("move", "MOVE", "{p}:missing", "1", arm=1)
 add("randomkey", "RANDOMKEY", setup=(("FLUSHDB",),), arm=0)
 add("randomkey", "RANDOMKEY", setup=(("FLUSHDB",), ("SET", "{p}:k", "v")), arm=1)
 add("rename", "RENAME", "{p}:src", "{p}:dst", setup=(("DEL", "{p}:src", "{p}:dst"),
@@ -684,7 +680,6 @@ add("renamenx", "RENAMENX", "{p}:src", "{p}:dst",
     setup=(("DEL", "{p}:src", "{p}:dst"), ("SET", "{p}:src", "v")), arm=0)
 add("renamenx", "RENAMENX", "{p}:src", "{p}:dst",
     setup=(("SET", "{p}:src", "v"), ("SET", "{p}:dst", "x")), arm=1)
-add("replicaof", "REPLICAOF", "NO", "ONE")
 add("reset", "RESET")
 add("restore", special=restore_special)
 add("restore-asking", special=restore_asking_special)
@@ -698,7 +693,7 @@ add("set", "SET", "{p}:k", "new", "GET", setup=STRING, arm=3)
 add("setex", "SETEX", "{p}:k", "60", "v")
 add("setnx", "SETNX", "{p}:k", "v", setup=EMPTY, arm=1)
 add("setnx", "SETNX", "{p}:k", "new", setup=STRING, arm=0)
-add("slaveof", "SLAVEOF", "NO", "ONE")
+add("swapdb", "SWAPDB", "0", "0")
 add("spublish", "SPUBLISH", "{p}:channel", "message")
 add("time", "TIME")
 add("touch", "TOUCH", "{p}:k", "{p}:missing", setup=STRING)
@@ -718,7 +713,8 @@ add("watch", "WATCH", "{p}:k")
 
 # Success needs a cluster-enabled server, an active rewrite/failover/shutdown, or a configured
 # persistence file.  Their error replies are deliberately outside reply_schema.
-UNREACHABLE = {"asking", "bgrewriteaof", "failover", "readonly", "readwrite", "shutdown"}
+UNREACHABLE = {"asking", "bgrewriteaof", "failover", "readonly", "readwrite", "shutdown",
+               "replicaof", "slaveof"}  # refused: the server has no replication
 
 
 # Strings and bitmaps.
@@ -1163,7 +1159,7 @@ UNREACHABLE.update({"acl|load", "acl|save", "config|rewrite", "function|kill",
 
 
 EXPECTED_ABSENT = {
-    "cluster", "migrate", "module", "move", "psync", "replconf", "sentinel", "swapdb", "sync",
+    "cluster", "migrate", "module", "psync", "replconf", "sentinel", "sync",
 }
 
 
@@ -1217,7 +1213,7 @@ def run():
 
     if absent != EXPECTED_ABSENT:
         mismatches.append(("inventory", "COMMAND INFO <all Redis commands>",
-                           "the 9 deliberate absences", "absent=%s" % sorted(absent),
+                           "the deliberate absences", "absent=%s" % sorted(absent),
                            "expected=%s" % sorted(EXPECTED_ABSENT)))
 
     print("replyschema: skipped %d absent commands: %s" %

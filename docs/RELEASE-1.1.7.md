@@ -5,7 +5,7 @@
 | Area | 1.1.7 | 1.1.6 |
 | --- | --- | --- |
 | Busy connections under the io_uring request cap | Each capped pass starts after the last connection it served. Busy connections eligible to dispatch receive service in turn within a bounded number of passes. The automatic cap and fixed positive caps use the same rule. | The same few connections could repeatedly go first while others waited much longer. |
-| Zero-copy GET replies | `zc-min` defaults to `2048` bytes. Owner-served GETs of 2 KiB or more can borrow their values; 1 KiB GETs still copy. | Default `8192` bytes. |
+| Zero-copy GET replies | `zc-min` defaults to `2048` bytes. Worker-served GETs of 2 KiB or more can borrow their values; 1 KiB GETs still copy. | Default `8192` bytes. |
 | Multi-key, TLS and read-local replies | The default scatter-gather threshold remains 1,024 bytes. TLS and read-local replies continue to copy. | Same behavior. |
 | Version | INFO `tomokv_version`, `--version` and the LOLWUT footer report `1.1.7-cpp`. `redis_version` remains `7.4.10`. | `1.1.6-cpp`. |
 
@@ -17,7 +17,7 @@ barriers still have to clear before a connection can dispatch. Lowering the GET
 borrow threshold avoids copying larger values where the measurements support
 it; the 1 KiB GET result keeps that size below the new threshold.
 
-See [configuration](configuration.md#request-budget) for the request cap and
+See [configuration](configuration.md) for the request cap and
 [zero-copy behavior](configuration.md#config-and-limits-of-this-reference) for `zc-min`.
 The option remains live, and `0` disables borrowing.
 

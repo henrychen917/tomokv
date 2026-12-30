@@ -3,8 +3,8 @@
 // A shard owns a contiguous sub-range of the 16384 routing buckets, every key hashing
 // into it, and one FlatStore. Only its current executor may read or mutate store data
 // and indexes outside the read-local protocol. Armed foreign readers probe immutable
-// records under table-generation checks and rotation QSBR, with only approximate atomic
-// access accounting (see ExLoopT::note_local_read_access); they never retry or permit
+// records under table-generation checks and rotation QSBR. The owner applies
+// accepted access reports. Foreign reads never retry or permit
 // in-place overwrite. Dedicated wake/gauge atomics below have their own cross-thread
 // interfaces. With the lane off, deletion frees immediately unless
 // the send path holds an explicit borrow.
@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,7 +29,8 @@
 #include "../base/exbatch_control.h"
 #include "../store/flatstore.h"
 #include "../cmd/notify.h"
-#include "../cmd/txn_key_queue.h"
+#include "../cmd/txn_key_table.h"
+#include "watch_list.h"
 
 namespace tomo {
 
@@ -52,10 +54,10 @@ inline uint32_t bucket_of(uint64_t hash) { return static_cast<uint32_t>(hash) & 
 // statistics. Server owns the Shard allocation; server/Client/Op/sink pointers are
 // borrowed. Initialization precedes workers; store data/index, registry and statistics
 // mutation belongs to the current executor, with transfers only while owners are quiesced.
-// Cross-owner producers may call set_blocking_dirty(); data publishers use
+// Cross-owner producers call signal_blocking_ready(); data publishers use
 // blocking_publish_fence before checking the seq_cst waiter count to avoid a lost wake.
-// Read-local consumers use FlatStore's immutable/QSBR interface and approximate access
-// accounting. Published gauges
+// Read-local consumers use FlatStore's immutable/QSBR interface and publish access
+// records for the owner. Published gauges
 // are relaxed snapshots; plain private fields require owner access or a quiescence
 // fence. Allocation failures follow the delegated store/registry APIs; no generic
 // rollback or back-pressure policy is supplied by this wrapper.
@@ -97,7 +99,7 @@ public:
         id_ = id;
         bucket_begin_ = 0;
         bucket_end_ = kNumBuckets;
-        zc_min_ = UINT32_MAX;
+        zc_min_ = 0;
         type_limits_ = type_limits;
         stream_limits_ = stream_limits;
         store_.bind_expired_counter(&stats_.expired);
@@ -112,14 +114,14 @@ public:
     uint32_t bucket_begin() const { return bucket_begin_; }
     uint32_t bucket_end() const { return bucket_end_; }
     uint32_t zc_min() const { return zc_min_; }
-    void set_zc_min(uint32_t value) { zc_min_ = value ? value : UINT32_MAX; }
+    void set_zc_min(uint32_t value) { zc_min_ = value; }
     int64_t now_ms() const { return now_ms_; }
     const TypeLimits& type_limits() const { return type_limits_; }
     void set_type_limits(const TypeLimits& value) { type_limits_ = value; }
     const StreamLimits& stream_limits() const { return stream_limits_; }
     void set_stream_limits(const StreamLimits& value) { stream_limits_ = value; }
 
-    void set_cached_now_ms(int64_t now_ms, uint8_t lru_clock = 0) {
+    void set_cached_now_ms(int64_t now_ms) {
 #if TOMO_STRICT_BUILD
         // STRICT4MK: a task start, poll or maintenance pass is not a change;
         // certificates use per-key marks, so nothing is counted here.
@@ -127,30 +129,33 @@ public:
 #endif
         now_ms_ = now_ms;
         store_.set_cached_now_ms(now_ms);
-        store_.set_cached_lru_clock(lru_clock);
     }
 #if TOMO_STRICT_BUILD
     // Cleanup that only inspects retained records is not a value change. A
     // collapse changes the visible ticket and goes through the physical
     // exchange, which marks the key.
-    void strict_cleanup_now_ms(int64_t now_ms, uint8_t lru_clock) {
+    void strict_cleanup_now_ms(int64_t now_ms) {
         now_ms_ = std::max(now_ms, store_.strict_expired_through());
         store_.set_cached_now_ms(now_ms_);
-        store_.set_cached_lru_clock(lru_clock);
     }
 #endif
-    // Install an OPERATION-WIDE expiry cut for the duration of one fan-out fragment, leaving the
-    // LRU clock exactly as the executor published it for this pass. Separate from
-    // set_cached_now_ms because that one's lru_clock parameter defaults to 0, and a fragment that
-    // reset the LRU clock to zero would corrupt eviction sampling on every cross-shard command.
+    // Install an OPERATION-WIDE expiry cut for the duration of one fan-out fragment. Unlike
+    // set_cached_now_ms it takes the instant as it is: the strict engine's cuts are its own.
     void pin_now_ms(int64_t now_ms) {
+        now_ms = CommandClock::enter(now_ms);
         now_ms_ = now_ms;
         store_.set_cached_now_ms(now_ms);
     }
     void set_no_touch(bool value) { store_.set_no_touch(value); }
+    // A fixed limit of this shard's own: fixtures without a server.
     bool configure_maxmemory(bool enabled, uint64_t shard_limit, MaxmemoryPolicy policy,
                              uint32_t samples) {
         return store_.configure_maxmemory(enabled, shard_limit, policy, samples);
+    }
+    // A lease on the server's one budget (store/memory_budget.h).
+    bool configure_maxmemory(bool enabled, MemoryBudget& budget, MaxmemoryPolicy policy,
+                             uint32_t samples) {
+        return store_.configure_maxmemory(enabled, budget, policy, samples);
     }
     void bind_atomic_state(FlatStore::AtomicTicketFn ticket_fn, void* ticket_ctx,
                            std::atomic<uint64_t>* activity, std::atomic<uint64_t>* script_intents) {
@@ -167,31 +172,62 @@ public:
 
     // Refreshed from the committed live-config mailbox once per executor pass. A null
     // store sink is the complete off state: no notification allocation or callback is reachable.
-    void set_notify_mask(uint32_t mask) { notify_mask_ = mask; }
+    void set_notify_mask(uint32_t mask) {
+        notify_mask_ = mask | (notify_mask_ & (kTrackingFlushOwed | kNotifyWantsRoom));
+    }
     uint32_t notify_mask() const { return notify_mask_; }
     void note_save_change(uint64_t count = 1) {
         save_changes_.fetch_add(count, std::memory_order_relaxed);
     }
     uint64_t save_changes() const { return save_changes_.load(std::memory_order_relaxed); }
-    void set_notify_context(Op* carrier, Op* source, uint32_t order_base) {
+    void set_notify_context(Op* carrier, Op* source, uint64_t order_base) {
         notify_carrier_ = carrier;
         notify_source_ = source;
-        notify_order_base_ = order_base;
+        if (notify_state_) notify_state_->arg_source = nullptr;
+        // The layout-locked slot holds the unscaled child ordinal. Keep
+        // extension storage cold and let it travel with the shard.
+        if (order_base >= UINT32_MAX) {
+            if (!notify_state_) notify_state_ = std::make_unique<NotifyShardState>();
+            notify_state_->extended_unit = order_base;
+            notify_order_base_ = UINT32_MAX;
+        } else {
+            notify_order_base_ = static_cast<uint32_t>(order_base);
+        }
     }
     Op* notify_carrier() const { return notify_carrier_; }
     Op* notify_source() const { return notify_source_; }
-    uint32_t notify_order_base() const { return notify_order_base_; }
+    uint64_t notify_order_base() const {
+        return notify_order_base_ == UINT32_MAX ? notify_state_->extended_unit : notify_order_base_;
+    }
+    uint64_t notify_call(const Op& source) const {
+        return notify_state_ && notify_state_->call_source == &source ? notify_state_->call : 0;
+    }
     std::unique_ptr<NotifyShardState>& notify_state_slot() { return notify_state_; }
-    void bind_notify_pending(bool* pending) { notify_pending_ = pending; }
+    void bind_notify_pending(bool* pending) {
+        want_notify_room(false);  // the last owner had asked for room, this one has not
+        notify_pending_ = pending;
+    }
     void notify_output_created() {
         if (notify_pending_) *notify_pending_ = true;
     }
+    // The owed whole-cache invalidation shares the mask word: noting it cannot fail, and it
+    // moves with the shard. No event class or observer uses this bit.
+    static constexpr uint32_t kTrackingFlushOwed = 1u << 31;
+    void owe_tracking_flush(bool owed) {
+        notify_mask_ =
+            owed ? notify_mask_ | kTrackingFlushOwed : notify_mask_ & ~kTrackingFlushOwed;
+    }
+    bool tracking_flush_owed() const { return notify_mask_ & kTrackingFlushOwed; }
+    // The delivery of this shard's notices was refused by a full channel. A bit of the same word.
+    static constexpr uint32_t kNotifyWantsRoom = 1u << 30;
+    void want_notify_room(bool wants) {
+        notify_mask_ = wants ? notify_mask_ | kNotifyWantsRoom : notify_mask_ & ~kNotifyWantsRoom;
+    }
+    bool notify_wants_room() const { return notify_mask_ & kNotifyWantsRoom; }
     bool notify_output_pending() const {
-        return notify_state_ &&
-               (!notify_state_->keyless.empty() || notify_state_->tracking_flush_pending);
+        return tracking_flush_owed() || (notify_state_ && !notify_state_->keyless.empty());
     }
     Server* server() const { return server_; }
-
     // The blocking registry pointer/map are owner-only; cross-thread INFO/publication
     // uses the waiter count and dirty atomics. A committer reads the seq_cst waiter count
     // after blocking_publish_fence; the registering waiter adds itself then rechecks.
@@ -205,16 +241,18 @@ public:
     // reading has_blocking_waiters(). The owner-local push path needs no fence: the owner that
     // mutated the key is the thread that services its own waiters.
     static void blocking_publish_fence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
-    // The owner checks blocking_dirty_pending after arm_blocked's seq_cst fence. This
-    // seq_cst store pairs with that check so a dirty publication during park is observed
-    // instead of waiting for the 50 ms timeout. Release alone can permit both sides
-    // to miss each other's store. Only shards with blocking clients enter this path.
-    void set_blocking_dirty() { blocking_dirty_.store(true, std::memory_order_seq_cst); }
-    bool take_blocking_dirty() {
-        return blocking_dirty_.exchange(false, std::memory_order_acquire);
-    }
-    // Non-consuming peek for the owner's pre-park re-check (seq_cst: pairs with arm_blocked).
-    bool blocking_dirty_pending() const { return blocking_dirty_.load(std::memory_order_seq_cst); }
+    // The blocked clients of this shard may have something to take. Only the owner writes the
+    // flag. Another thread raises the shard's count in the server instead
+    // (Server::BlockingSignal), after its data is published, and wakes the owner. Nobody
+    // resets a count, so no signal is lost to an owner that takes an earlier one.
+    // The owner checks blocking_dirty_pending after arm_blocked's seq_cst fence. The seq_cst
+    // increment pairs with that check: a signal during a park is seen, or the park is seen by
+    // the producer's wake. (Defined after Server.)
+    inline void owe_blocked_clients() const;
+    inline void set_blocking_dirty();
+    inline void signal_blocking_ready() const;
+    inline bool take_blocking_dirty();
+    inline bool blocking_dirty_pending() const;
     // Owner-local transaction-boundary notes travel with the physical shard in reserved
     // route bytes; registry offsets and the Shard stride remain fixed.
     enum : uint8_t { TxnServeNote = 1, TxnWatchNote = 2, TxnBlindNote = 4 };
@@ -299,19 +337,10 @@ public:
         return store_.persist(hash, key);
     }
 
-    // WATCH entries belong to this shard's executor and borrow Client pointers protected
-    // by the connection's WATCH lifetime/generation. Registry mutations are owner-only;
-    // transfer preserves the maps as part of the whole shard. The maps allocate only
-    // after WATCH is used; entries themselves do not publish across threads.
-    struct WatchEntry {
-        Client* client = nullptr;
-        uint64_t generation = 0;
-        uint8_t db = 0;
-        // Captured while WATCH is armed, and only then. Expiry is an owner-side mutation with no
-        // command behind it, so nothing calls watch_write_committed() for it; recognising that one
-        // transition needs the deadline the key carried when the client armed the WATCH.
-        int64_t expire_at_ms = -1;
-    };
+    // WATCH records belong to this shard's executor and borrow Client pointers protected
+    // by the connection's WATCH lifetime/generation (watch_list.h). Registry mutations are
+    // owner-only; transfer preserves the registry as part of the whole shard. The connection's
+    // IO reserved every record, so linking one needs no memory here.
     using WatchReservation = TxnReservation;
     __attribute__((always_inline)) bool has_watches() const {
         TOMO_EXBATCH_TWIN(legacy, 3);
@@ -319,6 +348,12 @@ public:
     legacy:
         return !watchers_.empty() || !watch_reservations_.empty();
     }
+    // Register, or give up for good, this shard's part of a list. False: a write or an EXEC on one
+    // of the keys is still undecided, and the same call continues later. A removal with `wait`
+    // unset does not hold back for that decision.
+    bool watch_add(const std::shared_ptr<WatchList>& list);
+    bool watch_remove(WatchList& list, bool wait);
+    // The same for one key, outside any command (owner fixtures).
     bool watch_add(Slice key, Client* client, uint64_t generation, uint16_t db = 256);
     void watch_database_swap(uint8_t first, uint8_t second);
     bool watch_database_swap(uint8_t first, uint8_t second, uint8_t physical_first,
@@ -332,15 +367,18 @@ public:
                                     bool reserve = true);
     bool watch_write_ready(Slice key, const void* token = nullptr);
     bool watch_group_write_ready(Slice key, const void* token = nullptr);
+    bool watch_foreign_writer(Slice key, const void* token);
+    bool watch_unit_writes() const;
     bool watch_key_ready(const TxnKeyName& key, const void* token, bool all_units);
     template <bool Fifo>
     bool watch_key_ready_impl(const TxnKeyName& key, const void* token, bool all_units,
                               uint64_t stamp = UINT64_MAX);
     bool watch_fifo_write_ready(Slice key, const void* token);
     bool watch_fifo_all_write_ready(const void* token);
-    bool watch_place_unit(const std::vector<struct TxnClaim>& keys, WatchReservation unit,
-                          const struct MultiRetryPromoter* promoter = nullptr);
-    void watch_finish_unit(const std::vector<struct TxnClaim>& keys, const void* token,
+    bool watch_absent_now(std::span<const TxnClaim> keys) const;
+    bool watch_place_unit(std::span<const TxnClaim> keys, WatchReservation unit,
+                          const struct MultiRetryPromoter* promoter = nullptr, bool packed = false);
+    void watch_finish_unit(std::span<const TxnClaim> keys, const void* token,
                            const struct MultiRetryPromoter* promoter = nullptr);
     void watch_promote_unit_waiter(const TxnKeyName& key,
                                    const struct MultiRetryPromoter* promoter);
@@ -351,10 +389,11 @@ public:
     bool watch_writer_unmark(Slice key, const void* token, bool whole = false);
     bool watch_txn_write_ready(Slice key, MultiExecState& state);
     bool watch_txn_write_ready(Slice key, MultiExecState& state, uint64_t hash);
+    bool watch_write_settled(Slice key, uint64_t hash, const void* token);
     void watch_reserve_write(Slice key, Client* writer, uint64_t writer_generation,
                              const void* token, std::atomic<uint64_t>* epoch,
                              std::atomic<bool>* aborted, std::atomic<uint32_t>* refs);
-    void watch_write_committed(Slice key, Client* writer = nullptr, uint64_t writer_generation = 0);
+    void watch_write_committed(Slice key, const void* token = nullptr);
     void watch_physical_delete(Slice key, bool expired);
     bool watch_all_write_ready(const void* token = nullptr);
     bool watch_flush(int physical_db = -1);
@@ -362,9 +401,39 @@ public:
                              std::atomic<bool>* aborted, std::atomic<uint32_t>* refs);
     bool watch_finalize_reservation(const TxnKeyName& key);
     bool watch_finalize_queue(const TxnKeyName& key, TxnKeyQueue& queue);
+#if TOMO_STRICT_BUILD
+    // A unit that has read this key (`whole`: every key here) has taken effect at `ticket`, and is over on
+    // this shard. Until the prefix M has come there, a write to the key makes a version (order::UnseenReads),
+    // and the next read of its connection finds what the unit has found (Looks). `conn` is 0 if that
+    // read waits for the reply of the unit: M is there by then.
+    inline void read_until_seen(bool whole, uint64_t hash, uint64_t ticket, uint64_t conn);
+#endif
     bool /* TOMO_TOOL_BIND watch_append_reservation */ watch_append_reservation(
         const TxnKeyName& key, const WatchReservation& reservation, TxnWaiter* handle = nullptr);
-    void watch_prune_stale(const std::string& key);
+    void watch_prune_stale(const TxnKeyName& key);
+    // The record's namespace is the one its database names now.
+    bool watch_active(const WatchRecord& record) const;
+    // Every registration of its client's current generation in the `wanted` namespaces, and whether
+    // emptying or replacing the namespace changes the key: it is there, or its deadline has passed
+    // unnoticed.
+    template <class Wanted, class Fn>
+    void watch_visit_changed(Wanted&& wanted, Fn&& fn) {
+        // As the command at hand sees the keys (the read context of the store): by what is decided, and in a
+        // transaction with its own earlier writes. Another undecided change marks the watches itself, when it
+        // is decided.
+        const WatchRecord* run =
+            nullptr;  // records of one key are neighbours, one lookup serves all
+        bool present = false;
+        watchers_.visit([&](WatchRecord& record) {
+            if (!wanted(record.ns)) return;
+            if (!run || !record.names(run->slice(), run->hash))
+                present = store_.find_and_leave(record.hash, record.slice()) != nullptr;
+            run = &record;
+            if (watch_current(record))
+                fn(record, present || (record.expire_at_ms >= 0 && record.expire_at_ms < now_ms_));
+        });
+    }
+    static bool watch_current(const WatchRecord& record);
 
     // ---- locality --------------------------------------------------------------------------------
     // The L3 domain this shard's working set is currently resident in — i.e. the domain of the
@@ -374,13 +443,30 @@ public:
     // What moving this shard would cost: bytes the new domain must re-pull through the fabric.
     size_t migration_cost_bytes() const { return store_.resident_estimate(); }
 
-    // Published for cross-shard readers (DBSIZE, INFO). Updated once per executed batch rather than
-    // per op: a per-op store to a line that other threads poll is exactly the shared-line write the
+    // Published for cross-shard readers (DBSIZE, INFO). Updated once per executed batch that may have
+    // changed them (ExLoop::publish_moved) rather than per op: a per-op store to a line that other threads poll is exactly the shared-line write the
     // design avoids everywhere else. Slightly stale by construction, which is correct for a stat.
     [[gnu::noinline]] void publish_size() noexcept;
+    // The number of keys alone, for a group of writes that is about to complete: DBSIZE after its
+    // reply has to be exact. The other counts follow at the end of the batch.
+    void publish_keys() noexcept {
+        if (published_size_.load(std::memory_order_relaxed) != store_.size()) publish_size();
+    }
     uint32_t published_size() const { return published_size_.load(std::memory_order_relaxed); }
+    uint64_t published_dataset_bytes() const {
+        return published_dataset_bytes_.load(std::memory_order_relaxed);
+    }
+    // Queue admission and placement need the whole payload. INFO reads the
+    // components separately so it can also report the dataset and overhead.
     uint64_t published_obj_bytes() const {
-        return published_obj_bytes_.load(std::memory_order_relaxed);
+        const auto& state = store_.embed_fit_stats();
+        const auto bytes = published_dataset_bytes() +
+                           state.published_cached.load(std::memory_order_relaxed) +
+                           state.published_retained.load(std::memory_order_relaxed);
+        // Only an armed store has a boot-latched sidecar for foreign reads.
+        return store_.read_local_enabled()
+                   ? bytes + store_.hash_view_charge(FlatStore::ViewCharge::Physical)
+                   : bytes;
     }
     uint32_t published_expires() const {
         return published_expires_.load(std::memory_order_relaxed);
@@ -392,73 +478,8 @@ public:
         return published_evicted_.load(std::memory_order_relaxed);
     }
 
-    // Weighted placement is boot-latched. Keeping all three arrays on the immutable physical
-    // shard makes the signal follow the BUCKET, not its current executor: changing ownership never
-    // resets or transfers controller history. Only the current shard owner writes these arrays.
-    bool enable_lb_signals() {
-        const uint32_t n = bucket_end_ - bucket_begin_;
-        try {
-            lb_bucket_samples_ = std::make_unique<uint32_t[]>(n);
-            lb_bucket_bytes_ = std::make_unique<uint64_t[]>(n);
-            lb_bucket_bytes_staging_ = std::make_unique<uint64_t[]>(n);
-            return true;
-        } catch (const std::bad_alloc&) {
-            lb_bucket_samples_.reset();
-            lb_bucket_bytes_.reset();
-            lb_bucket_bytes_staging_.reset();
-            return false;
-        }
-    }
-    void note_lb_sample(uint64_t hash, uint32_t rate) {
-        const uint32_t bucket = bucket_of(hash);
-        if (!lb_bucket_samples_ || !owns(bucket)) return;
-        // BUGS9 (TSAN): owner-only, read by lb_bucket_samples() with a relaxed load from the LB
-        // controller; the relaxed store is the same mov on x86-64 (sampled visits only).
-        uint32_t& samples = lb_bucket_samples_[bucket - bucket_begin_];
-        __atomic_store_n(&samples, samples + rate, __ATOMIC_RELAXED);
-    }
-    uint32_t lb_bucket_samples(uint32_t bucket) const {
-        if (!lb_bucket_samples_ || !owns(bucket)) return 0;
-        return __atomic_load_n(&lb_bucket_samples_[bucket - bucket_begin_], __ATOMIC_RELAXED);
-    }
-    uint64_t lb_bucket_bytes(uint32_t bucket) const {
-        if (!lb_bucket_bytes_ || !owns(bucket)) return 0;
-        return __atomic_load_n(&lb_bucket_bytes_[bucket - bucket_begin_], __ATOMIC_RELAXED);
-    }
-
-    // A rolling owner-only census keeps memory fairness separate from request demand without a
-    // random counter write on every SET/DEL. One bounded scan slice runs at a time; a complete
-    // pass publishes the bucket vector atomically entry-by-entry, then starts a fresh census.
-    bool lb_scan_bucket_bytes(uint32_t homes) {
-        if (!lb_bucket_bytes_staging_ || !homes) return false;
-        // expire_on_visit=false: the census runs outside logical operations, so expiry
-        // here would delete keys outside their pinned cuts and tear cross-shard reads.
-        // Counting a dead-but-unreaped key may overestimate bytes; the census must not
-        // mutate it merely to improve the estimate.
-        lb_bytes_cursor_ = store_.scan(
-            lb_bytes_cursor_, homes,
-            [&](KvObj* object) {
-                const uint64_t hash = FlatStore::hash_key(object->key());
-                const uint32_t bucket = bucket_of(hash);
-                if (owns(bucket))
-                    lb_bucket_bytes_staging_[bucket - bucket_begin_] += kvobj_size(object);
-            },
-            /*expire_on_visit=*/false);
-        if (lb_bytes_cursor_ != 0) return false;
-        const uint32_t n = bucket_end_ - bucket_begin_;
-        for (uint32_t i = 0; i < n; i++) {
-            __atomic_store_n(&lb_bucket_bytes_[i], lb_bucket_bytes_staging_[i], __ATOMIC_RELAXED);
-            lb_bucket_bytes_staging_[i] = 0;
-        }
-        return true;
-    }
-
-    // Called by the executing worker on every op. `worker_domain` is that thread's L3 domain.
-    // Cheap by construction: one compare and one increment, no atomics — the shard is single-owner.
-    // BUGS9 (TSAN, documented, unchanged): Server::lb_fold_signals samples stats_.ops with a
-    // relaxed load while this owner increments it plainly: a benign single-writer sampling
-    // counter (aligned 8-byte stores do not tear on x86-64; the controller uses deltas). A
-    // relaxed store would change every command's execution path, so it is left as is.
+    // Time accounting belongs to the physical worker. Only the independent
+    // execution and locality diagnostics below follow the physical shard.
     void note_execution(uint32_t worker_domain) {
         stats_.ops++;
         if (home_domain_ == kNoDomain) {
@@ -479,21 +500,20 @@ public:
 
     // Per-shard counters have one executor writer; no allocation or back-pressure.
     // A per-command counter in shared state would write a shared cache line on the hot path.
-    // INFO sums them using the exceptional telemetry read path. Plain members do not
-    // establish a race-free general concurrent snapshot; use the published atomic
-    // gauges for their documented cross-thread observations.
+    // FlatStore-bound words use owner_increment and owner_load to preserve
+    // the external binding API. Capture reads foreign_ops before ops.
     struct Stats {
-        uint64_t ops = 0;
-        uint64_t hits = 0;
-        uint64_t misses = 0;
+        OwnerCounter ops{};
+        OwnerCounter hits{};
+        OwnerCounter misses{};
         uint64_t expired = 0;
         uint64_t evicted = 0;
         // THE actionable locality signal: ops executed by a worker in a different L3 domain than the
         // one holding this shard's working set. A high ratio means placement is wrong, and it is the
-        // number a flip/LB controller should act on — not a guess from thread ids or core counts.
-        uint64_t foreign_ops = 0;
-        uint64_t migrations = 0;
-        uint64_t migrated_bytes = 0;
+        // number a LB controller should act on — not a guess from thread ids or core counts.
+        OwnerCounter foreign_ops{};
+        OwnerCounter migrations{};
+        OwnerCounter migrated_bytes{};
         uint64_t atomic_predecessor_reads = 0;
         uint64_t atomic_chain_max = 0;
         uint64_t atomic_promotions = 0;
@@ -518,22 +538,22 @@ public:
         // reports violations through INFO atomic_exec_order_late (multi_exec_order_late()), which
         // must read zero. Summing the two would hide a violation inside a number that is non-zero
         // by design, leaving the park's safety argument with no falsifier.
-        uint64_t atomic_exec_order_holds = 0;
+        OwnerCounter atomic_exec_order_holds{};
         // Times watch_finalize_reservation() answered "not ready" because the reservation's epoch
         // was still 0, i.e. a unit was turned into a Retry by an undecided WATCH reservation. It
         // is the ONLY direct evidence that the WATCH-liveness path was entered at all, so
         // tests/watchlive.py asserts it advanced before believing a clean run. Reached only from
         // the reservation registry, which stays empty until the first WATCH: no WATCH, no cost.
-        uint64_t watch_reservation_waits = 0;
+        OwnerCounter watch_reservation_waits{};
         // Counts atomic-group reservations added to keys that already carry a foreign
         // undecided reservation. Two such overlaps across two shards can form a wait-for
         // cycle if writers wait on each other. tests/watchlive.py requires this count
         // to advance in armed cases; it can remain zero without WATCH or overlap.
-        uint64_t watch_reservation_coexist = 0;
+        OwnerCounter watch_reservation_coexist{};
         // Times a transaction's WATCH validation took the serialization in which a foreign
         // atomic-group write to that watched key lands FIRST, and therefore aborted instead of
         // waiting for that group's decision. Counting it keeps the semantic choice visible.
-        uint64_t watch_reservation_precommit_aborts = 0;
+        OwnerCounter watch_reservation_precommit_aborts{};
         // Cold tail, deliberately last: keyspace table rebuilds started by this shard, reported as
         // INFO keyspace_rehashes so a scan-under-resize test can assert the hazard it guards
         // actually fired. Written once per resize and read only by INFO, so it must not push any
@@ -562,6 +582,7 @@ private:
         has_watches_ = true;
     legacy:;
     }
+    void watch_unlink(WatchRecord& record);
 
     void publish_active_expire_reap_lag() {
         const uint32_t value = store_.active_expire_reap_lag_ms_max();
@@ -583,7 +604,7 @@ private:
     int64_t now_ms_ = 0;
     uint32_t home_domain_ = kNoDomain;
     std::atomic<uint32_t> published_size_{0};
-    std::atomic<uint64_t> published_obj_bytes_{0};
+    std::atomic<uint64_t> published_dataset_bytes_{0};
     std::atomic<uint32_t> published_expires_{0};
     // Occupies the four-byte alignment gap before published_evicted_.
     std::atomic<uint32_t> published_active_expire_reap_lag_ms_max_{0};
@@ -597,9 +618,10 @@ private:
     void* blocking_registry_ = nullptr;
     std::atomic<uint64_t> blocking_waiters_{0};
     StreamLimits stream_limits_;
-    std::unordered_map<std::string, std::vector<WatchEntry>> watchers_;
+    WatchIndex watchers_;
+    std::byte reserved_watchers_[24]{};  // keeps the offsets below
     // One key can carry several undecided reservations at once -- see WatchReservation::blocking.
-    std::unordered_map<TxnKeyName, TxnKeyQueue, TxnKeyHash> watch_reservations_;
+    TxnKeyTable watch_reservations_;
     // Notification bindings belong to the cold tail. Moving server_ into the hot
     // header would shift store/statistics fields and their cache-line placement.
     Server* server_ = nullptr;
@@ -610,12 +632,8 @@ private:
     Op* notify_source_ = nullptr;
     bool* notify_pending_ = nullptr;
     std::unique_ptr<NotifyShardState> notify_state_;
-    // Allocated only with key-LB signals enabled; cold-tail pointers leave the hot
-    // header and FlatStore at their fixed offsets.
-    std::unique_ptr<uint32_t[]> lb_bucket_samples_;
-    std::unique_ptr<uint64_t[]> lb_bucket_bytes_;
-    std::unique_ptr<uint64_t[]> lb_bucket_bytes_staging_;
-    uint64_t lb_bytes_cursor_ = 0;
+    // Retired bucket arrays and cursor. Preserve the c1 save counter offset.
+    uint64_t retired_bucket_census_[4]{};
     // Cold save-policy tail. Only this shard's owner increments it; the designated IO cron owner
     // samples it once per second. Atomicity makes that cross-thread sample data-race-free.
     std::atomic<uint64_t> save_changes_{0};
@@ -645,11 +663,13 @@ static_assert(ShardLayoutLock::stats_offset == 1000);
 // the guard, and no other owner may mutate its clock during the scope.
 class PinnedNowMs {
 public:
-    PinnedNowMs(Shard& shard, int64_t cut_ms)
+    // Keep the saved clock and the armed bit in the fragment. Even an equal
+    // nonzero cut must restore the clock if nested execution changed it.
+    [[gnu::always_inline]] PinnedNowMs(Shard& shard, int64_t cut_ms)
         : shard_(shard), saved_(shard.now_ms()), armed_(cut_ms != 0) {
         if (__builtin_expect(armed_, true)) shard_.pin_now_ms(cut_ms);
     }
-    ~PinnedNowMs() {
+    [[gnu::always_inline]] ~PinnedNowMs() {
         if (__builtin_expect(armed_, true)) shard_.pin_now_ms(saved_);
     }
     PinnedNowMs(const PinnedNowMs&) = delete;
@@ -761,6 +781,13 @@ public:
 
     void finish_transfer() {
         if (phase_.load(std::memory_order_acquire) != TransferPhase::Committed) std::abort();
+        phase_.store(TransferPhase::Idle, std::memory_order_release);
+        transfer_writer_.clear(std::memory_order_release);
+    }
+
+    // A prepared transfer whose claim was lost. No route has changed.
+    void cancel_transfer() {
+        if (phase_.load(std::memory_order_acquire) != TransferPhase::Preparing) std::abort();
         phase_.store(TransferPhase::Idle, std::memory_order_release);
         transfer_writer_.clear(std::memory_order_release);
     }

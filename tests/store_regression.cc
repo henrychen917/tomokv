@@ -2,7 +2,7 @@
 // The real FlatStore, hash representation, and hash reaper are linked below. AOF/notification
 // spies observe the store boundary; the scatter adapter supplies the owner span's key identity.
 // Snapshot hooks retain and incrementally read the same KvObj pointer as production hooks.
-// Each case asserts its vulnerable state. See FIXES.md for independent negative controls.
+// Each case asserts its vulnerable state.
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -42,6 +42,7 @@ Slice xshard_atomic_key_slice(const ScatterState* s, uint32_t i) { return slice(
 void atomic_cancel_unit_record(AtomicEntry&) {}
 void atomic_cancel_unit_intent(AtomicScriptIntent&) { std::abort(); }
 void atomic_shutdown_unit_intent(AtomicScriptIntent&) { std::abort(); }
+void atomic_free_unit_intent(UnitRef*) { std::abort(); }
 bool AofProducer::record_delete(Slice key, uint64_t group) {
     require(group == 0, "eviction/expiry must emit an independent AOF delete");
     deletes.emplace_back(key.p, key.n);
@@ -49,6 +50,10 @@ bool AofProducer::record_delete(Slice key, uint64_t group) {
 }
 bool AofProducer::record_post_image_buffered(FlatStore&, uint64_t, Slice, uint64_t) { return true; }
 void notify_flat_store_emit(const FlatStore*, uint32_t, NotifyEventId, Slice) { notifications++; }
+void notify_flat_store_reap(uint16_t binding, Slice) {
+    require(binding != 0, "expiry notification needs a bound observer");
+    notifications++;
+}
 void notify_flat_emit(void*, uint32_t, NotifyEventId, Slice) { notifications++; }
 bool notify_flat_enabled(void*, uint32_t) { return false; }
 // Hash command tables retain their handlers at link time; these command-only dependencies are
@@ -57,6 +62,7 @@ void notify_execute_handler(Shard&, Op&, void (*)(Shard&, Op&)) { std::abort(); 
 bool notify_record_slow(Shard&, Op&, uint32_t, uint32_t, NotifyEventId, Slice) { std::abort(); }
 bool watch_notification_mutates(NotifyEventId) { std::abort(); }
 void watch_record_notification(Shard&, NotifyEventId, Slice) { std::abort(); }
+void log_record_effect() { std::abort(); }
 void reply_maxmemory_oom(Op&) { std::abort(); }
 void cmd_xshard_only(Shard&, Op&) { std::abort(); }
 void cmd_xshard_only_notify(Shard&, Op&) { std::abort(); }
@@ -65,6 +71,8 @@ bool command_parse_scan_cursor(Slice, uint64_t&) { std::abort(); }
 // No case creates these types. Fail loudly if a fixture accidentally reaches their destructors.
 StreamVal::~StreamVal() { std::abort(); }
 ZsetVal::~ZsetVal() { std::abort(); }
+ReclaimResult StreamVal::reclaim_one() { std::abort(); }
+ReclaimResult ZsetVal::reclaim_one() { std::abort(); }
 uint64_t stream_groups_allocation_bytes(const void*) { std::abort(); }
 
 const SnapshotTypeHooks& snapshot_type_hooks(Type type) {
@@ -88,8 +96,30 @@ const SnapshotTypeHooks& snapshot_type_hooks(Type type) {
 }
 
 struct FlatStoreRegressionTest {
+    static void score(FlatStore& s, KvObj* o, uint8_t value) { s.write_score(o, value); }
+    static void use(FlatStore& s, KvObj* o) { s.touch(o); }
+    static void report(FlatStore& s, KvObj* o, int64_t instant) { s.note_report(o, instant); }
+    static bool evict(FlatStore& s, KvObj* o) { return s.evict_selected(o); }
+    static const UseSteps& uses(const FlatStore& s) { return s.storesize_state()->uses; }
+    // The slots that have been copied into a larger table, or -1 when none is being made.
+    static int64_t copied(const FlatStore& s) {
+        return s.copying() ? int64_t(s.storesize_state()->copy.pos) : -1;
+    }
+    static bool start_copy(FlatStore& s, uint32_t cap) { return s.start_copy(cap); }
+    static void copy_slots(FlatStore& s, uint32_t slots) { s.copy_slots(slots); }
+    static uint32_t frozen(const FlatStore& s) { return s.cap_[1]; }
+    static uint32_t merged(const FlatStore& s) { return s.rehash_pos_; }
+    // As a transaction puts its value in the place of another, or takes the key away.
+    static KvObj* exchange(FlatStore& s, const std::string& key, KvObj* value) {
+        return s.read_local_enabled_
+                   ? s.atomic_exchange_physical_read_local(hash(key), slice(key), value)
+                   : s.atomic_exchange_physical(hash(key), slice(key), value);
+    }
     static uint32_t cap(const FlatStore& s) { return s.cap_[0]; }
     static void step(FlatStore& s) { s.rehash_step(); }
+    static void resize(FlatStore& s, uint32_t cap) {
+        require(!s.rehashing() && s.start_rehash(cap), "start a resize between walk steps");
+    }
     static void raw_insert(FlatStore& s, KvObj* o) {
         require(s.read_local_enabled_
                     ? s.insert_into_read_local(0, FlatStore::hash_key(o->key()), o, true)
@@ -228,13 +258,14 @@ static void unlinked() {
         KvObj* a = string_object(g.state.keys[0]);
         KvObj* b = string_object(g.state.keys[1]);
         s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::AllKeysRandom, 64);
-        require(s.object_idle_install(hash(g.state.keys[0]), a) &&
-                    s.object_idle_install(hash(g.state.keys[1]), b),
-                "precharge candidate clock paths");
         s.configure_maxmemory(true, s.object_bytes() + kvobj_size(a) + 12,
                               MaxmemoryPolicy::AllKeysRandom, 64);
         require(s.atomic_prepare_capacity(2), "candidate pass capacity");
         g.prepare(s);
+        // Include the prepared entry so admission reaches the unlinked span.
+        s.configure_maxmemory(true,
+                              s.accounted_bytes() + kvobj_size(a) + FlatStore::kSlotOverheadPerKey,
+                              MaxmemoryPolicy::AllKeysRandom, 64);
         require(s.atomic_admit(slice(g.state.keys[0]), a), "first candidate admitted");
         g.install(s, 0, a);
         require(!s.atomic_has_record(hash(g.state.keys[0]), slice(g.state.keys[0])) &&
@@ -250,9 +281,12 @@ static void unlinked() {
                     s.find_resident(hash(g.state.keys[0]), slice(g.state.keys[0])) == a,
                 "unlinked candidate survives pressure");
         kvobj_free(b);
+        // The failed admission above left b absent. Complete the prepared
+        // span with its absent-key tombstone before publishing the abort.
+        g.install(s, 1, nullptr);
         g.publish(s);
         g.finish(s, true);
-        require(s.size() == 0, "aborted fresh candidate removed");
+        require(s.size() == 0 && !s.foreign_read_unsafe_refs(), "aborted fresh candidate removed");
     }
 }
 
@@ -324,11 +358,13 @@ static void randomkey() {
                 "eventual physical expiry emits exactly once");
     }
     {
-        // The same full ring under the SCAN command's walker. Redis's SCAN deletes every elapsed
-        // key it visits; the owner's real defer first reclaims the oldest grace. Every other
-        // walker (KEYS, RANDOMKEY's fallback) keeps the no-wait guard: absent, still resident.
+        // The SCAN walker may reclaim under a full ring if its producer
+        // can fund growth. Check denial before granting exactly one expiry.
         static_assert(kScanExpiresVisited<ScanCommandWalker>);
         struct FullRing {
+            size_t credit = 0;
+            KvBlockCache cache;
+            ~FullRing() { cache.release_all(); }
             unsigned checks = 0, deferred = 0;
         } ring;
         FlatStore s;
@@ -338,9 +374,13 @@ static void randomkey() {
         KvObj* old = put(s, key, "expired", 200);
         auto sink = FlatStoreRegressionTest::retire_sink(s);
         sink.context = &ring;
-        sink.available = [](void* context) {
-            ++static_cast<FullRing*>(context)->checks;
-            return false;
+        sink.block_cache = &ring.cache;
+        sink.available = [](void*) { return false; };
+        ring.cache.preflight = [](void* context, uint32_t slots, size_t bytes, bool) {
+            auto& r = *static_cast<FullRing*>(context);
+            ++r.checks;
+            require(slots == 1 && bytes, "SCAN retirement footprint");
+            return r.credit == bytes;
         };
         sink.defer = [](void* context, void* owner, void* payload, size_t bytes,
                         ReadLocalRetireSink::ReclaimFn reclaim) {
@@ -359,11 +399,21 @@ static void randomkey() {
                     s.find_resident(hash(key), slice(key)) == old && notifications == notices &&
                     deletes.size() == records,
                 "other walkers keep the full-ring no-wait guard");
+        const auto before = ring.checks;
+        do cursor = s.scan(cursor, 16, ScanCommandWalker{seen});
+        while (cursor);
+        require(seen == 0 && ring.checks > before && !ring.deferred && s.size() == 1 &&
+                    s.find_resident(hash(key), slice(key)) == old && notifications == notices &&
+                    deletes.size() == records,
+                "SCAN never unlinks without retirement credit");
+        // An external string retires its payload with the header. Fund
+        // exactly that allocation, independently of the preflight result.
+        ring.credit = kvobj_size(old);
         do cursor = s.scan(cursor, 16, ScanCommandWalker{seen});
         while (cursor);
         require(seen == 0 && ring.deferred == 1 && s.size() == 0 && notifications == notices + 1 &&
                     deletes.size() == records + 1,
-                "SCAN deletes the elapsed key it visits under a full ring");
+                "SCAN with funded growth deletes exactly once even with the ring full");
     }
     for (bool armed : {false, true}) {
         {
@@ -498,8 +548,10 @@ static void snapshot_eviction() {
             "snapshot eviction fixture frozen");
     put(s, "postcut", "abcde");
     s.configure_maxmemory(true, 1, MaxmemoryPolicy::AllKeysRandom, 64);
-    require(s.accounted_bytes() > 1 && FlatStoreRegressionTest::candidate(s, "postcut") != nullptr,
-            "over-budget store has a frozen eviction victim");
+    require(s.accounted_bytes() > 1 && !FlatStoreRegressionTest::candidate(s, "postcut") &&
+                FlatStoreRegressionTest::candidate(s, "frozen") ==
+                    s.find(hash("postcut"), Slice("postcut")),
+            "over its budget a store has no victim that the capture has not read");
     const size_t before = s.object_bytes();
     deletes.clear();
     require(s.try_overwrite(hash("postcut"), slice(std::string("postcut")),
@@ -515,14 +567,24 @@ static void flags() {
     static_assert(std::is_same_v<decltype(KvObj::flags), KvObjFlagByte>);
     static_assert(!std::is_copy_assignable_v<KvObjFlagByte>);
     const std::string key(300, 'k');
+    FlatStore store;
+    arm(store, true);
+    require(store.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::AllKeysLru, 1),
+            "owner clock");
     KvObj* o = string_object(key, "value", 1000);
+    require(store.insert(hash(key), o) == FlatStore::InsertResult::Inserted,
+            "armed layout fixture");
+    const auto layout = o->read_local_flags() & KvObjFlags::LayoutMask;
     const size_t bytes = kvobj_size(o);
     std::barrier start(2);
     std::atomic<uint32_t> touches{0};
     std::thread reader([&] {
         start.arrive_and_wait();
         for (uint32_t i = 0; i < 100000; i++) {
-            o->touch_eviction_meta_foreign(o->read_local_flags(), i & 31);
+            const auto flags = o->read_local_flags();
+            require((flags & KvObjFlags::LayoutMask) == layout &&
+                        o->read_local_expire_at_ms(flags) == 1000,
+                    "immutable published layout");
             touches++;
         }
     });
@@ -530,22 +592,32 @@ static void flags() {
     for (uint32_t i = 0; i < 100000; i++) {
         require(o->has_ttl_slot() && o->klen() == key.size() && o->key() == slice(key) &&
                     o->expire_at_ms() == 1000 && kvobj_size(o) == bytes,
-                "layout reads coexist with foreign metadata CAS");
-        o->set_eviction_meta(i & 31);
+                "layout reads coexist with owner accounting");
+        FlatStoreRegressionTest::score(store, o, i & 31);
+        require(store.eviction_score(o) == (i & 31) &&
+                    o->read_local_flags() == (layout | ((i & 31) << 3)),
+                "owner score changes");
     }
     reader.join();
-    require(touches == 100000, "foreign touches executed");
-    kvobj_free(o);
+    require(touches == 100000 && (o->read_local_flags() & KvObjFlags::LayoutMask) == layout &&
+                (o->read_local_flags() >> 3) == 31,
+            "foreign observations and final owner score");
 }
 
 static void lru_sample_order() {
     for (bool armed : {false, true})
-        for (uint8_t clock : {uint8_t{8}, uint8_t{0}}) {
+        for (int64_t now : {int64_t{0}, int64_t{8192000}}) {
             FlatStore s(64);
             arm(s, armed);
+            s.set_cached_now_ms(now);
             s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::AllKeysLru, 64);
-            s.set_cached_lru_clock(clock);
             std::vector<KvObj*> objects;
+            // Every key but this one is used now.
+            const auto use_all_but = [&](const KvObj* cold) {
+                s.set_cached_now_ms(now += 1000);
+                for (KvObj* o : objects)
+                    if (o != cold) FlatStoreRegressionTest::use(s, o);
+            };
             for (uint32_t i = 0; i < 32; i++) objects.push_back(put(s, "lru-" + std::to_string(i)));
             std::pair<KvObj*, KvObj*> pair;
             uint64_t seed = 1;
@@ -554,11 +626,9 @@ static void lru_sample_order() {
                 if (pair.first && pair.second && pair.first != pair.second) break;
             }
             require(seed <= 64, "bounded seed construction yields two distinct sampled keys");
-            const uint8_t older = (clock - 1) & 31;
             // Both orders matter: selecting the first sample unconditionally must fail too.
             for (KvObj* cold : {pair.first, pair.second}) {
-                for (KvObj* o : objects) o->set_eviction_meta(clock);
-                cold->set_eviction_meta(older);
+                use_all_but(cold);
                 auto replay = FlatStoreRegressionTest::first_lru_candidates(s, seed);
                 require(replay == pair, "candidate membership fixed before testing the chooser");
                 require(FlatStoreRegressionTest::candidate(s) == cold,
@@ -566,8 +636,9 @@ static void lru_sample_order() {
             }
             // A newer victim is legitimate if the sample contains no older key. With N=1 the
             // observed first draw is that exact case, even though older keys remain in the store.
-            for (KvObj* o : objects) o->set_eviction_meta(older);
-            pair.first->set_eviction_meta(clock);
+            use_all_but(pair.first);
+            s.set_cached_now_ms(now += 1000);
+            FlatStoreRegressionTest::use(s, pair.first);
             s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::AllKeysLru, 1);
             require(FlatStoreRegressionTest::first_lru_candidates(s, seed) == pair,
                     "newer-only sample constructed");
@@ -576,61 +647,59 @@ static void lru_sample_order() {
         }
 }
 
-static void idle_clock_accounting() {
-    static_assert(sizeof(ObjectIdleClock) == sizeof(void*), "idle-clock layout unchanged");
-    ObjectIdleClock clock;
-    size_t charged = sizeof(clock);
-    const void* first = reinterpret_cast<void*>(0x1000);
-    const void* second = reinterpret_cast<void*>(0x2000);
-    require(clock.allocated_bytes() == charged, "empty clock object accounted");
-    const size_t needed = clock.allocation_bytes(first);
-    require(needed == 4 * 4096 + 2048 && clock.allocation_bytes(first) == needed &&
-                clock.allocated_bytes() == charged,
-            "allocation estimate is exact and side-effect-free");
-    require(clock.install(first, 17, charged) && charged == sizeof(clock) + needed &&
-                clock.allocated_bytes() == charged,
-            "every installed branch and leaf charged");
-    require(clock.allocation_bytes(first) == 0 && clock.allocation_bytes(second) == 2048,
-            "existing path costs zero; adjacent page needs only a leaf");
-    const size_t before = charged;
-    require(
-        clock.install(first, 18, charged) && charged == before && clock.timestamp(first, 0) == 18,
-        "existing-node write does not recharge");
-
+// Hold displaced objects until the test reader has finished its capture.
+struct StoreGrace {
     struct Retire {
         void* owner;
         void* payload;
-        size_t bytes;
+        size_t auxiliary;
         ReadLocalRetireSink::ReclaimFn reclaim;
     };
     std::vector<Retire> retired;
-    FlatStore store;
     KvBlockCache blocks;
-    require(store.prepare_read_local(), "prepare clock reader lifetime");
-    store.configure_read_local(true, {&retired,
-                                      [](void* context, void* owner, void* payload, size_t bytes,
-                                         ReadLocalRetireSink::ReclaimFn reclaim) {
-                                          static_cast<std::vector<Retire>*>(context)->push_back(
-                                              {owner, payload, bytes, reclaim});
-                                      },
-                                      &blocks});
+    void enable(FlatStore& store) {
+        require(store.prepare_read_local(), "prepare reader lifetime");
+        store.configure_read_local(true,
+                                   {this,
+                                    [](void* context, void* owner, void* payload, size_t auxiliary,
+                                       ReadLocalRetireSink::ReclaimFn reclaim) {
+                                        static_cast<StoreGrace*>(context)->retired.push_back(
+                                            {owner, payload, auxiliary, reclaim});
+                                    },
+                                    &blocks});
+        require(store.read_local_enabled(), "reader lifetime armed");
+    }
+    void drain() {
+        for (const auto& r : retired) r.reclaim(r.owner, r.payload, r.auxiliary);
+        retired.clear();
+    }
+    ~StoreGrace() {
+        require(retired.empty(), "all scheduled graces completed");
+        blocks.release_all();
+    }
+};
+
+static void idle_clock_accounting() {
+    StoreGrace grace;
+    FlatStore store;
+    grace.enable(store);
     KvObj* object = put(store, "clock-owner");
-    const size_t objects = store.object_bytes();
-    store.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::NoEviction, 1);
-    const size_t armed = store.object_bytes();
-    require(armed >= objects + needed + sizeof(clock), "store includes clock nodes");
-    auto* active = store.object_idle_slot()->load();
-    for (unsigned i = 0; i < 8; ++i)
-        require(active->allocated_bytes() == armed - objects &&
-                    active->allocation_bytes(object) == 0 && store.object_bytes() == armed,
-                "accounting walk leaves store and clock unchanged");
+    const size_t bytes = kvobj_size(object);
+    store.set_cached_now_ms(8191000);
+    require(store.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::NoEviction, 1) &&
+                store.object_bytes() == bytes && !store.score_walk_due(),
+            "enable charges only the object");
+    store.set_cached_now_ms(8191000 + 256000);
+    require(store.object_idle_seconds(object) == 256, "age since the limit is there");
     store.configure_maxmemory(false, 0, MaxmemoryPolicy::NoEviction, 1);
-    require(retired.size() == 1 && store.object_bytes() == armed,
-            "retired clock remains charged until its grace period");
-    for (const auto& record : retired) record.reclaim(record.owner, record.payload, record.bytes);
-    retired.clear();
-    require(store.object_bytes() == objects, "clock free removes exactly its charge");
-    blocks.release_all();
+    require(grace.retired.empty() && store.object_bytes() == bytes &&
+                store.object_idle_seconds(object) == 0,
+            "disable retires no clock");
+    put(store, "clock-owner", "replacement");
+    require(grace.retired.size() == 1 && grace.retired.front().payload == object &&
+                object->str_value() == Slice("value"),
+            "only the displaced object needs grace");
+    grace.drain();
 }
 
 static void aof_eviction() {
@@ -642,7 +711,6 @@ static void aof_eviction() {
         KvObj* old = put(s, "victim");
         KvObj* incoming = string_object("new");
         s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::AllKeysRandom, 64);
-        require(s.object_idle_install(hash("new"), incoming), "precharge incoming clock path");
         s.configure_maxmemory(true, s.object_bytes() + 12, MaxmemoryPolicy::AllKeysRandom, 64);
         uint64_t evicted = 0;
         s.bind_evicted_counter(&evicted);
@@ -717,31 +785,46 @@ static void imported_hash() {
 }
 
 static void field_index_failure() {
-    FlatStore s;
-    s.set_cached_now_ms(100);
-    KvObj* o = hash_object("missed");
-    require(s.insert(hash("missed"), o) == FlatStore::InsertResult::Inserted,
-            "TTL-bearing hash seeded");
-    flatstore_debug_fail_table_allocations(1);
-    s.note_field_ttl(hash("missed"));
-    require(g_flatstore_table_alloc_failures.load() == 0 &&
-                FlatStoreRegressionTest::field_index_size(s) == 0,
-            "first field-index allocation really failed");
-    require(s.field_expire_count() != 0, "missed index must keep the lazy gate armed");
-    // A later successful registration/removal must not erase knowledge of the unindexed key.
-    s.note_field_ttl(hash("stale"));
-    s.active_expire_fields(1024);
-    require(FlatStoreRegressionTest::field_index_size(s) == 0 && s.field_expire_count() != 0,
-            "stale-entry cleanup cannot disarm missed registration");
-    s.set_cached_now_ms(201);
-    uint32_t reaped = 0;
-    const size_t before = kvobj_size(o);
-    require(hash_ttl_active_reap(s, o, 201, reaped) && reaped == 1,
-            "real lazy-reap dependency can collect missed field");
-    s.note_object_size_change(before, kvobj_size(o));
-    // This case verifies the gate, not the separate command-side shrink-accounting finding.
-    s.clear();
-    require(s.field_expire_count() == 0, "FLUSH resets sticky attention");
+    for (bool armed : {false, true}) {
+        FlatStore s;
+        arm(s, armed);
+        s.set_cached_now_ms(100);
+        KvObj* o = hash_object("missed");
+        const auto before = s.accounted_bytes();
+        // The reaper itself releases the final TTL node. Price the smaller
+        // wrapper independently, without dereferencing a retired pointer.
+        auto* reference = hash_object("missed");
+        uint32_t reaped = 0;
+        require(hash_ttl_active_reap(s, reference, 200, reaped) && reaped == 1,
+                "last field removed from reference");
+        const auto payload = kvobj_size(reference);
+        kvobj_free(reference);
+        flatstore_debug_fail_table_allocations(1);
+        require(s.insert(hash("missed"), o) == FlatStore::InsertResult::Failed &&
+                    g_flatstore_table_alloc_failures.load() == 0,
+                "first field-index allocation fails before publication");
+        require(!s.size() && !s.find_resident(hash("missed"), Slice("missed")) &&
+                    !s.field_expire_count() && !FlatStoreRegressionTest::field_index_size(s) &&
+                    !s.calendar_bytes() && !s.reclaim_due() && s.accounted_bytes() == before,
+                "refusal leaves no hash, charge or field registration");
+        require(s.insert(hash("missed"), o) == FlatStore::InsertResult::Inserted &&
+                    s.field_expire_count() == 1 && s.calendar_bytes() &&
+                    s.accounted_bytes() == before + kvobj_size(o) + FlatStore::kSlotOverheadPerKey +
+                                               s.calendar_bytes(),
+                "retry publishes and charges the hash and calendar once");
+        s.set_cached_now_ms(200);
+        require(s.active_expire_fields(64) == 1 && !s.size() && !s.field_expire_count() &&
+                    !s.calendar_bytes() && s.accounted_bytes() == before + payload &&
+                    s.reclaim_due() == 1,
+                "only payload held at equality");
+        unsigned turns = 0;
+        while (s.reclaim_due() && turns < FlatStore::kMinCap) {
+            require(s.reclaim_step(), "expired hash progress");
+            ++turns;
+        }
+        require(turns && !s.reclaim_due() && s.accounted_bytes() == before, "refund on free");
+        std::printf("PASS field refund armed=%d payload=%zu turns=%u\n", armed, payload, turns);
+    }
 }
 
 static void hash_bytes() {
@@ -772,7 +855,20 @@ static void deadline_allocation_failure() {
     require(s.set_expire(hash("ttl-0"), slice(std::string("ttl-0")), 400) ==
                 FlatStore::TtlResult::Updated,
             "deadline extension completes despite attention allocation failure");
-    require(g_flatstore_table_alloc_failures.load() == 0, "expiry-index growth allocation failed");
+    require(g_flatstore_table_alloc_failures.load() == 1,
+            "refresh leaves the allocation failure armed");
+    // Growing is best effort: without memory deadlines are filed in the slots that are free, all but one.
+    flatstore_debug_fail_table_allocations(UINT32_MAX / 2);
+    for (unsigned i = 11; i < 15; i++) put(s, "ttl-" + std::to_string(i), "value", 200);
+    auto* extra = string_object("ttl-15", "value", 200);
+    require(s.insert(hash("ttl-15"), extra) == FlatStore::InsertResult::Failed &&
+                g_flatstore_table_alloc_failures.load() < UINT32_MAX / 2 - 4 &&
+                s.expire_count() == 15 && !s.find_resident(hash("ttl-15"), Slice("ttl-15")),
+            "distinct registration reaches the growth fault and leaves no filing");
+    flatstore_debug_fail_table_allocations(0);
+    require(s.insert(hash("ttl-15"), extra) == FlatStore::InsertResult::Inserted &&
+                s.expire_count() == 16,
+            "and the index grows when there is memory again");
     s.set_cached_now_ms(201);
     KvObj* o = s.find(hash("ttl-0"), slice(std::string("ttl-0")));
     require(o && s.deadline(hash("ttl-0"), o) == 400,
@@ -798,8 +894,8 @@ static void deadline_insert_failure() {
             const size_t bytes = s.object_bytes();
             KvObj* incoming = string_object(key, "new", 200);
             flatstore_debug_fail_table_allocations(1);
-            require(s.insert(hash(key), incoming) == FlatStore::InsertResult::MaxmemoryOom,
-                    "insert refuses an unregistered deadline");
+            require(s.insert(hash(key), incoming) == FlatStore::InsertResult::Failed,
+                    "insert refuses an unregistered deadline, not as over the memory limit");
             require(g_flatstore_table_alloc_failures.load() == 0,
                     "insert reached the failing deadline allocation");
             require(s.find(hash(key), slice(key)) == old && s.expire_count() == 0 &&
@@ -824,25 +920,39 @@ static void deadline_atomic_failure() {
             s.set_cached_now_ms(100);
             const auto& key = g.state.keys[0];
             KvObj* old = put(s, key, "old");
-            if (limited) s.configure_maxmemory(true, 1 << 20, MaxmemoryPolicy::VolatileRandom, 64);
             g.prepare(s);
             KvObj* incoming = string_object(key, "new", 200);
-            // Remove eviction-clock allocation from the injected table allocation's path.
-            if (limited) require(s.object_idle_install(hash(key), incoming), "clock prepared");
+            const auto before = s.accounted_bytes();
+            ExpireIndex expected;
+            require(expected.insert(hash(key), slice(key), 201, 100), "price calendar separately");
+            const auto fit = before + kvobj_size(incoming) + expected.memory_bytes();
+            bool over_budget = false;
+            if (limited) {
+                s.configure_maxmemory(true, fit - 1, MaxmemoryPolicy::NoEviction, 64);
+                require(!s.atomic_admit(slice(key), incoming, nullptr, &over_budget) &&
+                            over_budget && s.accounted_bytes() == before && !s.expire_count(),
+                        "quota refusal leaves the deadline and charges untouched");
+                s.configure_maxmemory(true, fit, MaxmemoryPolicy::VolatileRandom, 64);
+            }
             flatstore_debug_fail_table_allocations(1);
-            require(!s.atomic_admit(slice(key), incoming),
-                    "atomic admission refuses an unregistered deadline");
+            require(!s.atomic_admit(slice(key), incoming, nullptr, &over_budget) && !over_budget &&
+                        s.accounted_bytes() == before,
+                    "deadline allocation failure clears the quota refusal reason");
             require(g_flatstore_table_alloc_failures.load() == 0 && s.expire_count() == 0 &&
                         s.find(hash(key), slice(key)) == old,
                     "atomic failure reached the index and preserved the predecessor");
-            require(s.atomic_admit(slice(key), incoming), "deadline admission retry");
+            require(s.atomic_admit(slice(key), incoming, nullptr, &over_budget) && !over_budget &&
+                        s.accounted_bytes() == fit,
+                    "deadline admission retry charges once");
             require(s.expire_count() == 1, "deadline reserved before pointer exchange");
             if (limited) {
-                require(!FlatStoreRegressionTest::candidate(s), "persistent predecessor not evictable");
+                require(!FlatStoreRegressionTest::candidate(s),
+                        "persistent predecessor not evictable");
                 require(s.expire_count() == 1, "eviction sampling preserves a reserved deadline");
             }
             s.atomic_unadmit(incoming);
-            require(s.expire_count() == 0 && s.find(hash(key), slice(key)) == old,
+            require(s.expire_count() == 0 && s.find(hash(key), slice(key)) == old &&
+                        s.accounted_bytes() == before,
                     "abandoned install withdraws the temporary registration");
             require(s.atomic_admit(slice(key), incoming), "final admission");
             g.install(s, 0, incoming);
@@ -926,10 +1036,8 @@ static void snapshot_prepared_growth() {
     }
 }
 
-// rlresize: the current table cannot grow while prepared; it refuses only a full table. FLUSHALL in
-// the prepare-to-mark window still reaches clear() (no capture is active yet). A 1024-slot
-// replacement would let a small (e.g. shrunk) shard accept more keys than the prepared table can
-// hold, and after the cut the post-capture merge would stall on a full destination forever.
+// FLUSHALL between prepare and mark must preserve the cut reservation. Both
+// tables can then grow before mark and the post-capture merge must finish.
 static void flush_prepared_capacity() {
     snapshot_prepared_growth();
     for (bool armed : {false, true}) {
@@ -940,7 +1048,7 @@ static void flush_prepared_capacity() {
                 "prepared a post-cut table twice the current capacity");
         s.clear();
         std::vector<std::string> keys;
-        for (unsigned i = 0; i < 256; i++) {  // a prepared store refuses keys only when full
+        for (unsigned i = 0; i < 256; i++) {
             const std::string key = "after-flush-" + std::to_string(i);
             KvObj* o = string_object(key);
             if (s.insert(hash(key), o) != FlatStore::InsertResult::Inserted) {
@@ -949,7 +1057,8 @@ static void flush_prepared_capacity() {
             }
             keys.push_back(key);
         }
-        require(!keys.empty() && s.snapshot_mark(0, 100), "prepared table published at the cut");
+        require(keys.size() == 256 && s.snapshot_mark(0, 100),
+                "prepared table published at the cut");
         for (unsigned i = 0; i < 1000 && s.snapshot_active(); i++) {
             s.snapshot_progress(4096, 2048);
             if (s.snapshot_take_chunk()) s.snapshot_handoff_complete();
@@ -978,13 +1087,13 @@ static void flush_prepared_capacity() {
     }
 }
 
-
 // WORD-PUBLISH's direct storage contract. --negative controls are separate builds that
 // remove one mechanism; each named case must then fail an assertion below.
 static void wordpub_counter_lifetime() {
     FlatStore s;
-    require(s.word_publish_incr() == 0 && s.word_publish_ttl() == 0 &&
-                s.word_publish_unaligned() == 0, "cold counters start zero");
+    require(
+        s.word_publish_incr() == 0 && s.word_publish_ttl() == 0 && s.word_publish_unaligned() == 0,
+        "cold counters start zero");
     const std::string key = "abcdefgh";
     const auto h = hash(key);
     auto* o = kvobj_new_int(slice(key), 1, 100000, true);
@@ -992,13 +1101,18 @@ static void wordpub_counter_lifetime() {
 
     require(s.try_publish_int(h, o, 2) == FlatStore::OverwriteResult::Updated,
             "unarmed counter publication");
+    require(s.try_publish_deadline(h, o, 150000) == FlatStore::TtlResult::Updated,
+            "unarmed deadline publication");
     arm(s, true);  // Replaces the pending allocation; lifetime counters must survive it.
     require(s.word_publish_incr() == 1, "cold counters survive arming");
     require(s.set_expire(h, slice(key), 200000) == FlatStore::TtlResult::Updated,
-            "armed counter publication");
+            "armed deadline replacement");
+    require(s.find(h, slice(key)) != o && s.word_publish_ttl() == 1,
+            "armed replacement does not publish a word");
     s.clear();
-    require(s.word_publish_incr() == 1 && s.word_publish_ttl() == 1 &&
-                s.word_publish_unaligned() == 0, "cold counters survive clear");
+    require(
+        s.word_publish_incr() == 1 && s.word_publish_ttl() == 1 && s.word_publish_unaligned() == 0,
+        "cold counters survive clear");
 }
 
 static void wordpub_integer() {
@@ -1013,14 +1127,26 @@ static void wordpub_integer() {
             require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "insert integer");
             const auto bytes_before = s.object_bytes();
             for (int64_t v : std::array<int64_t, 4>{8, -9, INT64_MAX, INT64_MIN}) {
-                require(s.try_publish_int(h, o, v) == FlatStore::OverwriteResult::Updated,
-                        "eligible integer publishes in place");
+                if (armed) {
+                    const auto before = o->int_value();
+                    require(s.try_publish_int(h, o, v) == FlatStore::OverwriteResult::NotPossible &&
+                                o->int_value() == before,
+                            "armed integer stays immutable");
+                    auto* next = kvobj_new_int(slice(key), v, ttl ? 100000 : -1, ttl);
+                    require(
+                        next && next != o && s.insert(h, next) == FlatStore::InsertResult::Inserted,
+                        "owner replaces armed integer");
+                    o = next;
+                } else {
+                    require(s.try_publish_int(h, o, v) == FlatStore::OverwriteResult::Updated,
+                            "unarmed integer publishes in place");
+                }
                 require(s.find(h, slice(key)) == o && o->int_value() == v,
                         "integer pointer and value");
                 require(s.deadline(h, o) == (ttl ? 100000 : -1), "integer preserves TTL");
                 require(s.object_bytes() == bytes_before, "integer resident accounting unchanged");
             }
-            require(s.word_publish_incr() == 4, "integer counter exact");
+            require(s.word_publish_incr() == (armed ? 0 : 4), "integer counter exact");
             word_publish_suppressed = true;
             require(s.try_publish_int(h, o, 0) == FlatStore::OverwriteResult::NotPossible,
                     "claim suppression preserves version path");
@@ -1062,15 +1188,15 @@ static void wordpub_unaligned() {
             "unaligned integer fallback");
     require(s.word_publish_unaligned() == 0, "unaligned integer has no counter write");
     auto* replacement = kvobj_new_int(slice(key), 8);
-    require(replacement != o && s.insert(hash(key), replacement) == FlatStore::InsertResult::Inserted,
-            "replacement fallback keeps old path");
+    require(
+        replacement != o && s.insert(hash(key), replacement) == FlatStore::InsertResult::Inserted,
+        "replacement fallback keeps old path");
     require(s.find(hash(key), slice(key)) == replacement && replacement->int_value() == 8,
             "replacement value");
 }
 static void wordpub_deadline() {
     for (bool extended : {false, true}) {
         FlatStore s;
-        arm(s, true);
         const std::string key(extended ? 256 : 8, 'k');
         const auto h = hash(key);
         auto* o = kvobj_new_int(slice(key), 7, 100000);
@@ -1078,19 +1204,28 @@ static void wordpub_deadline() {
                 "fixture deadline alignment");
         require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "insert deadline");
 
+        require(s.try_publish_deadline(h, o, 150000) ==
+                    (extended ? FlatStore::TtlResult::NoChange : FlatStore::TtlResult::Updated),
+                "unarmed direct publication checks alignment");
+        require(s.word_publish_ttl() == !extended && s.word_publish_unaligned() == extended,
+                "unarmed counters");
+        arm(s, true);
         require(s.set_expire(h, slice(key), 200000) == FlatStore::TtlResult::Updated,
                 "deadline update");
         auto* after = s.find(h, slice(key));
-        require((after == o) == !extended, "deadline identity follows alignment");
+        require(after && after != o, "armed deadline replaces either alignment");
         require(after->read_local_expire_at_ms(after->read_local_flags()) == 200000,
                 "deadline acquired value");
-        require(s.word_publish_ttl() == (extended ? 0 : 1), "deadline counter");
-        require(s.word_publish_unaligned() == (extended ? 1 : 0), "deadline fallback counter");
+        require(s.word_publish_ttl() == !extended && s.word_publish_unaligned() == extended,
+                "armed deadline leaves both unarmed counters unchanged");
         require(s.persist(h, slice(key)) == FlatStore::TtlResult::Updated, "persist update");
+        const auto* timed = after;
         after = s.find(h, slice(key));
-        require(after->read_local_expire_at_ms(after->read_local_flags()) == -1,
+        require(after && after != timed &&
+                    after->read_local_expire_at_ms(after->read_local_flags()) == -1,
                 "persist acquired deadline");
-        require(s.word_publish_ttl() == (extended ? 0 : 2), "persist counter");
+        require(s.word_publish_ttl() == !extended && s.word_publish_unaligned() == extended,
+                "armed persist leaves both unarmed counters unchanged");
     }
 }
 static void wordpub_pending() {
@@ -1123,7 +1258,8 @@ static void wordpub_snapshot() {
         auto* o = kvobj_new_int(slice(key), 7, 100000);
         require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "snapshot insertion");
         require(s.snapshot_prepare(1, 100) == FlatStore::SnapshotWriteResult::Ready &&
-                    s.snapshot_mark(0, 100), "snapshot frozen");
+                    s.snapshot_mark(0, 100),
+                "snapshot frozen");
 
         require(s.try_publish_int(h, o, 8) == FlatStore::OverwriteResult::NotPossible,
                 "snapshot keeps immutable integer preimage");
@@ -1134,45 +1270,61 @@ static void wordpub_snapshot() {
     }
 }
 static void wordpub_concurrent() {
+    StoreGrace grace;
     FlatStore s;
-    arm(s, true);
-    const std::string key = "abcdefgh";
-    const auto h = hash(key);
+    grace.enable(s);
+    const Slice key("abcdefgh");
+    const auto h = FlatStore::hash_key(key);
     constexpr int64_t stride = (int64_t{1} << 32) + 1;
     constexpr int64_t deadline_a = 0x1111111122222222;
     constexpr int64_t deadline_b = 0x3333333344444444;
-    auto* o = kvobj_new_int(slice(key), 0, deadline_a);
+    auto* o = kvobj_new_int(key, 0, deadline_a);
     require(o && word_publish_aligned(o->val_ptr()), "concurrent alignment");
     require(s.insert(h, o) == FlatStore::InsertResult::Inserted, "concurrent insertion");
-    constexpr int64_t count = 100000;
-    std::barrier start(2);
-    std::atomic<bool> finished{false};
+    constexpr int64_t count = 100000, batch = 1000;
+    static_assert(2 * batch <= kReadLocalRetireRingCapacity);
+    std::barrier step(2);
     std::thread reader([&] {
-        const uint8_t flags = o->read_local_flags();
-        start.arrive_and_wait();
-        int64_t previous = 0;
-        do {
-            const int64_t value = o->read_local_int_value(flags);
-            require(value >= previous && value <= count * stride && value % stride == 0, "acquired integer monotonic and written");
-            previous = value;
-            const int64_t deadline = o->read_local_expire_at_ms(flags);
-            require(deadline == deadline_a || deadline == deadline_b, "acquired deadline was written");
-        } while (!finished.load(std::memory_order_acquire));
-        require(o->read_local_int_value(flags) == count * stride, "final integer acquire");
+        for (int64_t base = 0; base < count; base += batch) {
+            const auto* held = s.read_local_prefetch_capture(h, key).object;
+            require(held, "reader captured batch predecessor");
+            const auto flags = held->read_local_flags();
+            step.arrive_and_wait();
+            auto inspect = [&] {
+                require(held->read_local_int_value(flags) == base * stride &&
+                            held->read_local_expire_at_ms(flags) == deadline_a,
+                        "captured integer and deadline stay immutable");
+            };
+            for (int64_t i = 0; i < batch; ++i) inspect();
+            step.arrive_and_wait();
+            inspect();  // All replacements have happened and grace is still held.
+            step.arrive_and_wait();
+        }
     });
-
-    start.arrive_and_wait();
-    for (int64_t value = 1; value <= count; ++value) {
-        require(s.try_publish_int(h, o, value * stride) == FlatStore::OverwriteResult::Updated,
-                "concurrent owner publishes");
-        require(s.set_expire(h, slice(key), value & 1 ? deadline_b : deadline_a) ==
-                    FlatStore::TtlResult::Updated, "concurrent owner deadline");
+    for (int64_t base = 0; base < count; base += batch) {
+        step.arrive_and_wait();
+        for (int64_t i = base + 1; i <= base + batch; ++i) {
+            const auto* old = s.find_no_touch(h, key);
+            require(s.set_expire(h, key, deadline_b) == FlatStore::TtlResult::Updated,
+                    "owner replaces deadline");
+            auto* timed = s.find_no_touch(h, key);
+            require(timed && timed != old && timed->expire_at_ms() == deadline_b &&
+                        s.try_publish_int(h, timed, i * stride) ==
+                            FlatStore::OverwriteResult::NotPossible,
+                    "armed owner cannot overwrite either field");
+            auto* next = kvobj_new_int(key, i * stride, deadline_a);
+            require(next && s.insert(h, next) == FlatStore::InsertResult::Inserted,
+                    "owner installs next integer");
+        }
+        step.arrive_and_wait();
+        require(grace.retired.size() == 2 * batch, "both replacements await grace");
+        step.arrive_and_wait();
+        grace.drain();
     }
-    finished.store(true, std::memory_order_release);
     reader.join();
-    require(s.find(h, slice(key)) == o, "concurrent object identity");
-    require(s.word_publish_incr() == count && s.word_publish_ttl() == count,
-            "concurrent counters");
+    require(s.find(h, key)->int_value() == count * stride && !s.word_publish_incr() &&
+                !s.word_publish_ttl(),
+            "final integer and counters");
 }
 
 int main(int argc, char** argv) {

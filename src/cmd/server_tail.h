@@ -12,6 +12,7 @@ namespace tomo {
 
 class Op;
 class Client;
+class Server;
 struct CommandSpec;
 
 enum class WaitCommandResult : uint8_t { Error, Immediate, Unsatisfied };
@@ -22,6 +23,10 @@ enum class WaitCommandResult : uint8_t { Error, Immediate, Unsatisfied };
 WaitCommandResult server_tail_prepare_wait(Op& op, uint64_t& timeout_ms, Client* client = nullptr);
 void server_tail_reply_wait(Op& op, Client* client = nullptr);
 bool server_tail_wait_ready(const Op& op, Client* client);
+// SAVE, or a SHUTDOWN that saves, while a client move is past withdrawal. The capture would run on
+// this IO, which may itself be one end of that move. The dispatcher leaves the frame unread until
+// the move is over, so neither command is refused for load balancing.
+bool server_tail_capture_waits(const Server& server, const Op& op);
 
 // CONFIG subcommands owned by this file. Each returns false when `op` names a subcommand it does
 // not handle, leaving the caller's own dispatch (GET/SET) and error reply untouched.

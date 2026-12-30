@@ -1,11 +1,17 @@
 #include "netcmd_unit.h"
 #include "src/cmd/server_tail.cc"
-#include "src/core/fliplisten.cc"
+#include "src/core/listener.cc"
 #include <filesystem>
 #include <thread>
 #include <barrier>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+
+namespace tomo {
+struct CoreConcurrencyTest {
+    static void arm(IoLoop& loop, UrKind kind, bool armed) { loop.accept_armed_ref(kind) = armed; }
+};
+}
 
 namespace {
 thread_local bool observe_load_delay = false;
@@ -59,17 +65,18 @@ void loader_delay_policy() {
 void listener_completion_filter() {
     using namespace tomo;
     // Invoke the production filter with terminal successes and errors. In
-    // particular a FLIP-transferred UNIX accept must keep its rearm obligation.
+    // particular a UNIX accept must keep its rearm obligation.
+    IoLoop loop;
     unsigned cases = 0;
     auto probe = [&](uint64_t tag, bool replaced) {
         for (int result : {-EMFILE, 20197}) {
             io_uring_cqe cqe{};
             cqe.user_data = tag;
             cqe.res = result;
-            FlipListenerState::fence_rebound_accept(cqe);
+            ListenerState::fence_rebound_accept(loop, cqe);
             check(cqe.res == result, "CONFIG preserves accept result/fd");
             check(cqe.user_data ==
-                      (replaced && result < 0 ? ur_tag(static_cast<UrKind>(255), nullptr) : tag),
+                      (replaced && result < 0 ? ur_tag(UrKind::MigrateCancel, nullptr) : tag),
                   "CONFIG fences only replaced TCP/TLS completion tags");
             check(cqe.flags == (replaced && result >= 0 ? IORING_CQE_F_MORE : 0),
                   "unreplaced UNIX/client/persistence completions keep their rearm obligation");
@@ -78,10 +85,11 @@ void listener_completion_filter() {
     };
     for (UrKind kind : {UrKind::Accept, UrKind::TlsAccept, UrKind::UnixAccept}) {
         const bool replaced = kind != UrKind::UnixAccept;
+        CoreConcurrencyTest::arm(loop, kind, false);
         probe(ur_tag(kind, nullptr), replaced);
-        FlipListenerState::Listener transferred;
-        transferred.kind = kind;
-        probe(ur_tag(kListenerAccept, &transferred), replaced);
+        // Failed cancellation on rollback leaves the original rearm obligation.
+        CoreConcurrencyTest::arm(loop, kind, true);
+        probe(ur_tag(kind, nullptr), false);
     }
     for (UrKind kind : {UrKind::Recv, UrKind::AofIo, UrKind::SnapshotIo})
         probe(ur_tag(kind, nullptr), false);
@@ -136,14 +144,7 @@ void knob_matrix() {
     for (const auto& [name, value] : {std::pair{"hll-sparse-max-bytes", "1024"},
                                       {"unixsocketperm", "600"},
                                       {"unixsocket", "build/unused-knob-matrix.sock"},
-                                      {"wb-policy", "2"},
                                       {"client-lb", "0"},
-                                      {"net-incoming-cpu", "1"},
-                                      {"net-busy-poll-us", "0"},
-                                      {"net-prefer-busy-poll", "0"},
-                                      {"wb-small-pipe", "64"},
-                                      {"wb-complete-visits", "3"},
-                                      {"wb-complete-wait-us", "-1"},
                                       {"daemonize", "yes"},
                                       {"logfile", "build/unused-knob-matrix.log"},
                                       {"syslog-enabled", "yes"},
@@ -221,7 +222,7 @@ void knob_matrix() {
     }
     for (const char* policy : {"0", "1", "-1", "2"}) {
         set({"CONFIG", "SET", "wb-policy", policy}, false);
-        get("wb-policy", "2");
+        check(execute(shard, {"CONFIG", "GET", "wb-policy"}) == "*0\r\n", "policy absent");
     }
     const struct {
         const char* name;
@@ -333,15 +334,21 @@ void test_config_bounds(const char* only) {
         check(execute(shard, {"CONFIG", "SET", name, "17"}).empty(),
               "valid uint32 config accepted");
         const auto before = execute(shard, {"CONFIG", "GET", name});
+        const auto zc = shard.zc_min();
+        check(zc != 23, "preceding pair changes the active threshold");
+        // The latency threshold has the range of Redis, the two others are ours.
+        const bool wide = !std::strcmp(name, "latency-monitor-threshold");
         for (const char* value : {"4294967296", "4294967297", "9223372036854775807", "-1"}) {
+            if (wide && *value != '-') continue;
             const std::string expected =
                 std::string("-ERR CONFIG SET failed (possibly related to argument '") + name +
-                "') - argument must be between 0 and 4294967295 inclusive\r\n";
+                "') - argument must be between 0 and " +
+                (wide ? "9223372036854775807" : "4294967295") + " inclusive\r\n";
             check(execute(shard, {"CONFIG", "SET", "zc-min", "23", name, value}) == expected,
                   "out-of-range config rejected with exact bounds and Redis error grammar");
             check(execute(shard, {"CONFIG", "GET", name}) == before,
                   "rejected uint32 config leaves reported value intact");
-            check(shard.zc_min() == UINT32_MAX, "failed CONFIG SET publishes no preceding pair");
+            check(shard.zc_min() == zc, "failed CONFIG SET publishes no preceding pair");
             check(shard.stream_limits().node_max_entries != 0 &&
                       shard.stream_limits().node_max_bytes != 0,
                   "rejected stream limits did not silently disable a rollover axis");
@@ -408,9 +415,11 @@ void test_config_rewrite() {
           "key-load-delay 0\n", "tls-auth-clients optional\n"})
         check(body.find(directive) != std::string::npos,
               "boot binding survived rewrite with actual value");
-    for (const char* line : {"wb-policy 2\n", "client-lb 0\n", "net-incoming-cpu 1\n",
-                             "net-busy-poll-us 0\n", "net-prefer-busy-poll 0\n", "wb-small-pipe 64\n", "wb-complete-visits 3\n", "wb-complete-wait-us -1\n"})
-        check(body.find(line) != std::string::npos, "writeback boot knobs survive rewrite");
+    check(body.find("client-lb 0\n") != std::string::npos, "client-lb survives rewrite");
+    for (const char* name :
+         {"wb-policy", "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll",
+          "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us"})
+        check(body.find(name) == std::string::npos, "retired setting absent from rewrite");
     std::vector<std::string> loaded;
     check(tomo::load_conf_file(path, loaded), "rewritten config loads");
     auto password = std::find(loaded.begin(), loaded.end(), "--requirepass");
@@ -439,97 +448,23 @@ void test_config_rewrite() {
 }
 
 void test_writeback_knob(const char* name, tomo::Config& cfg) {
-    const bool timed = !std::strcmp(name, "wb-complete-wait-us");
-    const bool small = !std::strcmp(name, "wb-small-pipe");
-    const std::string flag = std::string("--") + name;
-    const std::string info_name = timed ? "wb_complete_wait_us" : small ? "wb_small_pipe" : "wb_complete_visits";
-    const int64_t maximum = timed ? INT32_MAX : small ? tomo::kRobWindow : UINT8_MAX;
-    const int64_t measured = timed ? -1 : small ? 64 : 3;
-    auto value = [&](const tomo::Config& c) {
-        return timed ? int64_t(c.wb_complete_wait_us) : small ? int64_t(c.wb_small_pipe) : int64_t(c.wb_complete_visits);
-    };
-    check(value(cfg) == measured, "writeback measured default");
     tomo::Shard shard;
-    auto observe = [&](int64_t expected) {
-        const std::string number = std::to_string(expected);
-        const std::string wire = "*2\r\n$" + std::to_string(std::strlen(name)) + "\r\n" + name +
-                                 "\r\n$" + std::to_string(number.size()) + "\r\n" + number + "\r\n";
-        check(execute(shard, {"CONFIG", "GET", name}) == wire,
-              "writeback knob CONFIG GET actual boot value");
-        check(execute(shard, {"INFO", "WRITEBACK"}).find(info_name + ":" + number + "\r\n") !=
-                  std::string::npos,
-              "writeback INFO actual boot value");
-    };
-    observe(measured);
-    for (int64_t boot : {int64_t{0}, int64_t{1}, measured, maximum}) {
-        tomo::ConfigParseState state;
-        const std::string number = std::to_string(boot);
-        check(tomo::parse_config_args({flag.c_str(), number.c_str()}, cfg, state, 1, "conf") ==
-                      tomo::kConfigParsed &&
-                  value(cfg) == boot,
-              "writeback canonical file grammar");
-        check(tomo::parse_config_args({flag.c_str(), "0"}, cfg, state, 2, "CLI") ==
-                      tomo::kConfigParsed &&
-                  value(cfg) == 0,
-              "writeback CLI overrides file");
-        check(tomo::parse_config_args({flag.c_str(), number.c_str()}, cfg, state, 2, "CLI") ==
-                      tomo::kConfigParsed &&
-                  value(cfg) == boot,
-              "writeback canonical CLI grammar");
-        tomo::command_bind_server(tomo::command_server());
-        observe(boot);
-        for (const char* input : {"0", "1", "16", "255", "-1", "256", "junk"}) {
-            tomo::Op op;
-            args(op, {"CONFIG", "SET", name, input});
-            check(!tomo::command_validate_config_set(op), "writeback boot-only SET rejects");
-            check(std::string(op.reply.data(), op.reply.size()) ==
-                      "-ERR parameter is immutable at runtime\r\n",
-                  "writeback SET uses exact wb-policy rejection");
-            check(execute(shard, {"CONFIG", "SET", name, input}) ==
-                      "-ERR parameter is immutable at runtime\r\n",
-                  "writeback handler rejects SET");
-            observe(boot);
+    std::string field = name;
+    std::replace(field.begin(), field.end(), '-', '_');
+    const auto flag = std::string("--") + name;
+    for (const char* value : {"-1", "0", "1", "3", "64", "255", "2147483647"}) {
+        for (int origin : {1, 2}) {
+            tomo::ConfigParseState state;
+            check(tomo::parse_config_args({flag.c_str(), value}, cfg, state, origin, "unit") ==
+                      tomo::kConfigError,
+                  "retired writeback option rejected");
         }
-        std::FILE* file = std::fopen(cfg.conf_path, "w");
-        check(file, "writeback rewrite source");
-        std::fprintf(file, "%s 1\n", name);
-        std::fclose(file);
-        std::string error;
-        check(tomo::config_rewrite(error), "writeback knob rewrite succeeds");
-        std::vector<std::string> loaded;
-        std::vector<size_t> line_ends;
-        check(tomo::load_conf_file(cfg.conf_path, loaded, &line_ends),
-              "writeback rewritten file loads");
-        tomo::Config reparsed;
-        tomo::ConfigParseState reparse_state;
-        check(tomo::parse_config_file(loaded, line_ends, reparsed, reparse_state, "rewrite") ==
-                      tomo::kConfigParsed &&
-                  value(reparsed) == boot,
-              "writeback REWRITE reboots actual value");
+        check(execute(shard, {"CONFIG", "SET", name, value}).starts_with("-ERR"),
+              "retired setting refuses SET");
+        check(execute(shard, {"CONFIG", "GET", name}) == "*0\r\n", "no GET binding");
     }
-    for (const std::string& input : std::vector<std::string>{
-             timed ? "-2" : "-1", "-0", "+1", "01", "00", "1x", "1.0", "1kb", "", " 1", "1 ", "4294967296",
-             "18446744073709551616", std::to_string(maximum + 1)}) {
-        tomo::Config candidate;
-        tomo::ConfigParseState state;
-        check(tomo::parse_config_args({flag.c_str(), input.c_str()}, candidate, state, 2,
-                                      "invalid") == tomo::kConfigError &&
-                  value(candidate) == measured,
-              "writeback invalid grammar cannot change config");
-    }
-    tomo::Config invalid;
-    tomo::ConfigParseState state;
-    check(
-        tomo::parse_config_args({flag.c_str()}, invalid, state, 2, "missing") == tomo::kConfigError,
-        "writeback missing argument rejected");
-    if (timed) invalid.wb_complete_wait_us = -2;
-    else (small ? invalid.wb_small_pipe : invalid.wb_complete_visits) = maximum + 1;
-    check(tomo::validate_config(invalid) == tomo::kConfigError,
-          "writeback direct Config range validated");
-    // Preserve the existing gate row while covering the replacement knob's full surface.
-    if (!small && !timed) {
-        cfg.wb_complete_wait_us = -1;
-        tomo::command_bind_server(tomo::command_server());
-        test_writeback_knob("wb-complete-wait-us", cfg);
-    }
+    const auto info = execute(shard, {"INFO", "WRITEBACK"});
+    check(info.find("# Writeback\r\n") != std::string::npos &&
+              info.find(field + ":") == std::string::npos,
+          "no retired INFO field");
 }

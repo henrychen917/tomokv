@@ -34,8 +34,7 @@ never entered the window, and is reported as vacuous rather than as a pass. Nega
 group; a single-key non-group predecessor; the transaction on a second connection) must record no
 loss AND are expected to leave the counter alone.
 
-The window this file describes is now closed at DISPATCH rather than at install (NOTES-MULTIRACE.md
-§5), so the install-time arm that once raised this counter is gone from it: it reports through
+The window this file describes is now closed at DISPATCH rather than at install, so the install-time arm that once raised this counter is gone from it: it reports through
 `atomic_exec_order_late` instead, which must read zero. This run asserts that too -- if the park
 ever fired too late, these cases are exactly the shape that would show it.
 

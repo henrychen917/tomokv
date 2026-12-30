@@ -46,7 +46,7 @@ struct LeanRun {
     void gather() {
         for (uint32_t g = 0; g < state->nsub; ++g) {
             const int s = state->groups[g].shard;
-            server.shard(s).set_cached_now_ms(now_realtime_ms(), 0);
+            server.shard(s).set_cached_now_ms(now_realtime_ms());
             require(xshard_execute(Task{&client, 0, s, state}, server.shard(s), request.op,
                                    server.worker_of_shard(s)) == ScatterTaskResult::Complete,
                     "lean fragment completed");
@@ -80,6 +80,7 @@ struct LeanRun {
         return !state->strict_lean->failed.load();
     }
     std::string value(uint32_t pos) const {
+        collect_mget(*state);
         const ValueSlot& slot = state->values[pos];
         if (slot.kind == ValueKind::Nil) return "(nil)";
         return std::string(slot.kind == ValueKind::Inline ? slot.small : slot.ptr, slot.len);
@@ -125,7 +126,7 @@ static void no_false_invalidation(Server& server) {
     require(local(server, {"SET", c, "1"}) == "+OK\r\n", "unrelated write on the shard");
     server.atomic_commit_publish(server.atomic_commit_reserve());
     require(server.atomic_snapshot() > m_before, "unrelated commit advanced M ARMED");
-    for (int i = 0; i < 8; ++i) server.shard(0).set_cached_now_ms(now_realtime_ms(), 0);
+    for (int i = 0; i < 8; ++i) server.shard(0).set_cached_now_ms(now_realtime_ms());
     (void)xshard_cleanup_shard(server, server.shard(0), 256);
     (void)server.shard(0).store().active_expire(64);
     {
@@ -136,7 +137,7 @@ static void no_false_invalidation(Server& server) {
         require(local(server, {"GET", a}) == "$1\r\n0\r\n", "plain owner reader");
     }
     while (now_realtime_ms() <= ttl_at + 2) __builtin_ia32_pause();
-    server.shard(0).set_cached_now_ms(now_realtime_ms(), 0);
+    server.shard(0).set_cached_now_ms(now_realtime_ms());
     (void)server.shard(0).store().active_expire(64);
     std::puts("ARMED mkopt-false unrelated-commits polls-maintenance other-readers ttl-elsewhere");
     require(run.remote(),
@@ -247,7 +248,7 @@ static void true_invalidation(Server& server, const std::string& only) {
             [&](LeanRun& run) {
                 require(run.state->strict_lean->keys[0].deadline == at, "deadline recorded in round 1 ARMED");
                 while (now_realtime_ms() <= at + 2) __builtin_ia32_pause();
-                shard.set_cached_now_ms(now_realtime_ms(), 0);
+                shard.set_cached_now_ms(now_realtime_ms());
                 if (std::string(path) == "expiry-time") return;  // no physical change at all
                 const auto size = store.size();
                 const auto hash = FlatStore::hash_key(slice(key));
@@ -346,8 +347,8 @@ static void true_invalidation(Server& server, const std::string& only) {
     std::printf("ARMED mkopt-true%s%s cases=%u PASS\n", only.empty() ? "" : " ", only.c_str(), armed);
 }
 
-// Round 2 driver: a conflicting change retries once (attempt 2 reads the new value and is
-// accepted); a second conflict hands the frame to the IO's claim fallback; one shard: no check.
+// Round 2 driver: an undisturbed wave is accepted; a conflicting change hands the frame to the
+// IO's claim fallback; one shard: no check.
 static void round2(Server& server) {
     for (unsigned tid = 0; tid < server.nthreads(); ++tid)
         require(server.thread(tid).init_task_inbox_local_fused(), "owner inbox initialized");
@@ -360,7 +361,7 @@ static void round2(Server& server) {
         for (unsigned tid = 0; tid < server.nthreads(); ++tid)
             server.thread(tid).drain_tasks([&](const Task& task) { tasks.push_back(task); });
         for (const Task& task : tasks) {
-            server.shard(task.shard).set_cached_now_ms(now_realtime_ms(), 0);
+            server.shard(task.shard).set_cached_now_ms(now_realtime_ms());
             require(xshard_execute(task, server.shard(task.shard), run.request.op,
                                    server.worker_of_shard(task.shard)) == ScatterTaskResult::Complete,
                     "reposted fragment completed");
@@ -370,16 +371,12 @@ static void round2(Server& server) {
     {
         LeanRun run(server, {"MGET", a, b});
         run.gather();
-        require(local(server, {"SET", a, "1"}) == "+OK\r\n", "a changes between the rounds");
-        const auto step = strict_lean_round2<false>(server, server.thread(0), ring, *run.state);
-        require(step == StrictLeanStep::Waiting && run.state->strict_lean->attempt == 2,
-                "a detected change MUST retry the whole wave");
-        require(drain(run) == 2, "attempt 2 reposted both groups ARMED");
         require(strict_lean_round2<false>(server, server.thread(0), ring, *run.state) ==
                     StrictLeanStep::Accept,
-                "attempt 2 with no further change is accepted");
-        require(run.value(0) == "1" && run.value(1) == "0", "attempt 2 returned the new value ARMED");
-        std::puts("ARMED mkopt-round2 retry-accept");
+                "an undisturbed wave is accepted");
+        require(run.value(0) == "0" && run.value(1) == "0" && drain(run) == 0,
+                "one gather returned both values ARMED");
+        std::puts("ARMED mkopt-round2 accept");
     }
     {
         // MKOPT3 item 2: kLeanAttempts optimistic attempts, then the claim fallback.

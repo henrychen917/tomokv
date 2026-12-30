@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Redis 7.4 blocking compatibility, with actual parking and exact oracle replies."""
+import time
+
 from _lib import Conn, RespError, encode, info
 from compat3_lib import equal, run
 from compat3_blockfix import parked
@@ -198,8 +200,12 @@ def multi(c, clients):
 def counts(c, clients):
     out = []
     def check(keys, missing):
-        values = info(c, "clients")
-        got = [int(values["total_blocking_keys"]), int(values["total_blocking_keys_on_nokey"])]
+        # The owners of its other keys take a served client out of their lines a moment after its reply.
+        end = time.monotonic() + 2
+        while True:
+            values = info(c, "clients")
+            got = [int(values["total_blocking_keys"]), int(values["total_blocking_keys_on_nokey"])]
+            if got == [keys, missing] or time.monotonic() > end: break
         equal(got, [keys, missing], "distinct blocking keys, including nokey listeners")
         out.append(got)
     check(0, 0)

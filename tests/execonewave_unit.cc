@@ -94,12 +94,22 @@ std::vector<std::vector<std::string>> sets(Server& s, unsigned n, const char* pr
     for (unsigned i = 0; i < n; ++i) commands.push_back({"SET", key_on(s, i, prefix), "new"});
     return commands;
 }
-void conflict_free(Server& s) {
+void conflict_free(Server& s, bool checked = false) {
     const auto before = s.exec_onewave_stat(EC::Invocations);
     ExecWave wave(s, sets(s, 8, "exec-onewave-free"));
+    if (checked) {
+        Client prefix{-1};
+        Op* older = prefix.rob().acquire();
+        require(older, "prefix entry");
+        prefix.rob().publish();
+        require(!multi_first_visit(*wave.state, prefix), "unfinished prefix needs arrival");
+        older->state.store(OpState::AofWait, std::memory_order_release);
+        require(multi_first_visit(*wave.state, prefix), "a durability wait has finished applying");
+        wave.state->first_visit = multi_first_visit(*wave.state, wave.client);
+        require(wave.state->first_visit, "an empty prefix can place immediately");
+    }
     const auto first = wave.step(0);
-    // Fused one-wave placement exists only in a TOMO_EXECONEWAVE_FUSED_ONEWAVE build.
-    const bool fused = kExecFusedOnewave && s.thread_mode() == ThreadMode::Fused;
+    const bool fused = checked || kExecFusedOnewave;
     if (!fused) {
         require(multi_task_retry(first) && !wave.state->watch_shard_done[wave.state->slot(0)] &&
                     wave.state->watch_arrived.load() == 1, "split first invocation waits for arrival");
@@ -132,6 +142,7 @@ void blind(Server& s, bool completing, bool wound = false) {
     std::unique_ptr<ExecWave> wounder;
     if (wound) wounder = std::make_unique<ExecWave>(s, std::vector<std::vector<std::string>>{{"SET", a, "older"}});
     ExecWave wave(s, commands);
+    wave.state->first_visit = multi_first_visit(*wave.state, wave.client);
     // Use the production blind install and completion, keeping the commit batch queued.
     {
         ScatterRun group(s, {"MSET", completing ? extra : a, "G", b, "G"}, false);
@@ -180,7 +191,11 @@ void blind(Server& s, bool completing, bool wound = false) {
         xshard_flush_commits(s, s.thread(s.worker_of_shard(completing ? 2 : 0)), ring, nullptr, [](void*, Client*){});
         require(group.state->epoch.load() && !group.state->pending.load(), "blind decides without EXEC progress");
         wave.finish();
-        if (!completing || wounder) { wave.retry(); wave.finish(); }
+        if (!completing || wounder) {
+            wave.retry();
+            require(!multi_first_visit(*wave.state, wave.client), "a retry keeps arrival");
+            wave.finish();
+        }
         require(wave.state->decision.epoch.load() != kAtomicCancelledEpoch, "retry or waited EXEC commits");
     } // Retire the blind group's admission and records before the drained assertion.
     if (wounder) wounder->retire(false);
@@ -251,37 +266,42 @@ void failure(Server& s, bool watch, bool oom) {
     wave.retire();
 }
 }
+#ifndef TOMO_EXECONEWAVE_FIXTURE
 int main(int argc, char** argv) {
     require(command_registry_init(false), "registry");
     Config cfg;
-    cfg.databases = 1; cfg.shards = 16; cfg.even_ifid = cfg.even_ex = 2;
-    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "2s" ? ThreadMode::Split : ThreadMode::Fused;
+    cfg.databases = 1; cfg.shards = 16;
+    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "2s" ? ThreadMode::Fused : ThreadMode::Fused;
     cfg.atomic = argc > 2 ? std::atoi(argv[2]) : 1;
     cfg.enable_debug_command = DebugCommandMode::Yes;
     cfg.net_io = NetIoEngine::Epoll;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear();
+    cfg.key_lb = cfg.client_lb = 0; cfg.save.clear();
     exec_onewave_control = argc > 3 ? std::atoi(argv[3]) : 0;
     Server s;
     require(s.prepare_boot(cfg) && s.init(cfg), "serverless topology");
     command_bind_server(&s);
     std::string acl_error;
     require(acl_initialize(s, cfg, acl_error), "default ACL setup");
-    for (const auto& value : {"0", "1", "2"})
-        require(local(s, {"DEBUG", "EXEC-ONEWAVE", value}) ==
-                    local(s, {"DEBUG", "NO-SUCH-EXEC-WORD", value}),
-                "removed word uses unknown subcommand response");
+    const std::string word = "EXEC-ONEWAVE", unknown = "NO-SUCH-WORD";  // the reply names it
+    for (const auto& value : {"0", "1", "2"}) {
+        auto reply = local(s, {"DEBUG", unknown, value});
+        if (const auto at = reply.find(unknown); at != std::string::npos) reply.replace(at, unknown.size(), word);
+        require(local(s, {"DEBUG", word, value}) == reply, "removed word uses unknown subcommand response");
+    }
     require(local(s, {"DEBUG", "EXEC-ONEWAVE", "1"}).starts_with("-ERR"), "removed selector refused");
+    // Allow the interleaved groups of the blind and wound schedules in one batch.
+    s.thread(0).atomic_admission_state().visit = atomic_window::Visit::Open;
     if (exec_onewave_control == 2) { s.set_atomic_enabled(true); blind(s, false); }
     else if (exec_onewave_control == 3) { s.set_atomic_enabled(true); blind(s, true); }
     else if (exec_onewave_control == 4) wounds(s);
     else {
         conflict_free(s);
         if (!exec_onewave_control && s.thread_mode() == ThreadMode::Fused) {
-            // These schedules assert a claim held after one participant's first call.
+            conflict_free(s, true);
+            s.set_atomic_enabled(true);
+            blind(s, false); blind(s, true); blind(s, true, true);
+            s.set_atomic_enabled(cfg.atomic);
             if (kExecFusedOnewave) {
-                s.set_atomic_enabled(true);
-                blind(s, false); blind(s, true); blind(s, true, true);
-                s.set_atomic_enabled(cfg.atomic);
                 wounds(s);
                 failure(s, true, false); failure(s, false, false); failure(s, false, true);
             }
@@ -297,3 +317,4 @@ int main(int argc, char** argv) {
                 "INFO reports exact counters");
     std::puts("PASS execonewave");
 }
+#endif

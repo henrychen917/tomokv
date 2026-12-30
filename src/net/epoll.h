@@ -38,20 +38,62 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <climits>
+#include <new>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include "transport.h"
 
 namespace tomo {
 
 // Owns an epoll descriptor and its last event batch for one IoLoop. The loop owns batch access;
 // migration preparation can add/delete destination registrations from the source IO through
 // ThreadCtx hooks. These call kernel epoll_ctl; this wrapper supplies no lock. Separate sets
-// preserve SO_REUSEPORT accept distribution. init/add/del return failure; wait maps nonpositive
-// syscall results, including EINTR, to an empty batch. shutdown closes the descriptor after use.
+// preserve SO_REUSEPORT accept distribution. init/add/del return failure. An interrupted
+// poll leaves an empty batch. Losing the event set is fatal.
 class EpollSet {
 public:
+    // Included from epoll.h. Keep the c1 inline footprint and IoLoop offsets.
+    // kMaxEvents describes the old array extent only, never an epoll_wait limit.
     static constexpr int kMaxEvents = 256;
+    class Batch {
+        // Reuse one packed event's space for the spill pointer and capacity.
+        // EpollSet itself is only four-byte aligned in IoLoop.
+        static constexpr unsigned local = kMaxEvents - 1;
+        unsigned capacity_ = local;
+        epoll_event* spill_ [[gnu::packed]] = nullptr;
+        epoll_event events_[local];
+
+    public:
+        Batch() = default;
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+        ~Batch() { delete[] spill_; }
+        epoll_event* data() { return spill_ ? spill_ : events_; }
+        const epoll_event& operator[](int i) const { return (spill_ ? spill_ : events_)[i]; }
+
+        int prepare(unsigned live) {
+            constexpr unsigned limit = INT_MAX / sizeof(epoll_event);
+            const auto wanted = std::clamp(live, 1u, limit);
+            if (wanted > capacity_ || (spill_ && wanted <= capacity_ / 4)) {
+                const auto next = wanted <= local ? local : std::min(limit, std::bit_ceil(wanted));
+                auto* fresh = next == local ? nullptr : new (std::nothrow) epoll_event[next];
+                // ET edges beyond a short batch stay on the kernel ready
+                // list. Keep the last usable batch under allocation pressure.
+                if (fresh || next == local) {
+                    delete[] spill_;
+                    spill_ = fresh;
+                    capacity_ = next;
+                }
+            }
+            return std::min(wanted, capacity_);
+        }
+    };
+    static_assert(sizeof(Batch) == kMaxEvents * sizeof(epoll_event));
 
     EpollSet() = default;
     ~EpollSet() { shutdown(); }
@@ -71,27 +113,56 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
-        n_ = 0;
+        live_.store(0, std::memory_order_relaxed);
     }
     bool add(int target, uint32_t events, uint64_t tag) {
         epoll_event ev{};
         ev.events = events;
         ev.data.u64 = tag;
-        return ::epoll_ctl(fd_, EPOLL_CTL_ADD, target, &ev) == 0;
+        if (::epoll_ctl(fd_, EPOLL_CTL_ADD, target, &ev) != 0) return false;
+        live_.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
-    // Migration uses explicit removal. Normal teardown relies on close(fd), which removes the
-    // registration atomically with the resource it names.
-    bool del(int target) { return ::epoll_ctl(fd_, EPOLL_CTL_DEL, target, nullptr) == 0; }
+    // Count only successful registrations, including doorbells, listeners
+    // and both reversible migration interests. Only the issuer resizes.
+    bool del(int target) {
+        if (::epoll_ctl(fd_, EPOLL_CTL_DEL, target, nullptr) != 0) return false;
+        live_.fetch_sub(1, std::memory_order_relaxed);
+        return true;
+    }
     // Blocking (or, with timeout_ms == 0, polling) wait. EINTR is reported as zero events rather
     // than as an error: the loop's next pass re-reads its stop flag, which is how shutdown lands.
     int wait(int timeout_ms) {
-        const int n = ::epoll_wait(fd_, events_, kMaxEvents, timeout_ms);
-        n_ = n > 0 ? n : 0;
-        return n_;
+        const auto count = events_.prepare(live_.load(std::memory_order_relaxed));
+        const int n =
+            poll_result("epoll_wait", ::epoll_wait(fd_, events_.data(), count, timeout_ms));
+        return n > 0 ? n : 0;
+    }
+    // Preserve sub-ms grace. ppoll on the epoll descriptor is level
+    // triggered, so an older kernel still hands the ET batch to wait(0).
+    // UINT64_MAX: only an event ends the wait.
+    int wait_ns(uint64_t ns) {
+        const timespec interval{static_cast<time_t>(ns / 1000000000),
+                                static_cast<long>(ns % 1000000000)};
+        const timespec* const timeout = ns == UINT64_MAX ? nullptr : &interval;
+        const auto count = events_.prepare(live_.load(std::memory_order_relaxed));
+        int n = ::epoll_pwait2(fd_, events_.data(), count, timeout, nullptr);
+        if (n < 0 && errno == ENOSYS) {
+            pollfd descriptor{fd_, POLLIN, 0};
+            n = poll_result("ppoll(epoll)", ::ppoll(&descriptor, 1, timeout, nullptr));
+            if (n > 0) {
+                if (descriptor.revents & (POLLNVAL | POLLERR | POLLHUP))
+                    transport_failure("ppoll(epoll)", descriptor.revents & POLLNVAL ? EBADF : EIO);
+                n = poll_result("epoll_wait", ::epoll_wait(fd_, events_.data(), count, 0));
+            }
+        } else
+            n = poll_result("epoll_pwait2", n);
+        return n;
     }
     // Re-entrant connection passes borrow a stack batch, preserving an outer wait's events.
-    int wait_into(epoll_event* events, int capacity) {
-        const int n = ::epoll_wait(fd_, events, capacity, 0);
+    int wait_into(Batch& events) {
+        const auto capacity = events.prepare(live_.load(std::memory_order_relaxed));
+        const int n = poll_result("epoll_wait", ::epoll_wait(fd_, events.data(), capacity, 0));
         return n > 0 ? n : 0;
     }
     const epoll_event& event(int i) const { return events_[i]; }
@@ -99,8 +170,8 @@ public:
 
 private:
     int fd_ = -1;
-    int n_ = 0;
-    epoll_event events_[kMaxEvents];
+    std::atomic<unsigned> live_{0};
+    Batch events_;
 };
 
 // Epoll requires O_NONBLOCK because the IO thread issues recv/send/accept itself; blocking would

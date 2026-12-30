@@ -80,7 +80,7 @@ def iteration(a, engine, kind, index):
     argv = ['taskset', '-c', a.cores, str(a.binary), '--bind', '127.0.0.1', '--port', str(a.port),
             '--dir', str(out / 'data'), '--save', '', '--appendonly', 'no', '--protected-mode', 'no',
             '--net-io', a.net_io, '--thread-mode', '1s', '--shards', '16', '--databases', '1',
-            '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0', '--enable-debug-command', 'yes',
+            '--key-lb', '0', '--client-lb', '0', '--enable-debug-command', 'yes',
             '--strict-order', '1' if engine == 'strict' else '0']
     (out / 'argv.json').write_text(json.dumps(argv) + '\n')
     log = (out / 'server.log').open('w')

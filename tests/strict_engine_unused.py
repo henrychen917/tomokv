@@ -145,9 +145,9 @@ def main():
         os.link(source.resolve(), target)
         staged[label] = target
     binary, ref, ref_strict = staged['single'], staged['twoexe'], staged['twoexe-strict']
-    common = ['--shards', 16, '--read-local', 0, '--key-lb', 0, '--client-lb', 0, '--flip-auto', 0, '--save', '']
+    common = ['--shards', 16, '--read-local', 0, '--key-lb', 0, '--client-lb', 0, '--save', '']
     rows = []
-    for config, args in (('default-2s', ['--thread-mode', '2s', '--ratio', '6:2']),
+    for config, args in (('default-2s', ['--thread-mode', '2s']),
                          ('default-1s', ['--thread-mode', '1s', '--atomic', 1])):
         measured = {}
         for label, image in (('single', binary), ('two-executable', ref)):
@@ -175,7 +175,7 @@ def main():
     for rep in range(3):
         pair = {}
         for label, image in (('single', binary), ('two-executable', ref)):
-            with server(image, [*common, '--thread-mode', '2s', '--ratio', '6:2'], a.cores, a.port,
+            with server(image, [*common, '--thread-mode', '2s'], a.cores, a.port,
                         out / 'allocations' / f'{label}-{rep}') as proc:
                 c = _lib.Conn('127.0.0.1', a.port)
                 pair[label] = int(_lib.info(c, 'memory')['allocator_allocated']); c.close()

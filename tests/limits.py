@@ -226,9 +226,25 @@ def main():
         expect(admin.command("CONFIG", "SET", "maxclients", "10000"), b"OK",
                "maxclients live raise")
 
-        # A simultaneous burst may overshoot only by the number of independent IO acceptors.
-        # The server's thread inventory is a conservative upper bound on n_io. The driver
-        # now has its own CPU allocation; its affinity says nothing about server acceptors.
+        # Global reservations include the existing admin. Establish the
+        # exact baseline after both earlier connections have disappeared.
+        admin_id = admin.command("CLIENT", "ID")
+
+        def sole_admin():
+            deadline = time.monotonic() + 5
+            while True:
+                listing = admin.command("CLIENT", "LIST")
+                ids = [dict(field.split(b"=", 1) for field in row.split())[b"id"]
+                       for row in listing.splitlines()]
+                clients = admin.command("INFO", "CLIENTS")
+                if (ids == [str(admin_id).encode()] and
+                        b"connected_clients:1" in clients.splitlines()):
+                    return
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"unstable storm baseline {ids!r} {clients!r}")
+                time.sleep(.005)
+
+        sole_admin()
         server_info = admin.command("INFO", "SERVER")
         if not isinstance(server_info, bytes):
             raise AssertionError(f"INFO SERVER returned {server_info!r}")
@@ -273,19 +289,26 @@ def main():
         storm_threads = [threading.Thread(target=storm_connect) for _ in range(200)]
         for thread in storm_threads:
             thread.start()
+        try:
+            sole_admin()
+        except Exception:
+            storm_start.abort()
+            raise
         storm_start.wait()
         for thread in storm_threads:
             thread.join(timeout=10)
         alive = sum(thread.is_alive() for thread in storm_threads)
-        if (alive or storm_errors or not (19 <= len(storm_admitted) <= 19 + affinity_width)):
+        if (alive or storm_errors or len(storm_admitted) != 19):
             raise AssertionError(
                 f"maxclients storm bound: admitted={len(storm_admitted)} "
                 f"server_threads={affinity_width} alive={alive} errors={storm_errors!r}")
-        print(f"  ok   maxclients storm slop bound (admitted={len(storm_admitted)})",
+        print(f"  ok   maxclients global storm bound (admitted={len(storm_admitted)})",
               flush=True)
         expect_stat(admin, "rejected_connections",
-                    storm_before + 200 - len(storm_admitted),
+                    storm_before + 181,
                     "maxclients storm rejection counter")
+        expect(admin.command("CLIENT", "ID"), admin_id, "same admin across burst")
+        expect(len(admin.command("CLIENT", "LIST").splitlines()), 20, "all admitted slots held")
         for sock in storm_admitted:
             sock.close()
         time.sleep(0.1)
@@ -358,12 +381,13 @@ def main():
         disabled_idle.close()
 
         # Hard limits fire from reply staging before bytes are submitted, for normal and pubsub.
+        # As in Redis the first 16 KiB of a connection's replies are not counted.
         hard_before = int(stats(admin)["client_output_buffer_limit_disconnections"])
         expect(admin.command("CONFIG", "SET", "client-output-buffer-limit",
                              "normal 1024 0 0 pubsub 4096 0 0"), b"OK",
                "hard-limit setup")
         normal = Conn(timeout=3)
-        normal.send("ECHO", b"x" * 2048)
+        normal.send("ECHO", b"x" * 32768)
         if not wait_for_eof(normal, time.monotonic() + 2):
             raise AssertionError("normal hard output limit did not close")
         normal.close()
@@ -377,7 +401,7 @@ def main():
         hard_channel = f"{token}:hard"
         expect(sub.command("SUBSCRIBE", hard_channel),
                [b"subscribe", hard_channel.encode(), 1], "pubsub hard-limit setup")
-        pub.command("PUBLISH", hard_channel, b"y" * 8192)
+        pub.command("PUBLISH", hard_channel, b"y" * 32768)
         if not wait_for_eof(sub, time.monotonic() + 2):
             raise AssertionError("pubsub hard output limit did not close")
         sub.close()

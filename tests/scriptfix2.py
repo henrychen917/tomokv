@@ -78,9 +78,7 @@ def server(args, oracle=False):
     if not oracle:
         cmd += ['--thread-mode', args.mode, '--shards', '16',
                 '--databases', str(args.databases), '--net-io', args.net_io,
-                '--atomic', str(args.atomic), '--flip-auto', '0']
-        if args.mode == '2s':
-            cmd += ['--ratio', args.ratio]
+                '--atomic', str(args.atomic)]
     with (directory / 'server.log').open('w') as log:
         process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -233,11 +231,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--oracle', type=Path, required=True)
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
     p.add_argument('--cores', required=True)
     p.add_argument('--oracle-cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--databases', type=int, default=16)
     p.add_argument('--atomic', type=int, choices=(0, 1), default=0)
     p.add_argument('--port', type=int, required=True)

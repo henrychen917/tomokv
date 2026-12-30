@@ -32,7 +32,7 @@ import uuid
 # scheduler fixture's critical path. Imported test discovery and the self-test
 # CLI still create real TestCase subclasses; ordinary CLI commands never run them.
 _HistoryTestCase = object
-if __name__ != "__main__" or "self-test" in sys.argv[1:]:
+if __name__ != "__main__" or "self-test" in sys.argv[1:] or sys.argv[1:] == ["--self-test"]:
     from unittest import TestCase as _HistoryTestCase
 
 
@@ -41,13 +41,13 @@ HISTORY_FILE = "row-observations.jsonl"
 INDEX_FILE = "row-observations.index.sqlite3"
 INDEX_CHECKPOINT = "row-observations.index.json"
 INDEX_SCHEMA = 1
-# Recorded 2026-09-10, cx-gatefast/build/gate-run.*/jobs/*/family.tsv: completed
+# Completed
 # one-row families have differential medians 358.31/357.98 s (max/median 1.003),
 # lruclock median 155.25 s (126.44..200.14, max/median 1.289), and flipctl median
 # 118.16 s (115.17..120.15, 1.017). Four medians leaves substantial headroom over
 # the slowest observed spread. The 30 s floor protects tiny rows from scheduling
 # variance. 900 s without exact history is over twice the slowest recorded battery.
-# Older /tmp/claude-1000/{ga,gateart}/ ledgers used verdict-to-verdict intervals;
+# Older ledgers used verdict-to-verdict intervals;
 # lruclock's unchanged label spans 6.1..256.1 s and warm/cold release builds span
 # 0.1..48.6 s. Never treat those intervals as exact samples, and retain twice the
 # successful maximum as a guard against multimodal build/clock timings.
@@ -73,8 +73,12 @@ def protect_mechanism_budget(label: str, row: dict) -> dict:
         # This battery waits for the next production bucket, so a healthy 6 s row can
         # need a full 256 s on the next run. Twice the bucket guards the unobserved phase.
         minimum, reason = 512, "two production 256s clock buckets"
-    elif label in CACHED_BUILD_ROWS or label.startswith("build dependency: "):
+    elif label in CACHED_BUILD_ROWS:
         minimum, reason = DEFAULT_FALLBACK, "cold cache state not distinguished"
+    elif label.startswith("build dependency: "):
+        # A compiler ends by itself, so this limit only has to catch one that hangs. In a fresh tree every
+        # slot builds at the same time (28 Dec 2026: three trees of about ten minutes each on ten CPUs).
+        minimum, reason = 3 * DEFAULT_FALLBACK, "cold cache state not distinguished"
     if minimum:
         row["timeout_seconds"] = max(row["timeout_seconds"], minimum)
         row["mechanism_floor_seconds"] = minimum
@@ -507,12 +511,14 @@ def budget(plan: dict, label: str, *, correctness: bool = False, base_label: str
     if correctness:
         # Timing history describes previous binaries; it is not a correctness deadline.
         # Keep explicit plan entries, including test deadlines, on every correctness path.
-        if row["basis"].split(";", 1)[0] in (
-                "own-row-history", "no-own-row-history-conservative-default"):
+        basis = row["basis"].split(";", 1)[0]
+        if basis in ("own-row-history", "no-own-row-history-conservative-default"):
             row = dict(row, timeout_seconds=fallback, basis="correctness-plan-fallback")
             row.pop("mechanism_floor_seconds", None)
-            return protect_mechanism_budget(canonical_label(label), row)
-        return row
+        elif basis != "no-history-conservative-default":
+            return row
+        # A row without history keeps its limit, but gets no less than its kind needs.
+        return protect_mechanism_budget(canonical_label(label), row)
     if "mechanism_floor_seconds" not in row:
         row = protect_mechanism_budget(canonical_label(label), row)
     return row
@@ -771,11 +777,11 @@ class HistoryTests(_HistoryTestCase):
         self.assertEqual(budget(prepare(self.directory, []), "tiny")["timeout_seconds"], 30)
 
     def test_first_cold_cache_and_unseen_clock_phase_keep_mechanism_floors(self):
-        for label in ("ASAN build", "release build (+footprint locks)",
-                      "build dependency: core-concurrency-tsan"):
+        for label, floor in (("ASAN build", 900), ("release build (+footprint locks)", 900),
+                             ("build dependency: core-concurrency-tsan", 2700)):
             self.add(.1, label=label)
             row = budget(prepare(self.directory, []), label)
-            self.assertEqual(row["timeout_seconds"], 900)
+            self.assertEqual(row["timeout_seconds"], floor)
             self.assertIn("cold cache state not distinguished", row["basis"])
         self.add(6, label="eviction lruclock (split, atomic 0)")
         row = budget(prepare(self.directory, []), "eviction lruclock (split, atomic 0)")

@@ -11,6 +11,7 @@
 #include <vector>
 #include <cstring>
 #include "../base/slice.h"
+#include "../persist/storage_line.h"
 
 namespace tomo {
 
@@ -28,11 +29,22 @@ enum SnapshotFrameFlags : uint32_t {
 };
 
 struct SnapshotChunk {
+    storage::Charge charge;  // released last, after the bytes
     int32_t sid = -1;
     uint32_t sequence = 0;
     uint32_t flags = 0;
     std::vector<uint8_t> bytes;
+    std::unique_ptr<SnapshotChunk> after;  // storage::Line: the next one of its shard
+    SnapshotChunk* last = nullptr;         // and, in the first one, the end of the line
 };
+// What the frames of the image have in memory, from the owner that completes one to the end of its
+// write. The frames are made by stores, which do not know the one snapshot coordinator of the process
+// (SnapshotManager::init). Set before any owner runs, and then for the life of the process. A store in
+// a test without a server has no budget to keep.
+inline std::shared_ptr<storage::Account> image_account;
+inline void snapshot_charge(SnapshotChunk& chunk) {
+    if (image_account) chunk.charge.set(image_account, sizeof(chunk) + chunk.bytes.capacity());
+}
 
 enum class SnapshotHookStatus : uint8_t {
     Ok,
@@ -43,21 +55,32 @@ enum class SnapshotHookStatus : uint8_t {
 
 // Fixed-size, lane-owned cursor.  A hook must not allocate a full encoded value merely to return
 // it: begin_save announces the exact payload size and read_save emits at most `capacity` bytes.
-// `offset` is maintained by the lane.  `lane[]` is opaque scratch for a collection iterator.
+// `offset` is maintained by the lane.
 struct SnapshotSaveCursor {
     const KvObj* object = nullptr;
     uint64_t offset = 0;
     uint64_t total = 0;
-    uintptr_t lane[4] = {};
+    uint32_t index = 0;
+    uint32_t logical = 0;  // byte offset in the current compact pack
+    uint64_t resume = 0;   // byte offset in the current wire element
+    const void* node = nullptr;
+
+    // Nested iterators (stream field dictionary or group maps) outlive a turn.
+    // Cancellation, early return and completion all release the same owner.
+    struct State {
+        virtual ~State() = default;
+    };
+    std::unique_ptr<State> state;
 };
 
 using SnapshotBeginSaveHook = SnapshotHookStatus (*)(const KvObj&, SnapshotSaveCursor&,
                                                      uint8_t& encoding);
 using SnapshotReadSaveHook = SnapshotHookStatus (*)(SnapshotSaveCursor&, uint8_t* destination,
                                                     size_t capacity, size_t& written);
+// `now_ms`: parts of the value with a deadline are over by this time (fields of a hash). 0: by the machine's clock.
 using SnapshotLoadHook = SnapshotHookStatus (*)(Slice key, uint8_t encoding, int64_t expire_at_ms,
                                                 Slice payload, const TypeLimits& limits,
-                                                KvObj*& result);
+                                                int64_t now_ms, KvObj*& result);
 
 struct SnapshotTypeHooks {
     SnapshotBeginSaveHook begin_save;
@@ -104,10 +127,22 @@ inline uint64_t snapshot_checksum(const uint8_t* p, size_t n) {
     return h;
 }
 
-// Streams one element's bytes into a bounded destination with resume support.  A hook keeps the
-// next element index in lane[0] and the byte position inside that element in lane[1]; per element
-// it resets pos (and resume for the first resumed element) and calls put() for each byte range.
-// put() returns false once the destination is full -- the walk must stop and record lane state.
+// The same over values that are in no buffer yet, lowest byte first.
+template <class... Words>
+inline uint64_t snapshot_checksum_words(Words... words) {
+    uint64_t h = 1469598103934665603ULL;
+    const auto add = [&h](uint64_t word) {
+        for (int i = 0; i < 8; i++, word >>= 8) {
+            h ^= word & 0xff;
+            h *= 1099511628211ULL;
+        }
+    };
+    (add(words), ...);
+    return h;
+}
+
+// Resume within an element. Advance the collection position only after all
+// its parts fit, including when the last part exactly fills the destination.
 struct SnapshotElementEmitter {
     uint8_t* dst;
     size_t cap;
@@ -115,6 +150,16 @@ struct SnapshotElementEmitter {
     uint64_t pos = 0;
     uint64_t resume = 0;
     bool full = false;
+    void next(uint64_t start) {
+        pos = 0;
+        resume = start;
+    }
+    SnapshotHookStatus finish(SnapshotSaveCursor& cursor, size_t& written) const {
+        cursor.resume = full ? pos : 0;
+        cursor.offset += out;
+        written = out;
+        return SnapshotHookStatus::Ok;
+    }
     bool put(const void* p, size_t n) {
         if (full) return false;
         const uint64_t start = pos, end = pos + n;

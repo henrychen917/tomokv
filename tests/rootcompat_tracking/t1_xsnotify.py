@@ -36,7 +36,7 @@ HINTED = ("if ARGV[2] == 'w' then redis.call('set', KEYS[1], ARGV[1]); "
 # is the script's four events then the rival's two, T is invalidated for both keys, and the final
 # pair is [rival, value]. Recorded as extra '<shape>_claimed' rows, checked like every shape.
 # TomoKV promises each command's events in its own order, not a global cross-client order
-# (`git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-notifyorder.md`: "No global cross-client order ... is claimed"): the rival's two
+# so the rival's two
 # events may interleave with the script's on the shared keyevent channel. "ordered events" here is
 # therefore: exactly those six frames, the script's four in program order and the rival's two in
 # order; whether the stream also equals Redis's interleaving is recorded (redis_order), not asserted.

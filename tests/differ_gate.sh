@@ -1,38 +1,32 @@
 #!/bin/bash
 # Full-tier differential matrix against the pinned vanilla Redis 7.4 oracle.
-# Usage: tests/differ_gate.sh TARGET_BIN TARGET_PORT ORACLE_PORT TARGET_CORES TARGET_RATIO
+# Usage: tests/differ_gate.sh TARGET_BIN TARGET_PORT ORACLE_PORT TARGET_CORES
 set -u
 # Match oracle collation on every target boot, including standalone equivalence.
 export LC_ALL=C
 cd "$(dirname "$0")/.."
+. tests/server_end.sh
 
 TARGET_BIN=${1:-${GATE_CANDIDATE_BINARY:-./build/tomokv}}
 TARGET_PORT=${2:-${GATE_PORT:-7899}}
 ORACLE_PORT=${3:-${GATE_DIFFER_ORACLE_PORT:-$((TARGET_PORT+1))}}
 TARGET_CORES=${4:-${GATE_CORES:-0-7}}
-TARGET_RATIO=${5:-${GATE_DIFFER_RATIO:-6:2}}
 # Correctness needs modest traffic. The standalone 0-7 server uses eight separate
 # load cores; the parent gate supplies its smaller, physically disjoint load slot.
 LOAD_CORES=${GATE_LOAD_CORES:-8-15}
 [ -z "${GATE_LOAD_CORES:-}" ] || taskset -pc "$GATE_LOAD_CORES" "$$" >/dev/null
-# TARGET GEOMETRY. `split` is the canonical production shape this matrix has always used: two
-# thread roles at TARGET_RATIO with the read-local lane disarmed. `armed-fused` boots the same
-# binary the other way -- one fused role, --read-local 1 -- because the whole read-local parse and
-# resolve arm is UNREACHABLE from the split boot, so a green canonical matrix says nothing about
-# it. The armed run adds a non-vacuity row for exactly that reason (see below) and skips the one
-# suite that requires the split geometry to mean anything.
-TARGET_GEOMETRY=${GATE_DIFFER_GEOMETRY:-split}
+TARGET_GEOMETRY=${GATE_DIFFER_GEOMETRY:-owner}
 case "$TARGET_GEOMETRY" in
-  split)       TARGET_SHAPE=(--ratio "$TARGET_RATIO");;
+  owner) TARGET_SHAPE=(--thread-mode fused --read-local 0);;
   armed-fused) TARGET_SHAPE=(--thread-mode fused --read-local 1);;
-  *) echo "unknown GATE_DIFFER_GEOMETRY: $TARGET_GEOMETRY (want split|armed-fused)" >&2; exit 2;;
+  *) echo "unknown GATE_DIFFER_GEOMETRY: $TARGET_GEOMETRY (want owner|armed-fused)" >&2; exit 2;;
 esac
 # The explicit engine applies to every target leg; the default matrix is unchanged.
 TARGET_NET_IO=${GATE_DIFFER_NET_IO:-uring}
 case "$TARGET_NET_IO" in epoll|uring) :;; *) echo 'invalid GATE_DIFFER_NET_IO' >&2; exit 2;; esac
 TARGET_SHAPE+=(--net-io "$TARGET_NET_IO")
 ORACLE_CORES=${GATE_DIFFER_ORACLE_CORES:-$TARGET_CORES}
-REDIS_ROOT=${REDIS74_ROOT:-/tmp/claude-1000/redis74}
+REDIS_ROOT=${REDIS74_ROOT:-/opt/redis74}
 ORACLE_BIN=${GATE_DIFFER_ORACLE_BIN:-$REDIS_ROOT/src/redis-server}
 REDIS_CLI=${GATE_DIFFER_REDIS_CLI:-$REDIS_ROOT/src/redis-cli}
 OUT=${GATE_DIFFER_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/gate-differ.XXXXXX")}
@@ -62,7 +56,7 @@ if [ -n "$PROOF_SUITES$PROOF_SEEDS" ] &&
 fi
 case "$PART" in
   all) ATOMICS=(0 1);;
-  split-0|split-1|armed-0|armed-1) ATOMICS=("${PART##*-}");;
+  owner-0|owner-1|armed-0|armed-1) ATOMICS=("${PART##*-}");;
   equivalence) ATOMICS=();;
   *) echo "unknown differential part: $PART" >&2; exit 2;;
 esac
@@ -137,7 +131,8 @@ stop_owned(){ # label pid port
       kill -KILL "$pid" 2>/dev/null
     fi
   fi
-  wait "$pid" 2>/dev/null
+  server_end "$pid"
+  [ $? != 124 ] || forced=1
   if ! port_free "$port"; then
     say "$label stop" "FAIL (port $port still listening)"
     return 1
@@ -158,7 +153,7 @@ quiet_stop(){ # exact owned pid only; used by the exit trap
       for _ in $(seq 1 100); do port_free "$port" && break; sleep 0.1; done
       port_free "$port" || kill -KILL "$pid" 2>/dev/null
     fi
-    wait "$pid" 2>/dev/null
+    server_end "$pid"
   fi
 }
 
@@ -249,7 +244,7 @@ else
   read -r -a EQUIVALENCE_SEEDS <<< "${SELECTED[1]}"
   MULTI_REPEATS=${SELECTED[2]}
   case "$PART:$TARGET_GEOMETRY" in
-    split-*:split|armed-*:armed-fused|equivalence:split) :;;
+    owner-*:owner|armed-*:armed-fused|equivalence:owner) :;;
     *) echo "differential part/geometry mismatch: $PART/$TARGET_GEOMETRY" >&2; exit 2;;
   esac
   [ ! -e "$OUT/legs.tsv" ] && [ ! -e "$OUT/complete.json" ] || {
@@ -370,14 +365,6 @@ for ATOMIC in "${ATOMICS[@]}"; do
 
   for SEED in "${SEEDS[@]}"; do
     for SUITE in "${SUITES[@]}"; do
-      # The cross-owner SORT suite asserts the 6:2 thread split out of INFO and refuses any other
-      # geometry, so under the fused boot it can only self-abort. It is fully covered by the split
-      # run above; skipping it here is a harness constraint, stated rather than hidden, and it is
-      # deliberately NOT counted as a pass.
-      if [ "$TARGET_GEOMETRY" = armed-fused ] && [ "$SUITE" = sort ]; then
-        say "differ sort (atomic=$ATOMIC seed=$SEED)" "SKIP (suite requires the split 6:2 geometry)"
-        continue
-      fi
       LEG="differ $SUITE (atomic=$ATOMIC seed=$SEED)"
       LEG_LOG="$OUT/$SUITE-a$ATOMIC-s$SEED.txt"
       if run_differ_leg "$SUITE" "$SEED" "$LEG_LOG"; then
@@ -440,11 +427,11 @@ ORACLE_ALIGNMENT=()
 # Atomic0/atomic1 must start identical default oracles, without the old intset=128 mask.
 if [ "$PART" != equivalence ]; then run_matrix || FAIL=$((FAIL+1)); fi
 # One existing differential gate row now also requires exact mode equivalence.
-# Keep every Redis leg above intact. The split job runs this once, after both
-# listeners close: its private target port is reused across all 16 cells.
+# Keep every Redis leg above intact. The owner job runs this once, after both
+# listeners close: its private target port is reused across all eight cells.
 # The armed job need not repeat the identical matrix. The new per-run seed also
 # rotates the equivalence stream; discovered counterexamples remain permanent.
-if { [ "$PART" = all ] && [ -z "$PROOF_SUITES" ] && [ "$TARGET_GEOMETRY" = split ]; } ||
+if { [ "$PART" = all ] && [ -z "$PROOF_SUITES" ] && [ "$TARGET_GEOMETRY" = owner ]; } ||
    [ "$PART" = equivalence ]; then
   EQUIVALENCE_FLAGS=()
   if [ "$PART" = all ]; then
@@ -456,13 +443,13 @@ PY
     EQUIVALENCE_SEEDS=("$EQUIVALENCE_SEED")
   else
     # The frozen list includes this run's rotating stream and every recorded failure of this
-    # generator. Every invocation executes all 16 cells; the fold rejects a missing stream.
+    # generator. Every invocation executes all eight cells; the fold rejects a missing stream.
     EQUIVALENCE_FLAGS=(--_single-seed)
   fi
   for EQUIVALENCE_SEED in "${EQUIVALENCE_SEEDS[@]}"; do
     EQ_OUT="$OUT/mode-equivalence"
     [ "$PART" = all ] || EQ_OUT="$OUT/mode-equivalence-$EQUIVALENCE_SEED"
-  if python3 tests/mode_equivalence.py "${EQUIVALENCE_FLAGS[@]}" --binary "$TARGET_BIN" --server-cpus "$TARGET_CORES" \
+  if python3 tests/fused_equivalence.py "${EQUIVALENCE_FLAGS[@]}" --binary "$TARGET_BIN" --server-cpus "$TARGET_CORES" \
       --load-cpus "$LOAD_CORES" --port "$TARGET_PORT" --net-io "$TARGET_NET_IO" --seed "$EQUIVALENCE_SEED" \
       --output "$EQ_OUT" >"$EQ_OUT.log" 2>&1; then
     say 'mode equivalence: all execution/knob combinations' 'ok (exact replies and mechanism witnesses)'

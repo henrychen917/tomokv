@@ -2,11 +2,16 @@
 """One expiry cut per logical operation. Usage: tests/expwide.py HOST PORT [MODE]
 
 A key deadline is the one mutation with no command behind it, so it is the one thing a fan-out
-cannot pin by taking a commit ticket.  Before this lane, every owner of a cross-shard command
+cannot pin by taking a commit ticket.  Before this change, every owner of a cross-shard command
 compared deadlines against its OWN executor's per-pass clock, so one operation could observe a key
 alive on one owner and elapsed on another -- a keyspace that existed at no instant.  Redis takes a
 single time snapshot per command, and a transaction or a script is one command, so every access
 inside it reads against that one instant.  This battery pins that behaviour.
+
+A transaction that writes and outlives a deadline has two right answers.  Redis blocks everybody
+until it is through, so all its keys are alive.  TomoKV serves other clients meanwhile, and they are
+told that the keys have ended; then the transaction starts over and finds all of them gone
+(docs/CORRECTNESS.md, rule 5).  No server may answer with some of each.
 
 MODES
   ``all``            the gate battery (default).  Runs unchanged against the vanilla redis oracle:
@@ -368,6 +373,9 @@ def test_transaction_family(conn):
                 check_true("S2 %s: the transaction really outlived the deadline" % name,
                            took >= DEADLINE_IN * 3,
                            "exec=%.0fms, deadline was %dms in" % (took, DEADLINE_IN))
+            if offset == DEADLINE_IN and reply == dead:
+                want = dead
+                NOTES.append("S2 %s: started over behind the deadline" % name)
             check("S2 %s %s" % (name, tag), reply, want)
 
     kk = tuple(keys)
@@ -414,6 +422,11 @@ def test_transaction_family(conn):
             check_true("S2 RENAME: EXEC started before the deadline it must pin", inside)
             check_true("S2 RENAME: the transaction really outlived the deadline",
                        took >= DEADLINE_IN * 3, "exec=%.0fms" % took)
+        if offset == DEADLINE_IN and isinstance(reply, RespError):
+            NOTES.append("S2 RENAME: started over behind the deadline")
+            check("S2 RENAME %s" % tag, reply, RespError("ERR no such key"))
+            check("S2 RENAME %s left the destination untouched" % tag, moved, b"d")
+            continue
         check("S2 RENAME %s" % tag, reply, b"OK")
         check("S2 RENAME %s moved the value" % tag, moved, b"v")
     (reply, moved), _, _ = rename_round(ELAPSED)

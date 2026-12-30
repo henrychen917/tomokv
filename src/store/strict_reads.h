@@ -14,22 +14,65 @@
 // covers creation, deletion, expiry, eviction and TTL membership for readers of
 // the whole owner scope. Nothing here is bumped by task starts, polls or
 // maintenance passes that change no key.
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <ctime>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "../base/slice.h"
+#include "atomic_mvcc.h"
 
 namespace tomo::order {
-inline constexpr unsigned kReadCollectAttempts = 2;
+// A strict read of a whole shard or by a script gets one optimistic attempt. If it does not stand,
+// the claimed path reads. For MGET, EXISTS and TOUCH see LeanOdds.
+inline constexpr unsigned kReadCollectAttempts = 1;
 inline constexpr int64_t kExpirySkewMarginMs = 2;
-inline int64_t read_wall_ms() {
-    timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
-}
+
+// The keys that units have read which are decided and which nobody can see yet: the prefix M has not come to
+// their ticket. Such a unit has given its claims back, so others write these keys again. A write that goes
+// straight into the table is seen at once, at any M, and that would be before the unit it comes after. So
+// a write to a key that stands here makes a version, with a ticket of its own, which is the later one
+// (docs/design/versions.md, "Behind a command that nobody sees yet"). Usually M is there before the claims go
+// back, and nothing gets here. By hash: a key that only shares it gets a version that nobody needs.
+class UnseenReads {
+    std::unordered_map<uint64_t, uint64_t> tickets_;  // by key, of the last unit
+    uint64_t whole_ = 0;                              // the same for every key of the shard
+    uint64_t last_ = 0;                               // the highest ticket here
+    uint64_t seen_ = 0;                               // where M was at the last look: what lies below is over
+    size_t kept_ = 0;                                 // how many keys the last look over all of them has left
+
+public:
+    // `seen`: where M is.
+    void note(uint64_t hash, uint64_t ticket, uint64_t seen) {
+        last_ = std::max(last_, ticket);
+        try {
+            uint64_t& last = tickets_[hash];
+            last = std::max(last, ticket);
+        } catch (const std::bad_alloc&) {
+            whole_ = std::max(whole_, ticket);
+        }
+        // M can lag behind for as long as units come. Each key is looked at twice at most.
+        if (tickets_.size() <= 2 * kept_) return;
+        std::erase_if(tickets_, [&](const auto& key) { return key.second <= seen; });
+        kept_ = tickets_.size();
+    }
+    void note_all(uint64_t ticket) { last_ = whole_ = std::max(last_, ticket); }
+    bool holds(uint64_t hash) const {
+        if (whole_ > seen_) return true;
+        const auto key = tickets_.find(hash);
+        return key != tickets_.end() && key->second > seen_;
+    }
+    // M has come to `seen`. True: nothing is left.
+    bool forget(uint64_t seen) {
+        seen_ = seen;
+        if (last_ > seen) return false;
+        *this = {};
+        return true;
+    }
+};
 
 // Owner-local change marks, out of line (one pointer in the store sidecar's
 // reserved census words). Only the shard owner reads or writes them; they move
@@ -82,6 +125,9 @@ struct KeyMarks {
         late_count = 0;
     }
 #endif
+    // Behind the words that others read.
+    UnseenReads unseen;
+    Looks looks;  // of the units that stand in `unseen`, for the next reads of their connections
 };
 static_assert(std::atomic_ref<uint64_t>::required_alignment <= alignof(uint64_t));
 
@@ -104,6 +150,7 @@ struct LeanGroup {
     int64_t now = 0;                  // the participant's expiry instant (cut and watermark)
     uint8_t owner_check = 0;          // an undecided version, field TTLs or no marks: owner validation
     uint8_t versioned = 0;            // MKOPT3: some key of the group had a version record
+    uint8_t above = 0;                // some key was found above the cut (resolved_above)
 };
 // MKOPT: the parse loop asks xshard_prepare for a lean strict reader (IO thread only).
 inline thread_local bool strict_lean_request = false;
@@ -125,8 +172,28 @@ inline thread_local bool resolved_versioned = false;
 // lookup that may not reach the resolver.
 inline thread_local bool resolved_undecided = false;
 inline thread_local uint64_t resolved_horizon = UINT64_MAX;
-// MKOPT3 item 2: optimistic lean attempts before the claim fallback (prototype A had 2).
+// The ticket of what the last resolve returned, if the reader's cut does not cover it, otherwise 0. The
+// reader's connection has written that version, or has changed it, so it finds it at any cut. Whoever
+// reads several keys has to see M there first (docs/design/versions.md, "Behind a write of its own").
+inline thread_local uint64_t resolved_above = 0;
+// A lean read (MGET, EXISTS, TOUCH) whose check fails can be collected again, or read under claims.
+// To collect again costs one collection. The claims cost about four, because they also hold up the
+// writers of these keys. If a collection fails with probability p, it takes 1/(1-p) of them until one
+// stands. So collecting again pays while p is below 3/4, which each worker estimates from the reads
+// it coordinates. Three repeats are the limit: by then at least two of three reads are through even
+// at that p, and no read starves.
+//
+// MGET and MSET of 8 keys 1:1 in strict order over 8,192 keys, 16 workers, 256 connections: with
+// claims after the first failure 29% of the reads took them and the total was 29% lower than with
+// three repeats, where 4% did.
 inline constexpr unsigned kLeanAttempts = 4;
+struct LeanOdds {
+    static constexpr uint32_t kOne = 1u << 16;
+    uint32_t failing = 0;  // p in units of 1/kOne, over about the last 32 collections
+    void note(bool failed) { failing += ((failed ? kOne : 0) >> 5) - (failing >> 5); }
+    bool again(unsigned attempts) const { return attempts < kLeanAttempts && failing < kOne / 4 * 3; }
+};
+inline thread_local LeanOdds lean_odds;
 // WIN19: the key-count threshold of the STRICT14 LEANWIN admission window. A lean reader with
 // fewer keys than this bypasses the window entirely (no slot, no window test, no cut FIFO); a
 // reader with at least this many keys takes an admission-only slot. A bypassing reader holds no
@@ -148,10 +215,9 @@ inline constexpr unsigned kLeanGroupsPerConnection = 2;
 // around prepare_commands) for a one-shard probe of this shard instead of the all-owner census;
 // -1: none. The participant probes random slots at its read cut in one owner invocation
 // (FlatStore::random_probe): a visible key is a one-instant answer of that owner event; a miss
-// fails the attempt (never a nil answer), and the claimed census attempt answers after the
-// optimistic attempts (kReadCollectAttempts) missed: the full walk, which also answers nil.
+// fails the attempt (never a nil answer), and the claimed census attempt answers next: the
+// full walk, which also answers nil.
 inline thread_local int32_t strict_random_probe_shard = -1;
-inline constexpr uint32_t kStrictRandomProbes = 64;
 
 // A lookup bumps its key's mark unless the executing context is a declared
 // read (a strict collection or validation, or the owner executing a command
@@ -182,15 +248,23 @@ struct VisibleRead {
     uint8_t ns;
     std::string key;
 };
+// The count that a PFCOUNT found and the value does not keep yet.
+struct ReadCardinality {
+    uint64_t hash, mark, count;
+    const void* value;
+    uint8_t ns;
+    std::string key;
+};
 struct ReadCollect {
     const void* store = nullptr;
     uint64_t cut = 0;
     uint64_t membership = 0;
     uint64_t epoch = 0;
-    uint64_t ttl_count = 0;      // key TTL count at first entry (F5)
+    uint64_t ttl_count = 0;      // key TTL count at first entry
     uint64_t field_ttl_count = 0; // field TTL count at first entry
     uint32_t invocations = 0;
     int64_t now = 0;
+    uint64_t above = 0;           // the highest resolved_above of its reads
     bool started = false;
     bool failed = false;
     bool validated = false;
@@ -200,13 +274,22 @@ struct ReadCollect {
     bool broad = false;          // observes the whole owner scope (KEYS, DBSIZE, ...)
     bool had_records = false;    // MVCC records present at first entry
     std::vector<VisibleRead> reads;
+    std::vector<ReadCardinality> cardinalities;
     // Reuse capacity across attempts; keys within the SSO bound never allocate.
     void reset_attempt() {
         store = nullptr; cut = 0; membership = 0; epoch = 0; ttl_count = 0; field_ttl_count = 0;
-        invocations = 0; now = 0;
+        invocations = 0; now = 0; above = 0;
         started = failed = validated = collected = expiry_hold = had_records = false;
         recording = true;
         reads.clear();
+        cardinalities.clear();
+    }
+    void note_cardinality(uint64_t hash, Slice key, const void* value, uint64_t count,
+                          uint64_t mark) {
+        try {
+            cardinalities.push_back({hash, mark, count, value, static_cast<uint8_t>(key.ns),
+                                     std::string(key.p, key.n)});
+        } catch (...) {}  // the next PFCOUNT counts again
     }
 };
 inline thread_local ReadCollect* read_collect = nullptr;
@@ -225,5 +308,6 @@ inline void observe_read(const void* store, uint64_t hash, Slice key, const void
         collect->reads.push_back({hash, cut, mark, ticket, reinterpret_cast<uintptr_t>(value),
                                   static_cast<uint8_t>(key.ns), std::string(key.p, key.n)});
     } catch (...) { collect->failed = true; }
+    if (resolved_above > collect->above) collect->above = resolved_above;
 }
 } // namespace tomo::order

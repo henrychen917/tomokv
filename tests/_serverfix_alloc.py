@@ -64,7 +64,9 @@ class Trace:
             parts = line.split()
             if parts[0] == 'N':
                 stack = ''.join(symbols.get(a, '') for a in parts[3:])
-                if pattern.search(stack):
+                # Whoever allocates, not whoever has called it: every timed command runs below the slow log's timer.
+                nearest = next((l for l in stack.split('\n') if 'tomo' in l and not l.startswith('/')), '')
+                if pattern.search(nearest):
                     entry = dict(size=int(parts[2]), stack=stack)
                     live[parts[1]] = entry
                     allocations.append(entry)

@@ -19,8 +19,6 @@ static_assert(tomo::cfg_default_shards(2) == 16);
 static_assert(tomo::cfg_default_shards(16) == 128);
 static_assert(tomo::cfg_default_shards(32) == 256);
 static_assert(tomo::cfg_default_shards(UINT32_MAX) == 256);
-static_assert(tomo::flip_fingerprint_window(false) == 0);
-static_assert(tomo::flip_fingerprint_window(true) == 100);
 
 namespace {
 
@@ -48,7 +46,8 @@ struct StderrSilencer {
     }
 };
 
-std::string rejection_text(std::initializer_list<const char*> values, bool validate = false, bool file = false) {
+std::string rejection_text(std::initializer_list<const char*> values, bool validate = false,
+                           bool file = false) {
     std::FILE* capture = std::tmpfile();
     if (!capture) fail("tmpfile for stderr capture failed");
     const int saved_stderr = ::dup(STDERR_FILENO);
@@ -117,13 +116,13 @@ void documented_example() {
     tomo::ConfigParseState state;
     if (tomo::parse_config_file(storage, line_ends, config, state, "docs-example") !=
             tomo::kConfigParsed ||
-        tomo::parse_config_args({"--ratio", "6:2", "--dir", "/tmp"}, config, state, 2,
-                                "docs-example") != tomo::kConfigParsed ||
+        tomo::parse_config_args({"--dir", "/tmp"}, config, state, 2, "docs-example") !=
+            tomo::kConfigParsed ||
         tomo::validate_config(config) != tomo::kConfigParsed)
         fail("documented config example must parse and validate");
-    if (config.thread_mode != tomo::ThreadMode::Split || config.port != 6399 ||
+    if (config.thread_mode != tomo::ThreadMode::Fused || config.port != 6399 ||
         config.shards != 16 || config.read_local || config.reorder || config.key_lb != 1 ||
-        config.client_lb != 0 || config.slowlog_log_slower_than != 10000 ||
+        config.client_lb != 1 || config.slowlog_log_slower_than != 10000 ||
         tomo::cfg_save_schedule_string(config.save) != "3600 1 300 100 60 10000")
         fail("documented config example posture differs");
     cpu_set_t allowed;
@@ -138,11 +137,10 @@ void documented_example() {
     if (count != 8) fail("example needs eight permitted fixture CPUs");
     tomo::Topology topology;
     tomo::Placement placement;
-    if (!topology.declare(cpus.c_str()) ||
-        !placement.build_even(topology, config.even_ifid, config.even_ex) ||
+    if (!topology.declare(cpus.c_str()) || !placement.build_fused(topology, nullptr) ||
         !placement.assign_shard_homes(config.shards, config.shard_home))
         fail("documented config example placement must resolve");
-    std::puts("PASS documented config example: parser, defaults, 6:2 placement, 16 shards");
+    std::puts("PASS documented config example: parser, defaults, fused placement, 16 shards");
 }
 
 }  // namespace
@@ -241,48 +239,13 @@ void authfix_parser() {
 
 static void writeback_time_grammar() {
     using namespace tomo;
-    if (Config{}.wb_policy != 2) fail("default writeback policy is not IF/ID groups");
-    for (const char* value : {"0", "1", "2"}) {
-        Config cfg; ConfigParseState state;
-        if (parse_config_args({"--wb-policy", value}, cfg, state, 2, "test") != kConfigParsed ||
-            cfg.wb_policy != std::atoi(value)) fail("writeback policy grammar");
-    }
-    (void)rejection_text({"--wb-throughput-budget-pct", "1"}); // retired policy-2 estimator knob
-    for (const char* value : {"-1", "3", "02", "+2", ""}) (void)rejection_text({"--wb-policy", value});
-    if (Config{}.wb_small_pipe != 64 || Config{}.wb_complete_wait_us != -1 || sizeof(Config) != 624)
-        fail("writeback defaults/layout");
-    for (const char* retired : {"--read-local-order", "--read-local-hash"})
-        for (const char* value : {"-1", "0", "1", "2", "256"})
-            for (bool file : {false, true})
-                (void)rejection_text({retired, value}, false, file);
-    for (const char* value : {"-1", "0", "1", "200", "2147483647"}) {
-        Config cfg; ConfigParseState state;
-        std::vector<std::string> storage = {"--wb-complete-wait-us", value};
-        if (parse_config_file(storage, {2}, cfg, state, "wb-time") != kConfigParsed ||
-            cfg.wb_complete_wait_us != std::stoll(value)) fail("writeback wait file grammar");
-        if (parse_config_args({"--wb-complete-wait-us", "17"}, cfg, state, 2, "test") != kConfigParsed ||
-            cfg.wb_complete_wait_us != 17) fail("writeback wait CLI override");
-    }
-    for (const char* value : {"-2", "-0", "+1", "01", "00", "1.0", "1us", "auto", "", " 1", "1 ",
-                             "2147483648", "18446744073709551616"})
-        (void)rejection_text({"--wb-complete-wait-us", value});
-    (void)rejection_text({"--wb-complete-wait-us"});
-    for (const char* legacy : {"0", "1", "3", "255"}) {
-        for (bool new_first : {false, true}) {
-            Config cfg; ConfigParseState state;
-            const std::vector<const char*> args = new_first
-                ? std::vector<const char*>{"--wb-complete-wait-us", "19", "--wb-complete-visits", legacy}
-                : std::vector<const char*>{"--wb-complete-visits", legacy, "--wb-complete-wait-us", "19"};
-            if (parse_config_args(args, cfg, state, 1, "file") != kConfigParsed ||
-                cfg.wb_complete_wait_us != 19) fail("explicit time overrides legacy in either order");
-            if (parse_config_args({"--wb-complete-visits", legacy}, cfg, state, 2, "CLI") != kConfigParsed ||
-                cfg.wb_complete_wait_us != (std::string(legacy) == "0" ? 0 : -1))
-                fail("CLI legacy overrides file time");
-            if (parse_config_args({"--wb-complete-wait-us", "-1", "--wb-complete-visits", "0"},
-                                  cfg, state, 2, "CLI") != kConfigParsed || cfg.wb_complete_wait_us != -1)
-                fail("explicit auto supersedes legacy zero");
-        }
-    }
+    static_assert(sizeof(Config) == 624);
+    for (const char* retired :
+         {"--read-local-order", "--read-local-hash", "--wb-policy", "--wb-complete-wait-us",
+          "--wb-small-pipe", "--wb-complete-visits", "--wb-throughput-budget-pct",
+          "--uring-recv-ring", "--pass-requests"})
+        for (const char* value : {"-1", "0", "1", "2", "256", "02", "+2", ""})
+            for (bool file : {false, true}) (void)rejection_text({retired, value}, false, file);
 }
 
 int main(int argc, char** argv) {
@@ -571,18 +534,11 @@ int main(int argc, char** argv) {
     if (network_default.net_io != tomo::NetIoEngine::Uring) fail("net-io default is not uring");
     for (const char* name : {"uring-recv-ring", "pass-requests"}) {
         const int index = tomo::cfg_process_find(tomo::Slice(name));
-        if (index < 0 || std::strcmp(tomo::cfg_process_value(network_default, index), "-1"))
-            fail("receive control default is not auto");
-        tomo::Config disabled;
-        tomo::ConfigParseState state;
-        const std::string flag = std::string("--") + name;
-        if (tomo::parse_config_args({flag.c_str(), "0"}, disabled, state, 2, "test") !=
-                tomo::kConfigParsed || std::strcmp(tomo::cfg_process_value(disabled, index), "0"))
-            fail("explicit zero did not disable the receive control");
+        if (index >= 0) fail("retired receive setting still visible");
     }
 
     tomo::Config thread_default;
-    if (thread_default.thread_mode != tomo::ThreadMode::Split) fail("thread default is not 2s");
+    if (thread_default.thread_mode != tomo::ThreadMode::Fused) fail("thread default is not 1s");
     auto parses_threads = [](std::initializer_list<const char*> values, tomo::ThreadMode mode) {
         tomo::Config cfg;
         tomo::ConfigParseState state;
@@ -590,9 +546,8 @@ int main(int argc, char** argv) {
         return tomo::parse_config_args(args, cfg, state, 2, "test") == tomo::kConfigParsed &&
                tomo::validate_config(cfg) == tomo::kConfigParsed && cfg.thread_mode == mode;
     };
-    if (!parses_threads({"--thread-mode", "2s"}, tomo::ThreadMode::Split) ||
+    if (!rejects({"--thread-mode", "2s"}) || !rejects({"--thread-mode", "split"}) ||
         !parses_threads({"--thread-mode", "1s"}, tomo::ThreadMode::Fused) ||
-        !parses_threads({"--thread-mode", "split"}, tomo::ThreadMode::Split) ||
         !parses_threads({"--thread-mode", "fused"}, tomo::ThreadMode::Fused))
         fail("thread-mode grammar/aliases differ");
     if (!rejects({"--thread-mode", "two-stage"}) || !rejects({"--genthread-schedule", "streams0"}))
@@ -600,12 +555,18 @@ int main(int argc, char** argv) {
     for (const char* name : {"--overlap", "--x-overlap", "--thread-pipeline"}) {
         const std::string expected = std::string("unknown argument '") + name + "' (see --help)\n";
         for (const char* value : {"0", "1", "2", "-1", "yes", ""})
-            for (const char* mode : {"1s", "2s"})
+            for (const char* mode : {"1s", "fused"})
                 if (rejection_text({"--thread-mode", mode, name, value}) != expected ||
                     rejection_text({name, value, "--thread-mode", mode}) != expected)
                     fail("removed scheduling knob did not use ordinary unknown-option rejection");
         if (rejection_text({name}) != expected)
             fail("removed scheduling knob without argument was accepted");
+    }
+    for (const char* name : {"ratio", "flip-auto", "wb-policy", "key-lb-damping"}) {
+        const std::string text = rejection_text({(std::string("--") + name).c_str(), "0"});
+        if (text.find(std::string("unknown argument '--") + name + "' (see --help)\n") ||
+            text.find(std::string("'") + name + "' ended with TomoKV 1.2.") == std::string::npos)
+            fail("an option of 1.2 is not named as such");
     }
     if (!parses_threads({"--thread-mode", "1s", "--net-io", "epoll"}, tomo::ThreadMode::Fused))
         fail("owner prefetch rejected the ordinary fused engine");
@@ -635,17 +596,13 @@ int main(int argc, char** argv) {
         };
         return tomo::parse_config_args(args, cfg, state, 2, "test") == tomo::kConfigParsed &&
                tomo::validate_config(cfg) == tomo::kConfigParsed &&
-               cfg.thread_mode == ((!std::strcmp(mode, "1s") || !std::strcmp(mode, "fused"))
-                                       ? tomo::ThreadMode::Fused
-                                       : tomo::ThreadMode::Split) &&
+               cfg.thread_mode == tomo::ThreadMode::Fused &&
                cfg.reorder == static_cast<uint32_t>(std::atoi(reorder)) &&
                cfg.read_local == static_cast<uint32_t>(*lane - '0');
     };
-    for (const char* mode : {"1s", "2s", "fused", "split"})
+    for (const char* mode : {"1s", "fused"})
         for (const char* lane : {"0", "1"})
             for (const char* reorder : {"0", "1"}) {
-                if ((!std::strcmp(mode, "2s") || !std::strcmp(mode, "split")) && (*lane == '1' || *reorder == '1'))
-                    continue;
                 if (!parses_read_local_cell(mode, lane, reorder, "uring"))
                     fail("read-local/reorder boot cell was rejected");
                 StderrSilencer quiet;
@@ -661,7 +618,7 @@ int main(int argc, char** argv) {
         if (!rejects({"--strict-order", bad})) fail("invalid strict-order accepted");
     if (!rejects({"--strict-order"})) fail("missing strict-order accepted");
     for (const char* strict : {"0", "1"})
-        for (const char* mode : {"1s", "2s"})
+        for (const char* mode : {"1s", "fused"})
             for (const char* lane : {"0", "1"})
                 for (const char* ro : {"0", "1"})
                     for (const char* atomic : {"0", "1"})
@@ -671,10 +628,11 @@ int main(int argc, char** argv) {
                             tomo::ConfigParseState state;
                             const std::vector<const char*> args = {
                                 "--strict-order", strict, "--thread-mode", mode,
-                                "--read-local", lane, "--reorder", ro,
-                                "--atomic", atomic, "--net-io", engine};
+                                "--read-local",   lane,   "--reorder",     ro,
+                                "--atomic",       atomic, "--net-io",      engine};
                             StderrSilencer quiet;
-                            if (tomo::parse_config_args(args, cfg, state, 2, "strict") != tomo::kConfigParsed ||
+                            if (tomo::parse_config_args(args, cfg, state, 2, "strict") !=
+                                    tomo::kConfigParsed ||
                                 tomo::validate_config(cfg) != tomo::kConfigParsed ||
                                 cfg.strict_order != static_cast<unsigned>(*strict - '0'))
                                 fail("strict-order supported configuration rejected");
@@ -685,7 +643,8 @@ int main(int argc, char** argv) {
         std::vector<std::string> args{"--strict-order", "1"};
         std::vector<size_t> ends{2};
         if (tomo::parse_config_file(args, ends, cfg, state, "test") != tomo::kConfigParsed ||
-            cfg.strict_order != 1) fail("strict-order config-file key rejected");
+            cfg.strict_order != 1)
+            fail("strict-order config-file key rejected");
         cfg.strict_order = 2;
         StderrSilencer quiet;
         if (tomo::validate_config(cfg) != tomo::kConfigError)
@@ -712,55 +671,16 @@ int main(int argc, char** argv) {
             fail("programmatic reorder 2 was accepted");
     }
 
-    // A longer observation interval with proportionally more traffic must preserve the
-    // samples-per-decision target; transfer pacing must respond to measured cost.
-    for (uint32_t owners : {2u, 4u, 8u, 16u, 32u, 64u}) {
-        tomo::LbAutotune sampled_lb;
-        sampled_lb.last_fold_ns = 1;
-        sampled_lb.observe_visits(4096 * owners, 1000000001, owners);
-        const uint32_t sampled_rate = sampled_lb.sample_rate.load();
-        sampled_lb.observe_visits(8192 * owners, 3000000001, owners);
-        if (sampled_rate != 3 || sampled_lb.sample_rate.load() != sampled_rate)
-            fail("LB per-owner sampling resolution depends on owner count or interval");
-    }
-    if (tomo::LbAutotune::sample_every(4096, 1000, 3000) != 3)
-        fail("FLIP no longer uses its existing global decision budget");
-    tomo::LbAutotune slow_lb, fast_lb;
-    if (slow_lb.move_cap(16) != 1 || slow_lb.cooldown_ms() == 0)
-        fail("LB bootstrap cannot move or has no observation cooldown");
-    slow_lb.note_transfer(1200000000, 1);
-    fast_lb.note_transfer(1000000, 1);
-    if (slow_lb.move_cap(16) >= fast_lb.move_cap(16) ||
-        slow_lb.cooldown_ms() <= fast_lb.cooldown_ms())
-        fail("LB pacing does not track completed transfer cost");
-    tomo::LbAutotune::QuietJitter noise;
-    for (double sample : {10.0, 11.0, 10.0, 11.0}) noise.observe(sample);
-    if (noise.band() != std::max(2.0, tomo::LbAutotune::sampling_floor(2)))
-        fail("LB band is not floored measured quiet jitter");
-    noise.observe(40.0);
-    if (noise.band() != std::max(2.0, tomo::LbAutotune::sampling_floor(2)))
-        fail("an excursion widened its own LB band");
-
     tomo::Config lb_defaults;
-    if (lb_defaults.key_lb_damping != -1) fail("key damping default is not auto");
-    for (const char* value : {"-1", "0", "1", "3", "2147483647"}) {
-        tomo::Config lb;
-        tomo::ConfigParseState state;
-        if (tomo::parse_config_args({"--key-lb-damping", value}, lb, state, 1, "conf") !=
-                tomo::kConfigParsed ||
-            std::to_string(lb.key_lb_damping) != value)
-            fail("key damping canonical integer grammar");
-        if (tomo::parse_config_args({"--key-lb-damping", "0"}, lb, state, 2, "cli") !=
-                tomo::kConfigParsed ||
-            lb.key_lb_damping != 0)
-            fail("key damping CLI override");
-    }
+    for (const char* value : {"-1", "0", "1", "3", "2147483647"})
+        for (bool file : {false, true})
+            (void)rejection_text({"--key-lb-damping", value}, false, file);
     for (const char* value : {"-2", "2147483648", "1x", "yes", "", "+1", "01", "-0", " 1"})
         if (!rejects({"--key-lb-damping", value})) fail("invalid key damping grammar accepted");
     if (!rejects({"--key-lb-damping"})) fail("missing key damping level accepted");
-    if (lb_defaults.key_lb != 1 || lb_defaults.client_lb != 0)
-        fail("LB defaults must enable keys and disable clients");
-    for (const char* mode : {"1s", "2s"})
+    if (lb_defaults.key_lb != 1 || lb_defaults.client_lb != 1)
+        fail("LB defaults must enable keys and clients");
+    for (const char* mode : {"1s", "fused"})
         for (const char* key : {"0", "1"})
             for (const char* client : {"0", "1"}) {
                 tomo::Config lb;
@@ -802,21 +722,20 @@ int main(int argc, char** argv) {
     tomo::Topology topology;
     if (!topology.declare(domain.c_str())) fail("could not declare placement fixture");
     tomo::Placement placement;
-    if (!placement.build_even(topology, 1, 3) || !placement.assign_shard_homes(4))
+    if (!placement.build_fused(topology, nullptr) || !placement.assign_shard_homes(4))
         fail("default shard homes rejected");
     for (uint32_t sid = 0; sid < 4; sid++)
-        if (placement.shard_home(sid) != 1 + sid % 3)
+        if (placement.shard_home(sid) != sid % 4)
             fail("default shard homes are not round-robin over executors");
-    if (!placement.assign_shard_homes(4, "0:1,1:1,2:2,3:2") || placement.ex_threads().size() != 3)
+    if (!placement.assign_shard_homes(4, "0:1,1:1,2:2,3:2") || placement.ex_threads().size() != 4)
         fail("manual shard homes rejected an empty filler executor");
     for (uint32_t sid = 0; sid < 4; sid++)
         if (placement.shard_home(sid) != 1 + sid / 2)
             fail("manual shard homes were silently replaced by default ownership");
     {
         StderrSilencer quiet;
-        for (const char* map :
-             {"", "0:1", "0:1,1:1,2:2,2:2", "0:0,1:1,2:2,3:2", "0:4,1:1,2:2,3:2", "0:1,1:1,2:2,4:2",
-              "0:1,1:1,2:2,3:2,", "0:1,1:1,2:2,3:2x", "0:1,1:1,2:2,3:4294967296"})
+        for (const char* map : {"", "0:1", "0:1,1:1,2:2,2:2", "0:4,1:1,2:2,3:2", "0:1,1:1,2:2,4:2",
+                                "0:1,1:1,2:2,3:2,", "0:1,1:1,2:2,3:2x", "0:1,1:1,2:2,3:4294967296"})
             if (placement.assign_shard_homes(4, map)) fail("invalid shard-home map accepted");
     }
     if (!placement.build_fused(topology, nullptr) ||
@@ -881,20 +800,9 @@ int main(int argc, char** argv) {
         tomo::persistence_engine(network) != tomo::PersistIoEngine::Normal)
         fail("persistence does not follow the network engine");
 
-    tomo::Config flipctl;
-    tomo::ConfigParseState flipctl_state;
-    const std::vector<const char*> flipctl_args = {
-        "--flip-auto",
-        "1",
-    };
-    if (tomo::parse_config_args(flipctl_args, flipctl, flipctl_state, 2, "test") !=
-            tomo::kConfigParsed ||
-        flipctl.flip_auto != 1)
-        fail("flip controller knob grammar or zero off posture differs");
-    tomo::Config flipctl_default;
-    if (flipctl_default.flip_auto != 0) fail("flip controller defaults differ");
-    if (!rejects({"--flip-auto", "2"}) || !rejects({"--flip-auto", "yes"}))
-        fail("invalid flip controller knob grammar was accepted");
+    for (const char* value : {"0", "1", "2", "yes"})
+        if (!rejects({"--flip-auto", value})) fail("retired controller option accepted");
+    if (!rejects({"--ratio", "6:2"})) fail("retired ratio accepted");
 
     tomo::Config missing_ca;
     tomo::ConfigParseState missing_ca_state;
@@ -910,69 +818,29 @@ int main(int argc, char** argv) {
             fail("client-auth TLS boot without a CA was accepted");
     }
 
-    const std::string refusal = "--read-local 1 requires --thread-mode 1s\n";
-    if (rejection_text({"--read-local", "1"}, true) != refusal ||
-        rejection_text({"--read-local", "1", "--thread-mode", "2s"}, true) != refusal)
-        fail("split local-read refusal differs");
     for (const char* mode : {"1s", "fused"}) {
         tomo::Config cfg;
         tomo::ConfigParseState state;
-        if (tomo::parse_config_args({"--read-local", "1", "--thread-mode", mode},
-                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+        if (tomo::parse_config_args({"--read-local", "1", "--thread-mode", mode}, cfg, state, 2,
+                                    "test") != tomo::kConfigParsed ||
             tomo::validate_config(cfg) != tomo::kConfigParsed)
             fail("fused local reads refused");
     }
-    {
+    for (const char* mode : {"1s", "fused"}) {
         tomo::Config cfg;
         tomo::ConfigParseState state;
-        std::vector<std::string> storage = {"--read-local", "1", "--thread-mode", "split"};
-        std::vector<size_t> ends = {2, 4};
-        StderrSilencer quiet;
-        if (tomo::parse_config_file(storage, ends, cfg, state, "droprl2s") != tomo::kConfigParsed ||
-            tomo::validate_config(cfg) != tomo::kConfigError)
-            fail("conf-file split local reads accepted");
-        if (tomo::parse_config_args({"--thread-mode", "1s"}, cfg, state, 2, "test") !=
-                tomo::kConfigParsed || tomo::validate_config(cfg) != tomo::kConfigParsed)
-            fail("CLI fused override of conf-file refused");
-    }
-    const std::string reorder_refusal = "--reorder 1 requires --thread-mode 1s\n";
-    if (rejection_text({"--reorder", "1"}, true) != reorder_refusal ||
-        rejection_text({"--reorder", "1", "--thread-mode", "2s"}, true) != reorder_refusal)
-        fail("split reorder refusal differs");
-    if (rejection_text({"--thread-mode", "2s", "--reorder", "1"}, true) != reorder_refusal)
-        fail("reverse-order split reorder refusal differs");
-    if (rejection_text({"--reorder", "1", "--thread-mode", "2s"}, true, true) != reorder_refusal ||
-        rejection_text({"--thread-mode", "2s", "--reorder", "1"}, true, true) != reorder_refusal ||
-        rejection_text({"--reorder", "1"}, true, true) != reorder_refusal)
-        fail("conf-file reorder refusal text differs");
-    for (const char* mode : {"1s", "2s", "split"}) {
-        tomo::Config cfg;
-        tomo::ConfigParseState state;
-        if (tomo::parse_config_args({"--thread-mode", mode, "--reorder", "0"},
-                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+        if (tomo::parse_config_args({"--thread-mode", mode, "--reorder", "0"}, cfg, state, 2,
+                                    "test") != tomo::kConfigParsed ||
             tomo::validate_config(cfg) != tomo::kConfigParsed)
             fail("reorder zero refused");
     }
     for (const char* mode : {"1s", "fused"}) {
         tomo::Config cfg;
         tomo::ConfigParseState state;
-        if (tomo::parse_config_args({"--reorder", "1", "--thread-mode", mode},
-                                   cfg, state, 2, "test") != tomo::kConfigParsed ||
+        if (tomo::parse_config_args({"--reorder", "1", "--thread-mode", mode}, cfg, state, 2,
+                                    "test") != tomo::kConfigParsed ||
             tomo::validate_config(cfg) != tomo::kConfigParsed)
             fail("fused reorder refused");
-    }
-    {
-        tomo::Config cfg;
-        tomo::ConfigParseState state;
-        std::vector<std::string> storage = {"--reorder", "1", "--thread-mode", "split"};
-        std::vector<size_t> ends = {2, 4};
-        StderrSilencer quiet;
-        if (tomo::parse_config_file(storage, ends, cfg, state, "reordersplit") != tomo::kConfigParsed ||
-            tomo::validate_config(cfg) != tomo::kConfigError)
-            fail("conf-file split reorder accepted");
-        if (tomo::parse_config_args({"--thread-mode", "1s"}, cfg, state, 2, "test") !=
-                tomo::kConfigParsed || tomo::validate_config(cfg) != tomo::kConfigParsed)
-            fail("CLI fused override of conf-file refused");
     }
     return 0;
 }

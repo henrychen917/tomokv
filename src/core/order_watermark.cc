@@ -312,7 +312,7 @@ void Iop::note_wait(unsigned owner, uint64_t us) {
     value.store(value.load(relaxed) + 1, relaxed);
 }
 void Iop::parked(unsigned owner, size_t count, uint64_t client, uint64_t op,
-                 uint32_t dispatched, const char* command) {
+                 uint64_t dispatched, const char* command) {
     auto& row = owners_[owner];
     {
         std::lock_guard guard(row.mutex);
@@ -334,11 +334,11 @@ void Iop::watchdog(unsigned owner) {
     if (now - row.last_log_us < 1000000) return;
     std::lock_guard guard(row.mutex);
     const auto& oldest = row.oldest;
-    const uint32_t age = uint32_t(now) - oldest.dispatched;
+    const auto age = now - std::min(now, oldest.dispatched);
     if (oldest.op == none || age < 100000) return;
     row.last_log_us = now;
-    std::fprintf(stderr, "strict IOP stall: age_us=%u client=%llu op=%llu command=%s owner=%u\n",
-        age, (unsigned long long)oldest.client, (unsigned long long)oldest.op,
+    std::fprintf(stderr, "strict IOP stall: age_us=%llu client=%llu op=%llu command=%s owner=%u\n",
+        (unsigned long long)age, (unsigned long long)oldest.client, (unsigned long long)oldest.op,
         oldest.command ? oldest.command : "none", owner);
 }
 bool Iop::held(uint64_t client, uint32_t shard) const {
@@ -381,13 +381,13 @@ std::string Iop::info() const {
     }
     uint64_t gated = 0, peak = 0, max_age = 0, client = 0, op = none, owner = 0;
     const char* command = "none";
-    const uint32_t now = static_cast<uint32_t>(clock_us());
+    const auto now = clock_us();
     for (unsigned id = 0; id < threads_; ++id) {
         const auto& row = owners_[id];
         gated += row.gated.load(relaxed); peak += row.peak.load(relaxed);
         std::lock_guard guard(row.mutex);
         const auto& oldest = row.oldest;
-        const uint32_t age = now - oldest.dispatched;
+        const auto age = now - std::min(now, oldest.dispatched);
         if (row.gated.load(relaxed) && oldest.op != none && (op == none || age > max_age)) {
             max_age = age; client = oldest.client; op = oldest.op; owner = id;
             command = oldest.command ? oldest.command : "none";
@@ -410,11 +410,12 @@ std::string Iop::info() const {
 namespace tomo {
 void Server::ord_configure(unsigned count) {
     order::retire_cut = {}; // no retirement authorization survives into a new server
+    CommandClock::bind(commit_seq_, atomic_commit_safe_, strict_iop_.m_hold());
     strict_iop_.configure(count, [](void* arg, unsigned from, unsigned to) {
         auto& server = *static_cast<Server*>(arg);
         if (from >= server.nthreads() || to >= server.nthreads() || from == to) return;
         auto& producer = server.thread(from);
-        if (auto* ring = producer.ring()) server.thread(to).wake_if_parked(*ring, producer.sig());
+        if (auto* ring = producer.ring()) server.thread(to).tell(producer, *ring);
     }, this);
 }
 void append_strict_iop_info(std::string& body, const Server& server) {

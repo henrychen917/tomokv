@@ -13,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../base/slice.h"
@@ -25,8 +27,23 @@ namespace tomo {
 class Shard;
 class FlatStore;
 class Op;
+class Server;
 
 uint64_t script_hint_identity(Slice digest);
+
+// This worker's interpreters may still hold scripts or libraries that have been removed. Raised
+// with every configuration refresh, since each removal invalidates the dispatch and so reaches
+// every worker, and while a collection is unfinished.
+inline constinit thread_local bool script_cleanup_due = false;
+// Between commands, on the worker itself: drops those roots and collects a bounded amount.
+// True while there is more to collect.
+bool script_worker_cleanup();
+// The FUNCTION interpreter has let go of callbacks: collect them between commands.
+void script_collect_functions();
+// functions.cc: a FUNCTION form that changes the libraries, and so writes a log record.
+bool function_logs(const Op& op);
+// functions.cc: drops the callbacks of removed libraries, without running a new one.
+void function_worker_refresh(lua_State* state);
 
 enum class ScriptArgStyle : uint8_t {
     Globals,  // EVAL: KEYS/ARGV are installed as globals; the chunk is called with no arguments.
@@ -70,6 +87,11 @@ int script_pcall_library(lua_State* state, uint32_t timeout_ms = 0);
 // marks the activation so that its parent records with its nested calls or not at all.
 void script_latency_begin(Shard& shard, Op& op);
 
+// Does somebody want to hear of what this script does? Its owner decides when the script runs. The row that
+// was chosen when the command was read can be older than the last CONFIG SET notify-keyspace-events, and the
+// writes in a script always take their observing rows, for WATCH and for the log.
+bool script_reports(const Shard& shard, const Op& op);
+
 // Runs the callable on top of `state` (consumed) under the shard-owner contract: instruction hook,
 // atomic undo/rollback, eviction suspension, notification source hooks and RESP conversion. Writes
 // the reply — or the Redis-shaped error — into `op`. The stack is left empty either way.
@@ -107,6 +129,7 @@ struct ScriptStats {
     uint64_t frozen_time_calls = 0;
     uint64_t unlimited_admissions = 0;
     uint64_t cached_scripts = 0;
+    uint64_t evicted_scripts = 0;
     uint64_t source_cache_hits = 0;
     uint64_t source_cache_misses = 0;
     uint64_t compile_hits = 0;      // per-thread compiled-chunk cache hits
@@ -132,6 +155,11 @@ struct FunctionStats {
     uint64_t ro_rejections = 0;    // FCALL_RO refused for a function without no-writes
 };
 FunctionStats function_stats();
+// What the registry holds beside the dataset: every library, and its callbacks in the interpreter
+// of every worker. The whole of it is reserved when a library is loaded.
+uint64_t function_library_bytes();
+// The sources that EVAL and SCRIPT LOAD keep, with what the cache needs for each.
+uint64_t script_source_bytes();
 // Cold snapshot library image. Load compiles the whole image before publishing
 // the registry, so corrupt input cannot expose a partially restored library set.
 bool function_snapshot_save(std::vector<uint8_t>& image, std::string& error);
@@ -155,18 +183,52 @@ bool function_metadata_deny_oom(const Op& op);
 bool script_metadata_deny_oom(const Op& op);
 // Execute one admitted callback after EXEC prepares its owner-private versions.
 // False means preparation parked; command errors complete normally with a reply.
-bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*));
+// `bound` is the script an EVALSHA child runs when ScriptExecView resolved it.
+bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*),
+                         const std::shared_ptr<const void>& bound = {});
 bool function_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*));
+
+// THE SCRIPT CACHE AS THE CHILDREN OF ONE EXEC LEAVE IT FOR THE CHILDREN BEHIND THEM.
+// EXEC prepares all its children before one of them runs, script children run on the owners of
+// their keys in no order among owners, and SCRIPT LOAD and SCRIPT FLUSH take effect when the
+// transaction retires. So an EVALSHA child cannot ask the cache: a script that an earlier child
+// entered is not there yet, and one that an earlier SCRIPT FLUSH removes still is. The IO walks
+// the children in their order with this view and decides for each EVALSHA what it runs.
+struct ScriptExecView {
+    bool flushed = false;  // a SCRIPT FLUSH came before: of the cache itself nothing is left
+    // The scripts that SCRIPT LOAD and EVAL children have entered since, by digest as the cache
+    // spells it. They are held for the EXEC.
+    std::unordered_map<std::string, std::shared_ptr<const void>> entered;
+};
+// A SCRIPT child, in its place: LOAD enters its script, FLUSH removes everything before it.
+void script_exec_note(ScriptExecView& view, const Op& script_child);
+// command_prepare_script_route for an EVAL, EVALSHA or FCALL child. EVAL enters its script as
+// before. EVALSHA of a script from the view gets it in `bound` and runs that, whatever the cache
+// holds by then; after a SCRIPT FLUSH any other digest answers NOSCRIPT. A call without keys runs
+// on `keyless`.
+bool script_exec_prepare(Server& server, Op& op, ScriptExecView& view,
+                         std::shared_ptr<const void>& bound, int32_t keyless);
+// The cache after the transaction: an EVAL child behind a SCRIPT FLUSH child enters its script
+// again, in its place among the SCRIPT children that run at retirement.
+void script_exec_reenter(const Op& child);
+// A FUNCTION child runs on the owner of shard 0, at its place among the children (see
+// execute_cross_command). False: the final save holds the registry; nothing was done, and the
+// caller comes back to it as to any other step that has to wait.
+bool function_exec_child(Shard& shard, Op& op);
 
 // Cold bridge used by the cross-owner scatter coordinator. Each declared-key byte receives bit 0
 // when a nested command reads it and bit 1 when a nested write completes without an error;
 // bit 2 carries FUNCTION memory admission to APPLY. The
 // binding is thread-local and scoped to one outer Op, so ordinary single-owner activations do not
 // test or allocate cross-script state.
-void script_cross_access_begin(Op& op, uint8_t* access, uint32_t count);
+// Its writes go to a private keyspace with room for `granted` bytes. `grow` asks for more once it
+// holds `bytes`. When that is refused so is every further write, and the coordinator drops them all.
+struct ScriptWorkbenchRoom {
+    uint64_t granted = 0;
+    bool (*grow)(ScriptWorkbenchRoom&, uint64_t bytes) = nullptr;
+};
+void script_cross_access_begin(Op& op, uint8_t* access, uint32_t count, ScriptWorkbenchRoom& room);
 void script_cross_access_end();
-// Scoped owner admission snapshot for a front-end workbench run.
-void script_memory_admission(const bool* admitted);
 
 // Physical worker lifetime binding; never changed on the command path.
 // A physical IO tenure lends its connection pass to the interpreter. Executor-only

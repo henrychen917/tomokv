@@ -23,7 +23,7 @@ import socket
 import sys
 import time
 
-from _lib import wait_flip_idle
+from _lib import wait_placement_idle
 
 
 def self_test():
@@ -38,7 +38,7 @@ def self_test():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--server-cores", default="112-119")
     parser.add_argument("--port", type=int, default=18671)
-    parser.add_argument("--modes", nargs="+", choices=("1s", "2s"), default=("1s", "2s"))
+    parser.add_argument("--modes", nargs="+", choices=('1s',), default=('1s',))
     parser.add_argument("--net-io", choices=("uring", "epoll"), default="uring")
     parser.add_argument("--databases", type=int, choices=(1, 16), default=1)
     args = parser.parse_args()
@@ -56,8 +56,6 @@ def self_test():
                    "--thread-mode", mode, "--net-io", args.net_io,
                    "--databases", args.databases, "--protected-mode", "no",
                    "--appendonly", "yes", "--appendfsync", "always"]
-        if mode == "2s":
-            options += ["--ratio", "6:2"]
         print("AOF SELF-TEST: mode=%s net-io=%s databases=%d" %
               (mode, args.net_io, args.databases), flush=True)
         pids = []
@@ -206,9 +204,9 @@ def expect_loadaof(expected):
 
     deadline = time.monotonic() + 30
     for attempt in range(2):
-        wait_flip_idle(Observer(), max(0.0, deadline - time.monotonic()))
+        wait_placement_idle(Observer(), max(0.0, deadline - time.monotonic()))
         got = c.command("DEBUG", "LOADAOF")
-        if attempt == 0 and got == b"-ERR loading is not allowed while FLIP is in progress\r\n":
+        if attempt == 0 and got == b"-ERR loading is not allowed during a placement transition\r\n":
             continue
         if got != expected:
             raise AssertionError("DEBUG LOADAOF: expected %r, got %r" % (expected, got))

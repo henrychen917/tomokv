@@ -96,7 +96,26 @@ struct TxnChainTest {
 #endif
             state->finalized.store(false);
             state->decision.aborted.store(false);
-            node.wait_reason = 255;
+            node.wait_reason = static_cast<uint8_t>(ExecPollWait::OlderUnit);
+            std::atomic<uint64_t> epoch{0};
+            std::atomic<bool> aborted{false};
+            std::atomic<uint32_t> refs{0};
+            auto& blocker = state->place_blockers[state->slot(sid)];
+            blocker.pin(&epoch, &aborted, &refs);
+            require(!multi_exec_wait_ready(task, owner), "an older live claim stops the retry");
+#ifndef TOMO_EXECWAIT_DROP_RELEASE
+            epoch.store(1, std::memory_order_release);
+            require(multi_exec_wait_ready(task, owner), "older claim committed");
+            epoch.store(0);
+            aborted.store(true, std::memory_order_release);
+            require(multi_exec_wait_ready(task, owner), "older claim abandoned");
+            aborted.store(false);
+            state->decision.aborted.store(true, std::memory_order_release);
+            require(multi_exec_wait_ready(task, owner), "wounded waiter must release its own claims");
+            state->decision.aborted.store(false);
+#endif
+            blocker.clear();
+            require(!refs.load(), "no pin leaked");
             // The routing escape must bypass any closed predicate.
             node.wait_reason = static_cast<uint8_t>(ExecPollWait::Decision);
             require(multi_exec_wait_ready(task, (owner + 1) % f.server.nthreads()),

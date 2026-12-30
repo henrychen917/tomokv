@@ -31,7 +31,7 @@ static void parse(const std::string& input, ParseResult want, const char* error 
         const auto label = input.substr(0, 40);
         check(got == want, "result " + label);
         if (error) {
-            if (op.reply.empty() && err) tomo::reply_err(op.reply, err);
+            if (op.reply.empty() && err) tomo::reply_err(op.sink(), err);
             check(
                 std::string(op.reply.data(), op.reply.size()) == std::string("-") + error + "\r\n",
                 "exact error " + label);

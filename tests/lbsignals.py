@@ -173,14 +173,14 @@ lb = _lib.info(s, "LB")
 ok("INFO omits unsupported ratio estimate", "lb_ratio_star_io_frac" not in lb, str(lb))
 if FUSED:
     fused_fields = (
-        "lb_thread_mode", "lb_fused_threads", "lb_client_threads", "lb_owner_threads",
+        "lb_fused_threads", "lb_client_threads", "lb_owner_threads",
         "lb_fused_busy_frac", "lb_fused_ns_per_op", "lb_fused_avg_depth",
-        "lb_fused_full_events", "lb_foreign_op_frac", "lb_fused_queue_delay_samples",
+        "lb_fused_full_events", "lb_fused_queue_delay_samples",
         "lb_fused_queue_delay_ewma_us", "lb_fused_oldest_age_min_us",
         "lb_fused_oldest_age_max_us", "lb_fused_oldest_age_ewma_us")
     for field in fused_fields:
         ok(f"INFO has {field}", field in lb)
-    ok("1s: INFO mode is explicit", lb["lb_thread_mode"] == "1s", lb["lb_thread_mode"])
+    ok("INFO LB omits the retired mode label", "lb_thread_mode" not in lb)
     ok("1s: INFO fused thread count matches rows",
        int(lb["lb_fused_threads"]) == len(t1), lb["lb_fused_threads"])
     ok("1s: INFO owner count matches shard rows",
@@ -196,7 +196,7 @@ else:
     split_fields = (
         "lb_io_threads", "lb_ex_threads", "lb_io_busy_frac", "lb_ex_busy_frac",
         "lb_io_ns_per_op", "lb_ex_ns_per_op",
-        "lb_foreign_op_frac", "lb_io_queue_delay_samples", "lb_ex_queue_delay_samples",
+        "lb_io_queue_delay_samples", "lb_ex_queue_delay_samples",
         "lb_io_queue_delay_ewma_us", "lb_ex_queue_delay_ewma_us",
         "lb_io_oldest_age_min_us", "lb_io_oldest_age_max_us", "lb_io_oldest_age_ewma_us",
         "lb_ex_oldest_age_min_us", "lb_ex_oldest_age_max_us", "lb_ex_oldest_age_ewma_us")
@@ -213,12 +213,10 @@ for field in info_age_fields:
     value = float(lb[field])
     ok("INFO %s is sane" % field, 0 <= value <= SANE_AGE_US, str(value))
 
-# This battery checks the gather counter's schema and the disabled arm. Directed
-# arming/zero-gather assertions live in the core concurrency route row. The separate
-# lb_stationary.py battery checks stationary-load moves and reports gather activity;
-# a gather is not an ownership move under the owner's thrash definition.
+# This battery checks the counter's schema and the disabled arm. lb_stationary.py checks that a
+# stationary load moves nothing and reports the comparisons.
 gathers_field = "tomokv_keylb_bucket_gathers"
-ok("INFO exports admitted bucket gathers", gathers_field in lb)
+ok("INFO exports the comparisons", gathers_field in lb)
 gathers = int(lb[gathers_field])
 ok("bucket gathers is a nonnegative counter", gathers >= 0)
 if int(lb["tomokv_keylb_enabled"]) == 0:

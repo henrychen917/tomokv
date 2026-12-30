@@ -22,9 +22,11 @@
 #include <sys/socket.h>
 #include <unordered_map>
 #include "conn.h"
+#include "send_turn.h"
 #include "epoll.h"
 #include "resp.h"  // format_reply_code: the owner's half of the coded reply
 #include "tls.h"
+#include "transport.h"
 #include "uring.h"
 #include "../core/signal.h"
 #include "../core/wblat.h"
@@ -37,23 +39,20 @@
 
 namespace tomo {
 
-// Coded replies use two staging shapes. With no segment queue or borrow, render into the fill
-// frontier through reserve_fill/commit_fill. Otherwise op_materialise_code writes into op.reply
-// before append_buf_segment(op.direct, op.direct_len, op.reply.data(), op.reply.size()). A coded
-// reply has empty op.reply and zero direct_len, so materialization preserves header/payload order.
-// Avoid a local scratch array in the retire lambda: it introduces stack-protector work for every
-// retirement. Keep fill reservation/growth in this out-of-line helper so malloc/memcpy/free and
-// their register pressure are also outside the lambda, including for uncoded GET replies.
+// With no segment queue or borrow, render a code directly into the
+// fill frontier. With a queue, stage its bytes before any spill and borrow.
+// Keep scratch and growth out of the hot retire lambda.
 template <bool TrackOutput>
 __attribute__((noinline)) void stage_coded_reply(Client& conn, Op& op) {
-    const uint32_t n =
-        format_reply_code(conn.reserve_fill(kReplyCodeMax), op.reply_code_, op.reply_ival_);
+    char* dst = conn.reserve_fill(kReplyCodeMax);
+    if (!dst) [[unlikely]]
+        return;
+    const uint32_t n = format_reply_code(dst, op.reply_code_, op.reply_ival_);
     if constexpr (TrackOutput)
         conn.commit_fill(n);
     else
         conn.fill_buf().commit_raw(n);
 }
-
 // Per-IoLoop sender: the current IO role drives replies; shutdown_clients_after_join also
 // drains completions and ready replies on the coordinator with joined-owner callbacks.
 // bind installs borrowed Ring,
@@ -68,9 +67,14 @@ class WbEngine {
     // queue releases them after flush_id reaches after, including during joined shutdown cleanup.
     struct DeferredOob {
         uint64_t after = 0;  // exclusive ROB issue frontier preceding these frames
-        std::string bytes;
+        output_limit::HeldFrame frame;
     };
-    using DeferredOobQueue = std::deque<DeferredOob>;
+    struct DeferredOobQueue {
+        using Alloc = client_storage::QueueAllocator<DeferredOob>;
+        size_t storage = 0;
+        std::deque<DeferredOob, Alloc> frames{Alloc(storage)};
+        uint64_t bytes = 0;
+    };
 
 public:
     using ReleaseFn = void (*)(void*, int32_t, const char*);
@@ -92,6 +96,8 @@ public:
         if (!ring || !release_fn || !retire_fn || !limit_armed || !limit_fn || !cached_now_s ||
             !tls_signals)
             std::abort();
+        turn_ = {};
+        again_ = nullptr;
         epoll_ = g_ring_epoll_mode;
         ring_ = ring;
         release_ctx_ = release_ctx;
@@ -105,11 +111,24 @@ public:
         tls_signals_ = tls_signals;
     }
 
-    // FLIP rebinds the borrowed release context/callback while executor lanes are frozen.
+    // Only while the IO loop runs. After join bind() restores the ordinary
+    // drain, since the ready list will no longer be served.
+    void bind_send_turn(PlainHoldFn again) {
+        again_ = again;
+        turn_.start(::sysconf(_SC_PAGESIZE));
+    }
+    uint32_t turn_bytes() const { return turn_.bytes; }
+
     // Retirement and completion use the installed indirect callback.
     void bind_release(void* context, ReleaseFn release) {
         release_ctx_ = context;
         release_fn_ = release;
+    }
+
+    size_t deferred_storage(Client& c) const {
+        auto it = oob_defer_.find(&c);
+        // Frame heap is already held in Client::held_storage_.
+        return it == oob_defer_.end() ? 0 : client_storage::node(oob_defer_) + it->second.storage;
     }
 
     Ring& ring() { return *ring_; }
@@ -133,34 +152,57 @@ public:
     // drain has staged replies through that frontier. Frames from different connections, and from
     // different frontiers on one connection, need separate queue entries.
     //
-    // A genuinely parked blocking command is the bounded exception. It is the sole ROB entry (the
-    // blocking dispatch is a whole-connection barrier), and while it remains Issued it has no reply
-    // bytes to preserve, so a push may take the segment route immediately instead of waiting behind
-    // a 30-second BLPOP. Once it is Done, its reply is in flight and ordinary deferral applies.
     // Inside this connection's drain deferral is unconditional because reply staging may be partial.
+    // No frame passes one that is parked: the caller serves the connection next, which stages both.
     bool defer_oob(Client& c, const char* a, size_t an, const char* b = nullptr, size_t bn = 0) {
-        if (draining_ != &c) {
-            Rob<kRobWindow>& rob = c.rob();
-            if (rob.quiesced()) return false;
-            if (c.blocked() &&
-                rob.at(rob.flush_id()).state.load(std::memory_order_acquire) != OpState::Done)
-                return false;
-        }
         const uint64_t after = c.rob().dispatch_id();
-        DeferredOobQueue& queue = oob_defer_[&c];
-        if (queue.empty() || queue.back().after != after)
-            queue.push_back(DeferredOob{after, std::string{}});
-        queue.back().bytes.append(a, an);
-        if (bn) queue.back().bytes.append(b, bn);
+        if (draining_ != &c && oob_frontier(c) == after &&
+            (oob_defer_.empty() || !oob_defer_.contains(&c)))
+            return false;
+        try {
+            DeferredOobQueue& queue = oob_defer_[&c];
+            auto& frames = queue.frames;
+            if (frames.empty() || frames.back().after != after)
+                frames.push_back(DeferredOob{after, {}});
+            frames.back().frame.append(c, a, an, b, bn);
+            queue.bytes += an + bn;
+        } catch (const std::bad_alloc&) {
+            c.fail_output();
+        }
         return true;
+    }
+
+    // A subscription ends with this reply. What is parked came while it stood, after the replies before this one, and goes
+    // in front of the confirmation: a RESP2 client takes whatever comes later for the reply to its next command.
+    void take_oob(Client& c, Op& op) {
+        if (__builtin_expect(oob_defer_.empty(), true)) return;
+        const auto found = oob_defer_.find(&c);
+        if (found == oob_defer_.end()) return;
+        for (auto& parked : found->second.frames) {
+            parked.frame.release(c);
+            op.sink().append(parked.frame.bytes.data(), parked.frame.bytes.size());
+        }
+        oob_defer_.erase(found);
     }
 
     uint64_t deferred_output_bytes(const Client& c) const {
         const auto found = oob_defer_.find(const_cast<Client*>(&c));
-        if (found == oob_defer_.end()) return 0;
-        uint64_t bytes = 0;
-        for (const auto& frame : found->second) bytes += frame.bytes.size();
-        return bytes;
+        return found == oob_defer_.end() ? 0 : found->second.bytes;
+    }
+    void bind_limit_refresh(void (*fn)(void*, Client&)) { refresh_limit_ = fn; }
+
+    // Refresh before growing staging. A batch can cross the hard limit in
+    // held loans alone. Drain still owns all effects and release callbacks.
+    void preflight_output(Client& c) {
+        c.start_obuf_tracking();
+        if (refresh_limit_) refresh_limit_(limit_ctx_, c);
+        auto& a = c.output_account();
+        const uint64_t hard = a.hard.load(std::memory_order_relaxed);
+        if ((hard && c.pending_output_bytes() >= hard) ||
+            a.refused.load(std::memory_order_acquire)) {
+            a.refused.fetch_or(output_limit::Account::kLimit, std::memory_order_relaxed);
+            c.fail_output();
+        }
     }
 
     // Class bits share the existing live armed byte. Read on every serve, so CONFIG SET
@@ -168,8 +210,10 @@ public:
     __attribute__((always_inline)) bool output_limit_armed(const Client& c) {
         const uint8_t armed = limit_armed_->load(std::memory_order_acquire);
         const bool enabled = armed & (c.subscriber_mode() ? 2 : 1);
-        if (enabled) ++stats_.limit_checks;
-        else ++stats_.limit_bypasses;
+        if (enabled)
+            ++stats_.limit_checks;
+        else
+            ++stats_.limit_bypasses;
         return enabled;
     }
 
@@ -282,15 +326,17 @@ private:
     // newly staged borrows are either sent or returned through release. retire_plain enables the
     // tracking hook for plain Ops. Limit closure clears submit_allowed when supplied; otherwise
     // submit selects immediate pumping. Partial sends/SQE shortage retain output for retry, and
-    // the result reports work rather than successful delivery. Allocation failures are not caught.
+    // the result reports work rather than successful delivery. Failed sinks close after the drain.
     __attribute__((noinline, cold)) bool serve_suppressing_impl(Client& c, bool submit,
                                                                 bool* submit_allowed,
                                                                 bool retire_plain) {
         stats_.serves++;
         Client& conn = c;
         const bool track_output = output_limit_armed(c);
-        if (track_output) conn.start_obuf_tracking();
-        else conn.stop_obuf_tracking();
+        if (track_output)
+            preflight_output(conn);
+        else
+            conn.stop_obuf_tracking();
         bool limit_refresh = false;
         draining_ = &c;
         const uint32_t retired = c.rob().drain([&](Op& op) {
@@ -307,6 +353,7 @@ private:
                 retire_fn_(retire_ctx_, conn, op);
                 limit_refresh = true;
             }
+            op.finish_output();
             if (op.reply_skip()) {
                 if (op.zc_ptr && op.zc_shard >= 0) release(op.zc_shard, op.zc_ptr);
                 // Everything past the frontier is this op's reply -- except the seal, which moved
@@ -318,26 +365,28 @@ private:
                     keep, [&](int32_t shard, const char* ptr) { release(shard, ptr); });
                 return;
             }
+            if (discard_failed_reply(conn, op)) return;
             if (op.zc_ptr) {
                 conn.seal_fill_segment();
-                if (op.reply_code_) op_materialise_code(op);
-                conn.append_buf_segment(op.direct, op.direct_len, op.reply.data(), op.reply.size());
+                if (op.reply_code_) stage_code_segment(conn, op);
+                conn.append_loan_header(op);
                 if (conn.is_tls()) {
                     conn.append_buf_segment(op.zc_ptr, op.zc_len);
                     release(op.zc_shard, op.zc_ptr);
                     note_zc_suppressed_tls();
-                } else {
-                    conn.append_borrow_segment(op.zc_ptr, op.zc_len, op.zc_shard);
+                } else if (!conn.append_borrow_segment(op.zc_ptr, op.zc_len, op.zc_shard)) {
+                    release(op.zc_shard, op.zc_ptr);
                 }
-                conn.append_static_segment(kCrlf, sizeof(kCrlf));
+                conn.append_loan_crlf();
                 return;
             }
             // A suppressed op ahead of this one may have left uncommitted direct bytes at the
             // fill frontier; this op's direct region was handed out at the same offset only if
             // nothing was staged, so committing here stays correct.
-            if (conn.has_pending_segments()) {
-                if (op.reply_code_) op_materialise_code(op);
-                conn.append_buf_segment(op.direct, op.direct_len, op.reply.data(), op.reply.size());
+            if (conn.has_pending_segments() || conn.transferable(op)) {
+                conn.seal_fill_segment();
+                if (op.reply_code_) stage_code_segment(conn, op);
+                conn.append_reply_segment(op);
             } else {
                 // A coded reply is rendered straight into the fill frontier: no temporary, and a
                 // compile-time length instead of the runtime-length memcpy op.reply needed.
@@ -349,11 +398,18 @@ private:
             }
         });
         draining_ = nullptr;
+        if (retired) c.release_receive_blocks();
+        pass_answered(c, retired);
         wblat::retired(c);
+        if (retired)
+            c.set_last_interaction_s(*cached_now_s_);  // until now the client waited for us
         if (retired && TOMO_WB_POST_DRAIN(c)) plain_hold_fn_(retire_ctx_, c);
         bool did = retired != 0;
         did |= flush_deferred_oob(conn);
-        if ((track_output || (limit_refresh && output_limit_armed(c))) && limit_fn_(limit_ctx_, c)) {
+        if (conn.output_failed()) [[unlikely]]
+            return stop_failed_output(conn, submit_allowed, retired);
+        if ((track_output || (limit_refresh && output_limit_armed(c))) &&
+            limit_fn_(limit_ctx_, c)) {
             if (submit_allowed) *submit_allowed = false;
             stats_.retired += retired;
             return true;
@@ -370,11 +426,21 @@ private:
         return did;
     }
 
+    // The segment queue already knows its remaining byte count. Give its
+    // existing vector builder a smaller window, without trimming afterwards.
+    uint32_t send_window(Client& c, uint64_t left) {
+        if (left <= turn_.bytes) [[likely]]
+            return turn_.bytes;
+        return again_ ? turn_.begin(c) : turn_.bytes;
+    }
+
 public:
     // Try to push whatever this client has buffered. Safe to call spuriously: if nothing is pending
     // or a send is already outstanding it does nothing. Returns true if a send was submitted.
     template <bool kEp = false, bool ClassifySend = false>
     bool pump(Client& c) {
+        if (c.output_failed() || c.defer_output_send()) [[unlikely]]
+            return false;
         if constexpr (kEp) {
             return pump_epoll(c);
         } else {
@@ -391,11 +457,19 @@ public:
             if (conn.has_pending_segments()) {
                 bool has_borrow = false;
                 uint32_t total = 0;
-                const uint32_t niov = conn.build_segment_iov(has_borrow, total);
-                if (!niov) return false;
+                const auto window = send_window(c, conn.segment_bytes());
+                const uint32_t niov = conn.build_segment_iov(has_borrow, total, window);
+                if (!niov) {
+                    turn_.forget(c);
+                    return false;
+                }
 
                 io_uring_sqe* s = ring_->sqe();
-                if (!s) return false;
+                if (!s) {
+                    turn_.forget(c);
+                    conn.release_send_iov();
+                    return false;
+                }
                 io_uring_prep_sendmsg(s, conn.fd(), conn.send_msg(), MSG_NOSIGNAL);
                 s->user_data = ur_tag(UrKind::Send, &c);
                 ring_->note_send_pending<ClassifySend>();
@@ -425,10 +499,12 @@ public:
     // iovec and is released for the bytes the kernel reports accepted. Each write is issued
     // and accounted synchronously here.
     //
-    // THREE EXITS, and only the first one is "done": nothing left to write; EAGAIN (the socket is
+    // A cut successful write leaves the socket writable. No edge is
+    // promised, so queue the rest on the IO owner's next serving pass.
+    // Other exits: nothing left to write; EAGAIN (the socket is
     // full, so stop staged and let the EPOLLOUT edge call us back); or a fatal errno, which latches
-    // send_failed_ for the io loop to turn into a close. A short write is not an exit -- it loops,
-    // exactly as the uring path resubmits from the (head index, byte offset) frontier.
+    // send_failed_ for the io loop to turn into a close. An ordinary
+    // short write loops from the updated frontier.
     bool pump_epoll(Client& c) {
         Client& conn = c;
         bool did = false;
@@ -442,19 +518,29 @@ public:
             if (conn.has_pending_segments()) {
                 bool has_borrow = false;
                 uint32_t total = 0;
-                const uint32_t niov = conn.build_segment_iov(has_borrow, total);
-                if (!niov) return did;
+                const auto left = conn.segment_bytes();
+                const bool cut = left > turn_.bytes && again_;
+                const uint32_t niov =
+                    conn.build_segment_iov(has_borrow, total, send_window(c, left));
+                if (!niov) {
+                    turn_.forget(c);
+                    return did;
+                }
                 conn.set_segmented_send(true);
                 conn.set_send_requested(total);
                 stats_.sends_submitted++;
                 wblat::note_send(c);
                 if (has_borrow) stats_.zc_sends++;
-                const ssize_t n =
-                    ::sendmsg(conn.fd(), conn.send_msg(), MSG_NOSIGNAL | MSG_DONTWAIT);
-                if (n <= 0) {
+                const ssize_t n = retry_interrupted([&] {
+                    return ::sendmsg(conn.fd(), conn.send_msg(), MSG_NOSIGNAL | MSG_DONTWAIT);
+                });
+                // note_send_stop reads errno. Record it before returning storage.
+                if (n <= 0)
                     note_send_stop(c, n);
-                    return did;
-                }
+                else if (cut)
+                    turn_.finish(c, uint32_t(n));
+                conn.release_send_iov();
+                if (n <= 0) return did;
                 stats_.zc_bytes += conn.consume_segments(
                     static_cast<uint32_t>(n),
                     [&](int32_t shard, const char* ptr) { release(shard, ptr); });
@@ -469,6 +555,10 @@ public:
                     stats_.sends_completed++;
                 c.set_last_interaction_s(*cached_now_s_);
                 did = true;
+                if (cut) {
+                    again_(retire_ctx_, c);
+                    return did;
+                }
                 continue;
             }
             if (conn.write_drained() && conn.has_pending_fill()) {
@@ -497,7 +587,7 @@ public:
     // published here beyond the submitted IO request.
     template <bool kEp = false, bool ClassifySend = false>
     bool pump_tls(Client& c, TlsConn& tls) {
-        if (c.send_inflight()) return false;
+        if (c.send_inflight() || c.output_failed()) return false;
 
         // Ciphertext already materialized by OpenSSL is always the wire head. Its CQE advances only
         // the external BIO cursor; it never advances Client's plaintext segment/wsent frontiers.
@@ -506,7 +596,7 @@ public:
         if (cipher_bytes > 0)
             return submit_tls_cipher<kEp, ClassifySend>(c, tls, cipher,
                                                         static_cast<uint32_t>(cipher_bytes));
-        if (!tls.connected()) return false;
+        if (!tls.connected() || c.defer_output_send()) return false;
 
         Client& conn = c;
         const char* plain = nullptr;
@@ -546,6 +636,10 @@ public:
             plain_bytes = total - sent;
         }
 
+        // A lost transport takes no further reply. Only what the BIO already held (the alert or
+        // close_notify of the close) went out above; encrypting more would feed a dead socket.
+        if (c.transport_lost()) return false;
+
         if (tls.has_pinned_plain()) {
             const char* pinned = nullptr;
             size_t pinned_bytes = 0;
@@ -559,6 +653,7 @@ public:
         const TlsIoResult encrypted = tls.write_plain(plain, plain_bytes);
         if (encrypted.op == TlsOp::Progress) {
             const uint32_t plain_accepted = encrypted.bytes;
+            if (tls.output_pending()) conn.hold_tls(plain_accepted);
             if (segmented) {
                 (void)conn.consume_segments(
                     plain_accepted, [&](int32_t shard, const char* ptr) { release(shard, ptr); });
@@ -601,8 +696,11 @@ public:
         {
             c.set_send_inflight(false);
 
-            if (res < 0) {
-                if (res == -EAGAIN || res == -EINTR) {
+            // Every submitted send has a positive length. Zero is terminal
+            // and must not refresh the activity clock or resubmit the same bytes.
+            if (res <= 0) {
+                turn_.forget(c);
+                if (retryable_socket_completion(res)) {
                     resubmit = true;
                 } else if (res == -ECONNRESET || res == -EPIPE || res == -ECONNABORTED ||
                            c.closing()) {
@@ -641,7 +739,10 @@ public:
                     // flight; resubmit so they go out rather than waiting for an unrelated event.
                     if (conn.has_pending_fill() || conn.has_pending_segments()) resubmit = true;
                 } else {
-                    // This includes a short write and a full 16-iovec window with more queued
+                    // A capped submission always leaves a suffix. The
+                    // common drained completion never consults the clock.
+                    turn_.finish(c, static_cast<uint32_t>(res));
+                    // This includes a short write and a full kernel vector window with more queued
                     // segments. Both resume from the queue's (head index, byte offset) frontier.
                     resubmit = true;
                 }
@@ -655,48 +756,44 @@ public:
     // Consume a ciphertext CQE on the IO owner, or joined shutdown coordinator with followup
     // disabled, while Client/TlsConn and callbacks are valid.
     // Clear the send pin and consume BIO bytes, never Client plaintext cursors. Retryable errors
-    // optionally re-pump; failed BIO consumption/fatal sends return false. A closing connection
-    // discards unsendable BIO output for teardown; the caller owns the remaining lifetime fences.
+    // optionally re-pump; failed BIO consumption/fatal sends return false, and the caller closes.
+    // A connection whose transport is already lost discards the unsendable BIO output for
+    // teardown; the caller owns the remaining lifetime fences.
     template <bool SubmitFollowup = true, bool ClassifySend = false>
     bool on_tls_send_complete(Client& c, TlsConn& tls, int res) {
         c.set_send_inflight(false);
         bool resubmit = false;
-        if (res < 0) {
-            if (res == -EAGAIN || res == -EINTR)
+        // Every submitted send has a positive length: zero is as final as an error.
+        if (res <= 0) {
+            if (res < 0 && retryable_socket_completion(res)) {
                 resubmit = true;
-            else if (c.closing()) {
+            } else if (c.transport_lost()) {
                 // A rejected handshake or an abrupt peer can make the alert/close_notify flight
                 // lose its race with socket teardown.  The connection is already doomed and no
-                // application reply is being lost, so drain the memory BIO instead of reporting a
-                // false data-path send error or keeping close_client waiting on unsendable bytes.
-                const char* pending = nullptr;
-                int bytes = 0;
-                while ((bytes = tls.peek_output(pending)) > 0)
-                    if (!tls.consume_output(static_cast<uint32_t>(bytes))) break;
+                // application reply is being lost, so drop what the memory BIO holds instead of
+                // reporting a false data-path send error or keeping close_client waiting on
+                // unsendable bytes.
+                discard_tls_output(c, tls);
                 return true;
-            } else if (res == -ECONNRESET || res == -EPIPE || res == -ECONNABORTED) {
-                stats_.peer_aborts++;
-                return false;
             } else {
-                stats_.send_errors++;
+                // The peer is gone, and so is every reply that the connection still owes, also
+                // the replies of an orderly close (QUIT, a protocol error): the caller makes it a
+                // lost one. Dropping the record here and going on sent the next record after it,
+                // with the hold of this one still standing (an abort in Client::hold_tls).
+                // Counted as on_send_complete counts.
+                if (res == -ECONNRESET || res == -EPIPE || res == -ECONNABORTED || c.closing())
+                    stats_.peer_aborts++;
+                else
+                    stats_.send_errors++;
                 return false;
             }
-        } else if (res == 0) {
-            if (c.closing()) {
-                const char* pending = nullptr;
-                int bytes = 0;
-                while ((bytes = tls.peek_output(pending)) > 0)
-                    if (!tls.consume_output(static_cast<uint32_t>(bytes))) break;
-                return true;
-            }
-            stats_.send_errors++;
-            return false;
         } else {
             const uint32_t cipher_sent = static_cast<uint32_t>(res);
             if (!tls.consume_output(cipher_sent)) {
                 stats_.send_errors++;
                 return false;
             }
+            if (!tls.output_pending()) c.finish_tls();
             stats_.bytes_sent += cipher_sent;
             tls_signals_->tls_ciphertext_output_bytes += cipher_sent;
             c.set_last_interaction_s(*cached_now_s_);
@@ -711,11 +808,27 @@ public:
         return !tls.failed();
     }
 
+    // Ciphertext that can no longer be sent leaves the memory BIO, and with it ends the hold on
+    // the plaintext it carried (Client::hold_tls). The two belong together: whoever empties the
+    // BIO without a send calls this.
+    static void discard_tls_output(Client& c, TlsConn& tls) {
+        const char* pending = nullptr;
+        int bytes = 0;
+        while ((bytes = tls.peek_output(pending)) > 0)
+            if (!tls.consume_output(static_cast<uint32_t>(bytes))) break;
+        c.finish_tls();
+    }
+
     // A closed connection cannot send remaining segments. If a sendmsg is still in flight its
     // iovecs remain pinned until the CQE; otherwise every BORROW is returned immediately.
     void teardown(Client& c) {
-        oob_defer_.erase(&c);
+        turn_.forget(c);
+        if (const auto it = oob_defer_.find(&c); it != oob_defer_.end()) {
+            for (auto& waiting : it->second.frames) waiting.frame.release(c);
+            oob_defer_.erase(it);
+        }
         if (c.send_inflight()) return;
+        c.finish_tls();
         c.release_all_segments([&](int32_t shard, const char* ptr) { release(shard, ptr); });
     }
 
@@ -729,6 +842,7 @@ public:
     // Dead clients still receive their send CQE during the deferred-free window. Consume whatever
     // reached the wire, then release both the completed and unsent BORROW segments exactly once.
     void on_dead_send_complete(Client& c, int res) {
+        turn_.forget(c);
         c.set_send_inflight(false);
         if (res > 0) {
             if (c.segmented_send()) {
@@ -764,7 +878,7 @@ public:
         uint64_t sends_completed = 0;
         uint64_t short_writes = 0;
         uint64_t send_errors = 0;
-        uint64_t peer_aborts = 0;  // peer closed mid-send; expected under kill/disconnect
+        uint64_t peer_aborts = 0;     // peer closed mid-send; expected under kill/disconnect
         uint64_t limit_checks = 0;    // owner-local debug surface: selected checked decisions
         uint64_t limit_bypasses = 0;  // owner-local debug surface: class decisions with no limit
         uint64_t serves = 0;
@@ -774,13 +888,62 @@ public:
         uint64_t direct = 0;       // replies formatted in place by the worker (c->buf trick)
         uint64_t zc_sends = 0;     // sendmsg submissions whose iovecs include a BORROW
         uint64_t zc_bytes = 0;     // borrowed value bytes reported complete by the kernel
-        uint64_t zc_releases = 0;  // BORROW segments returned on completion or teardown
+        uint64_t zc_releases = 0;  // loans returned on retirement, completion or teardown
     };
     Stats& stats() { return stats_; }
     const Stats& stats() const { return stats_; }
     void note_zc_suppressed_tls() { tls_signals_->tls_zc_suppressed++; }
 
+    // A suppressed or failed MGET returns its remaining loans directly at
+    // retirement. Count those here too, before the same IO-to-owner handoff.
+    void release(int32_t shard, const char* ptr) {
+        stats_.zc_releases++;
+        release_fn_(release_ctx_, shard, ptr);
+    }
+
 private:
+    // A code precedes any following spill. Keep them separate so a
+    // transferred payload never needs shifting to make room for the code.
+    [[gnu::noinline]] static void stage_code_segment(Client& c, const Op& op) {
+        char code[kReplyCodeMax];
+        const auto n = format_reply_code(code, op.reply_code_, op.reply_ival_);
+        c.append_buf_segment(code, n);
+    }
+
+    // Always run the retire hook first, even after an older reply failed. It settles committed
+    // effects, notifications and scatter loans. A remaining value still belongs to this Op.
+    bool discard_failed_reply(Client& c, Op& op) {
+        if (op.reply.failed() || c.output_failed()) [[unlikely]] {
+            c.fail_output();
+            if (op.zc_ptr && op.zc_shard >= 0) release(op.zc_shard, op.zc_ptr);
+            return true;
+        }
+        return false;
+    }
+
+    // A reply may already describe a committed write. Never substitute an error implying it
+    // was refused. Fence the stream without another allocation and use the IO owner's normal
+    // output-close callback only after drain published the new ROB frontier. Joined shutdown
+    // has a no-op callback and owns the remaining cleanup itself.
+    [[gnu::cold, gnu::noinline]] bool stop_failed_output(Client& c, bool* submit, uint32_t n) {
+        if (submit) *submit = false;
+        stats_.retired += n;
+        limit_fn_(limit_ctx_, c);
+        return true;
+    }
+
+    // Every earlier reply has been staged through this frontier. A command in which the client waits
+    // (BLPOP, WAIT) does not hold a push back, also when it waits for minutes: it is the last one of
+    // its connection, and no byte of its reply exists before it is done. Its slot stays Free until a
+    // worker completes it.
+    static uint64_t oob_frontier(Client& c) {
+        const Rob<kRobWindow>& rob = c.rob();
+        const uint64_t id = rob.flush_id();
+        if (__builtin_expect(!c.blocked() || rob.in_flight() != 1, true)) return id;
+        const auto state = rob.at(id).state.load(std::memory_order_acquire);
+        return id + (state == OpState::Issued || state == OpState::Free);
+    }
+
     // The map can contain frames for any connection served by this engine; an empty-map check
     // skips lookup when none are deferred. The drain has finished staging and release-published
     // its flush frontier, so eligible appends occur at frame boundaries.
@@ -788,11 +951,14 @@ private:
         if (__builtin_expect(oob_defer_.empty(), true)) return false;
         auto found = oob_defer_.find(&conn);
         if (found == oob_defer_.end()) return false;
-        const uint64_t retired_through = conn.rob().flush_id();
-        DeferredOobQueue& queue = found->second;
+        const uint64_t frontier = oob_frontier(conn);
+        auto& queue = found->second.frames;
         bool flushed = false;
-        while (!queue.empty() && queue.front().after <= retired_through) {
-            conn.append_oob(queue.front().bytes.data(), queue.front().bytes.size());
+        while (!queue.empty() && queue.front().after <= frontier) {
+            auto& frame = queue.front().frame;
+            frame.release(conn);
+            found->second.bytes -= frame.bytes.size();
+            if (!conn.output_failed()) conn.append_oob(frame.bytes.data(), frame.bytes.size());
             queue.pop_front();
             flushed = true;
         }
@@ -800,9 +966,47 @@ private:
         return flushed;
     }
 
+    // The send decision already fixed the cut. Keep its Done acquires
+    // and the ROB's single retirement walk. While the existing fill tail
+    // suffices there is no allocation, output debit or hook that can
+    // change its backing store. Drop the cursor before the first exception.
+    template <bool Coded, typename Retire>
+    [[gnu::always_inline]] uint32_t drain_filled(Client& c, Retire&& retire) {
+        auto& fill = c.fill_buf();
+        char* next = fill.data() + fill.size();
+        size_t room = c.output_failed() || c.has_pending_segments() ? 0 : fill.cap() - fill.size();
+        return c.rob().drain([&](Op & op) __attribute__((always_inline)) {
+            if (room && !op.zc_ptr && !op.output_account() && !op.reply.failed() &&
+                op.reply.cap() <= Op::kShrinkKeep) {
+                const auto n = op.reply.size();
+                if constexpr (Coded) {
+                    if (op.reply_code_) {
+                        if (n || room < kReplyCodeMax) goto slow;
+                        const auto len = format_reply_code(next, op.reply_code_, op.reply_ival_);
+                        next += len;
+                        room -= len;
+                        fill.commit_raw(len);
+                        return;
+                    }
+                }
+                const size_t prefix = op.direct_len;
+                if (prefix <= room && n <= room - prefix) {
+                    if (prefix) ++stats_.direct;
+                    if (n) std::memcpy(next + prefix, op.reply.data(), n);
+                    next += n + prefix;
+                    room -= n + prefix;
+                    fill.commit_raw(n + prefix);
+                    return;
+                }
+            }
+        slow:
+            room = 0;
+            retire(op);
+        });
+    }
+
     // Coded is the loop's Fused template choice: flush_ready passes Fused to Phase2::serve.
     // run_fused (1s) instantiates Fused=true;
-    // plain 2s does not. if constexpr removes code handling when false.
     // This avoids a runtime forwarding boundary that changes inlining of the retirement body.
     // The macro shares retirement, staging, OOB flushing, limits and accounting inside the original
     // template/lambda contexts; a separate function would change those compiler contexts. It adds
@@ -813,77 +1017,91 @@ private:
     // Recheck class arming after such hooks even when this serve started unlimited.
     // older fill bytes before segments; direct bytes precede spills; coded replies render at
     // the fill frontier or materialize into the current segment.
-#define TOMO_WB_SERVE_BODY(BeforeRetire, StageBorrow, ...)                                       \
-    stats_.serves++;                                                                             \
-    Client& conn = c;                                                                            \
-    if constexpr (TrackOutput)                                                                   \
-        conn.start_obuf_tracking();                                                              \
-    else                                                                                         \
-        conn.stop_obuf_tracking();                                                               \
-    bool limit_refresh = false;                                                                 \
-    draining_ = &c;                                                                              \
-    const uint32_t retired = c.rob().drain([&](Op& op) {                                         \
-        BeforeRetire if (op.zc_ptr) {                                                         \
-            retire_fn_(retire_ctx_, conn, op);                                                 \
-            if constexpr (!TrackOutput) limit_refresh = true;                                  \
-        }                                                                                      \
-        if (op.zc_ptr) {                                                                         \
-            conn.seal_fill_segment();                                                            \
-            if constexpr (Coded)                                                                 \
-                if (op.reply_code_) op_materialise_code(op);                                     \
-            conn.append_buf_segment(op.direct, op.direct_len, op.reply.data(), op.reply.size()); \
-            StageBorrow if (op.direct_len) stats_.direct++;                                      \
-            return;                                                                              \
-        }                                                                                        \
-        if (conn.has_pending_segments()) {                                                       \
-            if constexpr (Coded)                                                                 \
-                if (op.reply_code_) op_materialise_code(op);                                     \
-            conn.append_buf_segment(op.direct, op.direct_len, op.reply.data(), op.reply.size()); \
-            if (op.direct_len) stats_.direct++;                                                  \
-        } else {                                                                                 \
-            if constexpr (Coded) {                                                               \
-                if (op.reply_code_) {                                                            \
-                    stage_coded_reply<TrackOutput>(conn, op);                                    \
-                    if (!op.reply.empty()) {                                                     \
-                        if constexpr (TrackOutput)                                               \
-                            conn.append_fill(op.reply.data(), op.reply.size());                  \
-                        else                                                                     \
-                            conn.fill_buf().append(op.reply.data(), op.reply.size());            \
-                    }                                                                            \
-                    return;                                                                      \
-                }                                                                                \
-            }                                                                                    \
-            if (op.direct_len) {                                                                 \
-                if constexpr (TrackOutput)                                                       \
-                    conn.commit_fill(op.direct_len);                                             \
-                else                                                                             \
-                    conn.fill_buf().commit_raw(op.direct_len);                                   \
-                stats_.direct++;                                                                 \
-            }                                                                                    \
-            if (!op.reply.empty()) {                                                             \
-                if constexpr (TrackOutput)                                                       \
-                    conn.append_fill(op.reply.data(), op.reply.size());                          \
-                else                                                                             \
-                    conn.fill_buf().append(op.reply.data(), op.reply.size());                    \
-            }                                                                                    \
-        }                                                                                        \
-    });                                                                                          \
-    draining_ = nullptr;                                                                         \
-    wblat::retired(c);                                                                           \
-    if (retired && TOMO_WB_POST_DRAIN(c)) plain_hold_fn_(retire_ctx_, c);                    \
-    bool did = retired != 0;                                                                     \
-    did |= flush_deferred_oob(conn);                                                             \
-    if (TrackOutput || (limit_refresh && output_limit_armed(c))) {                               \
-        if (limit_fn_(limit_ctx_, c)) {                                                          \
-            if (submit_allowed) *submit_allowed = false;                                         \
-            stats_.retired += retired;                                                           \
-            if (!retired) stats_.serves_empty++;                                                 \
-            return true;                                                                         \
-        }                                                                                        \
-    }                                                                                            \
-    if constexpr (Submit) __VA_ARGS__                                                            \
-    stats_.retired += retired;                                                                   \
-    if (!retired) stats_.serves_empty++;                                                         \
+#define TOMO_WB_SERVE_BODY(CopyRun, BeforeRetire, StageBorrow, ...)                   \
+    stats_.serves++;                                                                  \
+    Client& conn = c;                                                                 \
+    if constexpr (TrackOutput)                                                        \
+        preflight_output(conn);                                                       \
+    else                                                                              \
+        conn.stop_obuf_tracking();                                                    \
+    bool limit_refresh = false;                                                       \
+    draining_ = &c;                                                                   \
+    auto retire = [&](Op& op) {                                                       \
+        BeforeRetire if (op.zc_ptr) {                                                 \
+            retire_fn_(retire_ctx_, conn, op);                                        \
+            if constexpr (!TrackOutput) limit_refresh = true;                         \
+        }                                                                             \
+        op.finish_output();                                                           \
+        if (discard_failed_reply(conn, op)) return;                                   \
+        if (op.zc_ptr) {                                                              \
+            conn.seal_fill_segment();                                                 \
+            if constexpr (Coded)                                                      \
+                if (op.reply_code_) stage_code_segment(conn, op);                     \
+            conn.append_loan_header(op);                                              \
+            StageBorrow if (op.direct_len) stats_.direct++;                           \
+            return;                                                                   \
+        }                                                                             \
+        if (conn.has_pending_segments() || conn.transferable(op)) {                   \
+            conn.seal_fill_segment();                                                 \
+            if constexpr (Coded)                                                      \
+                if (op.reply_code_) stage_code_segment(conn, op);                     \
+            conn.append_reply_segment(op);                                            \
+            if (op.direct_len) stats_.direct++;                                       \
+        } else {                                                                      \
+            if constexpr (Coded) {                                                    \
+                if (op.reply_code_) {                                                 \
+                    stage_coded_reply<TrackOutput>(conn, op);                         \
+                    if (!op.reply.empty()) {                                          \
+                        if constexpr (TrackOutput)                                    \
+                            conn.append_fill(op.reply.data(), op.reply.size());       \
+                        else                                                          \
+                            conn.fill_buf().append(op.reply.data(), op.reply.size()); \
+                    }                                                                 \
+                    return;                                                           \
+                }                                                                     \
+            }                                                                         \
+            if (op.direct_len) {                                                      \
+                if constexpr (TrackOutput)                                            \
+                    conn.commit_fill(op.direct_len);                                  \
+                else                                                                  \
+                    conn.fill_buf().commit_raw(op.direct_len);                        \
+                stats_.direct++;                                                      \
+            }                                                                         \
+            if (!op.reply.empty()) {                                                  \
+                if constexpr (TrackOutput)                                            \
+                    conn.append_fill(op.reply.data(), op.reply.size());               \
+                else                                                                  \
+                    conn.fill_buf().append(op.reply.data(), op.reply.size());         \
+            }                                                                         \
+        }                                                                             \
+    };                                                                                \
+    const uint32_t retired = [&] {                                                    \
+        if constexpr (CopyRun && !TrackOutput)                                        \
+            return drain_filled<Coded>(c, retire);                                    \
+        else                                                                          \
+            return c.rob().drain(retire);                                             \
+    }();                                                                              \
+    draining_ = nullptr;                                                              \
+    if (retired) c.release_receive_blocks();                                          \
+    pass_answered(c, retired);                                                        \
+    wblat::retired(c);                                                                \
+    if (retired) c.set_last_interaction_s(*cached_now_s_);                            \
+    if (retired && TOMO_WB_POST_DRAIN(c)) plain_hold_fn_(retire_ctx_, c);             \
+    bool did = retired != 0;                                                          \
+    did |= flush_deferred_oob(conn);                                                  \
+    if (conn.output_failed()) [[unlikely]]                                            \
+        return stop_failed_output(conn, submit_allowed, retired);                     \
+    if (TrackOutput || (limit_refresh && output_limit_armed(c))) {                    \
+        if (limit_fn_(limit_ctx_, c)) {                                               \
+            if (submit_allowed) *submit_allowed = false;                              \
+            stats_.retired += retired;                                                \
+            if (!retired) stats_.serves_empty++;                                      \
+            return true;                                                              \
+        }                                                                             \
+    }                                                                                 \
+    if constexpr (Submit) __VA_ARGS__                                                 \
+    stats_.retired += retired;                                                        \
+    if (!retired) stats_.serves_empty++;                                              \
     return did;
 
     template <bool TlsNoBorrow, bool kEp, bool Submit, bool ClassifySend, bool Coded>
@@ -907,6 +1125,7 @@ private:
               bool Coded>
     bool serve_impl(Client& c, bool* submit_allowed = nullptr) {
         TOMO_WB_SERVE_BODY(
+            !TlsNoBorrow,
             if constexpr (TlsNoBorrow) {
                 if (op.no_borrow()) note_zc_suppressed_tls();
             },
@@ -914,9 +1133,9 @@ private:
                 conn.append_buf_segment(op.zc_ptr, op.zc_len);
                 release(op.zc_shard, op.zc_ptr);
                 note_zc_suppressed_tls();
-            } else {
-                conn.append_borrow_segment(op.zc_ptr, op.zc_len, op.zc_shard);
-            } conn.append_static_segment(kCrlf, sizeof(kCrlf));
+            } else if (!conn.append_borrow_segment(op.zc_ptr, op.zc_len, op.zc_shard)) {
+                release(op.zc_shard, op.zc_ptr);
+            } conn.append_loan_crlf();
             , if (!conn.nothing_to_write()) did |= pump<kEp, ClassifySend>(c);)
     }
 
@@ -929,7 +1148,7 @@ private:
     bool serve_tls_impl(Client& c, TlsConn& tls, bool* submit_allowed = nullptr) {
         // Userspace TLS seals CRLF before release; kTLS above releases before CRLF.
         // Ciphertext can remain after all plaintext has drained. Submit=false skips this pump.
-        TOMO_WB_SERVE_BODY(if (op.no_borrow()) note_zc_suppressed_tls();
+        TOMO_WB_SERVE_BODY(false, if (op.no_borrow()) note_zc_suppressed_tls();
                            , conn.append_buf_segment(op.zc_ptr, op.zc_len);
                            conn.append_static_segment(kCrlf, sizeof(kCrlf));
                            release(op.zc_shard, op.zc_ptr); note_zc_suppressed_tls();
@@ -944,9 +1163,10 @@ private:
             (void)write_legacy_epoll(c, total, sent, did);
             return did;
         } else {
-            const size_t request = std::min<size_t>(total - sent, kMaxSendBytes);
             io_uring_sqe* s = ring_->sqe();
             if (!s) return false;
+            const size_t left = total - sent;
+            const size_t request = left <= turn_.bytes ? left : send_window(c, left);
             io_uring_prep_send(s, c.fd(), c.send_buf().data() + sent, request, MSG_NOSIGNAL);
             s->user_data = ur_tag(UrKind::Send, &c);
             ring_->note_send_pending<ClassifySend>();
@@ -955,7 +1175,7 @@ private:
             c.set_send_requested(static_cast<uint32_t>(request));
             c.set_send_inflight(true);
             stats_.sends_submitted++;
-                wblat::note_send(c);
+            wblat::note_send(c);
             return true;
         }
     }
@@ -963,17 +1183,21 @@ private:
     // One legacy-buffer write. `did` is only raised when bytes actually moved; the bool return says
     // "keep going" so the caller's loop can distinguish a short write (retry) from a stop.
     bool write_legacy_epoll(Client& c, size_t total, size_t sent, bool& did) {
-        const size_t request = std::min<size_t>(total - sent, kMaxSendBytes);
+        const size_t left = total - sent;
+        const bool cut = left > turn_.bytes && again_;
+        const size_t request = left <= turn_.bytes ? left : send_window(c, left);
         c.set_segmented_send(false);
         c.set_send_requested(static_cast<uint32_t>(request));
         stats_.sends_submitted++;
-                wblat::note_send(c);
-        const ssize_t n =
-            ::send(c.fd(), c.send_buf().data() + sent, request, MSG_NOSIGNAL | MSG_DONTWAIT);
+        wblat::note_send(c);
+        const ssize_t n = retry_interrupted([&] {
+            return ::send(c.fd(), c.send_buf().data() + sent, request, MSG_NOSIGNAL | MSG_DONTWAIT);
+        });
         if (n <= 0) {
             note_send_stop(c, n);
             return false;
         }
+        if (cut) turn_.finish(c, uint32_t(n));
         c.commit_write(static_cast<uint32_t>(n));
         stats_.bytes_sent += static_cast<uint64_t>(n);
         tls_signals_->net_output_bytes.store(
@@ -986,17 +1210,18 @@ private:
             stats_.sends_completed++;
         c.set_last_interaction_s(*cached_now_s_);
         did = true;
+        if (cut) {
+            again_(retire_ctx_, c);
+            return false;
+        }
         return true;
     }
-
-    // Classify a non-positive synchronous send. EAGAIN and EINTR are ordinary flow control and must
-    // NOT be counted as data-path errors; the peer-abort family is the same carve-out the CQE path
-    // makes, so err=0 does not become a timing lottery under connection churn. Anything else is
-    // fatal for this connection and latches send_failed_.
+    // Every offer is nonempty. Zero gives neither progress nor a promise of
+    // another EPOLLOUT edge. Report failure without consulting stale errno.
     void note_send_stop(Client& c, ssize_t n) {
-        if (n == 0) return;  // wrote nothing; treat as would-block
-        const int err = errno;
-        if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return;
+        const int err = n == 0 ? EIO : errno;
+        turn_.forget(c);
+        if (err == EAGAIN || err == EWOULDBLOCK) return;
         if (err == ECONNRESET || err == EPIPE || err == ECONNABORTED || c.closing())
             stats_.peer_aborts++;
         else
@@ -1016,7 +1241,9 @@ private:
                 c.set_send_requested(remaining);
                 stats_.sends_submitted++;
                 wblat::note_send(c);
-                const ssize_t n = ::send(c.fd(), pending, remaining, MSG_NOSIGNAL | MSG_DONTWAIT);
+                const ssize_t n = retry_interrupted([&] {
+                    return ::send(c.fd(), pending, remaining, MSG_NOSIGNAL | MSG_DONTWAIT);
+                });
                 if (n <= 0) {
                     note_send_stop(c, n);
                     return did;
@@ -1026,6 +1253,7 @@ private:
                     send_failed_ = true;
                     return did;
                 }
+                if (!tls.output_pending()) c.finish_tls();
                 stats_.bytes_sent += sent;
                 tls_signals_->tls_ciphertext_output_bytes += sent;
                 c.set_last_interaction_s(*cached_now_s_);
@@ -1050,18 +1278,15 @@ private:
             c.set_send_requested(bytes);
             c.set_send_inflight(true);
             stats_.sends_submitted++;
-                wblat::note_send(c);
+            wblat::note_send(c);
             return true;
         }
     }
 
-    void release(int32_t shard, const char* ptr) {
-        stats_.zc_releases++;
-        release_fn_(release_ctx_, shard, ptr);
-    }
-
     inline static constexpr char kCrlf[2] = {'\r', '\n'};
     Ring* ring_ = nullptr;
+    PlainHoldFn again_ = nullptr;
+    SendTurn turn_;
     void* release_ctx_ = nullptr;
     ReleaseFn release_fn_ = nullptr;
     void* retire_ctx_ = nullptr;
@@ -1070,6 +1295,7 @@ private:
     const std::atomic<uint8_t>* limit_armed_ = nullptr;
     void* limit_ctx_ = nullptr;
     LimitFn limit_fn_ = nullptr;
+    void (*refresh_limit_)(void*, Client&) = nullptr;
     const uint32_t* cached_now_s_ = nullptr;
     LoopSignals* tls_signals_ = nullptr;
     // Engine, for the cold non-templated entry points only. The hot send path never reads it.

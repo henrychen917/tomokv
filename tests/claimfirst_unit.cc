@@ -7,7 +7,11 @@ namespace {
 void run_script(Server& server, std::vector<std::string> args, bool claims, bool wrote, bool hintable = true, bool timeout = false) {
     Client client{-1};
     client.set_id(901);
-    Request request(std::move(args));
+    Request request(std::move(args));  // owns the text of the arguments
+    Op& op = *client.rob().acquire();
+    op.reset();
+    for (const auto& arg : request.args) require(op.push_arg(slice(arg)), "script arguments");
+    op.spec = request.op.spec;
     ScatterArenaPool pool;
     ScatterDispatch dispatch;
     const auto runs = server.script_run_attempts();
@@ -16,7 +20,7 @@ void run_script(Server& server, std::vector<std::string> args, bool claims, bool
     const auto starts = server.script_claim_first_stat(0);
     const auto commits = server.script_claim_first_stat(1);
     const auto hints = server.script_claim_first_stat(2);
-    require(xshard_prepare(server, request.op, pool, 0, client.id(), dispatch, false, &client) ==
+    require(xshard_prepare(server, op, pool, 0, client.id(), dispatch, false, &client) ==
                 ScatterPrepare::Ready, "IO prepares two-shard script");
     auto* state = dispatch.state;
     require(state->script_hint_live == hintable,
@@ -26,13 +30,12 @@ void run_script(Server& server, std::vector<std::string> args, bool claims, bool
     require(bool(state->group_attempt()) == claims && state->script_slot_live == !claims &&
                 state->snapshot_registered == !claims,
             "claim-first has neither optimistic slot nor read cut");
-    if (claims) {
-        // A deliberately occupied certification flag must not block a claim-first commit.
-        require(server.script_try_certification(), "hold certification as a falsifier");
-    }
+    op.attach_scatter_state(state);
+    client.rob().publish();
     Ring ring;
     Request reader_key_writer({"SET", request.args[3], "foreign"});
     bool witnessed_read_claim = false;
+    bool again = false;
     std::vector<Task> pending;
     for (unsigned i = 0; i < state->nsub; ++i)
         pending.push_back(Task{&client, 0, state->groups[i].shard, state});
@@ -45,7 +48,7 @@ void run_script(Server& server, std::vector<std::string> args, bool claims, bool
             auto& shard = server.shard(task.shard);
             auto& owner = server.thread(server.worker_of_shard(task.shard));
             const auto phase = state->script_phase;
-            const auto result = xshard_execute(task, shard, request.op, owner.id());
+            const auto result = xshard_execute(task, shard, op, owner.id());
             if (result == ScatterTaskResult::Defer || result == ScatterTaskResult::Retry) {
                 retry.push_back(task);
                 continue;
@@ -57,41 +60,40 @@ void run_script(Server& server, std::vector<std::string> args, bool claims, bool
                         "plain writer waits behind claim on a key the script only reads");
                 witnessed_read_claim = true;
             }
-            require(!claims || !state->script_certifier, "claim-first never owns certification");
-            const auto finished = xshard_complete_impl<false>(server, owner, ring, task, request.op);
+            const auto finished = xshard_complete_impl<false>(server, owner, ring, task, op);
             if (finished == ScatterFinish::Final) ++finals;
             else require(finished == ScatterFinish::Waiting, "owner launches next phase");
         }
         pending.swap(retry);
-        if (auto* inbox = server.multi_retry_lane(0).head.exchange(nullptr)) {
-            require(!inbox->next && inbox == &state->group_attempt()->retry &&
-                        state->group_attempt()->script_front_waiting,
-                    "one split IO RUN handoff");
-            script_front_resume<false>(server, server.thread(0), ring, *state, request.op);
-            if (request.op.state.load() == OpState::Done) ++finals;
+        if (server.multi_retry_lane(0).head.exchange(nullptr)) {
+            // Taken for a reader, and it wrote: nothing of that run is left, and it starts again with claims.
+            require(!claims && wrote && !again && pending.empty(), "only a writer without claims starts again");
+            again = true;
+            script_escalate_redispatch<false>(server, server.thread(0), ring, pool, *state);
+            state = op.scatter_state();
+            require(state && state->group_attempt() && state->script_phase == ScriptPhase::Place,
+                    "the second run has claims before it reads");
         }
     }
+    require(again == (!claims && wrote), "a run without claims never installs a write");
     require(finals == 1 && pending.empty() && !state->aborted.load(), "script commits once");
     require(state->script_has_writes == wrote, "completed write classification");
     if (claims && !wrote)
         require(witnessed_read_claim && multi_plain_write_ready(
                     server.shard(sid(server, request.args[3])), reader_key_writer.op),
                 "read-only key claim releases at decision");
-    require(server.script_run_attempts() == runs + 1 &&
-                server.script_group_occ_retries() == retries, "one Lua run and no OCC retries");
+    require(server.script_run_attempts() == runs + 1 + again &&
+                server.script_group_occ_retries() == retries + again, "one Lua run, or a second one with claims");
     if (claims) {
-        require(server.script_validate_owner_tasks() == validations && !state->script_pins_live &&
-                    !state->script_ticket_live && !state->script_certifier,
-                "claim-first avoids validation, pins and long-lived tickets");
-        require(!server.script_try_certification(), "unrelated certification remains held");
-        server.script_finish_certification();
+        require(server.script_validate_owner_tasks() == validations && !state->script_pins_live,
+                "claim-first avoids validation and pins");
     }
-    if (timeout) require(request.reply().starts_with("-ERR Script killed") &&
-                         request.reply().find("Script killed by user with SCRIPT KILL...") != std::string::npos,
+    if (timeout) require(std::string(op.reply.data(), op.reply.size()).starts_with("-ERR Script killed") &&
+                         std::string(op.reply.data(), op.reply.size()).find("Script killed by user with SCRIPT KILL...") != std::string::npos,
                          "cross-shard script returns killed error");
-    request.op.attach_scatter_state(state);
+    op.attach_scatter_state(state);
     client.atomic_group_started();
-    xshard_retire(server, server.thread(0), ring, client, request.op, pool, 0,
+    xshard_retire(server, server.thread(0), ring, client, op, pool, 0,
                    nullptr, nullptr, nullptr);
     require(server.script_claim_first_stat(0) == starts + unsigned(claims) &&
                 server.script_claim_first_stat(1) == commits + unsigned(claims) &&
@@ -107,13 +109,13 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 2;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.net_io = NetIoEngine::Epoll;
     cfg.enable_debug_command = DebugCommandMode::Yes;
-    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.atomic = argc > 2 ? std::atoi(argv[2]) : 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners");
@@ -176,7 +178,7 @@ int main(int argc, char** argv) {
     run_script(server, {"FCALL", "claimfirst", "2", a, b, "read"}, false, false);
     run_script(server, {"FCALL", "claimfirst", "2", a, b, "write"}, false, true);
     run_script(server, {"FCALL", "claimfirst", "2", a, b, "write"}, true, true);
-    std::puts("claim-first dispatch, one Lua run, certification exclusion, readonly hints and correction PASS");
+    std::puts("claim-first dispatch, one Lua run, readonly hints and correction PASS");
 }
 
 #endif

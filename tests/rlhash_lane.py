@@ -25,12 +25,9 @@ def boot(binary, port, cores, output, *, engine="epoll", atomic=1, reorder=0,
     if tsan: command += ["setarch", "x86_64", "-R"]
     command += [str(Path(binary).resolve()), "--port", str(port), "--thread-mode", mode,
                 "--net-io", engine, "--shards", "16", "--read-local", str(read_local),
-                "--atomic", str(atomic), "--reorder", str(reorder), "--key-lb", "0", "--client-lb", "0",
-                "--flip-auto", "0", "--enable-debug-command", "yes", "--save", ""]
-    if mode == "2s": command += ["--ratio", "6:2"]
+                "--atomic", str(atomic), "--reorder", str(reorder), "--key-lb", "0", "--client-lb", "0", "--enable-debug-command", "yes", "--save", ""]
     command += list(extra)
-    from splitroute import route
-    routed = route(command)
+    routed = command
     binary = routed[command.index(str(Path(binary).resolve()))]
     command = routed
     env = {**os.environ, "LC_ALL": "C", "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",

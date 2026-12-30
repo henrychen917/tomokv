@@ -45,8 +45,8 @@
 //   h2  the same with GET F and GET S in two passes
 // The second candidate, the read-local QSBR publication (ThreadCtx::publish_read_local_tick /
 // _parked), holds the predecessor's BYTES, not its visibility:
-//   pin the reader's tick is published once before the schedule and never advances (nothing the
-//       collapse retires can be reclaimed)
+//   pin a separate idle participant holds a capture throughout the schedule. Nothing
+//       retired by collapse can be reclaimed, and the IO can still enter D-W5 scopes.
 //   rot the reader is parked between its rotations and publishes a fresh tick before each lane
 //       quantum; after every step every owner queue reclaims what grace allows
 //
@@ -148,15 +148,10 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
     command_bind_server(&f.server);
     std::string error;
     require(acl_initialize(f.server, f.server.cfg(), error), "rlxshard default ACL");
-    if (r7 && !f.server.reorder_learning()) {
-        // What Server::init allocates for --reorder 1: the parser's learner, every command known.
-        f.server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(f.server.nthreads());
-        for (unsigned i = 0; i < command_registry_size(); ++i)
-            if (const auto* spec = command_registry_at(i))
-                f.server.reorder_learn_storage_->register_command(*spec);
-    }
+    require(f.server.reorder_learning(), "shared owner cost table from Server::init");
     auto& reader = f.loops[f.io_id];
     ThreadCtx& reader_thread = f.server.thread(f.io_id);
+    std::optional<ReadLocalScope> pin;
     if (read_local) {
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
             auto& loop = f.loops[tid];
@@ -170,13 +165,12 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
             for (Shard* shard : thread.shards())
                 shard->store().configure_read_local(true, *lane.deferred.sink());
             loop.bind_fused_completion(nullptr, [](void*, Client*) {});
-            // Owners hold no foreign pointer; only the reader's publication is under test.
-            if (tid != f.io_id) thread.publish_read_local_parked(f.server.read_local_epoch());
         }
         f.io.fused_executor_ = &reader;
         f.io.refresh_notify_config();
         reader_thread.set_read_local_lane_active(true);
-        reader_thread.publish_read_local_tick(f.server.read_local_epoch());
+        // Worker 6 owns none of the three keys and is distinct from IO 7.
+        if (!rotating) pin.emplace(f.server.thread(6), f.server);
         if (r7)
             reader.bind_read_local_demotion(
                 &f.io, [](void* p, Client* c, const uint64_t* ids,
@@ -227,6 +221,11 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
     const bool clean_s_early = mirrored ? clean_x_early : clean_y_early;
 
     std::vector<std::unique_ptr<Client>> clients;
+    // The catalog outlives this server; the next one uses the same connection numbers.
+    struct Leave {
+        std::vector<std::unique_ptr<Client>>& all;
+        ~Leave() { for (auto& c : all) command_client_disconnected(c.get()); }
+    } leave{clients};
     auto connect = [&](uint64_t id) -> Client& {
         clients.push_back(std::make_unique<Client>(-1));
         Client& c = *clients.back();
@@ -251,7 +250,7 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
         c.commit_read(text.size());
     };
     auto parse = [&](Client& c) {
-        for (unsigned pass = 0; pass < 8 && c.rpos() != c.rlen(); ++pass) {
+        for (unsigned pass = 0; pass < 8 && c.has_input(); ++pass) {
             if (r7)
                 (void)f.io.r7_parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c);
             else
@@ -304,8 +303,7 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
         if (reply == bulk(value("new", key))) return 1;
         return -1;
     };
-    // QSBR after every step: each owner queue seals and reclaims what grace allows. Owners are
-    // parked (they hold no foreign pointer), so only the reader's publication can hold an object.
+    // Every IO capture ends before owner reclamation. Only the independent pin can delay grace.
     uint64_t reclaimed = 0;
     auto reclaim = [&] {
         if (!read_local) return;
@@ -313,9 +311,10 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
             reclaimed += f.loops[tid].read_local_impl().deferred.drain_ready();
     };
     auto rotation_begin = [&] {
-        if (read_local && rotating) reader_thread.publish_read_local_tick(f.server.read_local_epoch());
+        if (read_local) reader_thread.require_read_local_quiescent();
     };
     auto rotation_end = [&] {
+        if (read_local) reader_thread.require_read_local_quiescent();
         if (read_local && rotating) reader_thread.publish_read_local_parked(f.server.read_local_epoch());
     };
 
@@ -537,6 +536,12 @@ static void rlxshard_cycle(bool mirrored, const std::string& arm, const std::str
     rlxshard_outcomes_.push_back(
         {variant, arm, order, timing, first, second, first_lane, second_owner, violation});
 
+    if (pin) {
+        f.server.thread(6).require_read_local_capture();
+        require(!reclaimed, "rlxshard the pinned capture prevents every early free");
+        pin.reset();
+    }
+    if (read_local) f.leave_read_local();
     // Settle: every record collapses once no hold remains, every retired object is reclaimed.
     require(!r.rob().plain_hold().live() && f.server.atomic_read_floor() == UINT64_MAX,
             "rlxshard the hold ends at retirement");

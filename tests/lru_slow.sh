@@ -3,13 +3,14 @@
 # untouched same-age cold keys under pressure.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/tests/server_end.sh"
 PORT=${GATE_PORT:-7897}
 CORES=${GATE_CORES:-4-5}
 BINARY=${TOMOKV_BIN:-$ROOT/build/tomokv}
 
 (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null \
     && { echo "LRU-SLOW BOOT-FAIL: port $PORT already accepting"; exit 1; }
-taskset -c "$CORES" "$BINARY" --databases 1 --port "$PORT" --bind 127.0.0.1 --shards 16 --ratio 1:1 \
+taskset -c "$CORES" "$BINARY" --databases 1 --port "$PORT" --bind 127.0.0.1 --shards 16 --thread-mode fused \
     >/dev/null 2>&1 &
 for _ in $(seq 50); do
     (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break
@@ -62,5 +63,6 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 ss -lntpH "sport = :$PORT" 2>/dev/null | grep -q 'pid=' && RC=1
-wait "$SRV_PID" 2>/dev/null || true
+server_end "$SRV_PID"
+[ $? != 124 ] || RC=1
 exit "$RC"

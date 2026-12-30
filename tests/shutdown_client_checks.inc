@@ -2,7 +2,7 @@
 // deterministic, without changing a production timing window or running a server.
 static void shutdown_clients(bool epoll, bool fused, bool without_cleanup = false,
                              bool conn_local_exec = false) {
-    Fixture f(fused ? ThreadMode::Fused : ThreadMode::Split);
+    Fixture f(fused ? ThreadMode::Fused : ThreadMode::Fused);
     IoLoop io;
     io.srv_ = &f.server;
     io.self_ = &f.server.thread(f.server.placement().ifid_threads().front());
@@ -54,7 +54,7 @@ static void shutdown_clients(bool epoll, bool fused, bool without_cleanup = fals
     live->fill_buf().append("+PONG\r\n", 7);  // already owed output
     Op* done = live->rob().acquire<false>();
     require(done != nullptr, "final reply slot");
-    done->reply.append("+OK\r\n", 5);
+    done->sink().append("+OK\r\n", 5);
     done->state.store(OpState::Done, std::memory_order_release);
     live->rob().publish();  // the normal callback above aborts if used after join
 

@@ -1,11 +1,20 @@
 // STRICTORDER3 L2a: forced production owner schedules. The same single-key
 // witnesses compile against default as controls; no fake return values/cuts.
 struct Strict3 {
-    Fixture<true> f{false, 8, 16, 1, 6, false, -1, 1, kStrictBuild};
+    Fixture<true> f;
     std::vector<std::unique_ptr<Client>> clients;
     std::array<std::string, 3> keys;
     std::array<bool, 3> pinned{};
-    Strict3() {
+    explicit Strict3(bool lb = false, bool local = false)
+        : f(lb, 8, 16, 1, 6, local, -1, 1, kStrictBuild) {
+        if (lb) {
+            for (unsigned id = 0; id < 8; ++id) {
+                auto& loop = f.loops[id];
+                require(loop.init(&f.server, &f.server.thread(id)), "strict LB executor");
+                loop.bind_fused_completion(nullptr, [](void*, Client*) {});
+                loop.activate_fused();
+            }
+        }
         command_bind_server(&f.server);
         std::string error;
         require(acl_initialize(f.server, f.server.cfg(), error), "strict3 ACL");
@@ -101,6 +110,7 @@ struct Strict3 {
         pump();
         for(auto& c:clients) {
             retire(*c);require(c->rob().quiesced(),"strict3 cleanup quiesces every ROB");
+            command_client_disconnected(c.get());
             f.server.thread(f.io_id).release_wb_slot(c->wb_slot());
         }
         for(unsigned key=0;key<3;++key) if(pinned[key]) {
@@ -255,7 +265,20 @@ static void strict3_group() {
         Strict3 s;auto& p=s.client();auto a=s.write(p,2);
         if(!std::strcmp(verb,"MSET"))s.parse(p,{{"MSET",s.keys[0],"1",s.keys[1],"1"}});
         else s.parse(p,{{verb,s.keys[0],s.keys[1]}});
-        require(p.rpos()==p.rlen()&&p.rob().dispatch_id()==2,"multi-owner NB group published");
+        if(std::strcmp(verb,"MSET")) {
+            // A delete over two shards takes claims. Like MSETNX it waits in the parser until the
+            // connection's earlier write has retired, so no owner ever defers a fragment of it.
+            s.pump();
+            require(p.has_input()&&p.rob().dispatch_id()==1&&!s.f.loops[0].strict_has_gated()&&
+                    !s.f.loops[1].strict_has_gated(),"R1 a claimed delete waits in the parser ARMED");
+            s.run(a);s.pump();require(s.retire(p)==1,"the earlier write retires first");
+            s.parse_pending(p);s.pump();
+            require(!p.has_input()&&p.rob().at(1).state==OpState::Done,"R1 then it runs on both owners");
+            require(s.retire(p)==1&&s.value(0)=="$-1\r\n"&&s.value(1)=="$-1\r\n","multi-owner group retires");
+            std::printf("ARMED strict3gate R1 %s multi-owner completer fanout\n",verb);
+            continue;
+        }
+        require(!p.has_input()&&p.rob().dispatch_id()==2,"multi-owner NB group published");
         s.pump();
         // STRICT5POLL: each owner defers its own fragment in the connection's chain there.
         auto& l0=s.f.loops[0];auto& l1=s.f.loops[1];
@@ -331,7 +354,11 @@ static void strict3_ack() {
 }
 #if TOMO_STRICT_BUILD
 static void strict3_snapshot_lb() {
-    Strict3 s;auto& p=s.client();auto a=s.write(p,0),b=s.write(p,1);s.run(b);
+    Strict3 s;auto& p=s.client();
+    // A writer now copies a frame itself. Force a preimage that cannot finish in its first pass.
+    const std::string old(2*kSnapshotChunkBytes,'x');
+    require(command(s.f,p,{Slice("SET"),slice(s.keys[1]),slice(old)})=="+OK\r\n","R7b long preimage");
+    auto a=s.write(p,0),b=s.write(p,1);s.run(b);
     auto& owner=s.f.loops[s.owner(b)];
     using State=std::remove_reference_t<decltype(owner)>::SnapshotOwnerState;
     const auto sid=s.op(b).shard;auto& store=s.f.server.shard(sid).store();
@@ -343,6 +370,7 @@ static void strict3_snapshot_lb() {
     require(owner.service_atomic_deferred()==0&&!s.done(b)&&!owner.strict_wake_.load()&&owner.strict_frozen_wake_,"R7b freeze consumes doorbell and retains deferred service");
     owner.snapshot_owner_state_=State::Capturing;
     owner.service_atomic_deferred();
+    // The two-frame value above must put this write on the retry queue.
     require(!s.done(b)&&owner.xshard_retries_.size()==1&&store.snapshot_preimages()==1,
             "R7b gated rerun captures preimage through snapshot scheduler");
     store.snapshot_progress(1<<20,0);
@@ -364,10 +392,10 @@ static void strict3_exec() {
     Strict3 s;auto& p=s.client();auto a=s.write(p,0);
     s.parse(p,{{"MULTI"},{"SET",s.keys[1],"1"},{"EXEC"}});
     std::puts("ARMED witness EXEC follows an unscheduled write");
-    require(p.rpos()<p.rlen(),"EXEC with writes waits for older performed writes");
+    require(p.has_input(),"EXEC with writes waits for older performed writes");
     s.pump();require(s.value(1)=="$1\r\n0\r\n","EXEC installs nothing before rule A");
     s.run(a);s.pump();s.parse_pending(p);s.pump();
-    require(p.rpos()==p.rlen()&&s.value(1)=="$1\r\n1\r\n","EXEC resumes after prior write");
+    require(!p.has_input()&&s.value(1)=="$1\r\n1\r\n","EXEC resumes after prior write");
     require(s.retire(p)==4,"EXEC ordered reply prefix");
     // The ordinary broad envelope also stops the unapplied prefix above.
     // A Done-but-unperformed predecessor isolates the added M admission rule.
@@ -376,10 +404,10 @@ static void strict3_exec() {
     require(s.done(applied)&&s.op(applied).ord_x>s.f.server.atomic_snapshot(),"EXEC older write Done above M ARMED");
     s.parse(p,{{"MULTI"},{"SET",s.keys[1],"2"},{"EXEC"}});
     std::puts("ARMED witness EXEC follows a Done write above held M");
-    require(p.rpos()<p.rlen(),"EXEC with writes waits for older performed writes");
+    require(p.has_input(),"EXEC with writes waits for older performed writes");
     s.pump();require(s.value(1)=="$1\r\n1\r\n","EXEC installs nothing while older X exceeds M");
     s.f.server.strict_m_hold(false);s.pump();s.parse_pending(p);s.pump();
-    require(p.rpos()==p.rlen()&&s.value(1)=="$1\r\n2\r\n"&&s.retire(p)==4,"EXEC M-admission resumes and retires");
+    require(!p.has_input()&&s.value(1)=="$1\r\n2\r\n"&&s.retire(p)==4,"EXEC M-admission resumes and retires");
     std::puts("ARMED strict3gate EXEC second write rule-A");
 }
 static void strict3_watch() {

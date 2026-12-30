@@ -49,7 +49,7 @@ static unsigned strict4fix_serve(Strict3& s, Client& c) {
 // The admission visit flush_ready gives one active connection: re-admission, then re-parse.
 static void strict4fix_visit(Strict3& s, Client& c) {
     if (c.atomic_backpressure()) script_window_resume(s.f.server, s.f.io.scatter_pool_, s.f.io_id, c);
-    if (c.rpos() < c.rlen() && !c.scatter_barrier() && !c.parse_backpressure()) s.parse_pending(c);
+    if (c.has_input() && !c.scatter_barrier() && !c.parse_backpressure()) s.parse_pending(c);
 }
 static void strict4fix_cut_starvation(bool younger_mget) {
     const char* name = younger_mget ? "strict4fix-mget" : "strict4fix-mset";
@@ -76,7 +76,7 @@ static void strict4fix_cut_starvation(bool younger_mget) {
     // X: a keyed reader and a younger frame on its keys, held by the key-scoped hold.
     if (younger_mget) strict4fix_feed(s, x, {{reader, s.keys[0], s.keys[1]}, {"MGET", s.keys[0], s.keys[2]}});
     else strict4fix_feed(s, x, {{reader, s.keys[0], s.keys[1]}, {"MSET", s.keys[0], "9", s.keys[1], "9"}});
-    require(x.rob().dispatch_id() == 1 && x.rpos() < x.rlen() && x.atomic_backpressure(),
+    require(x.rob().dispatch_id() == 1 && x.has_input() && x.atomic_backpressure(),
             "X: younger frame held by the key-scoped hold");
     require(!pool.can_register_snapshot(), "the IO's cut pool is full");
     std::printf("ARMED %s younger frame held by the key-scoped hold; cut pool full\n", name);
@@ -119,16 +119,16 @@ static void strict4fix_cut_starvation(bool younger_mget) {
         strict3mget_pump(s);
         strict4fix_serve(s, x);
     }
-    require(x.rob().quiesced() && x.rob().flush_id() == 2 && x.rpos() == x.rlen(),
+    require(x.rob().quiesced() && x.rob().flush_id() == 2 && !x.has_input(),
             "X's younger frame completes and retires");
     for (auto& cut : others) pool.unregister_snapshot(s.f.server, &cut, s.f.io_id);
     // Drain A's remaining pipeline so the fixture destructor finds idle connections.
-    for (unsigned round = 0; round < 256 && (a.rpos() < a.rlen() || !a.rob().quiesced()); ++round) {
+    for (unsigned round = 0; round < 256 && (a.has_input() || !a.rob().quiesced()); ++round) {
         strict4fix_visit(s, a);
         strict3mget_pump(s);
         strict4fix_serve(s, a);
     }
-    require(a.rpos() == a.rlen() && a.rob().quiesced(), "A's pipeline drains");
+    require(!a.has_input() && a.rob().quiesced(), "A's pipeline drains");
     std::printf("ARMED %s PASS\n", name);
 }
 static void strict4fix_core(const std::string& row) {

@@ -208,6 +208,12 @@ async def run_fifo(args):
         assert d.get("atomic_txn_fast_polls", 0) > 0, "fast lane never fired (PRE control)"
         assert d.get("atomic_txn_order_violations", 0) == 0, d
         assert d.get("atomic_txn_fifo_waits", 0) > 0, "FIFO window never opened"
+        # A split by worker can give plain writers their share and still starve the
+        # EXEC clients assigned to the busiest worker. Compare like clients directly.
+        fewest, most = min(completed[:args.clients]), max(completed[:args.clients])
+        print(f"EXEC turns per client: min={fewest} max={most}", flush=True)
+        evidence["exec_min"], evidence["exec_max"] = fewest, most
+        assert 0 < fewest and most <= 2 * fewest, ("EXEC turns", fewest, most, completed[:args.clients])
         plain, executed = sum(completed[args.clients:]), sum(completed[:args.clients])
         assert d.get("atomic_txn_writer_marks", 0) <= 1.1 * plain, "writer re-episodes"
         share, expected_share = plain / executed, 4 / args.clients

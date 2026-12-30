@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MAINLINE ONLY: productive IO, idle, and IO->EX->IO conservation proof.
+"""maintainer ONLY: productive IO, idle, and park-to-wake conservation proof.
 
 Never a benchmark. Each unentered mechanism window gets a fresh process, at most
 three attempts, then FAIL. Endpoint tolerance is fixed in shutdown_report.py.
@@ -39,16 +39,16 @@ class ReplyCapture:
         return data
 
 
-def manual_flip(control, io, ex, directory, events):
-    event = dict(command=['FLIP', io, ex], timeout_s=15)
+def wake_probe(control, directory, events):
+    event = dict(command=['PING'], timeout_s=15)
     reader = control.file
     capture = ReplyCapture(reader)
     control.file = capture
     begin = time.monotonic_ns()
     try:
-        reply = control.cmd('FLIP', io, ex)
+        reply = control.cmd('PING')
         event.update(reply=repr(reply), reply_type=type(reply).__name__,
-                     classification='ok' if reply == b'OK' else
+                     classification='ok' if reply == b'PONG' else
                          'server-error' if isinstance(reply, RespError) else 'unexpected-reply')
     except Exception as error:
         event.update(exception=repr(error), classification=
@@ -59,15 +59,15 @@ def manual_flip(control, io, ex, directory, events):
                      wire_hex=capture.data.hex(), wire_repr=repr(bytes(capture.data)))
         control.file = reader
         events.append(event)
-        (directory / 'flips.json').write_text(json.dumps(events, indent=2) + '\n')
-    if reply != b'OK':
-        raise AssertionError('manual FLIP failed: ' + json.dumps(event))
+        (directory / 'wakes.json').write_text(json.dumps(events, indent=2) + '\n')
+    if reply != b'PONG':
+        raise AssertionError('parked PING failed: ' + json.dumps(event))
 
 
 def failure_receipt(args, directory, proc, phase, error, events):
     """Best-effort diagnostics never replace the original failure or reuse a timed-out reader."""
-    receipt = dict(phase=phase, error=repr(error), flips=events,
-                   server_returncode=proc.poll(), info_flip={}, info_error=None)
+    receipt = dict(phase=phase, error=repr(error), wakes=events,
+                   server_returncode=proc.poll(), info_workers={}, info_error=None)
     probe = None
     try:
         if receipt['server_returncode'] is not None:
@@ -79,9 +79,8 @@ def failure_receipt(args, directory, proc, phase, error, events):
             raise AssertionError('INFO returned ' + repr(reply))
         for line in reply.decode('utf-8', 'replace').splitlines():
             key, sep, value = line.partition(':')
-            if sep and (key.startswith(('flip_', 'flipctl_')) or
-                        key in ('io_threads', 'ex_threads', 'connected_clients')):
-                receipt['info_flip'][key] = value
+            if sep and key in ('fused_threads', 'client_threads', 'owner_threads', 'connected_clients'):
+                receipt['info_workers'][key] = value
     except Exception as diagnostic_error:
         receipt['info_error'] = repr(diagnostic_error)
     finally:
@@ -123,10 +122,8 @@ def attempt(args, index):
                '--port', str(args.port), '--thread-mode', args.mode, '--shards', '16',
                '--read-local', str(args.read_local),
                '--reorder', str(args.reorder), '--databases', str(args.databases),
-               '--net-io', args.net_io, '--flip-auto', '0', '--enable-debug-command', 'yes',
+               '--net-io', args.net_io, '--enable-debug-command', 'yes',
                '--save', '', '--protected-mode', 'no']
-    if args.mode == '2s':
-        command += ['--ratio', '6:2']
     (directory / 'argv.json').write_text(json.dumps(command, indent=2) + '\n')
     with log_path.open('wb') as log:
         proc = subprocess.Popen(command, cwd=directory, stdout=log, stderr=subprocess.STDOUT,
@@ -141,19 +138,10 @@ def attempt(args, index):
                                  process=proc, log_path=log_path)
             phase = 'productive-0'
             productive('127.0.0.1', args.port, 0)
-            phase = 'park-before-flip'
+            phase = 'park-before-ping'
             parks = [wait_parked(proc)]
-            if args.mode == '2s':
-                phase = 'manual-shrink'
-                manual_flip(control, 3, 5, directory, events)
-                phase = 'productive-1'
-                productive('127.0.0.1', args.port, 1)
-                phase = 'manual-grow'
-                manual_flip(control, 6, 2, directory, events)
-                phase = 'productive-2'
-                productive('127.0.0.1', args.port, 2)
-                phase = 'park-after-flip'
-                parks.append(wait_parked(proc))
+            phase = 'parked-ping'
+            wake_probe(control, directory, events)
             control.close(); control = None
             phase = 'park-before-stop'
             parks.append(wait_parked(proc))
@@ -191,7 +179,7 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cores', default='0-7')
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--read-local', type=int, choices=(0, 1), required=True)
     parser.add_argument('--reorder', type=int, choices=(0, 1), required=True)
     parser.add_argument('--databases', type=int, choices=(1, 16), default=1)

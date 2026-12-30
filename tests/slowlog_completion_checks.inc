@@ -32,7 +32,7 @@ static void slowlog_completion(bool publish_before_record = false) {
         client.rob().publish();
         slowlog_expected_count = slowlog_entries_recorded() + (threshold == 10000);
         const unsigned before = slowlog_completion_visits;
-        ExLoopT<Fused>::test_after_done_ = slowlog_identity_after_done;
+        ExLoop::test_after_done_ = slowlog_identity_after_done;
         {
             SlowlogTiming timing(&op, client.id(), f.source, now_ns() - 20000000, 1000,
                                  SlowlogArm{threshold, 0});
@@ -44,7 +44,7 @@ static void slowlog_completion(bool publish_before_record = false) {
                 require(loop.template execute_timed<false>(task), "timed completion executes");
             }
         }
-        ExLoopT<Fused>::test_after_done_ = nullptr;
+        ExLoop::test_after_done_ = nullptr;
         require(slowlog_completion_visits == before + 1, "Done window opened exactly once");
         require(client.rob().drain([](Op&) {}) == 1, "timed operation retires once");
     }

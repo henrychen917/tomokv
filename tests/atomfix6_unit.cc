@@ -14,6 +14,9 @@ void atomic_free_unit_intent(UnitRef*) { std::abort(); }
 HashVal::~HashVal() { std::abort(); }
 ZsetVal::~ZsetVal() { std::abort(); }
 StreamVal::~StreamVal() { std::abort(); }
+ReclaimResult HashVal::reclaim_one() { std::abort(); }
+ReclaimResult ZsetVal::reclaim_one() { std::abort(); }
+ReclaimResult StreamVal::reclaim_one() { std::abort(); }
 uint64_t stream_groups_allocation_bytes(const void*) { std::abort(); }
 bool AofProducer::record_delete(Slice, uint64_t) { std::abort(); }
 void notify_flat_store_emit(const FlatStore*, uint32_t, NotifyEventId, Slice) { std::abort(); }

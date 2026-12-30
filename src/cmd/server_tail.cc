@@ -35,6 +35,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <fcntl.h>
+#include <unistd.h>
 #include <limits>
 #include <string>
 #include <vector>
@@ -58,20 +60,6 @@ bool eq_icase(Slice s, const char* lit) {
         if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
         if (a != b) return false;
     }
-    return true;
-}
-
-bool parse_u64(Slice s, uint64_t& out) {
-    if (!s.n) return false;
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < s.n; i++) {
-        const char ch = s.p[i];
-        if (ch < '0' || ch > '9') return false;
-        const uint64_t digit = static_cast<uint64_t>(ch - '0');
-        if (value > (UINT64_MAX - digit) / 10) return false;
-        value = value * 10 + digit;
-    }
-    out = value;
     return true;
 }
 
@@ -176,7 +164,7 @@ void cmd_wait(Shard&, Op& op) {
 
 // MULTI shares validation but cannot block. Ordinary WAITAOF uses WAIT's
 // deferred connection timer, including an infinite deadline when timeout is zero.
-// Local fsync acknowledgements remain explicitly unsupported.
+// The local fsync count is AofManager::local_ack; there are no replicas to count.
 void cmd_waitaof(Shard&, Op& op) {
     uint64_t timeout_ms = 0;
     if (server_tail_prepare_wait(op, timeout_ms) != WaitCommandResult::Error)
@@ -215,50 +203,98 @@ void cmd_pfselftest(Shard&, Op& op) {
 //
 }  // namespace
 
+namespace {
+// One signal target per process. Publish the policy and its deadline as a unit. A
+// NOSAVE signal takes the immediate-stop path, so this bit is free while publishing.
+constexpr uint8_t signal_publishing = ShutdownNoSaveFlag << 2;
+constexpr uint8_t signal_policy =
+    (ShutdownSaveFlag | ShutdownNoSaveFlag | ShutdownNowFlag | ShutdownForceFlag) << 2;
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+std::atomic<uint64_t> signal_generation{0};
+// The admitted stop's deadline for main. UINT64_MAX: a signal without a save stopped the workers
+// itself, and its time starts when main sees the stop.
+std::atomic<uint64_t> stop_deadline_ns{UINT64_MAX};
+}  // namespace
+
 // Both command and signal requests land here on an IO owner. A required save must succeed
 // before publishing any stop flags; Busy is a refusal, never permission to discard writes.
 SnapshotManager::StartResult Server::shutdown(ShutdownSave save, ThreadCtx* writer, Ring* ring,
                                               std::string& error, bool force, bool from_signal) {
+    const uint64_t observed = from_signal ? signal_generation.load(std::memory_order_acquire) : 0;
     std::unique_lock lock(shutdown_mu_, std::try_to_lock);
+    // As Redis: a restart would not find this dataset yet. A signal was asked on arrival.
+    if (!from_signal && aof_.initial_rewrite_pending()) {
+        if (!force) {
+            error = "Writing initial AOF, can't exit";
+            return SnapshotManager::StartResult::Failed;
+        }
+        std::fprintf(stderr, "Writing initial AOF. Exit anyway.\n");
+    }
     if (!lock.owns_lock()) {
         error = "shutdown is already in progress";
         return SnapshotManager::StartResult::Busy;
     }
-    // ABORT and the signal request's admission use the same mutex. A request
-    // cancelled before admission must not proceed with a previously read policy.
-    if (from_signal && !signal_shutdown_pending()) return SnapshotManager::StartResult::Started;
-    const bool must_save =
-        save == ShutdownSave::Save || (save == ShutdownSave::Configured && save_schedule_armed());
-    if (must_save) {
-        if (!writer || !ring) {
-            error = "shutdown save has no IO owner";
-            return SnapshotManager::StartResult::Failed;
-        }
-        const auto cancelled = snapshot_.cancel_for_shutdown(*this, *writer, *ring, error);
-        if (cancelled != SnapshotManager::StartResult::Started) {
-            if (!force || cancelled == SnapshotManager::StartResult::Busy) return cancelled;
-            finish_shutdown();
-            return SnapshotManager::StartResult::Started;
-        }
-        const auto result =
-            snapshot_.start(*this, *writer, *ring, true, error, nullptr, nullptr, nullptr, true);
-        if (result != SnapshotManager::StartResult::Started) {
-            set_shutdown_snapshot_active(false);
-            if (force && result == SnapshotManager::StartResult::Failed) {
-                std::fprintf(stderr, "Shutdown save failed: %s; FORCE permits exit\n",
-                             error.c_str());
+    uint64_t deadline = 0;
+    if (from_signal) {
+        const uint8_t request = live_save_armed_.load(std::memory_order_acquire);
+        if (!(request & kSignalShutdown) || (request & signal_publishing) ||
+            observed != signal_generation.load(std::memory_order_acquire))
+            return SnapshotManager::StartResult::Busy;
+        // No other cron or ABORT can retire this generation until the lock is released.
+        const uint8_t flags = (request & signal_policy) >> 2;
+        save = flags & ShutdownSaveFlag ? ShutdownSave::Save : ShutdownSave::Configured;
+        force = flags & ShutdownForceFlag;
+        deadline = signal_shutdown_deadline_ns_.load(std::memory_order_relaxed);
+    } else {
+        deadline = shutdown_save_deadline(now_ns());
+    }
+    const auto attempt = [&]() {
+        const bool must_save = save == ShutdownSave::Save ||
+                               (save == ShutdownSave::Configured && save_schedule_armed());
+        if (must_save) {
+            if (!writer || !ring) {
+                error = "shutdown save has no IO owner";
+                return SnapshotManager::StartResult::Failed;
+            }
+            const auto cancelled = snapshot_.cancel_for_shutdown(*this, *writer, *ring, error);
+            if (cancelled != SnapshotManager::StartResult::Started) {
+                if (!force || cancelled == SnapshotManager::StartResult::Busy) return cancelled;
                 finish_shutdown();
                 return SnapshotManager::StartResult::Started;
             }
-            return result;
+            const auto result = snapshot_.start(*this, *writer, *ring, true, error, nullptr,
+                                                nullptr, nullptr, true);
+            if (result != SnapshotManager::StartResult::Started) {
+                set_shutdown_snapshot_active(false);
+                if (force && result == SnapshotManager::StartResult::Failed) {
+                    std::fprintf(stderr, "Shutdown save failed: %s; FORCE permits exit\n",
+                                 error.c_str());
+                    finish_shutdown();
+                    return SnapshotManager::StartResult::Started;
+                }
+                return result;
+            }
+            // Owners stay frozen from the cut through capture and enter ShutdownHeld
+            // on the final-chunk pass. No post-cut command gets a Draining turn before
+            // the writer publishes stop after the final fsync (or failure resumes service).
+        } else {
+            finish_shutdown();
         }
-        // Owners stay frozen from the cut through capture and enter ShutdownHeld
-        // on the final-chunk pass. No post-cut command gets a Draining turn before
-        // the writer publishes stop after the final fsync (or failure resumes service).
-    } else {
-        finish_shutdown();
+        return SnapshotManager::StartResult::Started;
+    };
+    SnapshotManager::ShutdownBudget budget(deadline);
+    auto result = attempt();
+    if (!from_signal) return result;
+    if (result == SnapshotManager::StartResult::Busy) {
+        if (!deadline || now_ns() < deadline) return result;
+        error = "shutdown timed out waiting for snapshot/placement; retry SHUTDOWN";
+        result = SnapshotManager::StartResult::Failed;
     }
-    return SnapshotManager::StartResult::Started;
+    // Clear the deadline before opening the slot to a replacement signal.
+    signal_shutdown_deadline_ns_.store(0, std::memory_order_relaxed);
+    live_save_armed_.fetch_and(uint8_t(~(kSignalShutdown | signal_policy)),
+                               std::memory_order_release);
+    return result;
 }
 
 void Server::set_shutdown_policy(bool interrupt, uint8_t flags) {
@@ -272,31 +308,53 @@ bool Server::request_signal_shutdown(bool interrupt) {
     const uint8_t flags =
         std::atomic_ref<uint8_t>(interrupt ? cfg_.shutdown_on_sigint : cfg_.shutdown_on_sigterm)
             .load(std::memory_order_relaxed);
+    if (!(flags & ShutdownForceFlag) && aof_.initial_rewrite_pending()) {
+        // Refused here, as SHUTDOWN is, whatever kind of stop it would have been. Signal-safe.
+        static constexpr char kRefused[] = "Writing initial AOF, can't exit\n";
+        (void)!::write(STDERR_FILENO, kRefused, sizeof(kRefused) - 1);
+        return true;
+    }
     if ((flags & ShutdownNoSaveFlag) || (!(flags & ShutdownSaveFlag) && !save_schedule_armed()))
         return false;
-    uint64_t unset = 0;
-    signal_shutdown_deadline_ns_.compare_exchange_strong(unset, shutdown_save_deadline(now_ns()),
-                                                         std::memory_order_relaxed);
+    request_saving_shutdown(flags);
+    return true;
+}
+
+// Leave a saving stop for the elected IO, which retries it on every pass until it is admitted, its
+// deadline passes or SHUTDOWN ABORT withdraws it. Signal-safe. A request already pending stands.
+void Server::request_saving_shutdown(uint8_t flags) {
     uint8_t current = live_save_armed_.load(std::memory_order_relaxed);
     do {
-        if (current & kSignalShutdown) return true;
+        if (current & kSignalShutdown) return;
     } while (!live_save_armed_.compare_exchange_weak(
-        current, uint8_t(current | kSignalShutdown | (flags << 2)), std::memory_order_release));
-    return true;
+        current, uint8_t(current | kSignalShutdown | signal_publishing | (flags << 2)),
+        std::memory_order_acq_rel));
+    signal_shutdown_deadline_ns_.store(shutdown_save_deadline(now_ns()), std::memory_order_relaxed);
+    signal_generation.fetch_add(1, std::memory_order_release);
+    live_save_armed_.fetch_and(uint8_t(~signal_publishing), std::memory_order_release);
 }
 
 bool Server::abort_signal_shutdown() {
     std::unique_lock lock(shutdown_mu_, std::try_to_lock);
     if (!lock.owns_lock() || shutdown_snapshot_active() || shutting_down()) return false;
-    const uint8_t old =
-        live_save_armed_.fetch_and(uint8_t(~(kSignalShutdown | 0x3c)), std::memory_order_acq_rel);
-    if (!(old & kSignalShutdown)) return false;
-    signal_shutdown_deadline_ns_.store(0, std::memory_order_relaxed);
+    const uint8_t request = live_save_armed_.load(std::memory_order_acquire);
+    if (!(request & kSignalShutdown) || (request & signal_publishing)) return false;
     signal_doorbell_consume_request();
+    signal_shutdown_deadline_ns_.store(0, std::memory_order_relaxed);
+    live_save_armed_.fetch_and(uint8_t(~(kSignalShutdown | signal_policy)),
+                               std::memory_order_release);
     return true;
 }
 
+uint64_t Server::stop_deadline() const {
+    const uint64_t admitted = stop_deadline_ns.load(std::memory_order_acquire);
+    return admitted == UINT64_MAX ? shutdown_save_deadline(now_ns()) : admitted;
+}
+
 void Server::finish_shutdown() {
+    // The stop keeps its one operator deadline while the workers drain.
+    stop_deadline_ns.store(SnapshotManager::ShutdownBudget::deadline(*this),
+                           std::memory_order_release);
     shutting_down().store(true, std::memory_order_relaxed);
     for (uint32_t i = 0; i < nthreads(); ++i)
         thread(i).stop_flag().store(true, std::memory_order_relaxed);
@@ -308,22 +366,28 @@ uint32_t Server::shutdown_from_cron(ThreadCtx& writer, Ring& ring) {
     // eventfd that could spin every epoll worker. finish_shutdown rings a new, sticky stop edge.
     signal_doorbell_consume_request();
     std::string error;
-    const uint8_t flags = live_save_armed_.load(std::memory_order_acquire) >> 2;
-    auto result = shutdown(flags & ShutdownSaveFlag ? ShutdownSave::Save : ShutdownSave::Configured,
-                           &writer, &ring, error, flags & ShutdownForceFlag, true);
-    if (result == SnapshotManager::StartResult::Busy) {
-        const uint64_t deadline = signal_shutdown_deadline_ns_.load(std::memory_order_relaxed);
-        if (!deadline || now_ns() < deadline)
-            return 0;  // yield to the old snapshot/FLIP, retry at the next ordinary IO pass
-        error = "shutdown timed out waiting for snapshot/placement; retry SHUTDOWN";
-        result = SnapshotManager::StartResult::Failed;
-    }
-    live_save_armed_.fetch_and(uint8_t(~(kSignalShutdown | 0x3c)), std::memory_order_relaxed);
-    signal_shutdown_deadline_ns_.store(0, std::memory_order_relaxed);
+    const auto result = shutdown(ShutdownSave::Configured, &writer, &ring, error, false, true);
+    if (result == SnapshotManager::StartResult::Busy) return 0;
     if (result == SnapshotManager::StartResult::Failed)
         std::fprintf(stderr, "Errors trying to SHUTDOWN: %s; server remains running\n",
                      error.c_str());
     return 1;
+}
+
+bool server_tail_capture_waits(const Server& server, const Op& op) {
+    // Past its claim a shard's handoff cannot be withdrawn either. It needs two more passes and
+    // nothing from this IO, unless this IO is the one that takes the shard at its next tail.
+    const bool claimed = server.handoff_claimed();
+    if (server.lb_stage() != LbStage::ClientMoving && !claimed) return false;
+    if (eq_icase(op.cmd_name(), "SAVE") || (claimed && eq_icase(op.cmd_name(), "BGSAVE")))
+        return true;
+    if (!eq_icase(op.cmd_name(), "SHUTDOWN")) return false;
+    bool save = server.save_schedule_armed();
+    for (uint32_t i = 1; i < op.argc(); ++i) {
+        if (eq_icase(op.arg(i), "NOSAVE") || eq_icase(op.arg(i), "ABORT")) return false;
+        save |= eq_icase(op.arg(i), "SAVE");
+    }
+    return save;
 }
 
 namespace {
@@ -381,8 +445,17 @@ void cmd_shutdown(Shard&, Op& op) {
                         : save ? Server::ShutdownSave::Save
                                : Server::ShutdownSave::Configured;
     std::string error;
-    if (server->shutdown(choice, context.thread, context.ring, error, force) !=
-        SnapshotManager::StartResult::Started) {
+    const auto result = server->shutdown(choice, context.thread, context.ring, error, force);
+    // A client move was claimed after server_tail_capture_waits looked, or another transition holds
+    // the lock. This IO may be part of it and cannot wait here, so the elected IO finishes the stop.
+    // No reply, as below.
+    if (result == SnapshotManager::StartResult::Busy && !nosave &&
+        server->placement_transition_active()) {
+        server->request_saving_shutdown(
+            uint8_t((save ? ShutdownSaveFlag : 0) | (force ? ShutdownForceFlag : 0)));
+        return;
+    }
+    if (result != SnapshotManager::StartResult::Started) {
         std::fprintf(stderr, "Errors trying to SHUTDOWN: %s; server remains running\n",
                      error.c_str());
         reply_err(op.sink(), "ERR Errors trying to SHUTDOWN. Check logs.");
@@ -402,6 +475,7 @@ void cmd_shutdown(Shard&, Op& op) {
 //   string   Enc::Raw    (value inside object)    -> embstr
 //   string   Enc::Extern (separate value block)    -> raw
 //   hash     Compact / Hashtable                   -> listpack / hashtable
+//   hash     Compact that has had a field deadline -> listpackex
 //   list     Compact / Deque                       -> listpack / quicklist
 //   set      Compact+Integer / Compact+Generic     -> intset / listpack
 //   set      Hashtable                             -> hashtable
@@ -428,7 +502,10 @@ const char* encoding_name(const KvObj* object) {
     }
     switch (encoding) {
         case CollectionEncoding::Compact:
-            return "listpack";
+            return type == Type::Hash && !ref.is_embedded() &&
+                           ref.external_as<HashVal>()->deadlines_seen()
+                       ? "listpackex"
+                       : "listpack";
         case CollectionEncoding::Hashtable:
             return "hashtable";
         case CollectionEncoding::Deque:
@@ -481,7 +558,7 @@ void cmd_object_impl(Shard& shard, Op& op) {
         return;
     }
 
-    const MaxmemoryPolicy policy = shard.store().maxmemory_policy();
+    const MaxmemoryPolicy policy = shard.store().score_policy();
     const bool lfu = maxmemory_policy_is_lfu(policy);
     // Policy errors follow the key lookup, including its lazy-expiry effects.
     if (freq && !lfu) {
@@ -509,11 +586,10 @@ void cmd_object_impl(Shard& shard, Op& op) {
         reply_int(op.sink(), 1);
         return;
     }
-    if (freq) {
-        reply_int(op.sink(), object->eviction_meta());
-        return;
-    }
-    reply_int(op.sink(), shard.store().object_idle_seconds(object));
+    const KvObj* const scored = shard.store().scored(op.hash, op.arg(2), object);
+    reply_int(op.sink(), !scored ? 0
+                         : freq  ? shard.store().object_frequency(scored)
+                                 : shard.store().object_idle_seconds(scored));
 }
 
 void cmd_object(Shard& shard, Op& op) { cmd_object_impl<false>(shard, op); }
@@ -589,9 +665,7 @@ void reply_memory_stats(Op& op) {
     }
     const uint64_t slot_overhead = keys * FlatStore::kSlotOverheadPerKey;
     const uint64_t dataset = obj_bytes + slot_overhead;
-    // Per-connection bytes are IO-thread-owned and are not aggregated across threads anywhere in
-    // the tree; the live client count with the fixed Client footprint is the honest lower bound.
-    const uint64_t clients = server ? server->live_clients() * sizeof(Client) : 0;
+    const uint64_t clients = server ? server->client_budget.bytes() : 0;
 
     auto sink = op.sink();
     const size_t rows = 8 + per_shard.size() + (je.available ? 6 : 0);
@@ -699,16 +773,19 @@ void cmd_memory(Shard& shard, Op& op) {
     if (!command_validate_container_subcommand(op, *op.spec, first_key)) return;
     const Slice sub = op.arg(1);
     if (eq_icase(sub, "USAGE")) {
-        if (op.argc() < 3) {
-            reply_err(op.sink(), "ERR wrong number of arguments for 'memory|usage' command");
-            return;
-        }
-        if (op.argc() > 3) {
-            // SAMPLES is the only trailing option redis accepts; our accounting is exact, so the
-            // count is validated and then ignored.
-            uint64_t samples = 0;
-            if (op.argc() != 5 || !eq_icase(op.arg(3), "SAMPLES") ||
-                !parse_u64(op.arg(4), samples)) {
+        // The generated child arity guarantees a key. Validate every pair in order
+        // before lookup, even though exact accounting does not need a sample count.
+        for (uint32_t i = 3; i < op.argc(); i += 2) {
+            if (!eq_icase(op.arg(i), "SAMPLES") || op.argc() - i < 2) {
+                reply_syntax(op.sink());
+                return;
+            }
+            int64_t samples;
+            if (!parse_i64(op.arg(i + 1), samples)) {
+                reply_invalid_integer(op);
+                return;
+            }
+            if (samples < 0) {
                 reply_syntax(op.sink());
                 return;
             }
@@ -718,10 +795,7 @@ void cmd_memory(Shard& shard, Op& op) {
         // is still holding. Every other introspection form (OBJECT, TYPE, TTL) hides it.
         // STRICTFIX8: a key named by an MVCC record reports the version its read context resolves,
         // not the table slot (FlatStore::atomic_resident_visible).
-        KvObj* object =
-            __builtin_expect(shard.store().atomic_has_records(), false)
-                ? shard.store().atomic_resident_visible(op.hash, op.arg(2))
-                : shard.store().find_resident(op.hash, op.arg(2));
+        KvObj* object = shard.store().atomic_resident_visible(op.hash, op.arg(2));
         if (!object) {
             reply_null(op.sink(), op.resp3());
             return;
@@ -775,7 +849,9 @@ const char* const kConfigHelpText[] = {
 // aof-use-rdb-preamble declaration is not a configurable boot directive.
 bool config_name_is_rewritable(const std::string& name) {
     static const char* const kNotBootParsed[] = {
-        "aof-use-rdb-preamble", "replicaof", "slaveof",
+        "aof-use-rdb-preamble",
+        "replicaof",
+        "slaveof",
     };
     for (const char* skip : kNotBootParsed)
         if (name == skip) return false;
@@ -835,7 +911,10 @@ bool config_rewrite(std::string& error) {
             return false;
         }
         if (words.empty()) continue;
-        if (Slice(words.front().data(), words.front().size()).eq_icase("user")) continue;
+        // Match the boot parser before resolving aliases or keeping unknown directives.
+        for (char& c : words.front())
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (words.front() == "user") continue;
         // Encoding aliases belong to the same runtime directive as their canonical name.
         // Keeping an old alias would preserve a stale value beside the rewritten live value.
         const int encoding =
@@ -872,8 +951,7 @@ bool config_rewrite(std::string& error) {
         const int process = cfg_process_find(Slice(item.first.data(), item.first.size()));
         if ((process >= 0 && process_configs[process].arity > 1) ||
             item.first == "client-output-buffer-limit" ||
-            (item.first == "latency-tracking-info-percentiles" && !item.second.empty()))
-        {
+            (item.first == "latency-tracking-info-percentiles" && !item.second.empty())) {
 #ifdef TOMO_FIXPACK_REWRITE_CONTROL
             body += item.second;
 #else
@@ -914,16 +992,29 @@ bool config_rewrite(std::string& error) {
         return false;
     }
     const size_t written = std::fwrite(body.data(), 1, body.size(), file);
-    const bool flushed = std::fflush(file) == 0;
-    const bool closed = std::fclose(file) == 0;
-    if (written != body.size() || !flushed || !closed) {
+    if (written != body.size() || std::fflush(file) != 0)
         error = "short write";
+    else if (::fsync(fd) != 0)
+        error = std::string("temporary file sync failed: ") + std::strerror(errno);
+    if (std::fclose(file) != 0 && error.empty()) error = "temporary file close failed";
+    if (!error.empty()) {
         std::remove(temporary.c_str());
         return false;
     }
-    if (std::rename(temporary.c_str(), path) != 0) {
+    const std::string target(path);
+    const auto slash = target.rfind('/');
+    const auto parent = slash == target.npos ? "." : target.substr(0, slash + 1);
+    const int directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0 || std::rename(temporary.c_str(), path) != 0) {
         error = std::strerror(errno);
+        if (directory >= 0) ::close(directory);
         std::remove(temporary.c_str());
+        return false;
+    }
+    const int sync_error = ::fsync(directory) ? errno : 0;
+    if (::close(directory) != 0 || sync_error) {
+        error = std::string("renamed, directory sync uncertain: ") +
+                std::strerror(sync_error ? sync_error : errno);
         return false;
     }
     return true;
@@ -1094,6 +1185,13 @@ WaitCommandResult server_tail_prepare_wait(Op& op, uint64_t& timeout_ms, Client*
                 "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
             return WaitCommandResult::Error;
         }
+        // Nothing would ever answer it: answer now, also with timeout zero. No waiter, no timer.
+        if (server && server->aof().configured() &&
+            server->aof().fsync_policy() == AppendFsyncPolicy::No) {
+            reply_err(op.sink(),
+                      "ERR WAITAOF cannot be used when appendfsync is no: local sync is disabled.");
+            return WaitCommandResult::Error;
+        }
         timeout_ms = static_cast<uint64_t>(timeout);
         if (!client) client = command_local_client();
         const bool ack = server && client && server->aof().local_ack(client->id());
@@ -1131,8 +1229,10 @@ bool server_tail_wait_ready(const Op& op, Client* client) {
     int64_t local = 0, replicas = 0;
     if (!cfg_parse_integer(op.arg(1), local) || !cfg_parse_integer(op.arg(2), replicas))
         return false;  // already validated at admission
+    if (replicas != 0) return false;
+    if (!local) return true;
     Server* server = command_server();
-    return replicas == 0 && (!local || (server && client && server->aof().local_ack(client->id())));
+    return server && client && server->aof().await_local_ack(client->id(), client->ifid_thread());
 }
 
 void server_tail_reply_wait(Op& op, Client* client) {
@@ -1220,13 +1320,15 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"REPLICAOF", 3, 3, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_replicaof, 0, 0, 0},
     {"SLAVEOF", 3, 3, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_replicaof, 0, 0, 0},
     {"PFSELFTEST", 1, 1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_pfselftest, 0, 0, 0},
-    {"SHUTDOWN", 1, -1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_shutdown, 0, 0, 0},
+    {"SHUTDOWN", 1, -1, CmdFlags::ConnLocal | CmdFlags::OrderedLocal | CmdFlags::Admin,
+     cmd_shutdown, 0, 0, 0},  // its save can start like SAVE
     // Read-only SORT: same scatter lowering, same option grammar minus STORE.
-    {"SORT_RO", 2, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, 1, 1},
+    {"SORT_RO", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, 1, 1},
     {"OBJECT", 2, 3,
      CmdFlags::Readonly | CmdFlags::Admin | CmdFlags::CursorShard | CmdFlags::SubcmdRoute,
      cmd_object, 2, 2, 1, cmd_object_notify},
-    {"MEMORY", 2, 5,
+    {"MEMORY", 2, -1,
      CmdFlags::Readonly | CmdFlags::Admin | CmdFlags::CursorShard | CmdFlags::SubcmdRoute,
      cmd_memory, 2, 2, 1},
 };

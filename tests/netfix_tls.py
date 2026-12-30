@@ -142,7 +142,7 @@ if __name__ == '__main__':
     certs = n.certificates(a)
     results, failed = {}, []
     for oracle, mode, engine in [(True, 'oracle', 'oracle')] + [
-            (False, m, e) for m in ('1s', '2s') for e in ('epoll', 'uring')]:
+            (False, m, e) for m in ('1s',) for e in ('epoll', 'uring')]:
         label = f'{mode}-{engine}'
         try:
             with n.server(a, label, oracle=oracle, mode=mode, engine=engine, certs=certs) as proc:

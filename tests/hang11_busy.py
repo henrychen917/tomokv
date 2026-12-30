@@ -143,8 +143,6 @@ class Server:
         if not oracle:
             argv += ['--thread-mode', mode, '--shards', '16', '--databases', '16',
                      '--net-io', args.net_io]
-            if mode == '2s' and args.ratio:
-                argv += ['--ratio', args.ratio]
         argv += list(extra)
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -414,13 +412,6 @@ def kill_bodies(args, srv):
     so the claim-first body runs on the decoding IO thread, which then has a busy pass)."""
     spin = 'local a = 1 while true do a = a + 1 end'
     bodies = [('fcall', 'fcall', ['FCALL', 'test', '0']), ('eval', 'eval', ['EVAL', spin, '0'])]
-    if args.mode == '2s':
-        owner = shard_keys(srv.conn())
-        exs = sorted(set(owner.values()))
-        ka = next(k for k in owner if owner[k] == exs[0])
-        kb = next(k for k in owner if owner[k] == exs[1])
-        bodies += [('fcall front', 'fcall', ['FCALL', 'test', '2', ka, kb]),
-                   ('eval front', 'eval', ['EVAL', "redis.call('get',KEYS[1]) redis.call('get',KEYS[2]) " + spin, '2', ka, kb])]
     return bodies
 
 
@@ -496,15 +487,8 @@ def case_killkind(args):
 def written_body_on_known_thread(srv, pool, args):
     """Start an endless written body; return (runner, busy_thread or None)."""
     owner = shard_keys(srv.conn())
-    if args.mode == '2s':
-        exs = sorted(set(owner.values()))
-        ka = next(k for k in owner if owner[k] == exs[0])
-        kb = next(k for k in owner if owner[k] == exs[1])
-        a = pool.take(pool.threads()[0])
-        a.send('EVAL', "redis.call('set',KEYS[1],'1') redis.call('get',KEYS[2]) while true do end", '2', ka, kb)
-    else:
-        a = pool.take(pool.threads()[0])
-        a.send('EVAL', "redis.call('set',KEYS[1],'1') while true do end", '1', 'wkey')
+    a = pool.take(pool.threads()[0])
+    a.send('EVAL', "redis.call('set',KEYS[1],'1') while true do end", '1', 'wkey')
     time.sleep(0.3)
     busy = busy_threads(pool)
     return a, (busy[0] if busy else None)
@@ -596,16 +580,8 @@ def case_multibusy(args):
         for conns in pool.by.values():
             for conn in conns:
                 warm_slots(conn)
-        if args.mode == '2s':
-            owner = shard_keys(srv.conn())
-            exs = sorted(set(owner.values()))
-            ka = next(k for k in owner if owner[k] == exs[0])
-            kb = next(k for k in owner if owner[k] == exs[1])
-            a = pool.take(pool.threads()[0])
-            a.send('EVAL', "redis.call('get',KEYS[1]) redis.call('get',KEYS[2]) while true do end", '2', ka, kb)
-        else:
-            a = pool.take(pool.threads()[0])
-            a.send('EVAL', 'while true do end', '0')
+        a = pool.take(pool.threads()[0])
+        a.send('EVAL', 'while true do end', '0')
         time.sleep(0.3)
         pings = {}
         busy = busy_threads(pool, pings)
@@ -715,11 +691,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--case', required=True, choices=sorted(CASES))
     p.add_argument('--binary', required=True)
-    p.add_argument('--oracle', default='/tmp/claude-1000/redis74/src/redis-server')
-    p.add_argument('--mode', choices=['1s', '2s'], required=True)
+    p.add_argument('--oracle', default='/opt/redis74/src/redis-server')
+    p.add_argument('--mode', choices=['1s'], required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--oracle-cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--net-io', default=os.environ.get('GATE_NET_IO', 'uring'))
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', required=True)

@@ -1,0 +1,32 @@
+# A client was put down at its keys once more, one of them called, and somebody else took the element. The next round still had the note of that call: the
+# client went back to the empty key for ever, stood first in line at the others, and nobody got what came there.
+# modes: default one-db readlocal
+# tries: 300
+place 0:0 1:0 0:0 1:0
+hook ATOMIC-READ-DELAY 18
+start LPUSH k2 11 ; LPUSH k0 12
+c1 +0 RPUSH k2 13
+c1 +0 BRPOP k3 k2 k1 k0 0
+c1 +0 BRPOP k3 k2 k1 0
+c1 +0/4 BLPOP k0 k2 k3 k1 0
+c2 +0/3 BRPOP k0 k1 0.02
+c2 +169/3 BRPOP k3 k2 k1 k0 0
+c2 +0/3 BLPOP k1 k2 0
+c2 +0 BLPOP k1 0.02
+c3 +0 BRPOP k1 k3 k2 k0 0
+c3 +0 BRPOP k1 k0 k2 k3 0
+c3 +0 BLPOP k1 k2 0
+c3 +0 BLPOP k2 k1 k3 0.02
+c4 +0 RPUSH k1 25
+c4 +0 RPUSH k3 26
+c4 +11 BRPOP k1 k2 0
+c4 +0 BRPOP k1 k3 k0 0
+c5 +0 BRPOP k0 k2 k3 k1 0
+c5 +0 BLPOP k0 k2 0
+c5 +0 BRPOP k2 0
+c5 +125 BLPOP k0 k3 k1 0
+c6 +0 BRPOP k0 0
+c6 +65 BLPOP k3 k1 k0 0
+c6 +40 LRANGE k3 0 -1
+c6 +0/1 BRPOP k0 k3 k1 0
+end

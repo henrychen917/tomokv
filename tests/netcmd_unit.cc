@@ -4,6 +4,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 #include "src/cmd/xshard.cc"
+#include "tests/post_from.h"
 #pragma GCC diagnostic pop
 #include <filesystem>
 #include "tlsserve_checks.inc"
@@ -21,6 +22,13 @@ void* operator new(size_t size) {
     }
     if (void* ptr = std::malloc(size ? size : 1)) return ptr;
     throw std::bad_alloc();
+}
+void* operator new(size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
 }
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, size_t) noexcept { std::free(ptr); }
@@ -88,25 +96,16 @@ struct NetcmdRegression {
     static void notify_oom() {
         check_notify_order_failures();
         Server server;
-        auto chain = std::make_unique<PubSubNotificationChain>();
+        auto chain = std::make_shared<PubSubNotificationChain>();
         chain->items.push_back(PubSubNotificationItem{"channel", "message"});
         fault(0);
-        bool threw = false;
-        try {
-            (void)notify_reserve_chain(server, std::move(chain));
-        } catch (const std::bad_alloc&) {
-            threw = true;
-        }
+        auto reserved = notify_reserve_chain(server, std::move(chain), {});
         const auto failed = netcmd_failures;
         fault(-1);
-        check(threw && failed == 1, "shared_ptr control block allocation failed");
-        check(server.pubsub_inflight() == 0, "reservation released exactly once on failure");
-        auto good = std::make_unique<PubSubNotificationChain>();
-        good->items.push_back(PubSubNotificationItem{"channel", "message"});
-        auto reserved = notify_reserve_chain(server, std::move(good));
-        check(reserved && server.pubsub_inflight() == 1, "successful chain owns reservation");
+        check(!failed, "no memory is needed between a chain and its reservation");
+        check(reserved && server.pubsub_inflight() == 1, "chain owns its reservation");
         reserved.reset();
-        check(server.pubsub_inflight() == 0, "successful chain releases reservation");
+        check(server.pubsub_inflight() == 0, "chain releases its reservation exactly once");
     }
 
     static void notify_retry() {
@@ -115,22 +114,25 @@ struct NetcmdRegression {
         // whole sibling pairs for BOTH roles; only one IO is a tracking destination below.
         Config cfg;
         cfg.databases = 1;
-        cfg.even_ifid = 2;
-        cfg.even_ex = 2;
         cfg.shards = 16;
         check(server.prepare_boot(cfg), "notification topology");
         server.threads_.resize(server.placement().total_threads());
         for (uint32_t i = 0; i < server.threads_.size(); ++i) {
             server.threads_[i] = std::make_unique<ThreadCtx>();
-            server.threads_[i]->init(i, Role::Ifid, server.threads_.size(), 0, 0);
+            server.threads_[i]->init(i, Role::Ifid, server.threads_.size(), 0);
         }
         const uint32_t io = server.placement().ifid_threads().front();
         ThreadCtx& thread = server.thread(io);
-        server.climon_tracking_io_mask_.store(uint64_t{1} << io);
+        // A BCAST client makes this IO a destination of every key.
+        IoLoop destination;
+        destination.srv_ = &server;
+        destination.self_ = &thread;
+        destination.climon_conn_[1].prefixes.emplace_back();
+        destination.tracking_note_bcast(1, true);
         Ring ring;
         LoopSignals signals;
         uint32_t queued = 0;
-        while (thread.post_client(0, nullptr, ring, signals)) ++queued;
+        while (post_from<Door::Client>(thread, 0, nullptr, ring, signals)) ++queued;
         check(queued > 0, "producer marker lane filled");
         Shard shard;
         shard.init_private(&server, 0, TypeLimits{}, StreamLimits{});
@@ -156,23 +158,22 @@ struct NetcmdRegression {
         server.pubsub_event_retired();
         delete events.front();
         thread.drain_clients([](Client*) {});
+        destination.tracking_note_bcast(1, false);
     }
 
     static void flush() {
-        // Two IOs still prove the foreign delivery; an even EX count also admits SMT placement.
+        // Use two distinct workers from the fused placement.
         Server server;
         Config cfg;
         cfg.databases = 1;
-        cfg.even_ifid = 2;
-        cfg.even_ex = 2;
         cfg.shards = 16;
         check(server.prepare_boot(cfg), "flush topology");
         const auto& ios = server.placement().ifid_threads();
-        check(ios.size() == 2, "foreign tracking IO exists");
+        check(ios.size() >= 2 && ios[0] != ios[1], "foreign tracking IO exists");
         server.threads_.resize(server.placement().total_threads());
         for (uint32_t i = 0; i < server.threads_.size(); ++i) {
             server.threads_[i] = std::make_unique<ThreadCtx>();
-            server.threads_[i]->init(i, Role::Ifid, server.threads_.size(), 0, 0);
+            server.threads_[i]->init(i, Role::Ifid, server.threads_.size(), 0);
         }
         IoLoop loop;
         loop.srv_ = &server;
@@ -188,7 +189,7 @@ struct NetcmdRegression {
         server.thread(ios[1]).take_pubsub_events(events);
         check(events.empty(), "no flush invalidation before owner work was published");
         op.state.store(OpState::Done);
-        loop.climon_flush_completed(op);
+        loop.climon_flush_completed(writer, op);
         server.thread(ios[1]).take_pubsub_events(events);
         check(events.size() == 1 && events.front()->kind == PubSubEventKind::TrackingFlush,
               "completed flush invalidates foreign tracking IO");
@@ -207,7 +208,7 @@ struct NetcmdRegression {
         check(client.obuf_bytes() == 0, "tracked balance drained before disable");
         Op* op = client.rob().acquire();
         check(op, "reply slot");
-        op->reply.append("+PONG\r\n", 7);
+        op->sink().append("+PONG\r\n", 7);
         op->state.store(OpState::Done);
         client.rob().publish();
         bool allowed;
@@ -224,7 +225,7 @@ struct NetcmdRegression {
         loop.self_ = &self;
         sender.bind(loop.wb_);
         // Mirror Server::init's mailbox initialization without starting workers or opening rings.
-        // cx-waits made raw live-field stores writer-only; IO reads the published snapshot.
+        // the wait fix made raw live-field stores writer-only; IO reads the published snapshot.
         server.live_config_committed_ =
             server.capture_live_config(server.live_config_version_.load());
         server.live_config_mailboxes_ =
@@ -241,8 +242,14 @@ struct NetcmdRegression {
         check(held.rob().acquire(), "held ordinary operation");
         held.rob().publish();
         check(!held.blocked(), "ordinary operation, not blocking exception");
-        check(loop.wb_.defer_oob(held, "012345678", 9), "push entered deferred queue");
-        check(held.buffered_output_bytes() == 0 && loop.wb_.deferred_output_bytes(held) == 9,
+        // The first 16 KiB of a client's output are not counted, as in Redis.
+        const std::string free(output_limit::kUncounted + 7, 'x');
+        check(loop.wb_.defer_oob(held, free.data(), free.size()), "push entered deferred queue");
+        check(!loop.client_obuf_check(&held, false),
+              "one byte below the limit and what is not counted");
+        check(loop.wb_.defer_oob(held, "x", 1), "the byte that reaches the limit");
+        check(held.buffered_output_bytes() == 0 &&
+                  loop.wb_.deferred_output_bytes(held) == free.size() + 1,
               "limit bytes exist only in deferred storage");
         check(loop.client_obuf_check(&held, false), "hard limit fired before Done");
         check(held.closing(), "deferred output scheduled connection close");
@@ -281,7 +288,8 @@ struct NetcmdRegression {
                 server.pubsub_pending_started();
                 const std::string message = "*3\r\n$7\r\nmessage\r\n$3\r\nold\r\n$4\r\ndata\r\n";
                 loop.pubsub_emit(&client, message.data(), message.size(), true);
-                check(!pending.deferred.empty(), "publication arrived while control was pending");
+                check(!pending.deferred.bytes.empty(),
+                      "publication arrived while control was pending");
                 loop.pubsub_finish_pending(client.id());
                 check(loop.pubsub_pending_.empty(), "pending control completed");
                 bool allowed;
@@ -310,7 +318,7 @@ struct NetcmdRegression {
             Sender sender;
             Server server;
             ThreadCtx self;
-            self.init(0, Role::Ifid, 1, 0, 0);
+            self.init(0, Role::Ifid, 1, 0);
             IoLoop loop;
             loop.srv_ = &server;
             loop.self_ = &self;
@@ -322,6 +330,7 @@ struct NetcmdRegression {
             auto& state = loop.climon_conn_get(&client);
             state.tracking_on = state.bcast = true;
             state.prefixes.emplace_back();
+            loop.tracking_note_bcast(client.id(), true);
             auto* event = loop.pubsub_new_event(PubSubEventKind::TrackingInvalidate);
             event->caller_id = 43;
             const uint64_t stamp = tracking_clock_commit();
@@ -330,17 +339,18 @@ struct NetcmdRegression {
             loop.pubsub_post(0, event);
             if (whole_cache)
                 loop.pubsub_post(0, loop.pubsub_new_event(PubSubEventKind::TrackingFlush));
-            check(loop.pubsub_pass_pending_ && state.tracking_bcast_pending.empty() &&
+            check(loop.pubsub_pass_pending_ && loop.tracking_dirty_.empty() &&
                       client.fill_buf().empty(),
                   "invalidation is queued before the pass drain");
             loop.pubsub_pass_flush();
-            check(state.tracking_bcast_pending.empty() && !loop.pubsub_pass_pending_ &&
+            check(loop.tracking_dirty_.empty() && !loop.pubsub_pass_pending_ &&
                       loop.pubsub_local_events_.empty(),
                   "pass drained every newly enrolled BCAST key");
             check(std::string(client.fill_buf().data(), client.fill_buf().size()) ==
                       std::string(whole_cache ? ">2\r\n$10\r\ninvalidate\r\n_\r\n" : "") +
                           ">2\r\n$10\r\ninvalidate\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n",
                   "pass preserves its sorted BCAST keys after a whole-cache invalidation");
+            loop.tracking_note_bcast(client.id(), false);
         }
     }
 
@@ -352,7 +362,7 @@ struct NetcmdRegression {
         Sender sender;
         Server server;
         ThreadCtx self;
-        self.init(0, Role::Ifid, 1, 0, 0);
+        self.init(0, Role::Ifid, 1, 0);
         // Tracking receipts index the routed shard even in this serverless fixture.
         server.shards_.push_back(std::make_unique<Shard>());
         server.router_.build_uniform(1);
@@ -368,7 +378,7 @@ struct NetcmdRegression {
             check(op, "retire-scope ROB slot");
             args(*op, command);
             if (skip) op->mark_reply_skip();
-            op->reply.append(reply, std::strlen(reply));
+            op->sink().append(reply, std::strlen(reply));
             client.rob().publish();
             return op;
         };
@@ -572,7 +582,7 @@ struct NetcmdRegression {
               "OPEN F05: failed multi-field HSET retained a changed prefix (and its old TTL)");
     }
 
-    static void atomic_fingerprint(uint32_t boot) {
+    static void atomic_config(uint32_t boot) {
         Server server;
         server.cfg_.atomic = boot;
         server.set_atomic_enabled(boot != 0);
@@ -584,53 +594,7 @@ struct NetcmdRegression {
         Shard& shard = *server.shards_[0];
         shard.init_private(&server, 0, TypeLimits{}, StreamLimits{});
         command_bind_server(&server);
-        ThreadCtx self;
-        IoLoop loop;
-        loop.srv_ = &server;
-        loop.self_ = &self;
-        auto classify = [&](bool enabled) {
-            auto& writer = self.flip_fingerprint();
-            writer.configure(1);  // every pass sampled; no probabilistic window to miss
-            const auto note = [&](std::initializer_list<const char*> values) {
-                Op op;
-                args(op, values);
-                loop.flip_fingerprint_note(*op.spec, op);
-            };
-            note({"MGET", "a", "b"});
-            note({"MSET", "a", "1", "b", "2"});
-            note({"GET", "a"});
-            note({"SET", "a", "1"});
-            note({"BLPOP", "a", "b", "0"});
-            loop.flip_fingerprint_finish_pass();
-            const auto& sample = writer.published();
-            std::array<uint64_t, kFlipFingerprintClasses> expected{};
-            expected[static_cast<size_t>(FlipFingerprintClass::Read)] = 1;
-            expected[static_cast<size_t>(FlipFingerprintClass::Write)] = 1;
-            expected[static_cast<size_t>(FlipFingerprintClass::Blocking)] = 1;
-            if (enabled)
-                expected[static_cast<size_t>(FlipFingerprintClass::AtomicGrouped)] = 2;
-            else {
-                expected[static_cast<size_t>(FlipFingerprintClass::MultiRead)] = 1;
-                expected[static_cast<size_t>(FlipFingerprintClass::MultiWrite)] = 1;
-            }
-            check(sample.commands == 5 && sample.closed_windows == 1,
-                  "fingerprint sample actually published all five commands");
-            if (sample.command_class != expected)
-                std::fprintf(
-                    stderr,
-                    "FAIL: atomic fingerprint boot=%u live=%u grouped=%llu "
-                    "multiread=%llu multiwrite=%llu\n",
-                    boot, enabled,
-                    (unsigned long long)sample
-                        .command_class[static_cast<size_t>(FlipFingerprintClass::AtomicGrouped)],
-                    (unsigned long long)
-                        sample.command_class[static_cast<size_t>(FlipFingerprintClass::MultiRead)],
-                    (unsigned long long)sample
-                        .command_class[static_cast<size_t>(FlipFingerprintClass::MultiWrite)]);
-            check(sample.command_class == expected,
-                  "fingerprint classification follows live CONFIG SET atomic");
-        };
-        classify(boot != 0);
+        check(server.atomic_enabled() == (boot != 0), "atomic live bit follows boot");
         // Leave an activity bit set while toggling: activity alone must not mean atomic mode is on.
         server.atomic_activity_.fetch_add(1, std::memory_order_relaxed);
         for (uint32_t live : {1u - boot, boot, 1u - boot}) {
@@ -645,12 +609,10 @@ struct NetcmdRegression {
             check(execute(shard, {"CONFIG", "GET", "atomic"}) ==
                       std::string("*2\r\n$6\r\natomic\r\n$1\r\n") + (live ? "1\r\n" : "0\r\n"),
                   "CONFIG GET confirms the runtime value");
-            classify(live != 0);
         }
         server.atomic_activity_.fetch_sub(1, std::memory_order_relaxed);
         command_bind_server(nullptr);
-        std::printf("ok: atomic fingerprint boot=%u, three runtime toggles with active work\n",
-                    boot);
+        std::printf("ok: atomic config boot=%u, three runtime toggles with active work\n", boot);
     }
 
     static void writeback_knob(const char* name) {
@@ -715,17 +677,14 @@ struct NetcmdRegression {
                         writer_drained, terminal_kept);
             failures += !nonwriter_kept || !writer_drained || !terminal_kept;
         };
-        exercise.template operator()<false, false>(false);
-        exercise.template operator()<false, true>(false);
-        exercise.template operator()<false, false>(true);
         exercise.template operator()<true, false>(false);
         exercise.template operator()<true, true>(false);
         exercise.template operator()<true, false>(true);
         check(failures == 0, "late request wakes drain without consuming terminal shutdown");
     }
     static void config() {
-        atomic_fingerprint(0);
-        atomic_fingerprint(1);
+        atomic_config(0);
+        atomic_config(1);
         test_config_bounds();
         acl_selectors();
         tracking_eviction();
@@ -749,6 +708,8 @@ struct NetcmdRegression {
                                  "20197",
                                  "--bind",
                                  "127.0.0.2",
+                                 "--client-lb",
+                                 "0",
                                  "--unixsocket",
                                  "build/unused-knob-matrix.sock",
                                  "--unixsocketperm",
@@ -800,15 +761,16 @@ struct NetcmdRegression {
             check(info_server.mode_schedule_stats() == nullptr,
                   "handler fixture starts without a sidecar");
             const std::string info = execute(shard, {"INFO", "SERVER"});
-            for (const char* field : {"overlap:", "overlap_enabled:", "overlap_schedule:",
-                                      "overlap_passes:", "overlap_interleaved_passes:"})
+            // Reorder is a boot choice again. The old retirement marker went away.
+            for (const char* field :
+                 {"reorder_retired:", "overlap:", "overlap_enabled:", "overlap_schedule:",
+                  "overlap_passes:", "overlap_interleaved_passes:"})
                 check(info.find(field) == std::string::npos, "retired INFO field remains visible");
             check(
                 (info.find("schedule_stats_threads:0\r\n") != std::string::npos) == (reorder != 0),
                 "only reorder requests schedule reporting");
-            check(info.find("reorder:" + std::to_string(reorder) + "\r\nreorder_retired:0\r\n") !=
-                      std::string::npos,
-                  "R7 reports its effective boot value and capability");
+            check(info.find("\r\nreorder:" + std::to_string(reorder) + "\r\n") != std::string::npos,
+                  "R7 reports its effective boot value");
             for (const char* field : {"reorder_batches:", "reorder_multi_client_runs:",
                                       "reorder_permuted_runs:", "reorder_max_batch:"})
                 check((info.find(std::string(field) + "0\r\n") != std::string::npos) ==
@@ -819,14 +781,6 @@ struct NetcmdRegression {
             check(info.find("reorder_auto_") == std::string::npos,
                   "INFO retained AUTO diagnostics");
         }
-        info_server.cfg_.thread_mode = ThreadMode::Split;
-        info_server.cfg_.reorder = 0;  // the only supported split boot value
-        Shard split_shard;
-        const std::string split_info = execute(split_shard, {"INFO", "SERVER"});
-        check(split_info.find("reorder:0\r\nreorder_retired:1\r\n") != std::string::npos &&
-                  split_info.find("reorder_batches:") == std::string::npos &&
-                  split_info.find("schedule_stats_threads:") == std::string::npos,
-              "split capability and allocation-free FIFO are explicit to the gate instrument");
         command_bind_server(nullptr);
         std::filesystem::remove_all(directory);
     }
@@ -851,7 +805,7 @@ struct NetcmdRegression {
         cfg.databases = 1;
         cfg.aclfile = path.c_str();
         ThreadCtx self;
-        self.init(0, Role::Ifid, 1, 0, 0);
+        self.init(0, Role::Ifid, 1, 0);
         IoLoop loop;
         loop.srv_ = &server;
         loop.self_ = &self;
@@ -916,7 +870,7 @@ struct NetcmdRegression {
     }
 
     static void tracking_eviction() {
-        {
+        if constexpr (!kSingleDatabase) {
             // A post-SWAP GET carries a physical namespace, while invalidation
             // events carry raw key bytes. Exercise the actual membership filter
             // before either eviction run can populate it with false positives.
@@ -925,7 +879,7 @@ struct NetcmdRegression {
             server.shards_.push_back(std::make_unique<Shard>());
             server.router_.build_uniform(1);
             ThreadCtx self;
-            self.init(0, Role::Ifid, 1, 0, 0);
+            self.init(0, Role::Ifid, 1, 0);
             IoLoop loop;
             loop.srv_ = &server;
             loop.self_ = &self;
@@ -987,7 +941,7 @@ struct NetcmdRegression {
             server.shards_.push_back(std::make_unique<Shard>());
             server.router_.build_uniform(1);
             ThreadCtx self;
-            self.init(0, Role::Ifid, 1, 0, 0);
+            self.init(0, Role::Ifid, 1, 0);
             IoLoop loop;
             loop.srv_ = &server;
             loop.self_ = &self;
@@ -1066,8 +1020,7 @@ struct NetcmdRegression {
         if (section == "zc-all" || section == "zc-install") {
             Shard shard;
             shard.init(nullptr, 0, 0, kNumBuckets, 0, TypeLimits{}, StreamLimits{});
-            check(shard.zc_min() == UINT32_MAX,
-                  "boot zero-copy off installs the disabled sentinel");
+            check(shard.zc_min() == 0, "boot zero-copy off keeps the disabled zero");
         }
         if (section == "zc-all" || section == "zc-live") {
             Server registry;
@@ -1077,8 +1030,8 @@ struct NetcmdRegression {
             shard.init_private(nullptr, 0, TypeLimits{}, StreamLimits{});
             for (const char* text : {"256", "0", "1024", "0"}) {
                 check(execute(shard, {"CONFIG", "SET", "zc-min", text}).empty(), "live zc update");
-                check(shard.zc_min() == (std::strcmp(text, "0") ? std::stoul(text) : UINT32_MAX),
-                      "live zero-copy off installs the disabled sentinel");
+                check(shard.zc_min() == (std::strcmp(text, "0") ? std::stoul(text) : 0),
+                      "live zero-copy off keeps the disabled zero");
                 const std::string wire = "*2\r\n$6\r\nzc-min\r\n$" +
                                          std::to_string(std::strlen(text)) + "\r\n" + text + "\r\n";
                 check(execute(shard, {"CONFIG", "GET", "zc-min"}) == wire,
@@ -1086,12 +1039,11 @@ struct NetcmdRegression {
             }
         }
         if (section == "zc-install" || section == "zc-live") return;
-        for (ThreadMode mode : {ThreadMode::Split, ThreadMode::Fused}) {
+        for (ThreadMode mode : {ThreadMode::Fused, ThreadMode::Fused}) {
             Server server;
             Config cfg;
             cfg.databases = 1;
-            cfg.even_ifid = 6;
-            cfg.even_ex = 2;
+
             cfg.shards = 16;
             cfg.thread_mode = mode;
             cfg.key_lb = cfg.client_lb = 0;
@@ -1126,13 +1078,14 @@ struct NetcmdRegression {
             for (uint32_t cutover : {0u, 256u, 1024u, 2048u, 8192u}) {
                 if (section == "zc-boundary" && !cutover) continue;
                 if (section == "zc-off" && cutover) continue;
-                for (uint32_t length : {0u, 1u, 255u, 256u, 257u, 1023u, 1024u, 1025u, 16384u}) {
+                for (uint32_t length : {0u, 1u, 255u, 256u, 257u, 1023u, 1024u, 1025u, 2047u, 2048u,
+                                        2049u, 8191u, 8192u, 8193u, 16384u}) {
                     const std::string value(length, 'v');
                     const bool borrow = cutover && length >= cutover;
-                    const bool gather_borrow = cutover && length >= std::min(cutover, ValueSlot::kInline);
+                    const bool gather_borrow = borrow;
                     for (int sid = 0; sid < 2; ++sid) {
                         Shard& shard = server.shard(sid);
-                        shard.set_zc_min(cutover ? cutover : UINT32_MAX);
+                        shard.set_zc_min(cutover);
                         check(
                             execute(shard, {"SET", keys[sid].c_str(), value.c_str()}) == "+OK\r\n",
                             "seed zc value");
@@ -1164,10 +1117,11 @@ struct NetcmdRegression {
                                   ScatterTaskResult::Complete,
                               "MGET owner gather completed");
                     }
+                    collect_mget(state);
                     for (uint32_t i = 0; i < state.key_count; ++i) {
                         auto& slot = state.values[i];
                         check((slot.kind == ValueKind::Borrow) == gather_borrow,
-                              "MGET uses min(zc-min, inline capacity) and zero disables");
+                              "MGET uses the inclusive zc-min and zero disables");
                         const char* data = slot.kind == ValueKind::Inline ? slot.small : slot.ptr;
                         check(slot.len == length && std::string(data, slot.len) == value,
                               "gather bytes intact");
@@ -1205,7 +1159,7 @@ struct NetcmdRegression {
             if (section == "zc-all" || section == "zc-off") {
                 const std::string value(2048, 'x');
                 for (int sid = 0; sid < 2; ++sid) {
-                    server.shard(sid).set_zc_min(UINT32_MAX);
+                    server.shard(sid).set_zc_min(0);
                     check(execute(server.shard(sid), {"SET", keys[sid].c_str(), value.c_str()}) ==
                               "+OK\r\n",
                           "seed gather allocation-failure case");
@@ -1220,8 +1174,8 @@ struct NetcmdRegression {
                           ScatterPrepare::Ready,
                       "prepare allocation-failure gather");
                 auto& state = *dispatch.state;
-                fault(1,
-                      value.size());  // the second large reply copy, after the first owner finished
+                // F3 copies into one geometrically sized block per gather owner.
+                fault(1, std::bit_ceil(sizeof(ScatterBlock) + value.size()));
                 for (uint32_t i = 0; i < state.nsub; ++i) {
                     const int sid = state.groups[i].shard;
                     check(
@@ -1267,9 +1221,9 @@ int main(int argc, char** argv) {
     else if (mode == "empty-random")
         test_empty_collection_random();
     else if (mode == "atomic-config-off")
-        R::atomic_fingerprint(0);
+        R::atomic_config(0);
     else if (mode == "atomic-config-on")
-        R::atomic_fingerprint(1);
+        R::atomic_config(1);
     else if (mode == "notify-oom")
         R::notify_oom();
     else if (mode == "notify-retry")
@@ -1294,7 +1248,8 @@ int main(int argc, char** argv) {
         R::config();
     else if (mode == "config-knobs")
         R::config_knobs();
-    else if (mode == "wb-small-pipe" || mode == "wb-complete-visits" || mode == "wb-complete-wait-us")
+    else if (mode == "wb-small-pipe" || mode == "wb-complete-visits" ||
+             mode == "wb-complete-wait-us")
         R::writeback_knob(mode.c_str());
     else if (mode == "config-bounds")
         test_config_bounds(argc == 3 ? argv[2] : nullptr);

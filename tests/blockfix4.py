@@ -196,7 +196,7 @@ def main():
 
     geometries = [('redis', '2s', 0, 0)] + [
         ('tomokv', mode, rl, atomic)
-        for mode, rl, atomic in itertools.product(['2s', '1s'], [0, 1], [0, 1])
+        for mode, rl, atomic in itertools.product(['1s'], [0, 1], [0, 1])
         if mode == '1s' or rl == 0]
     for server, mode, rl, atomic in geometries:
         if a.case == 'scripts':
@@ -208,7 +208,7 @@ def main():
                 # Split 1.1 no longer leaves a natural pending record after the
                 # MSET reply. The existing race leg proves the same script/wake
                 # ordering with a witnessed live record; do not run it twice.
-                orders = ['after', 'race'] if mode == '1s' else ['race']
+                orders = ['after', 'race']
                 for order in orders:
                     run(server, mode, rl, atomic, 'item1_natural.py',
                         ['--attempts', '128', '--order', order, '--grace', '0.3', '--long-wait', '0.3'], natural_check)

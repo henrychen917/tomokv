@@ -5,6 +5,7 @@
 #include "acl_categories_generated.h"
 #include "command.h"
 #include "scripting.h"
+#include "t_stream.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
 #include "../base/exbatch_control.h"
@@ -128,12 +129,22 @@ bool ascii_equal_icase(Slice left, Slice right) {
     return true;
 }
 
-uint16_t key_flag(const char* name) {
-    for (uint32_t index = 0;
-         index < sizeof(kGeneratedKeyFlagNames) / sizeof(kGeneratedKeyFlagNames[0]); index++)
-        if (!std::strcmp(kGeneratedKeyFlagNames[index], name))
-            return static_cast<uint16_t>(uint16_t{1} << index);
-    return 0;
+// The compiler looks the name up; an unknown name does not compile.
+consteval uint16_t key_flag(std::string_view name) {
+    uint32_t index = 0;
+    while (name != kGeneratedKeyFlagNames[index]) index++;
+    return static_cast<uint16_t>(uint16_t{1} << index);
+}
+
+// The arguments that a Range search names, from `begin`: first to last by keystep.
+// None: the arguments do not reach that far. Invalid: they do not fit the search.
+enum class KeyRange : uint8_t { Found, None, Invalid };
+KeyRange key_range(const GeneratedKeySpec& spec, int32_t begin, uint32_t argc, int32_t& last) {
+    last = spec.lastkey >= 0 ? begin + spec.lastkey : static_cast<int32_t>(argc) + spec.lastkey;
+    if (last < begin) return KeyRange::None;
+    if (spec.limit > 0) last = begin + (last - begin + 1) / spec.limit - 1;
+    if (last >= static_cast<int32_t>(argc) || spec.keystep <= 0) return KeyRange::Invalid;
+    return KeyRange::Found;
 }
 
 bool parse_nonnegative(Slice value, uint64_t& out, bool& canonical) {
@@ -289,7 +300,7 @@ void reply_info_row(Op& op, const CommandMetadata& metadata) {
 
 bool command_metadata_init(const CommandSpec* specs, size_t count) {
     try {
-        g_metadata_by_id.assign(count, nullptr);
+        g_metadata_by_id.assign(command_ordinal_extent(), nullptr);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -344,6 +355,17 @@ bool command_metadata_deny_oom(Op& op) {
     return metadata && (metadata->flags & mask);
 }
 
+bool command_metadata_never_oom(const CommandMetadata& metadata) {
+    static constexpr auto mask = [](std::string_view name) {
+        for (size_t i = 0; i < std::size(kGeneratedCommandFlagNames); ++i)
+            if (std::string_view(kGeneratedCommandFlagNames[i]) == name) return uint64_t{1} << i;
+        return uint64_t{0};
+    };
+    static constexpr uint64_t write = mask("write"), denyoom = mask("denyoom");
+    static_assert(write && denyoom);
+    return (metadata.flags & write) && !(metadata.flags & denyoom);
+}
+
 bool command_metadata_no_multi(Op& op) {
     static constexpr uint64_t mask = [] {
         for (size_t i = 0; i < std::size(kGeneratedCommandFlagNames); ++i) {
@@ -355,6 +377,17 @@ bool command_metadata_no_multi(Op& op) {
     static_assert(mask, "generated COMMAND metadata must contain no_multi");
     const auto* metadata = command_metadata_resolve(op, 0);
     return metadata && (metadata->flags & mask);
+}
+
+bool command_metadata_noscript(const CommandMetadata& metadata) {
+    static constexpr uint64_t mask = [] {
+        for (size_t i = 0; i < std::size(kGeneratedCommandFlagNames); ++i)
+            if (std::string_view(kGeneratedCommandFlagNames[i]) == "noscript")
+                return uint64_t{1} << i;
+        return uint64_t{0};
+    }();
+    static_assert(mask, "generated COMMAND metadata must contain noscript");
+    return metadata.flags & mask;
 }
 
 bool command_metadata_skip_monitor(Op& op) {
@@ -513,6 +546,30 @@ void command_metadata_reply_info(Op& op, const CommandMetadata* metadata) {
     reply_info_row(op, *metadata);
 }
 
+bool command_metadata_visit_fixed_keys(const CommandSpec& command, uint32_t argc, void* context,
+                                       bool (*visit)(void*, uint32_t)) {
+    const CommandMetadata* metadata = command_metadata_for(command);
+    if (!metadata || child_count(*metadata)) return false;
+    const uint8_t* refs = kGeneratedKeySpecRefs + metadata->key_specs_offset;
+    for (uint32_t ref = 0; ref < metadata->key_spec_count; ref++) {
+        const GeneratedKeySpec& spec = kGeneratedKeySpecs[refs[ref]];
+        if (spec.begin_type != BeginType::Index || spec.find_type != FindType::Range) return false;
+    }
+    for (uint32_t ref = 0; ref < metadata->key_spec_count; ref++) {
+        const GeneratedKeySpec& spec = kGeneratedKeySpecs[refs[ref]];
+        const int32_t begin = spec.begin_index;
+        if ((spec.flags & key_flag("not_key")) || begin < 0 || static_cast<uint32_t>(begin) >= argc)
+            continue;
+        int32_t last;
+        const KeyRange range = key_range(spec, begin, argc, last);
+        if (range == KeyRange::None) continue;
+        if (range == KeyRange::Invalid) break;
+        for (int32_t index = begin; index <= last; index += spec.keystep)
+            if (!visit(context, static_cast<uint32_t>(index))) return true;
+    }
+    return true;
+}
+
 CommandMetadataKeysResult command_metadata_collect_keys(Op& op, uint32_t command_argument,
                                                         const CommandMetadata& metadata,
                                                         std::vector<CommandKeyMetadata>& keys) {
@@ -573,6 +630,12 @@ CommandMetadataKeysResult command_metadata_collect_keys(Op& op, uint32_t command
         int32_t begin = -1;
         if (spec.begin_type == BeginType::Index) {
             begin = spec.begin_index;
+        } else if (spec.begin_type == BeginType::Keyword && ascii_equal_icase(name, "xreadgroup")) {
+            // GROUP need not come first. Its operands can themselves be named
+            // STREAMS. Use the dispatcher's boundary for GETKEYS, ACL and DB stamps.
+            const uint32_t key = stream_xreadgroup_first_key(op, command_argument);
+            if (!key) continue;
+            begin = static_cast<int32_t>(key - command_argument);
         } else if (spec.begin_type == BeginType::Keyword) {
             const uint32_t start = static_cast<uint32_t>(std::max<int16_t>(spec.startfrom, 0));
             for (uint32_t index = start; index < command_argc; index++) {
@@ -588,12 +651,10 @@ CommandMetadataKeysResult command_metadata_collect_keys(Op& op, uint32_t command
         if (begin < 0 || static_cast<uint32_t>(begin) >= command_argc) continue;
 
         if (spec.find_type == FindType::Range) {
-            int32_t last = spec.lastkey >= 0 ? begin + spec.lastkey
-                                             : static_cast<int32_t>(command_argc) + spec.lastkey;
-            if (last < begin) continue;
-            if (spec.limit > 0) last = begin + (last - begin + 1) / spec.limit - 1;
-            if (last >= static_cast<int32_t>(command_argc) || spec.keystep <= 0)
-                return CommandMetadataKeysResult::InvalidArguments;
+            int32_t last;
+            const KeyRange range = key_range(spec, begin, command_argc, last);
+            if (range == KeyRange::None) continue;
+            if (range == KeyRange::Invalid) return CommandMetadataKeysResult::InvalidArguments;
             for (int32_t index = begin; index <= last; index += spec.keystep)
                 keys.push_back({command_argument + static_cast<uint32_t>(index), flags});
         } else if (spec.find_type == FindType::Keynum) {

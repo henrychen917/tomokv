@@ -4,6 +4,7 @@
 #include "tests/atomic_survivors_unit.cc"
 #undef main
 #include <array>
+#include <limits>
 #include <sys/wait.h>
 #include <map>
 #include <functional>
@@ -286,7 +287,11 @@ void exhaustive(Server& server, int shape) {
 }
 
 void controls(Server& server, const std::string& name) {
-    const auto b = key_on(server, 1, "episode-b-"), c = key_on(server, 1, "episode-c-");
+    const auto b = key_on(server, 1, "episode-b-");
+    // A forgotten mark leaves its vector capacity reusable. The holder
+    // keeps b's position live. Reopening c must still own its spelling.
+    const std::string prefix(std::string{}.capacity() + 1, 'c');
+    const auto c = key_on(server, 1, prefix.c_str());
     Shard& shard = server.shard(1);
     EpisodeUnit holder(server);
     holder.claim(1, b, TxnClaimMode::Read);
@@ -436,15 +441,30 @@ void controls(Server& server, const std::string& name) {
         require(s2 > s1 && shard.watch_writer_stamp(slice(c), &writer.op) == s2,
                 "fresh complete stamp");
         shard.watch_writer_forget(&writer.op);
+        // Measure a warm first insertion, including any debug bookkeeping.
+        // Refuse the very next allocation in the complete owner turn.
+        constexpr int budget = std::numeric_limits<int>::max();
+        fail_new_after = budget;
+        const bool placed = shard.watch_writer_mark(slice(b), &writer.op, false, s2);
+        const int first = budget - fail_new_after;
+        fail_new_after = -1;
+        require(placed && shard.watch_writer_unmark(slice(b), &writer.op),
+                "measured first mark and restored the starting state");
+        const auto marks = server.txn_counter(TxnCounter::WriterMarks);
         allocation_failed = false;
-        fail_new_after = 0;
+        fail_new_after = first;
         require(!multi_plain_write_ready(shard, writer.op), "allocation failure stays blocked");
         fail_new_after = -1;
         require(allocation_failed, "mark allocation failure was exercised");
+        require(server.txn_counter(TxnCounter::WriterMarks) == marks + 1,
+                "first mark was installed before the second failed");
         require(!shard.watch_writer_stamp(slice(b), &writer.op) &&
                     !shard.watch_writer_stamp(slice(c), &writer.op),
                 "allocation failure removes partial episode");
         require(!multi_plain_write_ready(shard, writer.op), "allocation recovery re-arms");
+        const auto recovered = shard.watch_writer_stamp(slice(b), &writer.op);
+        require(recovered && shard.watch_writer_stamp(slice(c), &writer.op) == recovered,
+                "recovery installs both marks with a common stamp");
 #endif
     } else
         require(false, "known episode control");
@@ -460,12 +480,10 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.atomic = argc == 4 ? std::atoi(argv[3]) : 1;
-    cfg.thread_mode =
-        argc == 4 && std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "owner-only boot");
     command_bind_server(&server);

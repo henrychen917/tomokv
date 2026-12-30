@@ -5,14 +5,13 @@ No server boots. The rows run on the lean strict owner fixtures (Strict3: produc
 atomic admission, write gate, retirement), built with
   make -f tests/strictplumb_fixture.mk FLAVOR=<flavor> strictplumb-fixture
 and must PASS on every flavor:
-  strict7starve-admission  a refused atomic group of a connection with no admitted group is admitted
-                           at its next visit, although fresh frames of other connections refill the
-                           window after every retirement
+  strict7starve-admission  first ordered visit after retirement, also behind an older pair,
+                           and handoff when an older lane is full
   strict7starve-parked     a frame parked by its own connection's order is re-parsed at its next visit
                            once the op it waits for is Done, although the window is full
   strict7starve-cap        a connection keeps at most kLeanGroupsPerConnection atomic groups in flight
---negative runs each row on a release fixture tree compiled with TOMO_STRICT7STARVE_NC_UNFAIR (the
-unfixed admission; --build-nc builds it). Each witness must reach its schedule (ARMED witness line)
+--negative runs the connection cap row on a release fixture tree compiled with TOMO_STRICT7STARVE_NC_UNFAIR (the
+missing per-connection bound; --build-nc builds it). Each witness must reach its schedule (ARMED witness line)
 and FAIL with the named text.
 """
 import argparse
@@ -29,13 +28,6 @@ ROWS = [  # row, expected ARMED lines, PASS line
     ('strict7starve-cap', 2, 'ARMED strict7starve-cap PASS'),
 ]
 NCS = [  # macro, row, expected failure text, expected witness line
-    ('UNFAIR', 'strict7starve-admission',
-     'a refused atomic group of a connection with no admitted group MUST be admitted at its next visit',
-     'ARMED witness 8 round(s) of retirement + fresh frames; X2 dispatched=0 inflight=4'),
-    ('UNFAIR', 'strict7starve-parked',
-     "a frame parked by its own connection's order MUST be re-parsed at its next visit once the op it "
-     'waits for is Done, whatever the atomic window',
-     'ARMED witness 8 visit(s); SET ka dispatched=0'),
     ('UNFAIR', 'strict7starve-cap',
      'a connection MUST keep at most kLeanGroupsPerConnection atomic groups in flight',
      'ARMED witness three MSETs parsed: dispatched=3 backpressure=0'),

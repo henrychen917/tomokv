@@ -169,7 +169,7 @@ def main():
 
     ctl = _lib.Conn(host, port)
     mode = _lib.thread_mode(ctl)
-    if mode not in ("1s", "2s"):
+    if mode not in ('1s',):
         rep.bad("geometry", "unknown thread_mode:%s" % mode)
         return rep.finish()
     if _lib.info(ctl, "server").get("read_local") != "1":

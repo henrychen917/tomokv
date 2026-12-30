@@ -14,11 +14,10 @@ from _lib import Conn, RespError, encode
 def arguments(description):
     p = argparse.ArgumentParser(description=description)
     p.add_argument('--binary', required=True)
-    p.add_argument('--oracle', default=os.environ.get('GATE_DIFFER_ORACLE_BIN', '/home/user/Projects/redis74/src/redis-server'))
+    p.add_argument('--oracle', default=os.environ.get('GATE_DIFFER_ORACLE_BIN', '/opt/redis74/src/redis-server'))
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--net-io', choices=('epoll', 'uring'), required=True)
     p.add_argument('--output', type=Path, required=True)
     return p
@@ -44,11 +43,9 @@ class Listener:
                     '--enable-debug-command', 'yes']
         if not oracle:
             command += ['--shards', '16', '--thread-mode', args.mode,
-                        '--net-io', args.net_io, '--flip-auto', '0']
+                        '--net-io', args.net_io]
             if not getattr(args, 'boot_defaults', False):
                 command += ['--key-lb', '0', '--client-lb', '0']
-            if args.mode == '2s':
-                command += ['--ratio', args.ratio]
         command += list(extra)
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT)
         self.connections = []

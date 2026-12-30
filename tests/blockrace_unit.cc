@@ -8,7 +8,7 @@
 //     the pop's reply -- a wrong reply.
 //   Schedule B (no offer -> hang): neither offerer publishes, so the popped element is never set
 //     Done and the client hangs forever.
-// No server, no worker threads, no sockets. See round6-read/blocking-completion-races-analysis.md.
+// No server, no worker threads, no sockets.
 #define TOMO_BLOCKING_COMPLETION_UNIT
 #define main atomic_survivors_unused_main
 #include "tests/atomic_survivors_unit.cc"
@@ -167,10 +167,10 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.thread_mode = std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.thread_mode = ThreadMode::Fused;
+
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners");
     command_bind_server(&server);

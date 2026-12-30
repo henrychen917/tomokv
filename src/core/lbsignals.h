@@ -4,13 +4,11 @@
 // so each reader derives its own rates. Placement and role controllers also read the underlying
 // signals. Capture runs only on cold INFO/DEBUG paths or a controller beat.
 //
-// Writers use ordinary owner-local stores for many scheduling counters; capture's relaxed
-// __atomic_load_n on those fields does not establish a race-free C++ publication. The snapshot
-// is not a coherent instant across threads. Atomic socket counters have their own defined
-// loads.
+// Each word has an atomic publication. Capture is a collection of
+// owner observations, with no global stop across threads.
 //
 // Role ns_per_op is diagnostic: EX counts shard tasks while IO counts commands. Their ratio
-// cannot estimate a multikey role split; flip_policy.h uses wall-minus-idle demand. Queue
+// cannot estimate a multikey role split; boundary_policy.h uses wall-minus-idle demand. Queue
 // delay/age can motivate investigation but do not establish that a different placement improves
 // throughput.
 
@@ -29,7 +27,7 @@ struct LbThreadRow {
     uint32_t tid = 0;
     Role role = Role::Idle;
     uint32_t domain = 0;
-    uint32_t clients = 0;  // Ifid only: connections owned
+    uint32_t clients = 0;          // Ifid only: connections owned
     uint32_t accept_inflight = 0;  // Fresh accepts reserved for this owner.
     uint64_t iterations = 0;
     uint64_t ops = 0;
@@ -48,8 +46,8 @@ struct LbThreadRow {
     uint64_t full_events = 0;
     uint32_t masked_lane_high_water = 0;
     uint64_t masked_lane_full_events = 0;
-    uint64_t masked_arena_occupancy_at_lane_full_sum = 0;
-    uint64_t masked_arena_capacity_at_lane_full_sum = 0;
+    WideCount masked_arena_occupancy_at_lane_full_sum = 0;
+    WideCount masked_arena_capacity_at_lane_full_sum = 0;
     uint64_t wakes_sent = 0;
     uint64_t wakes_recv = 0;
     uint64_t spins = 0;
@@ -75,16 +73,16 @@ struct LbShardRow {
 struct LbRoleRollup {
     uint32_t threads = 0;
     uint64_t ops = 0;
-    uint64_t busy_ns = 0;
-    uint64_t idle_ns = 0;
-    uint64_t cpu_ns = 0;
+    WideCount busy_ns = 0;
+    WideCount idle_ns = 0;
+    WideCount cpu_ns = 0;
     uint64_t depth_sum = 0;
     uint64_t depth_samples = 0;
     uint64_t full_events = 0;
     uint32_t masked_lane_high_water = 0;
     uint64_t masked_lane_full_events = 0;
-    uint64_t masked_arena_occupancy_at_lane_full_sum = 0;
-    uint64_t masked_arena_capacity_at_lane_full_sum = 0;
+    WideCount masked_arena_occupancy_at_lane_full_sum = 0;
+    WideCount masked_arena_capacity_at_lane_full_sum = 0;
     uint64_t queue_delay_samples = 0;
     double queue_delay_ewma_weighted = 0.0;
     uint64_t oldest_age_samples = 0;
@@ -93,7 +91,7 @@ struct LbRoleRollup {
     uint64_t oldest_age_max_us = 0;
     bool oldest_age_first = true;
     double busy_frac() const {
-        const uint64_t t = busy_ns + idle_ns;
+        const WideCount t = busy_ns + idle_ns;
         return t ? static_cast<double>(busy_ns) / static_cast<double>(t) : 0.0;
     }
     double ns_per_op() const {
@@ -122,14 +120,13 @@ struct LbRoleRollup {
 // can throw. Zero denominators render as zero, and rows do not promise a coherent cross-thread
 // snapshot or transfer authority over clients/shards.
 struct LbSnapshot {
-    uint64_t stamp_ns = 0;  // CLOCK_MONOTONIC at capture
-    bool fused_mode = false;
+    uint64_t stamp_ns = 0;        // CLOCK_MONOTONIC at capture
     uint32_t client_threads = 0;  // threads capable of owning connections
     uint32_t owner_threads = 0;   // distinct tids named by shard rows
     std::vector<LbThreadRow> threads;
     std::vector<LbShardRow> shards;
-    LbRoleRollup io;     // Role::Ifid rollup
-    LbRoleRollup ex;     // Role::Ex rollup
+    // DEBUG only. Prior request's coherent cut, absent until that owner answers.
+    std::vector<std::pair<uint32_t, pull::Snapshot>> accounts;
     LbRoleRollup fused;  // combined 1s loop work; never a synthetic split
 };
 

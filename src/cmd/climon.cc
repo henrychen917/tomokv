@@ -15,6 +15,152 @@
 
 namespace tomo {
 
+// Only the IO that owns these maps walks them. Directory buckets, routing
+// indexes, shared fanout payloads and provided buffers belong to the server.
+// Charge private nodes and capacities, including empty retained tables.
+void IoLoop::client_budget_refresh(Client& c) {
+    using namespace client_storage;
+    const auto strings = [](const std::vector<std::string>& v) {
+        size_t n = heap(v);
+        for (const auto& s : v) n += heap(s);
+        return n;
+    };
+    uint64_t n = wb_.deferred_storage(c);
+    if (const TlsConn* tls = tls_slot_conn(&c)) {
+        n += heap(tls);
+        if (tls->memory_bio()) n += 2 * allocation(TlsConn::kBioBytes);
+    }
+    if (auto i = pubsub_local_.find(c.id()); i != pubsub_local_.end()) {
+        const auto& p = i->second;
+        n += node(pubsub_local_) + table(p.channels) + table(p.patterns) + table(p.shard_channels) +
+             p.name_storage;
+    }
+    if (auto i = pubsub_pending_.find(c.id()); i != pubsub_pending_.end()) {
+        const auto& p = i->second;
+        n += node(pubsub_pending_) + strings(p.items) + strings(p.channels) + heap(p.changes) +
+             heap(p.counts);  // deferred frame is in held_storage_
+    }
+    if (auto i = climon_pending_.find(c.id()); i != climon_pending_.end())
+        n += node(climon_pending_) + heap(i->second.body);
+    if (auto* s = climon_conn_find(c.id())) {
+        n += node(climon_conn_) + strings(s->prefixes) + heap(s->monitor_pending) +
+             table(s->tracking_enrolled) + s->enrolled_storage + table(s->tracking_pending) +
+             table(s->tracking_reads) +
+             s->prefixes.size() *
+                 allocation(
+                     sizeof(std::_Rb_tree_node<decltype(TrackingPrefix::members)::value_type>));
+        for (const auto& m : s->monitor_pending) n += heap(m.line);
+        for (const auto& [key, p] : s->tracking_pending) n += heap(p.key->first);
+        for (const auto& [op, r] : s->tracking_reads) {
+            // Owners fill single cells meanwhile. No storage changes throughout the handoff.
+            n += heap(r.get()) + heap(r->script_reads);
+            for (const auto& [name, at] : r->script_keys)
+                n += allocation(sizeof(
+                         std::_Rb_tree_node<decltype(TrackingRead::script_keys)::value_type>)) +
+                     heap(name);
+        }
+    }
+    command_client_storage(c, n,
+                           !c.dead() && !c.closing() && !find_client_migration(&c) &&
+                               !receive_eof_pending(&c) && !receive_tls_draining(&c));
+}
+
+// Both reasons to disconnect the largest client end here: maxmemory-clients, and a system that has
+// no memory for more unsent replies.
+uint32_t IoLoop::client_budget_evict(bool beat) {
+    if (script_busy_active_) return 0;
+    // A claim immediately deducts the balance from projected usage and
+    // excludes it from selection, even while Close still owns the bytes.
+    // Stop on a changed winner or a peer's turn, without polling either. In a round of the shortage
+    // the turn goes to that peer, and a candidate that has shrunk meanwhile makes room for the next.
+    auto& shortage = output_limit::shortage;
+    // For maxmemory-clients the peer hears of it on our beat. It can be asleep, and its cron at rest:
+    // whatever wakes it starts that again.
+    const auto ring = [&](uint32_t peer) {
+        if (peer != output_limit::Shortage::kNobody &&
+            (beat || shortage.chosen.load(std::memory_order_relaxed) == peer))
+            srv_->handoff_wake(peer);
+    };
+    uint32_t claimed = 0;
+    for (size_t turns = self_->clients().size() + 1; turns && srv_->client_budget.wanting();
+         --turns) {
+        const auto largest = command_client_victim(*srv_, self_->id());
+        if (!largest.client) {
+            ring(largest.peer);
+            break;
+        }
+        client_budget_refresh(*largest.client);
+        const auto taken = command_client_victim(*srv_, self_->id(), largest.client);
+        if (!taken.client) {
+            if (taken.peer != output_limit::Shortage::kNobody ||
+                !shortage.round.load(std::memory_order_acquire)) {
+                ring(taken.peer);
+                break;
+            }
+            continue;
+        }
+        ++claimed;
+        if (taken.promised) shortage_victims_.push_back({taken.client, taken.promised});
+        if (taken.for_room) {
+            output_limit::storage.closes.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(
+                stderr,
+                "Client id=%llu closed: the system has no memory for more unsent replies, and "
+                "this client held the most, %llu bytes.\n",
+                static_cast<unsigned long long>(taken.client->id()),
+                static_cast<unsigned long long>(taken.promised));
+        }
+        force_close_client(taken.client);
+    }
+    return claimed;
+}
+
+// One worker's part in a round of the shortage (net/reply_shortage.h).
+uint32_t IoLoop::client_shortage_pass() {
+    if (script_busy_active_) return 0;
+    const uint64_t round = output_limit::shortage.round.load(std::memory_order_acquire);
+    if (round && round != shortage_reported_) {
+        shortage_reported_ = round;
+        for (Client* c : self_->clients()) client_budget_refresh(*c);
+        const auto report = command_client_report(*srv_, self_->id(), round);
+        if (report.first) srv_->handoff_wake_all();
+        if (!report.complete) return 1;
+        // What the allocator keeps and nobody uses goes back first. No client should pay for it.
+        idle_buffers_.purge();
+        command_client_settle(*srv_, round, memory_room::system.now());
+    }
+    client_budget_evict();
+    return 1;
+}
+
+// A client that was chosen is freed. The limit stays where it is, so what its replies held is room
+// for others at once: the system counts freed pages with a delay, and a reading at this moment would
+// make the next largest pay for the same shortage. The pages go back now, for the next beat to see.
+void IoLoop::client_shortage_returned(uint64_t promised) {
+    idle_buffers_.purge();
+    command_client_returned(promised);
+}
+uint64_t IoLoop::client_shortage_victim(const Client* c) {
+    const auto at = std::find_if(shortage_victims_.begin(), shortage_victims_.end(),
+                                 [&](const auto& v) { return v.first == c; });
+    if (at == shortage_victims_.end()) return 0;
+    const uint64_t promised = at->second;
+    shortage_victims_.erase(at);
+    return promised;
+}
+
+// Refresh one balance per unit of completed work, at most once around
+// the live population. Idle clients still get their scheduled cron visit.
+uint32_t IoLoop::client_budget_pass(uint32_t work) {
+    const auto& clients = self_->clients();
+    const size_t visits = std::min<size_t>(clients.size(), work);
+    for (size_t i = 0; i < visits; ++i) {
+        if (client_budget_cursor_ >= clients.size()) client_budget_cursor_ = 0;
+        client_budget_refresh(*clients[client_budget_cursor_++]);
+    }
+    return client_budget_evict();
+}
+
 [[gnu::noipa, gnu::cold]] bool clientcompat_post() { return true; }
 
 namespace {
@@ -215,8 +361,11 @@ void IoLoop::climon_copy_client_filter(PubSubEvent& target, const PubSubEvent& s
 // transaction time cut; otherwise use the monotonic clock. Server uses relaxed
 // pause mode/deadline operations and refresh_climon_armed's acq_rel exchange.
 // UNPAUSE wakes peers when waker names a thread; this helper does not park clients.
-bool command_client_pause(Server& server, Op& op, uint64_t time_base_ms, uint32_t waker) {
-    if (!op.cmd_name().eq_icase("client") || op.argc() < 2) return false;
+// `paused` is set when the command armed a pause: its caller may then keep the OK back until the
+// commands accepted before the pause have taken effect (IoLoop::climon_handle_fence_request).
+bool command_client_pause(Server& server, Op& op, uint64_t time_base_ms, uint32_t waker,
+                          bool* paused) {
+    if (op.spec->verb() != CommandVerb::Client || op.argc() < 2) return false;
     const Slice sub = op.arg(1);
     if (sub.eq_icase("unpause")) {
         if (op.argc() != 2) {
@@ -263,7 +412,8 @@ bool command_client_pause(Server& server, Op& op, uint64_t time_base_ms, uint32_
             }
         }
         const uint64_t now_ms = time_base_ms ? time_base_ms : now_ns() / 1000000ull;
-        server.climon_set_pause(now_ms + static_cast<uint64_t>(timeout), mode);
+        server.climon_set_pause(now_ms + static_cast<uint64_t>(timeout), mode, now_ms);
+        if (paused) *paused = true;
         reply_ok(op.sink());
         return true;
     }
@@ -271,9 +421,68 @@ bool command_client_pause(Server& server, Op& op, uint64_t time_base_ms, uint32_
     return false;
 }
 
+void IoLoop::notify_backlog_release(uint64_t bytes) {
+    auto& backlog = srv_->notify_backlog(self_->id());
+    const uint64_t left = backlog.load(std::memory_order_relaxed) - bytes;
+    backlog.store(left, std::memory_order_relaxed);
+    const uint64_t uncovered = std::min(bytes, notify_uncovered_);
+    notify_uncovered_ -= uncovered;
+    output_limit::credit.give(bytes - uncovered);
+    if (!notify_held_ || left > srv_->pubsub_hard_limit() / 2 || notify_uncovered_) return;
+    notify_held_ = false;
+    climon_release_held();
+}
+
+// Those that were held go on, in the order of their turns. After a few commands the gate can be shut again.
+void IoLoop::climon_release_held() {
+    for (Client* client : turns_.held) enqueue_serve(client);
+    turns_.open();
+}
+
+bool IoLoop::climon_monitor_full() {
+    const uint64_t limit = srv_->pubsub_room_limit();
+    if (!limit) return false;
+    const ClimonIoMask monitors = srv_->climon_monitor_io_mask();
+    for (uint32_t io : srv_->placement().ifid_threads()) {
+        if (io == self_->id() || !monitors.contains(io)) continue;
+        if (!srv_->pubsub_inbox(io).line_waits(self_->id(), limit, monitor_waited_.contains(io)))
+            continue;
+        monitor_waited_.add(io);
+        return true;
+    }
+    return false;
+}
+
+uint32_t IoLoop::delivery_retry_markers() {
+    // An IO may already have taken the burst via a local drain. A late marker
+    // then just finds an empty inbox. Only the marker is retried, never data.
+    uint32_t posted = 0;
+    for (uint32_t w = 0; w < std::size(delivery_markers_.words); ++w) {
+        auto& pending = delivery_markers_.words[w];
+        for (uint64_t bits = pending; bits; bits &= bits - 1) {
+            const uint32_t bit = __builtin_ctzll(bits);
+            ThreadCtx& peer = srv_->thread(w * std::numeric_limits<uint64_t>::digits + bit);
+            if (peer.post<Door::Client>(*self_, ring_, nullptr) == Posted::Kept) continue;
+            pending &= ~(uint64_t{1} << bit);
+            ++posted;
+        }
+    }
+    // A marker refused again waits for the door Room (run_loop), not for the next pass.
+    return posted;
+}
+
+// Records that have become idle go here. A refresh can come at any point of a pass, and its caller may
+// hold a record.
+void IoLoop::climon_pass_begin() {
+    if (std::exchange(climon_idle_, false))
+        std::erase_if(climon_conn_, [](const auto& entry) { return entry.second.idle(); });
+    climon_refresh_armed();
+}
+
 void IoLoop::climon_refresh_armed() {
     uint32_t before = climon_armed_cached_;
     climon_armed_cached_ = srv_->climon_armed();
+    if (delivery_markers_ || tracking_flush_clients_) pubsub_pass_pending_ = true;
     // The monitor-lifetime branch also services pending records.
     // On the first 0->1 transition there cannot yet be pending monitor work.
     if (before & Server::kClimonMonitor) {
@@ -286,19 +495,17 @@ void IoLoop::climon_refresh_armed() {
             }
         } else {
             // MONITOR retry receipts belong only to the armed lifetime.
-            for (auto it = climon_conn_.begin(); it != climon_conn_.end();) {
-                it->second.monitor_pending.clear();
-                it->second.monitor_script_id = UINT64_MAX;
-                if (it->second.idle())
-                    it = climon_conn_.erase(it);
-                else
-                    ++it;
+            for (auto& [id, state] : climon_conn_) {
+                state.monitor_pending.clear();
+                state.monitor_script_id = UINT64_MAX;
             }
+            climon_idle_ = true;
         }
-        // Ignore the private refresh bit when deciding whether parse variants
-        // changed. This stays inside the monitor-armed branch; plain EXEC omits it.
-        before = (before & ~kClimonRefreshPending) | (climon_armed_cached_ & kClimonRefreshPending);
     }
+    if (climon_idle_ || ((climon_armed_cached_ & Server::kClimonTracking) && !tracking_none_left()))
+        climon_armed_cached_ |= kClimonRefreshPending;
+    // The private refresh bit does not change the parse variants.
+    before = (before & ~kClimonRefreshPending) | (climon_armed_cached_ & kClimonRefreshPending);
     // parse_and_dispatch caches the armed word ONCE per pass (that is what makes it free when
     // off). A CLIENT subcommand that arms or disarms the lane therefore invalidates the cache of
     // the very pass it is running in -- a pipelined `CLIENT REPLY OFF; PING` would otherwise
@@ -306,28 +513,41 @@ void IoLoop::climon_refresh_armed() {
     if (climon_armed_cached_ != before) climon_armed_dirty_ = true;
     notify_armed_ = notify_config_armed_ || save_config_armed_ || climon_armed_cached_ != 0;
     climon_pause_deadline_ms_ = srv_->climon_pause_end_ms();
-    // A held connection parked with unparsed bytes, nothing to write and a quiesced ROB -- which
-    // is exactly the shape flush_ready drops from the active set. Whoever ends the pause (the
-    // UNPAUSE caller, or any owner whose clock passed the deadline) clears the global bit; EVERY
-    // owner observes that here on its next batch and puts its own connections back.
-    if ((before & Server::kClimonPause) && !(climon_armed_cached_ & Server::kClimonPause)) {
-        for (auto it = climon_conn_.begin(); it != climon_conn_.end();) {
-            if (it->second.pause_blocked) {
-                it->second.pause_blocked = false;
-                command_client_set_pause_blocked(it->second.client, false);
-                srv_->blocking_client_unparked();
-            }
-            if (it->second.idle())
-                it = climon_conn_.erase(it);
-            else
-                ++it;
+    const uint8_t mode = std::exchange(climon_pause_mode_, srv_->climon_pause_mode());
+    // A held connection is out of the walk (DispatchResult::Held). Whoever ends
+    // the pause (the UNPAUSE caller, or any owner whose clock passed the deadline) clears the global
+    // bit; EVERY owner observes that here on its next batch and lets its own connections go on. The
+    // next pause may have begun before this owner has looked. While one lasts it gets only stricter,
+    // so a milder one is a new one.
+    if ((before & Server::kClimonPause) &&
+        (!(climon_armed_cached_ & Server::kClimonPause) ||
+         (mode == Server::kPauseAll && climon_pause_mode_ == Server::kPauseWrite))) {
+        for (auto& [id, state] : climon_conn_) {
+            if (!state.pause_blocked) continue;
+            state.pause_blocked = false;
+            command_client_set_pause_blocked(state.client, false);
+            state.client->set_last_interaction_s(cached_now_s_);  // not its silence
+            srv_->blocking_client_unparked();
         }
-        for (Client* c : self_->clients())
-            if (c && !c->dead()) {
-                enqueue_serve(c);
-                mark_active(c);
-            }
+        climon_idle_ = true;
+        climon_armed_cached_ |= kClimonRefreshPending;
+        // A blocked client can wait for this as well, with an element that is there (blocking_paused).
+        for (Client* client : self_->clients())
+            if (client && !client->dead()) mark_active(client);
+        climon_release_held();
     }
+}
+
+// Is a refresh work, or does it wait? A held record of MONITOR goes with the end of its EXEC or
+// script. This worker retires that command, and only then is there something to do for the record.
+bool IoLoop::climon_refresh_owed() const {
+    const uint32_t changed = srv_->climon_armed() ^ climon_armed_cached_;
+    if (__builtin_expect(changed != kClimonRefreshPending, true)) return changed;
+    if (tracking_flush_clients_) return true;  // there was no memory for a frame
+    if (climon_idle_ || tracking_none_left_soon()) return true;
+    for (const auto& [id, state] : climon_conn_)
+        if (state.client && state.monitor_record_due(state.client->rob().flush_id())) return true;
+    return false;
 }
 
 IoLoop::ClimonConn* IoLoop::climon_conn_find(uint64_t id) {
@@ -352,52 +572,78 @@ void IoLoop::climon_track_client(Client* client) {
     command_client_directory_add(client, self_->id());
 }
 
+// Subscribers, trackers and redirect targets move. MONITOR and BCAST clients stay: every IO that
+// has one gets a copy of each event, so a move could show them one event twice.
 bool IoLoop::climon_migration_ready(const Client* client) const {
-    if (!client || climon_pending_.find(client->id()) != climon_pending_.end()) return false;
-    auto pubsub = pubsub_local_.find(client->id());
-    return pubsub == pubsub_local_.end() ||
-           (!pubsub->second.pending && !pubsub->second.cleanup_started);
+    if (!client || climon_pending_.contains(client->id())) return false;
+    if (routing_arrived_.contains(client->id())) return false;
+    const auto pubsub = pubsub_local_.find(client->id());
+    if (pubsub != pubsub_local_.end() && (pubsub->second.pending || pubsub->second.cleanup_started))
+        return false;
+    const auto climon = climon_conn_.find(client->id());
+    if (climon == climon_conn_.end()) return true;
+    const auto& state = climon->second;
+    return !state.bcast && !state.tracking_draining && !state.tracking_exec &&
+           !state.tracking_flush && !tracking_flush_owed_ && state.tracking_reads.empty() &&
+           !state.monitor && state.monitor_script_id == UINT64_MAX && state.monitor_pending.empty();
+}
+
+// The IO that serves a connection. While its route is open here, that is the IO it moved to,
+// also before that IO has installed and published it.
+bool IoLoop::client_find(uint64_t client_id, uint32_t& io) const {
+    const auto route = routing_forward_.find(client_id);
+    if (route == routing_forward_.end()) return command_client_directory_find(client_id, io);
+    io = route->second.destination;
+    return true;
 }
 
 bool IoLoop::client_routing_prepare(ClientMigration& migration, std::string& error) {
     if (migration.routing || !migration.client) return migration.routing != nullptr;
+    const uint64_t id = migration.client->id();
     std::unique_ptr<ClientRoutingMigration> routing;
     try {
         routing = std::make_unique<ClientRoutingMigration>();
-        routing->client_id = migration.client->id();
+        routing->client_id = id;
         routing->source = self_->id();
         routing->destination = migration.destination;
-
-        auto pubsub = pubsub_local_.find(routing->client_id);
-        if (pubsub != pubsub_local_.end()) {
-            if (pubsub->second.pending || pubsub->second.cleanup_started) {
-                error = "connection has a transient pub/sub operation";
-                return false;
+        const auto& ios = srv_->placement().ifid_threads();
+        const auto add = [&](PubSubEventKind kind) {
+            for (uint32_t io : ios) {
+                routing->events.push_back(nullptr);
+                PubSubEvent* event = routing->events.back() = new PubSubEvent;
+                event->kind = kind;
+                event->origin_io = self_->id();
+                event->target_io = io;
+                event->conn_id = id;
             }
-            if (!pubsub_prepare_rebind_events(pubsub->second, routing->client_id,
-                                              routing->destination, routing->rebind_events)) {
+        };
+        const auto pubsub = pubsub_local_.find(id);
+        if (pubsub != pubsub_local_.end()) {
+            if (!pubsub_prepare_rebind_events(pubsub->second, id, routing->destination,
+                                              routing->events)) {
                 error = "could not allocate pub/sub rebind events";
                 return false;
             }
+            if (pubsub->second.sealed) add(PubSubEventKind::SubscriberRelease);
         }
+        add(PubSubEventKind::ClientRouteFence);
 
-        auto climon = climon_conn_.find(routing->client_id);
+        ClientForwardRoute route;
+        route.destination = routing->destination;
+        route.unanswered = ios.size();
+        const auto climon = climon_conn_.find(id);
         if (climon != climon_conn_.end()) {
-            routing->monitor = climon->second.monitor;
-            routing->tracking = climon->second.tracking_on;
-            if (routing->tracking)
-                tracking_migration_snapshot(routing->client_id, routing->tracking_keys);
+            route.tracking = climon->second.tracking_on;
+            route.keys.reserve(climon->second.tracking_enrolled.size());
+            for (const auto& [key, stamp] : climon->second.tracking_enrolled)
+                route.keys.push_back(key);
         }
-        if (routing->monitor || routing->tracking) {
-            std::unordered_map<uint64_t, ClientForwardRoute> prepared;
-            prepared.emplace(routing->client_id,
-                             ClientForwardRoute{false, routing->monitor, routing->tracking});
-            routing->forward = prepared.extract(routing->client_id);
-            routing->installed_event = new PubSubEvent;
-            routing->installed_event->kind = PubSubEventKind::ClientRoutingInstalled;
-            routing->installed_event->conn_id = routing->client_id;
-            routing->installed_event->target_io = routing->source;
-        }
+        std::unordered_set<uint64_t> arrived{id};
+        routing->arrived = arrived.extract(id);
+        std::unordered_map<uint64_t, ClientForwardRoute> prepared;
+        const auto entry = prepared.emplace(id, std::move(route)).first;
+        tracking_route_hold(entry->second.keys);
+        routing->forward = prepared.extract(entry);
     } catch (const std::bad_alloc&) {
         error = "could not allocate connection routing transfer state";
         return false;
@@ -406,24 +652,32 @@ bool IoLoop::client_routing_prepare(ClientMigration& migration, std::string& err
     return true;
 }
 
-void IoLoop::client_routing_commit_extract(ClientMigration& migration,
-                                           std::vector<PubSubEvent*>& rebind_events) {
+void IoLoop::client_routing_commit_extract(ClientMigration& migration) {
     auto* routing = static_cast<ClientRoutingMigration*>(migration.routing);
     if (!routing || routing->client_id != migration.client->id() ||
         routing->source != self_->id() || routing->destination != migration.destination)
         std::abort();
 
+    // Until this irreversible point the source owns the original gate
+    // in place. A lift simply reopens it. Carry the actual map node so
+    // neither exit has to reframe bytes or reconstruct a slot allowance.
+    if (auto* pass = pass_requests_local) {
+        routing->gate = pass->paused.extract(migration.client);
+        pass->retried.erase(migration.client);
+    }
+    if (__builtin_expect(!climon_fence_waits_.empty(), false))
+        climon_fence_forget(migration.client);
     routing->pubsub = pubsub_local_.extract(routing->client_id);
+    if (!routing->pubsub.empty()) {
+        routing->pubsub.mapped().sealed = false;
+        routing->pubsub.mapped().room.leave();
+    }
+    if (pubsub_sealed_ == routing->client_id) pubsub_sealed_ = 0;
     routing->climon = climon_conn_.extract(routing->client_id);
-    if (routing->tracking) tracking_migration_extract(routing->client_id, routing->tracking_keys);
-
     if (!routing->climon.empty()) {
         const ClimonConn& state = routing->climon.mapped();
-        if (state.monitor) {
-            if (!climon_local_monitors_) std::abort();
-            climon_local_monitors_--;
-        }
-        if (state.tracking_on || state.tracking_draining) {
+        if (state.tracking_on) {
+            tracking_depart(routing->client_id, state);
             if (!climon_local_trackers_) std::abort();
             climon_local_trackers_--;
         }
@@ -432,29 +686,27 @@ void IoLoop::client_routing_commit_extract(ClientMigration& migration,
             climon_local_reply_--;
         }
     }
-    if (!routing->forward.empty()) {
-        auto existing = routing_forward_.find(routing->client_id);
-        if (existing == routing_forward_.end()) {
-            auto inserted = routing_forward_.insert(std::move(routing->forward));
-            if (!inserted.inserted) std::abort();
-        } else {
-            // A client can cycle back before a previous record observes a globally empty event
-            // flight. Reuse that node; the newly prepared node is simply destroyed with routing.
-            existing->second.monitor |= routing->monitor;
-            existing->second.tracking |= routing->tracking;
-            existing->second.installed = false;
-        }
-    }
+    if (!routing_forward_.insert(std::move(routing->forward)).inserted) std::abort();
     client_routing_refresh_masks();
-    rebind_events.swap(routing->rebind_events);
 }
 
+// The connection is complete here before it can be looked up here. An event that comes for it any
+// earlier was passed on by its old owner, behind the transfer (pubsub_drain_events).
 bool IoLoop::client_routing_install(void* opaque, Client* client, uint32_t source) {
     std::unique_ptr<ClientRoutingMigration> routing(static_cast<ClientRoutingMigration*>(opaque));
     if (!routing || !client || routing->client_id != client->id() || routing->source != source ||
         routing->destination != self_->id())
         return false;
+    const uint64_t id = client->id();
 
+    if (!routing->gate.empty()) {
+        auto& gate = routing->gate.mapped();
+        gate.group_begin = gate.dispatch;  // prefix sent on the source
+        gate.room = {};                    // its lane subscriptions ended there
+        if (!pass_requests_local ||
+            !pass_requests_local->paused.insert(std::move(routing->gate)).inserted)
+            std::abort();
+    }
     if (!routing->pubsub.empty()) {
         routing->pubsub.mapped().client = client;
         if (!pubsub_local_.insert(std::move(routing->pubsub)).inserted) return false;
@@ -463,84 +715,59 @@ bool IoLoop::client_routing_install(void* opaque, Client* client, uint32_t sourc
         routing->climon.mapped().client = client;
         auto inserted = climon_conn_.insert(std::move(routing->climon));
         if (!inserted.inserted) return false;
-        const ClimonConn& state = inserted.position->second;
-        if (!state.tracking_bcast_pending.empty()) pubsub_pass_pending_ = true;
-        if (state.monitor_script_id != UINT64_MAX || !state.monitor_pending.empty())
-            climon_armed_cached_ |= kClimonRefreshPending;
-        if (state.monitor) climon_local_monitors_++;
-        if (state.tracking_on || state.tracking_draining) climon_local_trackers_++;
+        ClimonConn& state = inserted.position->second;
+        if (state.tracking_on) {
+            climon_local_trackers_++;
+            tracking_arrive(id, state);
+        }
         if (state.reply_mode != kClimonReplyOn) climon_local_reply_++;
     }
-    if (routing->tracking &&
-        !tracking_migration_install(routing->client_id, routing->tracking_keys))
-        return false;
     client_routing_refresh_masks();
-
-    if (routing->installed_event) {
-        PubSubEvent* installed = routing->installed_event;
-        routing->installed_event = nullptr;
+    if (!routing_arrived_.insert(std::move(routing->arrived)).inserted) return false;
+    command_client_directory_move(id, self_->id());
+    for (PubSubEvent*& slot : routing->events) {
+        PubSubEvent* const event = std::exchange(slot, nullptr);
         srv_->pubsub_event_created();
-        pubsub_post(source, installed);
+        pubsub_post(event->target_io, event);
     }
+    srv_->lb_client_move_committed(id, source, self_->id());
     return true;
 }
 
 void IoLoop::client_routing_discard(void* opaque) {
-    delete static_cast<ClientRoutingMigration*>(opaque);
+    auto* routing = static_cast<ClientRoutingMigration*>(opaque);
+    if (routing && !routing->forward.empty()) {
+        const auto& keys = routing->forward.mapped().keys;
+        tracking_route_release(keys, keys.size());
+    }
+    delete routing;
 }
 
-void IoLoop::client_routing_installed(uint64_t client_id) {
-    auto found = routing_forward_.find(client_id);
-    if (found != routing_forward_.end()) found->second.installed = true;
+// One IO has no event for this connection left on its way here. After the last one says so the
+// route is closed, and its new owner may move it on.
+void IoLoop::client_routing_answered(uint64_t client_id) {
+    const auto route = routing_forward_.find(client_id);
+    if (route == routing_forward_.end() || !route->second.unanswered) std::abort();
+    if (--route->second.unanswered) return;
+    const uint32_t destination = route->second.destination;
+    const auto keys = std::move(route->second.keys);
+    routing_forward_.erase(route);
+    tracking_route_release(keys, keys.size());
+    client_routing_refresh_masks();
+    PubSubEvent* closed = pubsub_new_event(PubSubEventKind::ClientRouteClosed);
+    closed->conn_id = client_id;
+    pubsub_post(destination, closed);
 }
 
 void IoLoop::client_routing_refresh_masks() {
-    bool forward_monitor = false;
-    bool forward_tracking = false;
-    for (const auto& entry : routing_forward_) {
-        forward_monitor |= entry.second.monitor;
-        forward_tracking |= entry.second.tracking;
-    }
-    srv_->climon_set_monitor_io(self_->id(), climon_local_monitors_ || forward_monitor);
-    srv_->climon_set_tracking_io(self_->id(), climon_local_trackers_ || forward_tracking);
-}
-
-void IoLoop::client_routing_cleanup_pass() {
-    if (routing_forward_.empty() || srv_->pubsub_inflight() != 0) return;
-    bool changed = false;
-    for (auto it = routing_forward_.begin(); it != routing_forward_.end();) {
-        if (!it->second.installed) {
-            ++it;
-            continue;
-        }
-        it = routing_forward_.erase(it);
-        changed = true;
-    }
-    if (changed) client_routing_refresh_masks();
-}
-
-void IoLoop::client_routing_forward_monitor(const PubSubEvent& event) {
-    if (!event.blob || routing_forward_.empty()) return;
-    ClimonIoMask posted = event.route_mask;
-    for (const auto& entry : routing_forward_) {
-        if (!entry.second.monitor) continue;
-        uint32_t live_io = 0;
-        if (!command_client_directory_find(entry.first, live_io) || live_io == self_->id())
-            continue;
-        if (posted.contains(live_io)) continue;
-        posted.add(live_io);
-        PubSubEvent* forward = pubsub_new_event(PubSubEventKind::MonitorFeed);
-        forward->target_io = live_io;
-        forward->origin_io = self_->id();
-        forward->route_mask = posted;
-        forward->blob = event.blob;
-        forward->caller_id = event.caller_id;
-        pubsub_post(live_io, forward);
-        srv_->monitor_forwarded_stale_added();
-    }
+    bool tracking = climon_local_trackers_ != 0;
+    for (const auto& entry : routing_forward_) tracking |= entry.second.tracking;
+    srv_->climon_set_tracking_io(self_->id(), tracking);
 }
 
 void IoLoop::climon_untrack_client(Client* client) {
+    // Every release passes here, so no result waits for a client that is gone.
+    if (__builtin_expect(!climon_fence_waits_.empty(), false)) climon_fence_forget(client);
     const uint64_t id = client->id();
     command_client_directory_remove(id);
     auto found = climon_conn_.find(id);
@@ -550,7 +777,15 @@ void IoLoop::climon_untrack_client(Client* client) {
                   [](const auto& pending) { return pending.id == UINT64_MAX; });
     climon_monitor_flush(state, UINT64_MAX);
     if (state.monitor) climon_monitor_stop(client, id);
-    if (state.tracking_on || state.bcast) tracking_forget_client(id, state);
+    // Every command has retired. A receipt that is left belongs to a frame that was held back and never ran.
+    for (auto& [op, read] : state.tracking_reads)
+        if (!read->canceled) tracking_release_read(state, *read);
+    state.tracking_reads.clear();
+    // Reads of an EXEC that turned tracking on for itself are claims as well.
+    if (state.tracking_on || state.bcast || !state.tracking_pending.empty())
+        tracking_forget_client(id, state);
+    state.tracking_exec = false;  // an EXEC may still wait for its owners
+    tracking_drained(state);
     if (state.reply_mode != kClimonReplyOn) {
         if (climon_local_reply_) climon_local_reply_--;
         srv_->climon_reply_removed();
@@ -566,6 +801,8 @@ void IoLoop::climon_reset_client(Client* client, Op& op) {
     // Required whenever the connection stays on the suppressing serve below; harmless when the
     // hot serve, which never reads the mark, takes over.
     op.clear_reply_skip();
+    // NO-TOUCH alone sets the connection bit without creating a ClimonConn.
+    client->set_no_touch(false);
     auto found = climon_conn_.find(client->id());
     if (found == climon_conn_.end()) return;
     ClimonConn& state = found->second;
@@ -586,7 +823,6 @@ void IoLoop::climon_reset_client(Client* client, Op& op) {
         }
     }
     state.broken_redirect = false;
-    client->set_no_touch(false);
     climon_conn_release(client->id());
     climon_refresh_armed();
 }
@@ -599,6 +835,22 @@ void IoLoop::climon_reset_client(Client* client, Op& op) {
 
 bool IoLoop::climon_armed_gate(Client* client, Op& op) {
     const uint32_t armed = climon_armed_cached_;
+    // The IO accounts for bytes. Each connection also has a window of publications.
+    const auto& ahead = client->events_ahead();
+    if (__builtin_expect(
+            notify_held_ || notify_backlog_full() ||
+                (ahead && (ahead->held || ahead->events >= kRobWindow)),
+            false) &&
+        (command_pause_write(op) ||
+         (op.spec->verb() == CommandVerb::Exec && multi_pause_writes(*client)))) {
+        // Nobody goes past those that are held, or they could wait for ever.
+        if (notify_held_ || notify_backlog_full()) return notify_held_ = true;
+        if (notify_window_full(*client)) return true;
+    }
+    if ((armed & Server::kClimonMonitor) && (monitor_held_ || climon_monitor_full())) {
+        monitor_held_ = pubsub_pass_pending_ = true;
+        return true;
+    }
     // Keyspace notifications can be configured with client control idle. That case must not
     // walk any of the machinery below.
     if (__builtin_expect(armed == 0, true)) return false;
@@ -624,13 +876,32 @@ bool IoLoop::climon_armed_gate(Client* client, Op& op) {
             // No frame was consumed on the previous attempt. Restore its mark
             // without consuming SKIP/CACHING or feeding MONITOR a second time.
             if (state->gate_reply_skip) op.mark_reply_skip();
-            auto read = state->tracking_reads.find(&op);
-            if (read != state->tracking_reads.end() && !multi_session_active(*client))
-                op.spec = read->second.get();
+            if (auto read = state->tracking_reads.find(&op); read != state->tracking_reads.end()) {
+                if (read->second->canceled && state->tracking_on) {
+                    // A FLUSH took all claims back while it waited, and the word of that goes out
+                    // before its reply. The choice of CLIENT CACHING was made for this command.
+                    state->caching_armed = state->optin;
+                    tracking_register_read(client, *state, op);
+                    return false;
+                }
+                read->second->count_frames();
+                if (!multi_session_active(*client)) op.spec = read->second.get();
+            }
             return false;
         }
         state->gate_op_id = id;
-        if (state->tracking_dispatch) tracking_register_read(client, *state, op);
+        state->write_ahead = state->write_end_id > client->rob().flush_id();
+        if ((op.spec->flags & (CmdFlags::Write | CmdFlags::ScriptRoute)) ||
+            op.spec->verb() == CommandVerb::Exec)
+            state->write_end_id = id + 1;
+        // A read is tracked while tracking is on, except a command that MULTI only queues: EXEC
+        // registers its children when it runs them (tracking_prepare_multi). The session itself is
+        // asked at every command of a tracking connection. A copy of its answer kept here went
+        // stale wherever a session ended without refreshing it: at the publication of a non-empty
+        // EXEC, and at a DISCARD or EXEC answered during a busy script. Every later plain read of
+        // the connection then stayed untracked.
+        if (state->tracking_on && (!multi_session_active(*client) || !clientcompat_post()))
+            tracking_register_read(client, *state, op);
     }
     if (armed & Server::kClimonMonitor) climon_monitor_feed(client, op);
     climon_mark_reply(client, op);
@@ -638,12 +909,17 @@ bool IoLoop::climon_armed_gate(Client* client, Op& op) {
     return false;
 }
 
-// All owner fragments have completed before the retire callback reaches this hook. A foreign
-// tracked read that follows the invalidation therefore cannot repopulate a value awaiting FLUSH.
-void IoLoop::climon_flush_completed(Op& op) {
+// All owner fragments have completed before the retire callback reaches this hook, and the change is
+// shown before anybody is told. A tracked read that follows the invalidation therefore cannot bring a
+// value back that FLUSH has removed.
+// A database swap changes what every cached name means, so it invalidates like a FLUSH (Redis
+// sends nothing for SWAPDB).
+void IoLoop::climon_flush_completed(const Client& client, const Op& op) {
     if ((climon_armed_cached_ & Server::kClimonTracking) &&
-        (op.cmd_name().eq_icase("flushall") || op.cmd_name().eq_icase("flushdb")))
+        (xshard_flush_command(op) || xshard_image_replaced(op) || multi_swapped_databases(op))) {
+        notify_shown_first(*srv_, client, op);
         tracking_broadcast_flush();
+    }
 }
 
 void IoLoop::climon_mark_reply(Client* client, Op& op) {
@@ -673,6 +949,7 @@ void IoLoop::climon_mark_reply(Client* client, Op& op) {
 // parks on the send engine until a drain stages that frontier. Only the connection's own io thread
 // ever runs this.
 void IoLoop::climon_push_wire(Client* client, const std::string& frame) {
+    if (!output_admit_push(client, frame.size())) return;
     if (__builtin_expect(wb_.defer_oob(*client, frame.data(), frame.size()), false)) {
         srv_->note_oob_frame_deferred();
     } else if (__builtin_expect(client->append_oob(frame.data(), frame.size()), false)) {
@@ -704,8 +981,8 @@ bool IoLoop::climon_unblock_local(uint64_t id, bool error_flavor) {
             mark_active(c);
             return true;
         }
-        if (!blocking_request_unblock(*c, error_flavor)) return false;
-        if (blocking_cancel_client(*srv_, *self_, ring_, *c)) enqueue_serve(c);
+        if (!blocking_unblock_client(*srv_, *self_, ring_, *c, error_flavor)) return false;
+        enqueue_serve(c);
         mark_active(c);
         return true;
     }
@@ -794,16 +1071,16 @@ bool command_pause_write(const Op& op) {
     // FUNCTION's library mutations are WRITE even though FUNCTION itself has
     // no root flags. The other supported containers have no WRITE children.
     if (clientcompat_post() && op.argc() >= 2) {
-        if (op.cmd_name().eq_icase("xgroup") && op.arg(1).eq_icase("help")) return false;
-        if (op.cmd_name().eq_icase("function")) {
+        if (op.spec->verb() == CommandVerb::Xgroup && op.arg(1).eq_icase("help")) return false;
+        if (op.spec->verb() == CommandVerb::Function) {
             const Slice sub = op.arg(1);
             return sub.eq_icase("load") || sub.eq_icase("flush") || sub.eq_icase("restore") ||
                    sub.eq_icase("delete");
         }
     }
     // Redis's MAY_REPLICATE flag is deliberately absent from COMMAND INFO.
-    return (op.spec->flags & CmdFlags::Write) || op.cmd_name().eq_icase("pfcount") ||
-           op.cmd_name().eq_icase("publish") || op.cmd_name().eq_icase("spublish");
+    return (op.spec->flags & CmdFlags::Write) || op.spec->verb() == CommandVerb::Pfcount ||
+           (op.spec->flags & CmdFlags::Publish);
 }
 
 bool IoLoop::climon_pause_holds(const Client& client, Op& op) {
@@ -819,7 +1096,7 @@ bool IoLoop::climon_pause_holds(const Client& client, Op& op) {
     // EXEC children; DENYOOM alone is not a pause classification.
     if (srv_->climon_pause_mode() == Server::kPauseWrite)
         return command_pause_write(op) ||
-               (op.cmd_name().eq_icase("exec") && multi_pause_writes(client));
+               (op.spec->verb() == CommandVerb::Exec && multi_pause_writes(client));
     return true;
 }
 
@@ -855,24 +1132,26 @@ void IoLoop::climon_monitor_format(Client* client, Op& op, std::string& out) {
 void IoLoop::climon_monitor_feed(Client* client, Op& op) {
     // Redis excludes both admin and skip_monitor, including container subcommands.
     // MONITOR itself is admin; ordinary commands from a monitor are still visible.
-    if (op.cmd_name().eq_icase("monitor")) return;
+    if (op.spec->verb() == CommandVerb::Monitor) return;
     if (command_metadata_skip_monitor(op)) return;
     std::string line;
     climon_monitor_format(client, op, line);
     // RESET removes its issuer from MONITOR before Redis publishes the command.
     // Keep the line for other monitors, without queueing an echo to the issuer.
-    const uint64_t excluded = op.cmd_name().eq_icase("reset") && op.argc() == 1 ? client->id() : 0;
+    const uint64_t excluded =
+        op.spec->verb() == CommandVerb::Reset && op.argc() == 1 ? client->id() : 0;
     auto& state = climon_conn_get(client);
     const uint64_t id = client->rob().dispatch_id();
     const bool script = (op.spec->flags & CmdFlags::ScriptRoute) != 0;
     if (multi_session_active(*client)) {
-        if (op.cmd_name().eq_icase("exec")) {
+        if (op.spec->verb() == CommandVerb::Exec) {
             for (auto& pending : state.monitor_pending)
                 if (pending.id == UINT64_MAX) pending.id = id;
-        } else if (op.cmd_name().eq_icase("discard") || op.cmd_name().eq_icase("reset")) {
+        } else if (op.spec->verb() == CommandVerb::Discard ||
+                   op.spec->verb() == CommandVerb::Reset) {
             std::erase_if(state.monitor_pending,
                           [](const auto& pending) { return pending.id == UINT64_MAX; });
-        } else if (!op.cmd_name().eq_icase("multi")) {
+        } else if (op.spec->verb() != CommandVerb::Multi) {
             // QUEUED is not execution. Keep the transaction's records until its
             // EXEC retires, when nested script records can be interleaved by child.
             state.monitor_pending.push_back(
@@ -882,7 +1161,7 @@ void IoLoop::climon_monitor_feed(Client* client, Op& op) {
         }
     }
     if (state.monitor_script_id != UINT64_MAX || !state.monitor_pending.empty()) {
-        state.monitor_pending.push_back({id, excluded, script, UINT32_MAX, std::move(line)});
+        state.monitor_pending.push_back({id, excluded, script, UINT64_MAX, std::move(line)});
     } else {
         climon_monitor_broadcast(std::move(line), excluded);
         if (script) state.monitor_script_id = id;
@@ -895,9 +1174,9 @@ void IoLoop::climon_monitor_flush(ClimonConn& state, uint64_t completed, bool be
     if (state.monitor_script_id <= completed) state.monitor_script_id = UINT64_MAX;
     while (state.monitor_script_id == UINT64_MAX && !state.monitor_pending.empty()) {
         auto& pending = state.monitor_pending.front();
-        if (pending.multi_order != UINT32_MAX && pending.id > completed) break;
+        if (pending.multi_order != UINT64_MAX && pending.id > completed) break;
         if (before_script && pending.id > completed) break;
-        if (pending.multi_order != UINT32_MAX && pending.id != UINT64_MAX && state.client) {
+        if (pending.multi_order != UINT64_MAX && pending.id != UINT64_MAX && state.client) {
             // Consume the final EXEC reply while its ROB generation is retained.
             // Both local EXECABORT and owner-side WATCH aborts arrive here, after
             // completion and before the next parser pass can reuse the slot.
@@ -913,7 +1192,7 @@ void IoLoop::climon_monitor_flush(ClimonConn& state, uint64_t completed, bool be
                                           op.reply.data()[1] == '-')))) {
                     const uint64_t aborted = pending.id;
                     std::erase_if(state.monitor_pending, [aborted](const auto& record) {
-                        return record.id == aborted && record.multi_order != UINT32_MAX;
+                        return record.id == aborted && record.multi_order != UINT64_MAX;
                     });
                     continue;
                 }
@@ -921,7 +1200,7 @@ void IoLoop::climon_monitor_flush(ClimonConn& state, uint64_t completed, bool be
         }
         climon_monitor_broadcast(std::move(pending.line), pending.excluded);
         if (pending.script && pending.id > completed) state.monitor_script_id = pending.id;
-        state.monitor_pending.erase(state.monitor_pending.begin());
+        state.monitor_pending.pop_front();
     }
 }
 
@@ -931,7 +1210,7 @@ void IoLoop::climon_monitor_script_deliver(uint64_t writer_id,
     auto* state = climon_conn_find(writer_id);
     // Called by the ordinary ROB retirement callback, before flush_id advances.
     const uint64_t id = state && state->client ? state->client->rob().flush_id() : 0;
-    if (state && lines.front().multi_order != UINT32_MAX) {
+    if (state && lines.front().multi_order != UINT64_MAX) {
         if (id) climon_monitor_flush(*state, id - 1, true);
         std::stable_sort(lines.begin(), lines.end(), [](const auto& a, const auto& b) {
             return a.multi_order < b.multi_order;
@@ -939,11 +1218,11 @@ void IoLoop::climon_monitor_script_deliver(uint64_t writer_id,
         size_t next = 0;
         while (!state->monitor_pending.empty()) {
             auto& pending = state->monitor_pending.front();
-            if (pending.id != id || pending.multi_order == UINT32_MAX) break;
+            if (pending.id != id || pending.multi_order == UINT64_MAX) break;
             climon_monitor_broadcast(std::move(pending.line), pending.excluded);
             while (next < lines.size() && lines[next].multi_order <= pending.multi_order)
                 climon_monitor_broadcast(std::move(lines[next++].line));
-            state->monitor_pending.erase(state->monitor_pending.begin());
+            state->monitor_pending.pop_front();
         }
         while (next < lines.size()) climon_monitor_broadcast(std::move(lines[next++].line));
     } else {
@@ -975,22 +1254,19 @@ void IoLoop::climon_monitor_broadcast(std::string line, uint64_t excluded) {
     auto blob = std::make_shared<const std::string>(std::move(line));
     const ClimonIoMask mask = srv_->climon_monitor_io_mask();
     if (climon_local_monitors_) climon_monitor_deliver(*blob, excluded);
-    PubSubEvent local;
-    local.kind = PubSubEventKind::MonitorFeed;
-    local.route_mask = mask;
-    local.blob = blob;
-    local.caller_id = excluded;
-    if (mask.contains(self_->id())) client_routing_forward_monitor(local);
     for (uint32_t io : srv_->placement().ifid_threads()) {
         if (io == self_->id()) continue;
         if (!mask.contains(io)) continue;
-        PubSubEvent* event = pubsub_new_event(PubSubEventKind::MonitorFeed);
+        ClimonEvent event(*this, PubSubEventKind::MonitorFeed);
         event->target_io = io;
         event->origin_io = self_->id();
         event->route_mask = mask;
         event->blob = blob;
         event->caller_id = excluded;
-        pubsub_post(io, event);
+        event->bytes = blob->size();
+        srv_->pubsub_inbox(io).charge(event->bytes);
+        monitor_waited_.remove(io);
+        event.post(io);
     }
 }
 
@@ -1013,6 +1289,7 @@ IoLoop::ClimonStartResult IoLoop::climon_start_monitor(Client* client, Op& op) {
         return ClimonStartResult::Sync;
     }
     state.monitor = true;
+    command_client_set_monitor(client, true);
     climon_local_monitors_++;
     srv_->climon_set_monitor_io(self_->id(), true);
     srv_->climon_monitor_added();
@@ -1024,8 +1301,8 @@ IoLoop::ClimonStartResult IoLoop::climon_start_monitor(Client* client, Op& op) {
 void IoLoop::climon_monitor_stop(Client* client, uint64_t id) {
     ClimonConn* state = climon_conn_find(id);
     if (!state || !state->monitor) return;
-    (void)client;
     state->monitor = false;
+    command_client_set_monitor(client, false);
     if (climon_local_monitors_) climon_local_monitors_--;
     if (!climon_local_monitors_) srv_->climon_set_monitor_io(self_->id(), false);
     srv_->climon_monitor_removed();
@@ -1224,15 +1501,19 @@ IoLoop::ClimonStartResult IoLoop::climon_start_client_kill(Client* client, Op& o
     return climon_begin_client_scatter(client, filter, ClimonPendingKind::ClientKill);
 }
 
+// `publish` is false for a command of the connection-local door (climon_fence_begin): its
+// dispatcher publishes the slot itself, so nothing here may run a result against it yet.
 IoLoop::ClimonStartResult IoLoop::climon_begin_client_scatter(Client* client,
                                                               const PubSubEvent& filter,
-                                                              ClimonPendingKind kind) {
+                                                              ClimonPendingKind kind,
+                                                              bool publish) {
     const auto& ios = srv_->placement().ifid_threads();
     std::vector<PubSubEvent*> events;
     events.reserve(ios.size());
     for (uint32_t io : ios) {
-        PubSubEvent* event = pubsub_new_event(kind == ClimonPendingKind::ClientList
-                                                  ? PubSubEventKind::ClientListRequest
+        PubSubEvent* event = pubsub_new_event(
+            kind == ClimonPendingKind::ClientList ? PubSubEventKind::ClientListRequest
+            : kind == ClimonPendingKind::Fence    ? PubSubEventKind::ClientFenceRequest
                                                   : PubSubEventKind::ClientKillRequest);
         event->target_io = io;
         climon_copy_client_filter(*event, filter);
@@ -1247,19 +1528,37 @@ IoLoop::ClimonStartResult IoLoop::climon_begin_client_scatter(Client* client,
     pending.old_form = filter.client_old_form;
     if (!climon_pending_.emplace(client->id(), std::move(pending)).second) std::abort();
 
+    const uint64_t op_id = client->rob().dispatch_id();
     srv_->client_scatter_started();
-    client->rob().publish();
+    if (publish) client->rob().publish();
+    srv_->client_scan_begin(events.size());
     // CLIENT LIST / CLIENT KILL fan-out. Released by the quiescence backstop in flush_ready once
     // every io thread has answered and this slot retires.
     barrier_arm(client, BarrierOwner::Climon);
     for (PubSubEvent* event : events) {
         event->origin_io = self_->id();
         event->conn_id = client->id();
-        event->op_id = client->rob().dispatch_id() - 1;
+        event->op_id = op_id;
         pubsub_post(event->target_io, event);
     }
-    pubsub_drain_events();
+    // Without the slot published, the request to this IO itself waits for the boundary of this
+    // pass, which the dispatcher reaches at once.
+    if (publish) pubsub_drain_events();
     return ClimonStartResult::Async;
+}
+
+// An ACL change holds at once for every command still to be accepted: the checks at dispatch
+// read the registry itself. Like CLIENT PAUSE it answers only when every IO has answered that
+// the commands it had accepted before have taken effect (ACL SETUSER of an existing user,
+// DELUSER, LOAD; Redis runs them after every earlier command). The reply is in the slot. The
+// dispatcher of connection-local commands publishes the slot and leaves it unfinished when it
+// finds this barrier armed. A child of EXEC is answered with its transaction and does not wait,
+// and a caller that its own change has closed gets no reply at all.
+void IoLoop::climon_fence_begin(Client& client, Op& op) {
+    if (&op != client.rob().materialized_at(client.rob().dispatch_id()) || client.closing() ||
+        client.dead())
+        return;
+    climon_begin_client_scatter(&client, PubSubEvent{}, ClimonPendingKind::Fence, false);
 }
 
 // Dispatch validated MONITOR or CLIENT (argc >= 2) on the connection IO.
@@ -1270,7 +1569,7 @@ IoLoop::ClimonStartResult IoLoop::climon_begin_client_scatter(Client* client,
 // handler. Validation errors reply synchronously; allocation exceptions propagate
 // unless a helper handles them. Remote requests can wait for transport space.
 IoLoop::ClimonStartResult IoLoop::climon_start_client_command(Client* client, Op& op) {
-    if (op.cmd_name().eq_icase("monitor")) {
+    if (op.spec->verb() == CommandVerb::Monitor) {
         if (op.argc() != 1) {
             reply_err(op.sink(), "ERR wrong number of arguments for 'monitor' command");
             return ClimonStartResult::Sync;
@@ -1361,9 +1660,16 @@ IoLoop::ClimonStartResult IoLoop::climon_start_client_command(Client* client, Op
         return ClimonStartResult::Sync;
     }
 
-    if (command_client_pause(*srv_, op, 0, self_->id())) {
+    bool paused = false;
+    if (command_client_pause(*srv_, op, 0, self_->id(), &paused)) {
         climon_refresh_armed();
         climon_release_pause();
+        // The OK is in the slot. It leaves when every IO has answered: each holds from then on
+        // what the pause holds, and the commands it had accepted before have taken effect. Redis
+        // runs PAUSE after every earlier command, and a caller that reads several keys, takes a
+        // backup or fails over after the OK relies on that.
+        if (paused)
+            return climon_begin_client_scatter(client, PubSubEvent{}, ClimonPendingKind::Fence);
         return ClimonStartResult::Sync;
     }
 
@@ -1393,15 +1699,25 @@ void IoLoop::climon_handle_client_request(PubSubEvent& event) {
                                                 : PubSubEventKind::ClientKillResult);
     result->conn_id = event.conn_id;
     result->op_id = event.op_id;
-    std::vector<Client*> victims;
+    // A client that waits to send its last replies is still connected; one whose transport is
+    // gone is not, but commands it had accepted may still run.
+    std::vector<Client*> victims, busy;
     for (Client* candidate : self_->clients()) {
-        if (!candidate || !command_client_filter_match(*candidate, event, cached_now_ms_)) continue;
+        if (!candidate || candidate->transport_lost() ||
+            !command_client_filter_match(*candidate, event, cached_now_ms_))
+            continue;
         if (list)
             result->message += command_client_info_line(*candidate, cached_now_ms_);
         else
             victims.push_back(candidate);
     }
     if (!list) {
+        // close_client takes them out of clients(). A command that serves this request is itself
+        // served from a walk over this list, which leaves a gap where a connection went.
+        for (Client* gone : active_.v)
+            if (gone && gone->transport_lost() && !climon_work_done(gone) &&
+                command_client_filter_match(*gone, event, cached_now_ms_))
+                busy.push_back(gone);
         result->count = victims.size();
         for (Client* victim : victims) {
             if (victim->id() == event.caller_id) {
@@ -1410,10 +1726,149 @@ void IoLoop::climon_handle_client_request(PubSubEvent& event) {
                 mark_active(victim);
             } else {
                 force_close_client(victim);
+                if (!climon_work_done(victim)) busy.push_back(victim);
             }
         }
     }
-    pubsub_post(event.origin_io, result);
+    srv_->client_scan_end();
+    if (busy.empty()) {
+        pubsub_post(event.origin_io, result);
+        return;
+    }
+    // Redis has freed the victims when it answers KILL, so a caller may use KILL as a write
+    // fence. Answer once no command of theirs can still take effect.
+    ClimonFenceWait wait{event.origin_io,
+                         event.conn_id,
+                         event.op_id,
+                         result->count,
+                         PubSubEventKind::ClientKillResult,
+                         {}};
+    for (Client* victim : busy) climon_fence_collect(victim, true, wait.under_way);
+    pubsub_delete_event(result);
+    climon_fence_owe(std::move(wait));
+}
+
+// A command that this IO has published and whose effect can still be outstanding. `all` is the
+// rule of CLIENT KILL, which this file has had since 1.3 began: whatever a closed connection had
+// accepted runs to its one decision, a parked command to its cancellation, and KILL waits for
+// each of them. The fan-out of a CLIENT LIST, KILL or PAUSE of the connection's own is the one
+// exception: it has no effect left, and two connections that kill or pause each other would
+// wait for each other.
+// For a connection that stays open (CLIENT PAUSE, ACL) the list is what handoff_may_reach keeps
+// for a shard move, without the shard: not a command that has run and waits for the log, not
+// one that waits in registries only (whoever serves it asks the permissions again, and its way
+// back to this IO asks the pause), and none that waits for time or for other connections and
+// has no effect of its own left: a subscription change, CLIENT, MONITOR, WAIT, DEBUG SLEEP, ACL.
+bool IoLoop::climon_under_way(const Client& client, uint64_t id, bool all) const {
+    const Op& op = client.rob().at(id);
+    const OpState state = op.state.load(std::memory_order_acquire);
+    if (state == OpState::Done) return false;
+    const auto own = climon_pending_.find(client.id());
+    if (own != climon_pending_.end() && own->second.op_id == id) return false;
+    if (all || client.closing()) return true;
+    if (state == OpState::AofWait) return false;
+    if (client.blocked() && blocking_registry_only(op)) return false;
+    const CommandSpec* spec = op.spec;
+    if (!spec) return true;
+    if ((spec->flags & CmdFlags::PubSub) && !(spec->flags & CmdFlags::Publish)) return false;
+    if ((spec->flags & CmdFlags::ConnLocal) && !(spec->flags & CmdFlags::Transaction)) return false;
+    if ((spec->flags & CmdFlags::DebugSleep) && client.barrier_held_by(BarrierOwner::Sleep))
+        return false;
+    return true;
+}
+
+// Every accepted command of a closing client has run (see climon_under_way for its own fan-out).
+bool IoLoop::climon_work_done(Client* client) {
+    const auto& rob = client->rob();
+    for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id)
+        if (climon_under_way(*client, id, true)) return false;
+    return true;
+}
+
+void IoLoop::climon_fence_collect(Client* client, bool all, ClimonCommands& under_way) {
+    const auto& rob = client->rob();
+    for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id)
+        if (climon_under_way(*client, id, all)) under_way.emplace_back(client, id);
+}
+
+// CLIENT PAUSE or an ACL change of another connection asks this IO for the end of what it had
+// accepted. The pause, or the new permissions with their security flags, were published before
+// the request was posted. Every visit of a connection takes the controls anew, and a visit in
+// which this request is handled parses no further frame (it ends at the barrier of the command
+// that drained the inbox). So from here on this IO holds what the pause holds and refuses what
+// the change forbids, and the commands that can still take effect are the ones it has
+// published by now.
+void IoLoop::climon_handle_fence_request(PubSubEvent& event) {
+    srv_->client_scatter_io_replied();
+    climon_refresh_armed();
+    ClimonFenceWait wait{
+        event.origin_io, event.conn_id, event.op_id, 0, PubSubEventKind::ClientFenceResult, {}};
+    for (Client* client : self_->clients())
+        if (client && !client->transport_lost())
+            climon_fence_collect(client, false, wait.under_way);
+    // close_client can already have taken a connection out of clients(); what it had accepted
+    // still runs.
+    for (Client* client : active_.v)
+        if (client && client->transport_lost()) climon_fence_collect(client, true, wait.under_way);
+    srv_->client_scan_end();
+    climon_fence_owe(std::move(wait));
+}
+
+// Post the result now, or keep it until the listed commands have taken effect.
+void IoLoop::climon_fence_owe(ClimonFenceWait&& wait) {
+    if (!wait.under_way.empty()) {
+        climon_fence_waits_.push_back(std::move(wait));
+        pubsub_pass_pending_ = true;  // looked through at every pass boundary from now on
+        return;
+    }
+    PubSubEvent* result = pubsub_new_event(wait.result);
+    result->conn_id = wait.conn_id;
+    result->op_id = wait.op_id;
+    result->count = wait.count;
+    pubsub_post(wait.origin_io, result);
+}
+
+// Looks through the results still owed: at every pass boundary while there are any
+// (pubsub_pass_flush), and at every visit of a closing connection. The completion of a command
+// rings this IO and so brings the pass that finds it here. The return value counts as work of
+// the pass.
+uint32_t IoLoop::climon_fence_settle() {
+    uint32_t work = 0;
+    bool resting = true;
+    for (size_t i = 0; i < climon_fence_waits_.size();) {
+        ClimonFenceWait& wait = climon_fence_waits_[i];
+        const bool all = wait.result == PubSubEventKind::ClientKillResult;
+        std::erase_if(wait.under_way, [&](const auto& command) {
+            // A command that has left the ROB is finished, and its slot may serve another.
+            return command.first->rob().flush_id() > command.second ||
+                   !climon_under_way(*command.first, command.second, all);
+        });
+        if (!wait.under_way.empty()) {
+            // A blocking command on its way into the registries rings nobody when it comes to
+            // rest there. Until then this IO looks again instead of going to sleep. It is the
+            // newest command of its connection.
+            for (const auto& command : wait.under_way)
+                resting &= command.first->closing() || !command.first->blocked() ||
+                           command.second + 1 != command.first->rob().dispatch_id();
+            ++i;
+            continue;
+        }
+        ClimonFenceWait done = std::move(wait);
+        climon_fence_waits_[i] = std::move(climon_fence_waits_.back());
+        climon_fence_waits_.pop_back();
+        climon_fence_owe(std::move(done));
+        ++work;
+    }
+    return work + !resting;
+}
+
+// The connection leaves this IO, released or moved to another one. Both need its ROB to be
+// empty, so nothing of it is under way; only the list must not keep its address.
+void IoLoop::climon_fence_forget(Client* client) {
+    for (ClimonFenceWait& wait : climon_fence_waits_)
+        std::erase_if(wait.under_way,
+                      [client](const auto& command) { return command.first == client; });
+    climon_fence_settle();
 }
 
 void IoLoop::climon_finish_client_pending(uint64_t conn_id) {
@@ -1438,7 +1893,7 @@ void IoLoop::climon_finish_client_pending(uint64_t conn_id) {
         } else {
             reply_int(op.sink(), static_cast<long long>(pending.count));
         }
-    } else {
+    } else if (pending.kind != ClimonPendingKind::Fence) {  // a fence wrote its reply at once
         reply_int(op.sink(), static_cast<long long>(pending.count));
     }
     op.state.store(OpState::Done, std::memory_order_release);
@@ -1465,8 +1920,12 @@ bool IoLoop::climon_handle_event(PubSubEvent& event) {
         case PubSubEventKind::ClientKillRequest:
             climon_handle_client_request(event);
             return true;
+        case PubSubEventKind::ClientFenceRequest:
+            climon_handle_fence_request(event);
+            return true;
         case PubSubEventKind::ClientListResult:
         case PubSubEventKind::ClientKillResult:
+        case PubSubEventKind::ClientFenceResult:
         case PubSubEventKind::ClientUnblockResult:
             climon_handle_client_result(event);
             return true;
@@ -1479,13 +1938,20 @@ bool IoLoop::climon_handle_event(PubSubEvent& event) {
             return true;
         }
         case PubSubEventKind::MonitorFeed:
-            if (event.blob) {
-                climon_monitor_deliver(*event.blob, event.caller_id);
-                client_routing_forward_monitor(event);
-            }
+            if (event.blob) climon_monitor_deliver(*event.blob, event.caller_id);
             return true;
-        case PubSubEventKind::ClientRoutingInstalled:
-            client_routing_installed(event.conn_id);
+        case PubSubEventKind::ClientRouteFence: {
+            // Everything this IO posted under the connection's old address is ahead of this.
+            PubSubEvent* answer = pubsub_new_event(PubSubEventKind::ClientRouteAnswer);
+            answer->conn_id = event.conn_id;
+            pubsub_post(event.origin_io, answer);
+            return true;
+        }
+        case PubSubEventKind::ClientRouteAnswer:
+            client_routing_answered(event.conn_id);
+            return true;
+        case PubSubEventKind::ClientRouteClosed:
+            routing_arrived_.erase(event.conn_id);
             return true;
         case PubSubEventKind::TrackingInvalidate:
         case PubSubEventKind::TrackingFlush:

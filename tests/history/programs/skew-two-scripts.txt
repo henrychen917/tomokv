@@ -1,0 +1,7 @@
+# The same between two scripts.
+# modes: default reorder
+# tries: 400
+place 1:1 2:1 1:1
+start MSET k0 1 k1 1 k2 1
+c1 +0 EVAL @some 3 k0 k2 k1 0 ; EVAL @some 3 k0 k2 k1 12 ; EVAL @some 3 k0 k2 k1 0 ; EVAL @some 3 k0 k2 k1 13
+c2 +0 EVAL @last 3 k2 k1 k0 21 ; EVAL @last 3 k2 k1 k0 22 ; EVAL @last 3 k2 k1 k0 23 ; EVAL @last 3 k2 k1 k0 24

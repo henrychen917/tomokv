@@ -49,7 +49,7 @@ static void strict3mget_script_gc(Server& server) {
     const auto execute = [&](unsigned sid) {
         auto task = *std::find_if(tasks.begin(), tasks.end(),
                                  [sid](const Task& t) { return t.shard == int(sid); });
-        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms(), 0);
+        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms());
         return xshard_execute(task, shard, *carrier, server.worker_of_shard(sid));
     };
     require(execute(0) == ScatterTaskResult::Defer, "first claim waits for common instant");
@@ -107,11 +107,12 @@ static void strict3mget_attempts(Server& server, bool hot) {
         state->watch_pending.store(state->shards.size());
         state->lists_pending.store(state->shards.size());
         state->tasks_pending.store(state->shards.size());
+        state->strict_claim_first = false;  // the schedule of a whole-shard reader
         initialize_multi_owner_record_refs(*state);
         carrier->attach_multi_state(state);
     };
     const auto run = [&](unsigned sid) {
-        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms(), 0);
+        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms());
         return multi_execute_task(server, multi_make_task(&reader, 0, sid, state), shard,
                                   server.worker_of_shard(sid), 0, nullptr);
     };
@@ -196,7 +197,20 @@ static void strict3mget_certificate(Server& server, const std::string& test) {
     if (test == "strict3mget-validate-expiry") {
         const auto at = now_realtime_ms() + 100000;
         require(local(server, {"PEXPIREAT", key, std::to_string(at)}) == ":1\r\n", "validation TTL");
-        shard.set_cached_now_ms(at + 10, 0);
+        shard.set_cached_now_ms(at + 10);
+        // D-W1 binds the observer of physical deletion to the store.
+        // The registry retains its pointer, so keep both objects alive.
+        static std::vector<std::string> expired;
+        static FlatNotifySink sink{&expired, [](void*, uint32_t cls) { return cls == NOTIFY_EXPIRED; },
+            [](void* context, uint32_t, NotifyEventId event, Slice name) {
+                if (event == NotifyEventId::Expired)
+                    static_cast<decltype(expired)*>(context)->emplace_back(name.p, name.n);
+            }};
+        expired.clear();
+        const auto previous = store.notify_binding();
+        notify_bind_flat_store(&store, &sink);
+        require(store.notify_binding() && store.notify_binding() != previous,
+                "physical expiry observer bound ARMED");
         store.atomic_set_read_context(server.atomic_snapshot(), 888);
         order::ReadCollect collect;
         strict_collect_enter(collect, shard, server.atomic_snapshot(), at + 10, false);
@@ -207,21 +221,21 @@ static void strict3mget_certificate(Server& server, const std::string& test) {
         }
         require(collect.reads.size() == 1, "expired identity captured ARMED");
         require(strict_collect_validate(collect, shard, server, 888), "stable expired identity validates");
-        require(store.size() == 1, "validation MUST NOT consume lazy expiry without notification");
+        require(store.size() == 1 && expired.empty(),
+                "validation neither reaps nor reports the physically resident key");
         order::ReadCollect claimed;
         strict_collect_enter(claimed, shard, collect.cut, at - 1, true);
         require(claimed.now == at - 1, "later watermark MUST NOT move one claimed participant's instant");
-        unsigned expired_events = 0;
-        FlatNotifySink sink{&expired_events, [](void*, uint32_t) { return true; },
-            [](void* context, uint32_t, NotifyEventId event, Slice) {
-                if (event == NotifyEventId::Expired) ++*static_cast<unsigned*>(context);
-            }};
         store.strict_expiry_pin();
-        require(!store.find_notify(hash, slice(key), &sink) && store.size() == 1 && !expired_events,
+        require(!store.find_notify(hash, slice(key), nullptr) && store.size() == 1 && expired.empty(),
                 "claimed logical expiry MUST NOT announce a physical deletion");
         store.strict_expiry_unpin();
-        require(!store.find_notify(hash, slice(key), &sink) && store.size() == 0 && expired_events == 1,
+        require(!store.find_notify(hash, slice(key), nullptr) && store.size() == 0 &&
+                    expired.size() == 1 && expired.front() == key,
                 "released expiry deletes and announces exactly once");
+        require(!store.find_notify(hash, slice(key), nullptr) && expired.size() == 1,
+                "a later miss cannot repeat the physical expiry");
+        store.bind_notify(previous);
         store.atomic_clear_read_epoch();
         std::puts("ARMED strict3mget-validate-expiry observational validation PASS");
         return;
@@ -257,7 +271,7 @@ static void strict3mget_certificate(Server& server, const std::string& test) {
                     store.atomic_has_record(hash, slice(key)), "expiry version record ARMED");
         }
         if (claimed) store.strict_expiry_pin();
-        shard.set_cached_now_ms(at + 10, 0);
+        shard.set_cached_now_ms(at + 10);
         store.atomic_set_read_context(server.atomic_snapshot(), 888);
         require(!store.find(hash, slice(key)) && store.size() == 1,
                 "owner expired without deletion ARMED");
@@ -311,7 +325,7 @@ static void strict3mget_certificate(Server& server, const std::string& test) {
         require(multi_uses_claims(state), "fallback acquires actual EXEC read claims");
     } else {
         order::ReadCollect collect;
-        shard.set_cached_now_ms(now_realtime_ms(), 0);
+        shard.set_cached_now_ms(now_realtime_ms());
         strict_collect_enter(collect, shard, server.atomic_snapshot(), shard.now_ms(), false);
         {
             order::ReadCollectScope scope(&collect);

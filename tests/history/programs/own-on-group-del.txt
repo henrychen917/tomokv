@@ -1,0 +1,8 @@
+# The same with DEL.
+# modes: default
+# tries: 1500
+# open: an own version brings the group with it that it stands on
+place 0:0 1:0
+start MSET k0 1 k1 1
+c1 +0 DEL k0 k1
+c2 +0 INCRBY k0 1 ; MGET k0 k1

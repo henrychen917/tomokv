@@ -83,7 +83,6 @@ def main():
     parser.add_argument('--oracle', required=True)
     parser.add_argument('--cores', required=True)
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--case', choices=['watch'], required=True)
     args = parser.parse_args()
@@ -94,7 +93,7 @@ def main():
         expected = {db: watch_trace(oracle, args.port + 1, db) for db in (1, 16)}
         assert [row[1] for row in expected[16]] == [0, 2, 2, 3, 3, 0, 0, 0], expected
         print(json.dumps(dict(oracle=expected)), flush=True)
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             for engine in ('uring', 'epoll'):
                 for atomic in (0, 1):
                     for db in (1, 16):
@@ -102,10 +101,8 @@ def main():
                         try:
                             flags = ['--shards', '16', '--thread-mode', mode,
                                      '--net-io', engine, '--atomic', str(atomic), '--databases', str(db),
-                                     '--read-local', '1' if mode == '1s' else '0',
-                                     '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
-                            if mode == '2s':
-                                flags += ['--ratio', args.ratio]
+                                     '--read-local', '1',
+                                     '--key-lb', '0', '--client-lb', '0']
                             with boot(args.binary, args.cores, args.port, args.output / label, flags) as admin:
                                 observed = watch_trace(admin, args.port, db)
                                 print(json.dumps(dict(leg=label, observed=observed, expected=expected[db])), flush=True)

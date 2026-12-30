@@ -21,11 +21,10 @@ void multi_database_stats(Shard& shard, DatabaseStatsTable& stats, uint64_t cut,
         const int64_t deadline = object->expire_at_ms();
         if (deadline >= 0) {
             ++row.expires;
-            row.ttl += std::max<int64_t>(0, deadline - shard.now_ms());
+            row.ttl += static_cast<__int128>(deadline) - shard.now_ms();
         }
     };
-#if TOMO_STRICT_BUILD
-    // STRICT11INFO: the census from the owner's counters when they are the walk's answer. With no
+    // Both engines can use the owner's counters when they are the walk's answer. With no
     // key deadline (expire_count) and no hash field TTL (field_expire_count) on this owner, every
     // physical key no record names adds exactly one key to its database's row and nothing else, so
     // the walk equals each database's physical key count (owner_database_keys), minus each
@@ -45,7 +44,6 @@ void multi_database_stats(Shard& shard, DatabaseStatsTable& stats, uint64_t cut,
             return;
         }
     }
-#endif
     store.for_each([&](KvObj* object) {
         const Slice key = object->key();
         const uint64_t hash = FlatStore::hash_key(key);

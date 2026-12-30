@@ -1,0 +1,7 @@
+# The same with a foreign EXEC.
+# modes: default
+# tries: 1500
+# open: an own version brings the group with it that it stands on
+place 0:0 1:0
+c1 +0 MSET k0 1 k1 1
+c2 +0 INCRBY k0 1 ; MULTI ; GET k0 ; GET k1 ; EXEC

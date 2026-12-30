@@ -6,6 +6,7 @@
 #include "command.h"
 #include "slowlog.h"
 #include "cmdmeta.h"
+#include "acl.h"
 #include "auth.h"
 #include "notify.h"
 #include "scripting.h"
@@ -25,8 +26,10 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -54,7 +57,36 @@ void tomo_lua_drop_message_handler(lua_State* state) { state->errfunc = 0; }
 void tomo_lua_set_cfunction(lua_State* state, int index, lua_CFunction function) {
     clvalue(index2adr(state, index))->c.f = function;
 }
+// collectgarbage() lets a script stop or retune the collector. Redis's own periodic step undoes
+// that. Here the end of the activation does, or the interpreter would never collect again.
+void tomo_lua_restore_collector(lua_State* state) {
+    global_State* shared = G(state);
+    shared->gcpause = LUAI_GCPAUSE;
+    shared->gcstepmul = LUAI_GCMUL;
+    if (shared->GCthreshold == MAX_LUMEM) shared->GCthreshold = shared->totalbytes;
+}
+// Recursive C code that a script reaches stops here: the thread's own stack, less what the
+// platform calls the smallest one a thread can run on. That much stays for the error path, the
+// C library and a signal.
+static __thread const char* tomo_lua_stack_floor;
+void tomo_lua_bind_stack() {
+    pthread_attr_t attributes;
+    if (tomo_lua_stack_floor || pthread_getattr_np(pthread_self(), &attributes)) return;
+    void* low;  // above the guard pages
+    size_t size;
+    const long least = sysconf(_SC_THREAD_STACK_MIN);
+    if (!pthread_attr_getstack(&attributes, &low, &size) && least > 0)
+        tomo_lua_stack_floor = static_cast<const char*>(low) + least;
+    pthread_attr_destroy(&attributes);
+}
+// A call of its own, so that no recursive caller needs a larger frame for it.
+__attribute__((noinline)) int tomo_lua_stack_low() {
+    return static_cast<const char*>(__builtin_frame_address(0)) < tomo_lua_stack_floor;
+}
 #endif
+void tomo_lua_bind_stack();
+int tomo_lua_stack_low();
+void tomo_lua_restore_collector(lua_State*);
 void tomo_lua_drop_message_handler(lua_State*);
 void tomo_lua_set_cfunction(lua_State*, int, lua_CFunction);
 int luaopen_cjson(lua_State*);
@@ -78,7 +110,7 @@ namespace {
 
 constexpr uint32_t kScriptMaxBytes = 1024 * 1024;
 constexpr int kHookInterval = 1000;
-constexpr uint32_t kReplyMaxDepth = 32;
+constexpr uint64_t kBusyServiceNs = 1000000;  // one busy pass, and one count hook, in this time
 // Lua 5.1 raw integer indices and table hints are signed int.
 constexpr uint32_t kReplyMaxElements = INT_MAX - 1;
 
@@ -86,7 +118,6 @@ Server* g_script_server = nullptr;
 char g_hook_context_key;
 char g_eval_chunks_key;
 
-std::atomic<uint64_t> g_compile_hits{0};
 std::atomic<uint64_t> g_compile_misses{0};
 std::atomic<uint64_t> g_state_rebuilds{0};
 std::atomic<uint64_t> g_ro_rejections{0};
@@ -288,8 +319,9 @@ struct ScriptContext {
     uint32_t key_count = 0;
     uint64_t started_ns = 0;
     uint64_t busy_pass_ns = 0;
-    uint32_t worker = 128;
-    uint32_t call_index = 0;
+    uint64_t paced_ns = 0;  // when the last count hook returned
+    uint32_t worker = kMaxThreads;
+    uint64_t call_index = 0;
     bool killed = false;
     uint8_t script_resp = 2;
     // Set per call from the handler variant that entered (clean vs notify registry row). The
@@ -301,6 +333,9 @@ struct ScriptContext {
     bool readonly = false;
     bool oom_at_start = false;
     bool write_dirty = false;
+    // Some user of the server is restricted, or the caller is not the default user: each command
+    // answers to the caller's rules. A user that an EXEC brings along (AclLent) counts nowhere else.
+    bool acl = false;
     // A writable activation already admitted to execution survives a later disk
     // error. Read-only metadata (including PFCOUNT) must not arm that admission.
     bool persistence_write_started = false;
@@ -315,14 +350,14 @@ struct ScriptContext {
     // Only the armed script context initializes/reads this member. The anonymous
     // union leaves it untouched in an unarmed aggregate initialization.
     union {
-        uint32_t monitor_multi_order;
+        uint64_t monitor_multi_order;
     };
-    lua_State* hook_root = nullptr; // bound to the actual protected-call state before hooks
+    lua_State* hook_root = nullptr;  // bound to the actual protected-call state before hooks
     // Library bodies only (script_pcall_library): monotonic deadline, zero for every other
     // activation, which therefore never reads the clock for it.
     uint64_t load_deadline_ns = 0;
     bool load_timeout = false;
-    // H1 candidate: this activation is counted in the process-wide busy word.
+    // This activation is counted in the process-wide busy word.
     bool global_busy = false;
     bool global_function = false;
     // Long KEYS lists only (mark_declared_indexed): this activation's key in the thread's
@@ -341,9 +376,12 @@ struct LuaEngine {
     ScriptContext* current = nullptr;  // per-call slot; closures and the hook read through this
     uint64_t flush_generation = 0;     // mirrors g_script_flushes when the state was (re)built
     // Compiled EVAL chunks use immutable metadata addresses as their Lua keys.
-    // Retain private/concurrently flushed entries until this chunk table clears,
-    // so allocator address reuse can never select a different script's closure.
+    // Retain each entry until its chunk leaves the table, so allocator address
+    // reuse can never select a different script's closure.
     std::vector<ScriptSourceRef> compiled_sources;
+    uint64_t removals = 0;  // ScriptCache::removals() when evicted scripts were last dropped
+    size_t kept = 0;        // the chunks left then
+    unsigned collect = 0;   // collection cycles owed since roots were dropped
     ~LuaEngine() {
         if (state) lua_close(state);
     }
@@ -359,14 +397,15 @@ struct ScriptCrossBinding {
     Op* op = nullptr;
     uint8_t* access = nullptr;
     uint32_t count = 0;
+    ScriptWorkbenchRoom* room = nullptr;
 };
 thread_local ScriptCrossBinding t_script_cross;
 thread_local Op* t_busy_carrier = nullptr;
 thread_local void* t_busy_context = nullptr;
 thread_local ScriptBusyPass t_busy_pass = nullptr;
-thread_local uint32_t t_script_worker = 128; // bound once at physical worker entry
-thread_local uint64_t t_script_publication = 0; // owner-only ABA prevention, even with a coarse clock
-thread_local const bool* t_script_memory_admission = nullptr;
+thread_local uint32_t t_script_worker = kMaxThreads;  // bound once at physical worker entry
+thread_local uint64_t t_script_publication =
+    0;  // owner-only ABA prevention, even with a coarse clock
 std::atomic<uint64_t> g_script_flushes{0};
 
 ScriptContext* lua_context(lua_State* state) {
@@ -378,6 +417,7 @@ ScriptContext* lua_context(lua_State* state) {
 }
 
 int redis_call(lua_State* state);
+int redis_api_error(lua_State* state, const char* message, bool raise);
 int redis_pcall(lua_State* state);
 int redis_call_guarded(lua_State* state);
 int redis_pcall_guarded(lua_State* state);
@@ -394,7 +434,7 @@ void script_kill_dispatch(lua_State* state, bool guarded) {
     lua_pop(state, 2);
 }
 
-// H1 candidate: the activation leaves the process-wide busy word where it unpublishes (root
+// The activation leaves the process-wide busy word where it unpublishes (root
 // return hook, error/kill path).
 inline void script_busy_global_end(ScriptContext& context) {
     if (__builtin_expect(context.global_busy, false)) {
@@ -406,7 +446,7 @@ inline void script_busy_global_end(ScriptContext& context) {
 // Cold: runs once per long FCALL/FCALL_RO, at its first count hook, so FUNCTION STATS on any
 // thread can name the busy function and its command as Redis does.
 __attribute__((noinline, cold)) void script_publish_running_command(uint32_t worker, uint64_t start,
-                                                                   const Op& op) {
+                                                                    const Op& op) {
     std::vector<std::string> argv;
     try {
         argv.reserve(op.argc());
@@ -417,6 +457,23 @@ __attribute__((noinline, cold)) void script_publish_running_command(uint32_t wor
     g_script_server->script_publish_running(worker, start, std::move(argv));
 }
 
+void instruction_hook(lua_State* state, lua_Debug* debug);
+
+// A count hook comes after a number of instructions, and one of them can be a slow native call.
+// So the span follows its cost: one that outlasts a busy service period is cut in proportion,
+// and a cheap one doubles again up to the ordinary interval.
+void pace_count_hook(lua_State* state, ScriptContext& context, uint64_t now) {
+    const uint64_t spent = context.paced_ns ? now - context.paced_ns : 0;
+    context.paced_ns = now;
+    const int span = lua_gethookcount(state);
+    int next = span;
+    if (spent > kBusyServiceNs)
+        next = std::max<int>(1, static_cast<int>(span * kBusyServiceNs / spent));
+    else if (2 * spent < kBusyServiceNs)
+        next = std::min(2 * span, kHookInterval);
+    if (next != span) lua_sethook(state, instruction_hook, lua_gethookmask(state), next);
+}
+
 void instruction_hook(lua_State* state, lua_Debug* debug) {
     ScriptContext* context = lua_context(state);
     if (!context) return;
@@ -425,28 +482,44 @@ void instruction_hook(lua_State* state, lua_Debug* debug) {
             const uint64_t now = std::max(now_ns() & ~uint64_t(15), t_script_publication + 16);
             t_script_publication = now;
             context->started_ns = now;
+            // Until here the script has read no clock. The instant its owner works by is no later
+            // than its start, so the first interval took at most the time since then.
+            if (context->shard)
+                context->paced_ns =
+                    now - 1000000 * uint64_t(std::max<int64_t>(
+                                        0, now_realtime_ms() - context->shard->now_ms()));
             lua_sethook(state, instruction_hook, LUA_MASKCOUNT | LUA_MASKRET, kHookInterval);
             if (state != context->hook_root)
-                lua_sethook(context->hook_root, instruction_hook, LUA_MASKCOUNT | LUA_MASKRET, kHookInterval);
+                lua_sethook(context->hook_root, instruction_hook, LUA_MASKCOUNT | LUA_MASKRET,
+                            kHookInterval);
             auto* thread = command_local_thread();
-            context->worker = t_script_worker < 128 ? t_script_worker : thread ? thread->id()
-                : context->shard && g_script_server
-                    ? g_script_server->worker_of_shard(context->shard->id()) : 128;
+            context->worker = t_script_worker < kMaxThreads ? t_script_worker
+                              : thread                      ? thread->id()
+                              : context->shard && g_script_server
+                                  ? g_script_server->worker_of_shard(context->shard->id())
+                                  : kMaxThreads;
             if (g_script_server) {
                 script_kill_dispatch(state, true);
                 // Library bodies belong to FUNCTION as well: FUNCTION KILL, not SCRIPT KILL.
                 const bool function = !context->parent || function_is_fcall(*context->parent);
                 if (function && context->parent)
                     script_publish_running_command(context->worker, now, *context->parent);
-                g_script_server->script_publish(context->worker, now, context->write_dirty, function);
+                g_script_server->script_publish(context->worker, now, context->write_dirty,
+                                                function);
             }
         }
-        if (g_script_server && context->parent && (t_busy_pass || !context->global_busy)) {
-            const uint64_t now = now_ns();
+        const bool serves =
+            g_script_server && context->parent && (t_busy_pass || !context->global_busy);
+        // Redis checks its library-load deadline from a count hook too (function_lua.c
+        // luaEngineLoadHook). Only library bodies set it.
+        uint64_t now = serves || context->load_deadline_ns ? now_ns() : 0;
+        if (context->load_deadline_ns && now >= context->load_deadline_ns)
+            context->load_timeout = true;
+        if (serves) {
             const int64_t limit = g_script_server->script_time_limit(context->worker);
             const bool past = limit > 0 && now >= context->started_ns &&
                               (now - context->started_ns) / 1000000 >= uint64_t(limit);
-            // H1 candidate: Redis answers BUSY to every client from the threshold on
+            // Redis answers BUSY to every client from the threshold on
             // (processCommand). Count the busy period once, process-wide; every IO thread then
             // answers like this thread's busy pass. Executor-run bodies read the clock here only
             // until they cross (one read per count hook, every 1,000 VM instructions).
@@ -455,28 +528,26 @@ void instruction_hook(lua_State* state, lua_Debug* debug) {
                 context->global_function = function_is_fcall(*context->parent);
                 g_script_server->script_busy_enter(context->global_function);
             }
-            if (past && t_busy_pass && now - context->busy_pass_ns >= 1000000) {
+            if (past && t_busy_pass && now - context->busy_pass_ns >= kBusyServiceNs) {
                 context->busy_pass_ns = now;
                 t_busy_pass(t_busy_context, t_busy_carrier ? t_busy_carrier : context->parent,
                             function_is_fcall(*context->parent), context->started_ns);
+                now = now_ns();
             }
         }
+        if (now) pace_count_hook(state, *context, now);
         if (g_script_server) {
             const bool requested = g_script_server->script_requested(context->worker);
             const bool stopping = context->worker < g_script_server->nthreads() &&
-                g_script_server->thread(context->worker).stop_flag().load(std::memory_order_relaxed);
+                                  g_script_server->thread(context->worker)
+                                      .stop_flag()
+                                      .load(std::memory_order_relaxed);
             if (stopping && !requested && !context->killed)
                 g_script_server->script_shutdown_unwind(context->worker);
             context->killed |= requested || stopping;
         }
-        // Redis checks its library-load deadline from a count hook too (function_lua.c
-        // luaEngineLoadHook). Only library bodies set it; others skip this clock read.
-        if (__builtin_expect(context->load_deadline_ns != 0, false) &&
-            now_ns() >= context->load_deadline_ns)
-            context->load_timeout = true;
     } else if ((debug->event == LUA_HOOKRET || debug->event == LUA_HOOKTAILRET) &&
-               context->started_ns &&
-               state == context->hook_root) {
+               context->started_ns && state == context->hook_root) {
         lua_Debug caller;
         if (lua_getstack(state, 1, &caller)) return;
         if (g_script_server) {
@@ -489,8 +560,8 @@ void instruction_hook(lua_State* state, lua_Debug* debug) {
         context->started_ns = 0;
         if (!context->killed && !context->load_timeout) return;
     } else if (!context->killed && !context->load_timeout) {
-        if ((debug->event == LUA_HOOKRET || debug->event == LUA_HOOKTAILRET) &&
-            context->started_ns) return;
+        if ((debug->event == LUA_HOOKRET || debug->event == LUA_HOOKTAILRET) && context->started_ns)
+            return;
         // Each Lua thread owns its hook. A coroutine kept by a function library can still carry
         // the line hook of an earlier activation that was killed; count this one normally.
         lua_sethook(state, instruction_hook, LUA_MASKCOUNT, kHookInterval);
@@ -525,8 +596,7 @@ int script_error_handler(lua_State* state) {
     ScriptContext* context = lua_context(state);
     if (context) {
         lua_Debug frame;
-        for (int level = 1; level <= 24; level++) {
-            if (!lua_getstack(state, level, &frame)) break;
+        for (int level = 1; lua_getstack(state, level, &frame); level++) {
             if (!lua_getinfo(state, "Sl", &frame)) break;
             if (frame.currentline > 0) {
                 context->error_line = frame.currentline;
@@ -541,12 +611,12 @@ bool command_name_is(const CommandSpec& spec, const char* expected) {
     return std::strcmp(spec.name, expected) == 0;
 }
 
-
 bool script_command_allowed(const CommandSpec& spec, const Op& nested) {
     const uint32_t argc = nested.argc();
     // A workbench retains value encoding but not owner eviction clocks/policy.
     if (spec.script_extended() && command_name_is(spec, "OBJECT") && argc > 1 &&
-        (nested.arg(1).eq_icase("idletime") || nested.arg(1).eq_icase("freq"))) return false;
+        (nested.arg(1).eq_icase("idletime") || nested.arg(1).eq_icase("freq")))
+        return false;
     if (!spec.script_allowed()) return false;
     // These direct handlers accept a variadic key range. Until nested multi-key
     // accounting is implemented, only their one-key form may run.
@@ -576,8 +646,11 @@ struct DeclaredIndexCache {
 };
 thread_local DeclaredIndexCache t_declared_index;
 
-__attribute__((noinline)) bool mark_declared_indexed(ScriptContext& context, Slice key, uint8_t bits) {
-    auto byte_hash = [](Slice s) { return std::hash<std::string_view>{}(std::string_view(s.p, s.n)); };
+__attribute__((noinline)) bool mark_declared_indexed(ScriptContext& context, Slice key,
+                                                     uint8_t bits) {
+    auto byte_hash = [](Slice s) {
+        return std::hash<std::string_view>{}(std::string_view(s.p, s.n));
+    };
     auto& cache = t_declared_index;
     auto& index = cache.entries;
     if (!context.declared_index_id || context.declared_index_id != cache.id) {
@@ -596,7 +669,8 @@ __attribute__((noinline)) bool mark_declared_indexed(ScriptContext& context, Sli
     }
     const uint64_t hash = byte_hash(key);
     bool declared = false;
-    for (auto it = std::lower_bound(index.begin(), index.end(), std::pair<uint64_t, uint32_t>{hash, 0});
+    for (auto it =
+             std::lower_bound(index.begin(), index.end(), std::pair<uint64_t, uint32_t>{hash, 0});
          it != index.end() && it->first == hash; ++it) {
         const uint32_t i = it->second;
         if (context.parent->arg(context.key_first + i) != key) continue;
@@ -623,13 +697,22 @@ bool parse_decimal_line(const char* data, size_t size, size_t& pos, int64_t& val
     return true;
 }
 
-bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& pos, uint32_t depth,
-                     bool top, bool& server_error, std::string& error) {
-    if (pos >= size || depth > kReplyMaxDepth) {
+// Redis's words for a reply nested deeper than either stack allows, in both directions.
+constexpr const char* kReplyTooDeep = "reached lua stack limit";
+
+bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& pos, bool top,
+                     bool resp3, bool& server_error, std::string& error) {
+    if (pos >= size) {
         error = "invalid nested command reply";
         return false;
     }
     const char marker = data[pos++];
+    // An aggregate keeps up to three values below its element, and a scalar pushes three more.
+    if ((marker == '*' || marker == '%' || marker == '~') &&
+        (!lua_checkstack(state, 6) || tomo_lua_stack_low())) {
+        error = kReplyTooDeep;
+        return false;
+    }
     if (marker == '+' || marker == '-') {
         const size_t begin = pos;
         while (pos + 1 < size && !(data[pos] == '\r' && data[pos + 1] == '\n')) pos++;
@@ -668,7 +751,9 @@ bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& po
             return false;
         }
         pos += 2;
-        lua_pushboolean(state, 0);
+        // Only the RESP3 null is nil. The RESP2 nulls below are false (script_lua.c
+        // redisProtocolToLuaType_Null, _NullBulkString and _NullArray).
+        lua_pushnil(state);
         return true;
     }
     if (marker == '#') {
@@ -757,10 +842,12 @@ bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& po
             lua_pushboolean(state, 0);
             return true;
         }
-        lua_createtable(state, static_cast<int>(count), 0);
+        // RESP3 puts nils in the array. Lua's # then depends on how the table grew, so it has to
+        // grow as in Redis, from nothing.
+        lua_createtable(state, resp3 ? 0 : static_cast<int>(count), 0);
         for (int64_t i = 0; i < count; i++) {
             bool child_error = false;
-            if (!push_resp_value(state, data, size, pos, depth + 1, false, child_error, error))
+            if (!push_resp_value(state, data, size, pos, false, resp3, child_error, error))
                 return false;
             lua_rawseti(state, -2, static_cast<int>(i + 1));
         }
@@ -777,10 +864,10 @@ bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& po
         lua_createtable(state, 0, static_cast<int>(count));
         for (int64_t i = 0; i < count; i++) {
             bool child_error = false;
-            if (!push_resp_value(state, data, size, pos, depth + 1, false, child_error, error))
+            if (!push_resp_value(state, data, size, pos, false, resp3, child_error, error))
                 return false;
             if (marker == '%') {
-                if (!push_resp_value(state, data, size, pos, depth + 1, false, child_error, error))
+                if (!push_resp_value(state, data, size, pos, false, resp3, child_error, error))
                     return false;
             } else {
                 lua_pushboolean(state, 1);
@@ -794,11 +881,51 @@ bool push_resp_value(lua_State* state, const char* data, size_t size, size_t& po
     return false;
 }
 
+// Redis looks up `object|encoding`, not `object`, before a script's command runs, so a wrong
+// subcommand or number of arguments has its words, whatever this server's handler or key check
+// said first. The commands Redis itself keeps from scripts have its words as well; those only this
+// server refuses keep the text that names them. Reached only by a call that has failed.
+__attribute__((noinline, cold)) void script_refusal_text(Op& nested, const CommandSpec* spec,
+                                                         char* error, size_t size) {
+    if (!spec) return;
+    const char* text = nullptr;
+    const CommandMetadata* metadata = command_metadata_resolve(nested, 0);
+    if (!metadata || (command_metadata_is_container(*metadata) && nested.argc() > 1))
+        text = "ERR Unknown Redis command called from script";
+    else if (!command_metadata_arity_ok(*metadata, nested.argc()))
+        text = "ERR Wrong number of args calling Redis command from script";
+    else if (command_metadata_noscript(*metadata))
+        text = "ERR This Redis command is not allowed from script";
+    if (text) std::snprintf(error, size, "%s", text);
+}
+
+// The caller's rules are checked again for each command its script runs (Redis scriptVerifyACL).
+// Cold: only a server with a restricted user gets here.
+__attribute__((noinline, cold)) bool script_acl_denied(ScriptContext& context, Op& nested,
+                                                       const CommandSpec& spec, char* error,
+                                                       size_t size) {
+    uint32_t arg = UINT32_MAX;
+    const AclDeniedReason reason =
+        acl_check_script(context.parent->script_user(), spec, nested, &arg);
+    if (reason == AclDeniedReason::None) return false;
+    // Redis refuses a wrong subcommand or number of arguments before it looks at the rules.
+    error[0] = 0;
+    script_refusal_text(nested, &spec, error, size);
+    if (error[0]) return true;
+    ThreadCtx* thread = t_script_worker < kMaxThreads && g_script_server
+                            ? &g_script_server->thread(t_script_worker)
+                            : nullptr;
+    const std::string text =
+        acl_script_denial(thread, context.parent->script_user(), nested, reason, arg);
+    std::snprintf(error, size, "%s", text.c_str());
+    return true;
+}
+
 __attribute__((noinline)) void script_monitor_context(ScriptContext& context) {
     const auto* carrier = context.shard->notify_carrier();
     context.monitor_multi_order = carrier && carrier->cmd_name().eq_icase("exec")
-                                      ? context.shard->notify_order_base() / 0x10000u
-                                      : UINT32_MAX;
+                                      ? context.shard->notify_order_base()
+                                      : UINT64_MAX;
 }
 
 __attribute__((always_inline)) inline void script_nested_handler(ScriptContext& context, Op& nested,
@@ -835,6 +962,15 @@ __attribute__((always_inline)) inline bool script_nested_execute(ScriptContext& 
         reply_maxmemory_oom(nested);
         return false;
     }
+    if (__builtin_expect(context.cross_access != nullptr, false) &&
+        (spec.flags & CmdFlags::Write)) {
+        ScriptWorkbenchRoom& room = *t_script_cross.room;
+        const uint64_t held = context.shard->store().object_bytes();
+        if (held > room.granted && !room.grow(room, held)) {
+            reply_err(nested.sink(), "ERR cross-shard script workbench limit exceeded");
+            return false;
+        }
+    }
     if constexpr (Guarded) {
         if (spec.flags & CmdFlags::Write) {
             if (!g_script_server->script_mark_written(context.worker)) {
@@ -860,16 +996,35 @@ __attribute__((always_inline)) inline bool script_nested_execute(ScriptContext& 
 
 template <bool Guarded = false>
 __attribute__((noinline)) void script_nested_notified(ScriptContext& context, Op& nested,
-                                                      const CommandSpec& spec, Slice key, bool has_key) {
-    notify_execute_source(*context.shard, nested, context.call_index++ * 0x10000u);
+                                                      const CommandSpec& spec, Slice key,
+                                                      bool has_key) {
+    auto& shard = *context.shard;
+    auto& slot = shard.notify_state_slot();
+    if (!slot) slot = std::make_unique<NotifyShardState>();
+    struct Restore {
+        Shard& shard;
+        NotifyShardState& state;
+        Op& parent;
+        uint64_t unit;
+        Op* source;
+        uint64_t call;
+        ~Restore() {
+            state.call_source = source;
+            state.call = call;
+            notify_execute_source(shard, parent, unit);
+        }
+    } restore{shard,     *slot, *context.parent, shard.notify_order_base(), slot->call_source,
+              slot->call};
+    slot->call_source = &nested;
+    slot->call = ++context.call_index;
+    notify_execute_source(shard, nested, restore.unit);
     if (script_nested_execute<Guarded>(context, nested, spec)) {
         notify_monitor_script(*context.shard, *context.parent, nested, context.monitor_multi_order);
         // CLIENT TRACKING enrolls the key of each read-only command the script runs. A tracked
         // activation always takes this armed path (the IO selected the notify variant).
         if (has_key && (spec.flags & CmdFlags::Readonly) && !(spec.flags & CmdFlags::Write))
-            tracking_note_script_read(*context.parent, key);
+            tracking_note_script_read(*context.parent, key, context.call_index);
     }
-    notify_execute_source(*context.shard, *context.parent, 0);
 }
 
 template <bool Guarded = false>
@@ -944,6 +1099,10 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                           "ERR command '%s' is not allowed from scripts", spec->name);
             failed = true;
         }
+        // After the commands no script may run and before the read-only gate, as scriptCall.
+        if (!failed && __builtin_expect(context->acl, false) &&
+            script_acl_denied(*context, nested, *spec, deferred_error, sizeof(deferred_error)))
+            failed = true;
         // The read-only gate. CommandSpec::flags carries Write on every keyspace mutation
         // (verified against the registry rows, e.g. PERSIST/DEL/SETBIT are Write, TOUCH/EXISTS
         // are Readonly), so this needs no second whitelist.
@@ -992,16 +1151,18 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                     if (!errored || modified) {
                         mark_declared(
                             *context, key,
-                            2 | (modified ? kScriptModified : 0) |
-                                kScriptFunctionAdmitted);
+                            2 | (modified ? kScriptModified : 0) | kScriptFunctionAdmitted);
                         context->effect_writes++;
+                        log_record_effect();
                         script_cost_note(0);
                     }
                 }
                 // PFCOUNT is logically readonly but can replace cached-cardinality
                 // bytes. Preserve that physical image on the workbench as well.
-                if (has_key && (spec->flags & CmdFlags::SnapshotWrite) && modified)
+                if (has_key && (spec->flags & CmdFlags::SnapshotWrite) && modified) {
                     mark_declared(*context, key, 2 | kScriptModified | kScriptFunctionAdmitted);
+                    log_record_effect();
+                }
                 if (nested.zc_ptr) {
                     try {
                         std::string borrowed(nested.zc_ptr, nested.zc_len);
@@ -1018,8 +1179,9 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                     size_t pos = 0;
                     bool server_error = false;
                     std::string parse_error;
-                    if (!push_resp_value(state, nested.reply.data(), nested.reply.size(), pos, 0,
-                                         true, server_error, parse_error) ||
+                    if (nested.reply.failed() ||
+                        !push_resp_value(state, nested.reply.data(), nested.reply.size(), pos, true,
+                                         context->script_resp == 3, server_error, parse_error) ||
                         (!server_error && pos != nested.reply.size())) {
                         std::snprintf(deferred_error, sizeof(deferred_error), "ERR %s",
                                       parse_error.empty() ? "invalid nested command reply"
@@ -1035,6 +1197,8 @@ int redis_dispatch(lua_State* state, bool protected_call) {
                 }
             }
         }
+        if (failed && admission)
+            script_refusal_text(nested, spec, deferred_error, sizeof(deferred_error));
     }
 
     if (!failed) return 1;
@@ -1061,14 +1225,75 @@ int redis_call_guarded(lua_State* state) { return redis_dispatch<true>(state, fa
 int redis_pcall(lua_State* state) { return redis_dispatch<false>(state, true); }
 int redis_pcall_guarded(lua_State* state) { return redis_dispatch<true>(state, true); }
 
+// redis.acl_check_cmd(command, ...): may the caller run this command with these arguments?
+int redis_acl_check_cmd(lua_State* state) {
+    auto* slot = static_cast<ScriptContext**>(lua_touserdata(state, lua_upvalueindex(1)));
+    ScriptContext* context = slot ? *slot : nullptr;
+    const int argc = lua_gettop(state);
+    const char* error = nullptr;
+    bool allowed = true;
+    {
+        Op command;
+        if (!context || !context->parent || argc < 1)
+            error = "ERR Please specify at least one argument for this redis lib call";
+        for (int i = 1; !error && i <= argc; i++) {
+            const int type = lua_type(state, i);
+            size_t length = 0;
+            const char* value = type == LUA_TSTRING || type == LUA_TNUMBER
+                                    ? lua_tolstring(state, i, &length)
+                                    : nullptr;
+            if (!value)
+                error = "ERR Lua redis lib command arguments must be strings or integers";
+            else if (length > UINT32_MAX ||
+                     !command.push_arg(Slice(value, static_cast<uint32_t>(length))))
+                error = "ERR out of memory";
+        }
+        if (!error) {
+            const CommandSpec* spec = command_lookup(command.cmd_name());
+            const CommandMetadata* metadata = spec ? command_metadata_resolve(command, 0) : nullptr;
+            if (!metadata || (command_metadata_is_container(*metadata) && argc > 1))
+                error = "ERR Invalid command passed to redis.acl_check_cmd()";
+            else if (context->acl)
+                allowed = acl_check_script(context->parent->script_user(), *spec, command,
+                                           nullptr) == AclDeniedReason::None;
+        }
+    }
+    if (error) return redis_api_error(state, error, true);
+    lua_pushboolean(state, allowed);
+    return 1;
+}
+
+// Redis replaces Lua's pcall: a command's error arrives as its text, not as the table that
+// redis.call raises (script_lua.c luaRedisPcall). xpcall and coroutine.resume keep the table there
+// and here.
+int script_pcall(lua_State* state) {
+    luaL_checkany(state, 1);
+    const int argc = lua_gettop(state);
+    lua_pushboolean(state, 1);
+    lua_insert(state, 1);
+    if (lua_pcall(state, argc - 1, LUA_MULTRET, 0)) {
+        lua_remove(state, 1);
+        if (lua_istable(state, -1)) {
+            lua_getfield(state, -1, "err");
+            if (lua_isstring(state, -1)) lua_replace(state, -2);
+        }
+        lua_pushboolean(state, 0);
+        lua_insert(state, 1);
+    }
+    return lua_gettop(state);
+}
+
 int redis_setresp(lua_State* state) {
     auto* slot = static_cast<ScriptContext**>(lua_touserdata(state, lua_upvalueindex(1)));
     ScriptContext* context = slot ? *slot : nullptr;
     if (!context) return luaL_error(state, "redis.setresp() called outside a script");
-    if (lua_gettop(state) != 1) return luaL_error(state, "redis.setresp() requires one argument.");
-    const int version = static_cast<int>(lua_tonumber(state, 1));
-    if (!lua_isnumber(state, 1) || (version != 2 && version != 3))
-        return luaL_error(state, "RESP version must be 2 or 3.");
+    if (lua_gettop(state) != 1)
+        return redis_api_error(state, "ERR redis.setresp() requires one argument.", true);
+    // Compared before the conversion: a number no int holds has none.
+    const lua_Number number = std::trunc(lua_tonumber(state, 1));
+    if (number != 2 && number != 3)
+        return redis_api_error(state, "ERR RESP version must be 2 or 3.", true);
+    const int version = static_cast<int>(number);
     context->script_resp = static_cast<uint8_t>(version);
     return 0;
 }
@@ -1312,6 +1537,8 @@ void create_sandbox_static(lua_State* state, ScriptContext** slot, bool function
     remove_global(state, "setfenv");
     remove_global(state, "print");
     remove_global(state, "newproxy");
+    lua_pushcfunction(state, script_pcall);
+    lua_setglobal(state, "pcall");
     lua_getglobal(state, "math");
     lua_pushcfunction(state, script_random);
     lua_setfield(state, -2, "random");
@@ -1351,6 +1578,9 @@ void create_sandbox_static(lua_State* state, ScriptContext** slot, bool function
     lua_pushlightuserdata(state, slot);
     lua_pushcclosure(state, redis_setresp, 1);
     lua_setfield(state, -2, "setresp");
+    lua_pushlightuserdata(state, slot);
+    lua_pushcclosure(state, redis_acl_check_cmd, 1);
+    lua_setfield(state, -2, "acl_check_cmd");
     open_helper_libraries(state);
     lua_pushvalue(state, -1);
     lua_setfield(state, LUA_REGISTRYINDEX, "tomo_eval_redis");
@@ -1431,13 +1661,10 @@ void result_raw_field(lua_State* state, int index, const char* field) {
     lua_rawget(state, index);
 }
 
-bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& output, uint32_t depth,
+// `cut` is set once the reply has met a table nested too deep.
+bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& output, bool& cut,
                        uint32_t& elements, std::string& error, bool outer_resp3,
                        uint8_t script_resp) {
-    if (!lua_checkstack(state, 4)) {
-        reply_err(output, "ERR reached lua stack limit");
-        return true;
-    }
     index = index < 0 ? lua_gettop(state) + index + 1 : index;
     const int type = lua_type(state, index);
     if (type == LUA_TNIL) {
@@ -1456,12 +1683,10 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
     }
     if (type == LUA_TNUMBER) {
         const lua_Number number = lua_tonumber(state, index);
-        if (!std::isfinite(number) || number < static_cast<lua_Number>(LLONG_MIN) ||
-            number > static_cast<lua_Number>(LLONG_MAX)) {
-            error = "script returned a non-integer number";
-            return false;
-        }
-        reply_int(output, static_cast<long long>(number));
+        // Redis converts with a plain cast. For a number no long long holds, and for NaN, that is
+        // the smallest one on the processors it is built for, and undefined in the language.
+        const bool fits = number >= -0x1p63 && number < 0x1p63;
+        reply_int(output, fits ? static_cast<long long>(number) : LLONG_MIN);
         return true;
     }
     if (type == LUA_TSTRING) {
@@ -1478,16 +1703,23 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
         reply_null(output, outer_resp3);
         return true;
     }
+    // A table that contains itself has no end. As Redis, answer this error in its place once
+    // either stack is used up. Then descend into no other table, or one that contains itself
+    // twice would double the reply at every level.
+    if (cut || !lua_checkstack(state, 4) || tomo_lua_stack_low()) {
+        const std::string message = std::string("ERR ") + kReplyTooDeep;
+        if (std::exchange(cut, true))
+            reply_err_unaccounted(output, message.data(), message.size());
+        else
+            reply_err(output, message.data(), message.size());
+        return true;
+    }
 
+    // A field of another type, a number too, leaves an ordinary table (luaReplyToRedisReply).
     result_raw_field(state, index, "err");
-    if (!lua_isnil(state, -1)) {
+    if (lua_type(state, -1) == LUA_TSTRING) {
         size_t length = 0;
         const char* value = lua_tolstring(state, -1, &length);
-        if (!value) {
-            lua_pop(state, 1);
-            error = "invalid redis error table";
-            return false;
-        }
         result_raw_field(state, index, "ignore_error_stats_update");
         const bool accounted = lua_toboolean(state, -1);
         lua_pop(state, 1);
@@ -1500,14 +1732,9 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
     }
     lua_pop(state, 1);
     result_raw_field(state, index, "ok");
-    if (!lua_isnil(state, -1)) {
+    if (lua_type(state, -1) == LUA_TSTRING) {
         size_t length = 0;
         const char* value = lua_tolstring(state, -1, &length);
-        if (!value) {
-            lua_pop(state, 1);
-            error = "invalid redis status table";
-            return false;
-        }
         reply_simple(output, value, length);
         lua_pop(state, 1);
         return true;
@@ -1580,12 +1807,12 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
         lua_pushnil(state);
         while (lua_next(state, map)) {
             lua_pushvalue(state, -2);
-            if (!append_lua_result(state, -1, output, depth + 1, elements, error, outer_resp3,
+            if (!append_lua_result(state, -1, output, cut, elements, error, outer_resp3,
                                    script_resp))
                 return false;
             lua_pop(state, 1);
             lua_pushvalue(state, -1);
-            if (!append_lua_result(state, -1, output, depth + 1, elements, error, outer_resp3,
+            if (!append_lua_result(state, -1, output, cut, elements, error, outer_resp3,
                                    script_resp))
                 return false;
             lua_pop(state, 2);  // value copy, then original value; retain the iteration key
@@ -1613,7 +1840,7 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
         lua_pushnil(state);
         while (lua_next(state, set)) {
             lua_pushvalue(state, -2);
-            if (!append_lua_result(state, -1, output, depth + 1, elements, error, outer_resp3,
+            if (!append_lua_result(state, -1, output, cut, elements, error, outer_resp3,
                                    script_resp))
                 return false;
             lua_pop(state, 2);  // key copy, then original value; retain the iteration key
@@ -1638,8 +1865,8 @@ bool append_lua_result(lua_State* state, int index, SmallBuf<kInlineReply>& outp
     reply_array_header(output, count);
     for (uint32_t i = 0; i < count; i++) {
         lua_rawgeti(state, index, static_cast<int>(i + 1));
-        const bool ok = append_lua_result(state, -1, output, depth + 1, elements, error,
-                                          outer_resp3, script_resp);
+        const bool ok =
+            append_lua_result(state, -1, output, cut, elements, error, outer_resp3, script_resp);
         lua_pop(state, 1);
         if (!ok) return false;
     }
@@ -1687,18 +1914,77 @@ std::string script_runtime_error(lua_State* state, const ScriptContext& context,
     return message;
 }
 
+// Garbage left by dropped roots is certain to be gone after the cycle under way, whose mark may
+// already have passed them, and one more.
+constexpr unsigned kCollectDropped = 2;
+
 // Keep chunk-owner destruction on the flush path; warm state selection needs
 // only the existing state/generation tests, even for many cached sources.
 __attribute__((noinline)) void reset_eval_chunks(LuaEngine& engine) {
+    engine.removals = g_scripts.removals();
     lua_pushlightuserdata(engine.state, &g_eval_chunks_key);
     lua_newtable(engine.state);
     lua_rawset(engine.state, LUA_REGISTRYINDEX);
     engine.compiled_sources.clear();
+    engine.kept = 0;
     reset_cjson_environment(engine.state, "tomo_eval_cjson");
     engine.flush_generation = g_script_flushes.load(std::memory_order_acquire);
+    engine.collect = kCollectDropped;
+}
+
+// Drops the chunks of evicted scripts from the chunk table at the top of the stack. As in
+// ScriptCache::trim, the chunks stay within twice the cache.
+__attribute__((noinline)) void trim_eval_chunks(LuaEngine& engine) {
+    const uint64_t removals = g_scripts.removals();
+    if (removals - engine.removals <= engine.kept) return;
+    engine.removals = removals;
+    const auto dropped = std::erase_if(engine.compiled_sources, [&](const ScriptSourceRef& root) {
+        if (root->resident.load(std::memory_order_acquire)) return false;
+        lua_pushlightuserdata(engine.state, const_cast<ScriptSource*>(root.get()));
+        lua_pushnil(engine.state);
+        lua_rawset(engine.state, -3);
+        return true;
+    });
+    engine.kept = engine.compiled_sources.size();
+    if (dropped) engine.collect = kCollectDropped;
+}
+
+// Collects for one long step at most, so a large heap never holds up the worker's other commands.
+bool collect_dropped(LuaEngine& engine) {
+    if (!engine.collect) return false;
+    const uint64_t start = now_ns();
+    do {
+        if (lua_gc(engine.state, LUA_GCSTEP, 0) && !--engine.collect) return false;
+    } while (now_ns() - start < slices::threshold);
+    return true;
 }
 
 }  // namespace
+
+void script_collect_functions() {
+    t_function_engine.collect = kCollectDropped;
+    script_cleanup_due = true;
+}
+
+bool script_worker_cleanup() {
+    // The running activation may be using what would be dropped. It stays due.
+    if (t_lua_engine.current || t_function_engine.current) return false;
+    g_scripts.trim_local();
+    LuaEngine& engine = t_lua_engine;
+    if (t_function_engine.state) function_worker_refresh(t_function_engine.state);
+    if (engine.state) {
+        if (engine.flush_generation != g_script_flushes.load(std::memory_order_acquire)) {
+            reset_eval_chunks(engine);
+        } else {
+            lua_pushlightuserdata(engine.state, &g_eval_chunks_key);
+            lua_rawget(engine.state, LUA_REGISTRYINDEX);
+            trim_eval_chunks(engine);
+            lua_pop(engine.state, 1);
+        }
+    }
+    script_cleanup_due = collect_dropped(engine) || collect_dropped(t_function_engine);
+    return script_cleanup_due;
+}
 
 lua_State* script_thread_state(ScriptArgStyle style) {
     const bool function = style == ScriptArgStyle::Params;
@@ -1710,6 +1996,7 @@ lua_State* script_thread_state(ScriptArgStyle style) {
         reset_eval_chunks(engine);
     }
     if (!engine.state) {
+        tomo_lua_bind_stack();
         engine.state = luaL_newstate();
         if (!engine.state) return nullptr;
         engine.flush_generation = g_script_flushes.load(std::memory_order_acquire);
@@ -1725,6 +2012,7 @@ lua_State* script_thread_state(ScriptArgStyle style) {
 
 lua_State* script_new_sandbox_state() {
     static ScriptContext* null_slot = nullptr;
+    tomo_lua_bind_stack();
     lua_State* state = luaL_newstate();
     if (!state) return nullptr;
     create_sandbox_static(state, &null_slot);
@@ -1809,8 +2097,6 @@ int script_pcall_library(lua_State* state, uint32_t timeout_ms) {
     return status;
 }
 
-void script_memory_admission(const bool* admitted) { t_script_memory_admission = admitted; }
-
 void script_latency_begin(Shard& shard, Op& op) {
     // Nested calls record into the store of the activation shard's owner (script_nested_call).
     if (__builtin_expect(shard.server() && shard.server()->latency_tracking(), false))
@@ -1820,8 +2106,6 @@ void script_latency_begin(Shard& shard, Op& op) {
 // Keep EVAL's unlimited arm at its call site even under the reference inliner
 // budget. The FUNCTION entry shares exactly the same owner/workbench decision.
 __attribute__((always_inline)) inline bool script_memory_admit(Shard& shard, Slice protected_key) {
-    // A run that is not on the owner (claim-first, front run) carries the owner's decision.
-    if (t_script_memory_admission) return *t_script_memory_admission;
     // A scatter callback runs on a private workbench with the coordinator's shard
     // id. Inspect the real owner shard rather than the uncapped private copy.
     FlatStore& admission =
@@ -1830,7 +2114,7 @@ __attribute__((always_inline)) inline bool script_memory_admit(Shard& shard, Sli
         script_cost_note(5);
         return true;
     }
-    return admission.budget_admit(protected_key);
+    return admission.script_admit(protected_key);
 }
 
 bool FunctionMemoryScope::admit(Shard& shard, Slice protected_key) {
@@ -1861,14 +2145,24 @@ void script_bind_worker(uint32_t tid) { t_script_worker = tid; }
 
 void script_kill_reply(Op& op, bool function_kill) {
     const int result = g_script_server
-        ? g_script_server->script_kill(function_kill ? ScriptKillKind::Function : ScriptKillKind::Eval)
-        : 0;
-    if (result == 1) reply_ok(op.sink());
+                           ? g_script_server->script_kill(function_kill ? ScriptKillKind::Function
+                                                                        : ScriptKillKind::Eval)
+                           : 0;
+    if (result == 1)
+        reply_ok(op.sink());
     else if (result < 0)
-        reply_text_error(op, "UNKILLABLE", "Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.");
+        reply_text_error(
+            op, "UNKILLABLE",
+            "Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.");
     // Redis scriptKill: SCRIPT KILL on a function names FUNCTION KILL, and the converse.
-    else if (result == 2) reply_err(op.sink(), function_kill ? kScriptBusyEval : kScriptBusyFunction);
-    else reply_text_error(op, "NOTBUSY", "No scripts in execution right now.");
+    else if (result == 2)
+        reply_err(op.sink(), function_kill ? kScriptBusyEval : kScriptBusyFunction);
+    else
+        reply_text_error(op, "NOTBUSY", "No scripts in execution right now.");
+}
+
+bool script_reports(const Shard& shard, const Op& op) {
+    return (op.spec->flags & CmdFlags::NotifySelected) || shard.notify_mask();
 }
 
 void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
@@ -1891,6 +2185,7 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
     context.notify = call.notify;
     if (context.notify) script_monitor_context(context);
     context.readonly = call.readonly;
+    context.acl = shard.server() && (shard.server()->acl_active() || op.script_user());
     context.oom_at_start = call.style == ScriptArgStyle::Globals && !call.memory_admitted;
     engine.current = &context;
 
@@ -1912,6 +2207,7 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
     lua_sethook(state, instruction_hook, LUA_MASKCOUNT, kHookInterval);
     const int status = lua_pcall(state, arguments, 1, handler_index);
     lua_sethook(state, nullptr, 0, 0);
+    tomo_lua_restore_collector(state);
     if (status != 0 || context.killed) {
         if (context.started_ns && g_script_server) {
             script_kill_dispatch(state, false);
@@ -1936,7 +2232,8 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
         script_note_failure(context.effect_writes);
         if (context.killed) {
             char tail[1024];
-            std::snprintf(tail, sizeof(tail), "Script killed by user with SCRIPT KILL... script: %.*s, on @%s:%d.",
+            std::snprintf(tail, sizeof(tail),
+                          "Script killed by user with SCRIPT KILL... script: %.*s, on @%s:%d.",
                           static_cast<int>(std::min<uint32_t>(call.tag.n, 512)), call.tag.p,
                           call.chunk, context.error_line > 0 ? context.error_line : 1);
             reply_text_error(op, "ERR", tail);
@@ -1948,7 +2245,8 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
     SmallBuf<kInlineReply> result;
     std::string conversion_error;
     uint32_t elements = 0;
-    const bool converted = append_lua_result(state, -1, result, 0, elements, conversion_error,
+    bool cut = false;
+    const bool converted = append_lua_result(state, -1, result, cut, elements, conversion_error,
                                              op.resp3(), context.script_resp);
     lua_settop(state, 0);
     engine.current = nullptr;
@@ -1957,12 +2255,13 @@ void script_execute(Shard& shard, Op& op, const ScriptInvocation& call) {
         reply_text_error(op, "ERR", std::string("Error running script: ") + conversion_error);
         return;
     }
+    if (result.failed()) return op.fail_reply();
     op.sink().append(result.data(), result.size());
 }
 
-void script_cross_access_begin(Op& op, uint8_t* access, uint32_t count) {
+void script_cross_access_begin(Op& op, uint8_t* access, uint32_t count, ScriptWorkbenchRoom& room) {
     if (t_script_cross.op) std::abort();
-    t_script_cross = ScriptCrossBinding{&op, access, count};
+    t_script_cross = ScriptCrossBinding{&op, access, count, &room};
 }
 
 void script_cross_access_end() { t_script_cross = ScriptCrossBinding{}; }
@@ -1999,8 +2298,15 @@ __attribute__((noinline)) bool compile_eval(lua_State* state, Op& op,
     if (source.flags & EvalNoWrites) {
         lua_pushcclosure(state, readonly_eval, 1);
     }
+    // A script that was evicted or flushed on its way here, or never entered, runs from the
+    // stack alone. Rooting it would keep it until the next flush.
+    if (!owner->resident.load(std::memory_order_acquire)) return true;
+    LuaEngine& engine = t_lua_engine;
+    lua_insert(state, -2);
+    trim_eval_chunks(engine);
+    lua_insert(state, -2);
     try {
-        t_lua_engine.compiled_sources.push_back(owner);
+        engine.compiled_sources.push_back(owner);
     } catch (const std::bad_alloc&) {
         lua_settop(state, 0);
         reply_text_error(op, "ERR", "out of memory caching script");
@@ -2022,17 +2328,17 @@ bool run_eval(Shard& shard, Op& op, const ScriptSourceRef& owner, bool notify, b
         return true;
     }
     const uint32_t flags = source.flags;
-    if (!(flags & (EvalLegacy | EvalNoWrites)) && readonly) {
-        reply_text_error(op, "ERR", "Can not execute a script with write flag using *_ro command.");
-        return true;
-    }
     const bool memory_admitted =
         (flags & (EvalNoWrites | EvalAllowOom)) ||
         script_memory_admit(shard, key_count ? op.arg(key_first) : Slice{});
     if (!(flags & EvalLegacy) && !memory_admitted) {
-        reply_text_error(op, "OOM",
-                         "allow-oom flag is not set on the script, "
-                         "can not run it when used memory > 'maxmemory'");
+        // Redis refuses such a script as it refuses any command that may grow the dataset
+        // (processCommand, getCommandFlags), before it looks at the script's other flags.
+        reply_maxmemory_oom(op);
+        return true;
+    }
+    if (!(flags & (EvalLegacy | EvalNoWrites)) && readonly) {
+        reply_text_error(op, "ERR", "Can not execute a script with write flag using *_ro command.");
         return true;
     }
     lua_State* state = script_thread_state();
@@ -2050,7 +2356,7 @@ bool run_eval(Shard& shard, Op& op, const ScriptSourceRef& owner, bool notify, b
     if (lua_isnil(state, -1)) {
         if (!compile_eval(state, op, owner)) return true;
     } else {
-        g_compile_hits.fetch_add(1, std::memory_order_relaxed);
+        script_cost_note(6);
     }
     lua_remove(state, -2);  // drop the chunk table, leaving the function on top
 
@@ -2078,10 +2384,13 @@ bool run_eval(Shard& shard, Op& op, const ScriptSourceRef& owner, bool notify, b
     return true;
 }
 
+// `bound`: the script an EVALSHA child of EXEC runs (ScriptExecView), whatever the cache holds.
 template <bool kNotify, bool kSha, bool kReadonly, typename Prepare>
-bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare) {
+bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare, ScriptSourceRef bound = {}) {
     script_latency_begin(shard, op);
-    auto cached_source = kSha ? g_scripts.find(op.arg(1)) : g_scripts.source(op.arg(1));
+    auto cached_source = bound  ? ScriptCache::Lease(std::move(bound))
+                         : kSha ? g_scripts.find(op.arg(1))
+                                : g_scripts.source(op.arg(1));
     ScriptSourceRef private_source;
     if (!cached_source) {
         if constexpr (kSha) {
@@ -2098,22 +2407,22 @@ bool invoke_eval(Shard& shard, Op& op, Prepare&& prepare) {
                 return true;
             }
             try {
-                private_source = std::make_shared<ScriptSource>(ScriptSource{
-                    std::string(op.arg(1).p, op.arg(1).n), sha1_hex(op.arg(1)), flags, offset});
+                private_source = std::make_shared<ScriptSource>(op.arg(1), flags, offset);
             } catch (const std::bad_alloc&) {
                 reply_text_error(op, "ERR", "out of memory");
                 return true;
             }
         }
     }
-    // WATCH observes writes independently of notification/monitor routing.
-    const bool notify = kNotify && (op.spec->flags & CmdFlags::NotifySelected);
+    const bool notify = kNotify && script_reports(shard, op);
     return run_eval(shard, op, cached_source ? cached_source.owner() : private_source, notify,
                     kReadonly, std::forward<Prepare>(prepare));
 }
 
 template <bool kNotify, bool kSha, bool kReadonly>
 void cmd_eval(Shard& shard, Op& op) {
+    if constexpr (!kNotify)
+        if (script_reports(shard, op)) return op.spec->handler_notify(shard, op);
     (void)invoke_eval<kNotify, kSha, kReadonly>(shard, op, nullptr);
 }
 
@@ -2144,6 +2453,12 @@ void reply_script_help(Op& op) {
     };
     reply_array_header(op.sink(), sizeof(lines) / sizeof(lines[0]));
     for (const char* line : lines) reply_simple(op.sink(), line);
+}
+
+// SCRIPT FLUSH [SYNC|ASYNC], well formed.
+bool script_flush_grammar(const Op& op) {
+    return op.argc() == 2 ||
+           (op.argc() == 3 && (op.arg(2).eq_icase("sync") || op.arg(2).eq_icase("async")));
 }
 
 void cmd_script(Shard&, Op& op) {
@@ -2178,13 +2493,15 @@ void cmd_script(Shard&, Op& op) {
         return;
     }
     if (subcommand.eq_icase("flush")) {
-        if (op.argc() > 3 ||
-            (op.argc() == 3 && !(op.arg(2).eq_icase("sync") || op.arg(2).eq_icase("async")))) {
+        if (!script_flush_grammar(op)) {
             reply_text_error(op, "ERR", "SCRIPT FLUSH only support SYNC|ASYNC option");
             return;
         }
-        g_scripts.flush();
-        g_script_flushes.fetch_add(1, std::memory_order_release);
+        g_scripts.flush([] {
+            // The invalidation sends every worker to script_worker_cleanup, idle ones included.
+            g_script_flushes.fetch_add(1, std::memory_order_release);
+            if (auto* server = command_server()) server->invalidate_dispatch();
+        });
         reply_ok(op.sink());
         return;
     }
@@ -2246,10 +2563,13 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
 
 void scripting_bind_server(Server* server) { g_script_server = server; }
 
+uint64_t script_source_bytes() { return g_scripts.bytes(); }
+
 ScriptStats script_stats() {
     ScriptStats stats;
     stats.cached_scripts = g_scripts.size();
-    stats.compile_hits = g_compile_hits.load(std::memory_order_relaxed);
+    stats.evicted_scripts = g_scripts.evicted();
+    stats.compile_hits = script_cost_total(6);
     stats.compile_misses = g_compile_misses.load(std::memory_order_relaxed);
     stats.flush_generation = g_script_flushes.load(std::memory_order_relaxed);
     stats.state_rebuilds = g_state_rebuilds.load(std::memory_order_relaxed);
@@ -2333,15 +2653,43 @@ bool script_metadata_deny_oom(const Op& op) {
 // Compilation on the IO thread costs one throwaway lua_State per DISTINCT script, process-wide:
 // the second EVAL of the same source finds its sha already stored and skips it, exactly as
 // SCRIPT LOAD has always done.
-static bool script_route_store(Op& op, ScriptRouteMetadata* metadata) {
+//
+// A child of EXEC is prepared with the view of its transaction (ScriptExecView): the scripts that
+// earlier children enter or remove are in no cache yet when the IO routes the later ones.
+static const std::shared_ptr<const void>* exec_view_find(const ScriptExecView& view, Slice sha) {
+    if (view.entered.empty()) return nullptr;
+    std::string digest(sha.p, sha.n);  // Redis takes a digest in either letter case
+    for (char& ch : digest)
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    const auto found = view.entered.find(digest);
+    return found == view.entered.end() ? nullptr : &found->second;
+}
+static void exec_view_enter(ScriptExecView& view, const ScriptSourceRef& source) {
+    view.entered.try_emplace(source->sha, source);
+}
+
+static bool script_route_store(Op& op, ScriptRouteMetadata* metadata,
+                               ScriptExecView* view = nullptr,
+                               std::shared_ptr<const void>* bound = nullptr) {
     const char* name = op.spec ? op.spec->name : "";
     if (std::strncmp(name, "EVAL", 4)) {
         if (metadata) metadata->can_write = function_metadata_write(op);
         return true;  // FCALL / FCALL_RO own no source
     }
     if (!std::strncmp(name, "EVALSHA", 7)) {
+        if (view) {
+            if (const auto* entered = exec_view_find(*view, op.arg(1))) {
+                *bound = *entered;
+                return true;
+            }
+            if (view->flushed) {
+                reply_text_error(op, "NOSCRIPT", "No matching script. Please use EVAL.");
+                return false;
+            }
+        }
         // Borrow the TLS lookup lease for validation and optional dispatch metadata.
         if (const auto cached = g_scripts.find(op.arg(1))) {
+            g_scripts.use(*cached.owner());
             if (metadata) metadata->can_write = !(cached->flags & EvalNoWrites);
             return true;
         }
@@ -2354,10 +2702,12 @@ static bool script_route_store(Op& op, ScriptRouteMetadata* metadata) {
         return false;
     }
     if (const auto cached = g_scripts.source(source)) {
+        g_scripts.use(*cached.owner());
         if (metadata) {
             metadata->can_write = !(cached->flags & EvalNoWrites);
             std::memcpy(metadata->eval_digest, cached->sha.data(), 16);
         }
+        if (view) exec_view_enter(*view, cached.owner());
         return true;
     }
     std::string compile_error;
@@ -2367,7 +2717,9 @@ static bool script_route_store(Op& op, ScriptRouteMetadata* metadata) {
         return false;
     }
     std::string ignored;
-    if (!g_scripts.store(source, flags, offset, ignored)) {
+    // A new script makes nothing invalid, so no worker is told. One that leaves for it stays valid
+    // for the commands that hold it, and each worker drops its chunk within its own bound.
+    if (!g_scripts.store(source, flags, offset, ignored, /*evictable=*/true)) {
         reply_text_error(op, "ERR", "out of memory caching script");
         return false;
     }
@@ -2375,11 +2727,19 @@ static bool script_route_store(Op& op, ScriptRouteMetadata* metadata) {
         metadata->can_write = !(flags & EvalNoWrites);
         std::memcpy(metadata->eval_digest, ignored.data(), 16);
     }
+    if (view) {
+        // The entry just made, or a copy of its own if it has already left again.
+        if (const auto stored = g_scripts.source(source))
+            exec_view_enter(*view, stored.owner());
+        else
+            exec_view_enter(*view, std::make_shared<ScriptSource>(source, flags, offset));
+    }
     return true;
 }
 
-bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count,
-                                   ScriptRouteMetadata* metadata) {
+static bool script_validate_route(Op& op, uint32_t& first, uint32_t& count,
+                                  ScriptRouteMetadata* metadata, ScriptExecView* view,
+                                  std::shared_ptr<const void>* bound) {
     first = 0;
     count = 0;
     bool negative = false;
@@ -2402,28 +2762,75 @@ bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count,
     // After the numkeys grammar, before routing: Redis reports a bad key count ahead of a compile
     // error, and this keeps that precedence.
     // Local calls and explicit read-only forms need no dispatch metadata.
-    return script_route_store(op, count > 1 && (op.spec->flags & CmdFlags::Write)
-                                      ? metadata : nullptr);
+    return script_route_store(
+        op, count > 1 && (op.spec->flags & CmdFlags::Write) ? metadata : nullptr, view, bound);
 }
 
-bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*)) {
+bool command_validate_script_route(Op& op, uint32_t& first, uint32_t& count,
+                                   ScriptRouteMetadata* metadata) {
+    return script_validate_route(op, first, count, metadata, nullptr, nullptr);
+}
+
+bool script_execute_exec(Shard& shard, Op& op, void* context, bool (*prepare)(void*),
+                         const std::shared_ptr<const void>& bound) {
     if (function_is_fcall(op)) return function_execute_exec(shard, op, context, prepare);
     auto before_callback = [&] { return prepare(context); };
     const bool sha = op.cmd_name().eq_icase("evalsha") || op.cmd_name().eq_icase("evalsha_ro");
     const bool readonly = op.cmd_name().eq_icase("eval_ro") || op.cmd_name().eq_icase("evalsha_ro");
-    if (sha)
-        return readonly ? invoke_eval<true, true, true>(shard, op, before_callback)
-                        : invoke_eval<true, true, false>(shard, op, before_callback);
+    if (sha) {
+        ScriptSourceRef source = std::static_pointer_cast<const ScriptSource>(bound);
+        return readonly
+                   ? invoke_eval<true, true, true>(shard, op, before_callback, std::move(source))
+                   : invoke_eval<true, true, false>(shard, op, before_callback, std::move(source));
+    }
     return readonly ? invoke_eval<true, false, true>(shard, op, before_callback)
                     : invoke_eval<true, false, false>(shard, op, before_callback);
 }
 
-bool command_prepare_script_route(Server& server, Op& op) {
-    uint32_t first = 0, count = 0;
-    if (!command_validate_script_route(op, first, count)) return false;
+void script_exec_note(ScriptExecView& view, const Op& op) {
+    if (op.argc() < 2) return;
+    if (op.arg(1).eq_icase("flush")) {
+        if (!script_flush_grammar(op)) return;  // answers its error and removes nothing
+        view.flushed = true;
+        view.entered.clear();
+    } else if (op.arg(1).eq_icase("load") && op.argc() == 3) {
+        // The entry of the cache if it will still be there: the workers have its chunk.
+        if (!view.flushed)
+            if (const auto cached = g_scripts.source(op.arg(2)))
+                return exec_view_enter(view, cached.owner());
+        std::string error;
+        uint32_t flags = 0, offset = 0;
+        if (validate_source(op.arg(2), error, flags, offset))
+            exec_view_enter(view, std::make_shared<ScriptSource>(op.arg(2), flags, offset));
+    }
+}
+
+void script_exec_reenter(const Op& op) {
+    const char* name = op.spec ? op.spec->name : "";
+    if (std::strncmp(name, "EVAL", 4) || !std::strncmp(name, "EVALSHA", 7) || op.argc() < 2) return;
+    if (g_scripts.source(op.arg(1))) return;
+    std::string error, sha;
+    uint32_t flags = 0, offset = 0;
+    if (validate_source(op.arg(1), error, flags, offset))
+        (void)g_scripts.store(op.arg(1), flags, offset, sha, /*evictable=*/true);
+}
+
+int32_t script_keyless_shard(Server& server, Client& client, uint32_t worker) {
+    int32_t shard = client.keyless_shard();
+    if (shard >= 0) return shard;
+    // A worker without shards has its connections spread, as SCAN does.
+    const auto& own = server.thread(worker).shards();
+    shard = own.empty() ? static_cast<int32_t>(client.id() % server.nshards()) : own.front()->id();
+    client.set_keyless_shard(shard);
+    return shard;
+}
+
+// The shard of the first key, or `keyless` for a call without keys. Every key has to be its.
+static bool script_route_shard(Server& server, Op& op, uint32_t first, uint32_t count,
+                               int32_t keyless) {
     if (!count) {
         op.hash = 0;
-        op.shard = 0;
+        op.shard = keyless;
         op.mark_local_xshard();
         return true;
     }
@@ -2438,6 +2845,21 @@ bool command_prepare_script_route(Server& server, Op& op) {
     }
     op.mark_local_xshard();
     return true;
+}
+
+bool command_prepare_script_route(Server& server, Op& op, Client* client, uint32_t worker) {
+    uint32_t first = 0, count = 0;
+    op.set_script_user(client ? client->acl_user_idx() : kAclDefaultUser);
+    if (!command_validate_script_route(op, first, count)) return false;
+    return script_route_shard(server, op, first, count,
+                              client && !count ? script_keyless_shard(server, *client, worker) : 0);
+}
+
+bool script_exec_prepare(Server& server, Op& op, ScriptExecView& view,
+                         std::shared_ptr<const void>& bound, int32_t keyless) {
+    uint32_t first = 0, count = 0;
+    if (!script_validate_route(op, first, count, nullptr, &view, &bound)) return false;
+    return script_route_shard(server, op, first, count, keyless);
 }
 
 CommandTable scripting_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }

@@ -6,8 +6,12 @@
 // no synchronization is
 // needed on a shard-owned value.
 #include "command.h"
+#include "collection_edit.h"
+#include "collection_scan.h"
+#include <memory>
 #include "notify.h"
 #include "xshard.h"
+#include "../core/round.h"
 #include "../core/shard.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
@@ -15,11 +19,14 @@
 #include "../store/kvobj.h"
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_set>
@@ -32,101 +39,159 @@ void reply_maxmemory_oom(Op& op);
 
 // ---- SetMemberTable --------------------------------------------------------------------------
 
-uint32_t SetMemberTable::capacity_for(uint32_t entries) {
-    uint32_t cap = 8;
-    while (static_cast<uint64_t>(entries) * 10 >= static_cast<uint64_t>(cap) * 7) {
-        if (cap > (uint32_t{1} << 30)) return 0;
-        cap <<= 1;
+struct SetMemberTable::ScanRows {
+    // The slot is a shortcut only. After a change the dense row still names
+    // the member in the pinned version. An overlay always uses its own names.
+    struct Id { uint32_t row, slot; };
+    std::shared_ptr<SetMemberTable> table;
+    std::shared_ptr<PinnedRows<std::string>::Version> version;
+    Table::Scan index;
+
+    explicit ScanRows(SetVal& set) : table(set.pin_table()), version(table->pin()),
+        index((table->over_ ? table->over_->base : table)->table_.pin_scan()) {}
+
+    const Table* live_table() const {
+        return !table->over_ && !version->has_saved() && index.current(table->table_)
+                   ? &table->table_ : nullptr;
     }
-    return cap;
+    PinnedRow live_row(Id id) const {
+        return {Slice(table->table_[id.slot].value()), {}, 0};
+    }
+    PinnedRow row(Id id) const {
+        const auto i = id.row;
+        // A pinned overlay cannot join, and its base cannot move. It names slots directly.
+        if (table->over_) return {table->value_at(i), {}, 0};
+        const auto* saved = version->lookup(i);
+        return {saved ? Slice(*saved) : table->value_at(table->slot_for_dense(i)), {}, 0};
+    }
+    template <class Fn>
+    uint64_t scan_rows(uint64_t cursor, Fn visit, uint64_t& homes, uint64_t& probes) const {
+        const auto* over = table->over_.get();
+        if (over)
+            for (uint32_t i = 0; i < over->extra.size(); ++i)
+                if (!((cursor ^ mix64(over->extra[i].hash)) & index.mask()))
+                    visit(kExtra | i, kExtra | i);
+        return index.step(cursor, [&](uintptr_t i, uint32_t name) {
+            if (!over) visit(i, name);
+            else if (!over->hides(name)) visit(name, name);
+        }, homes, probes);
+    }
+};
+
+void SetMemberTable::swap(SetMemberTable& other) noexcept {
+    over_.swap(other.over_);
+    std::swap(table_, other.table_);
+    std::swap(dense_, other.dense_);
+    std::swap(versions_, other.versions_);
+    std::swap(string_bytes_, other.string_bytes_);
+    std::swap(shared_, other.shared_);
 }
 
-bool SetMemberTable::rehash(uint32_t capacity) {
-    if (capacity < 8 || (capacity & (capacity - 1))) return false;
-    std::vector<Slot> next;
-    std::vector<uint32_t> next_live;
-    try {
-        next.resize(capacity);
-        next_live.reserve(live_);
-    } catch (const std::bad_alloc&) {
+bool SetMemberTable::Members::continue_change(KvObj* object) {
+    CollectionRef set(object);
+    if (!object->is_type(Type::Set) || set.encoding() != CollectionEncoding::Hashtable)
         return false;
-    }
-
-    const uint32_t mask = capacity - 1;
-    for (uint32_t old_slot : live_slots_) {
-        Slot& src = slots_[old_slot];
-        uint32_t pos = static_cast<uint32_t>(mix64(src.hash)) & mask;
-        while (next[pos].state == Live) pos = (pos + 1) & mask;
-        Slot& dst = next[pos];
-        dst.value = std::move(src.value);
-        dst.hash = src.hash;
-        dst.dense_pos = static_cast<uint32_t>(next_live.size());
-        dst.state = Live;
-        next_live.push_back(pos);
-    }
-    slots_ = std::move(next);
-    live_slots_ = std::move(next_live);
-    tombs_ = 0;
-    if (++generation_ == 0) generation_ = 1;
-    return true;
+    auto& value = *set.external_as<SetVal>();
+    auto& table = value.members();
+    // An overlay names slots of its base, which therefore stays as it is.
+    if (table.over_ || table.shared_) return false;
+    table.table_.nudge(table.moved());
+    value.note_expanded_allocation(table.allocation_bytes());
+    return table.changing();
 }
 
-bool SetMemberTable::reserve(uint32_t entries) {
-    const uint32_t wanted = capacity_for(entries);
-    if (wanted == 0) return false;
-    if (slots_.size() < wanted && !rehash(wanted)) return false;
-    try {
-        live_slots_.reserve(entries);
-    } catch (const std::bad_alloc&) {
-        return false;
+uint32_t SetMemberTable::Overlay::find(Slice value, uint64_t hash) const {
+    for (uint32_t i = 0; i < extra.size(); ++i)
+        if (extra[i].hash == hash && Slice(extra[i].text) == value) return kExtra | i;
+    const uint32_t slot = base->find(value, hash);
+    return slot != npos && hides(slot) ? npos : slot;
+}
+// The name of the member at a position.
+uint32_t SetMemberTable::Overlay::at(uint32_t position) const {
+    const auto it = std::lower_bound(placed.begin(), placed.end(), position,
+                                     [](const auto& row, uint32_t p) { return row.first < p; });
+    return it != placed.end() && it->first == position ? it->second : base->dense_[position];
+}
+// Takes a member at a position into the list if the base has another one there, or none.
+void SetMemberTable::Overlay::place(uint32_t position, uint32_t name) {
+    if (is_extra(name)) extra[name ^ kExtra].position = position;
+    const auto it = std::lower_bound(placed.begin(), placed.end(), position,
+                                     [](const auto& row, uint32_t p) { return row.first < p; });
+    const bool there = it != placed.end() && it->first == position;
+    if (position < base->size() && base->dense_[position] == name) {
+        if (there) placed.erase(it);
+    } else if (there) {
+        it->second = name;
+    } else {
+        placed.insert(it, {position, name});
     }
-    return true;
+}
+void SetMemberTable::Overlay::add(Slice value, uint64_t hash) {
+    const uint32_t position = size(), slot = base->find(value, hash);
+    if (slot != npos) {  // it had left
+        hidden.erase(std::lower_bound(hidden.begin(), hidden.end(), slot));
+        place(position, slot);
+    } else {
+        extra.push_back({std::string(value.p, value.n), hash, position});
+        place(position, kExtra | static_cast<uint32_t>(extra.size() - 1));
+    }
+}
+// The member at the last position takes the position that falls free, as in a table of its own.
+void SetMemberTable::Overlay::remove(uint32_t name) {
+    const uint32_t last = size() - 1, moving = at(last);
+    uint32_t position =
+        is_extra(name) ? extra[name ^ kExtra].position : base->table_[name].dense_pos;
+    if (!is_extra(name))
+        for (const auto& row : placed)
+            if (row.second == name) position = row.first;
+    if (!placed.empty() && placed.back().first == last) placed.pop_back();
+    if (position != last) place(position, moving);
+    if (!is_extra(name)) {
+        hidden.insert(std::lower_bound(hidden.begin(), hidden.end(), name), name);
+        return;
+    }
+    const uint32_t number = name ^ kExtra, end = static_cast<uint32_t>(extra.size() - 1);
+    if (number != end) {  // the last one takes the number
+        extra[number] = std::move(extra[end]);
+        extra.pop_back();
+        place(extra[number].position, name);
+    } else {
+        extra.pop_back();
+    }
 }
 
 uint32_t SetMemberTable::find(Slice value, uint64_t hash) const {
-    if (slots_.empty()) return npos;
-    const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1);
-    uint32_t pos = static_cast<uint32_t>(mix64(hash)) & mask;
-    for (uint32_t probes = 0; probes < slots_.size(); probes++) {
-        const Slot& slot = slots_[pos];
-        if (slot.state == Empty) return npos;
-        if (slot.state == Live && slot.hash == hash && slot.value.size() == value.n &&
-            (value.n == 0 || std::memcmp(slot.value.data(), value.p, value.n) == 0))
-            return pos;
-        pos = (pos + 1) & mask;
-    }
-    return npos;
+    if (over_) return over_->find(value, hash);
+    const uint64_t home = mix64(hash);
+    return table_.find(home, [&](const Slot& slot) {
+        return slot.value().size() == value.n &&
+               (value.n == 0 || std::memcmp(slot.value().data(), value.p, value.n) == 0);
+    });
 }
 
-uint32_t SetMemberTable::find_insert_slot(Slice value, uint64_t hash, bool& exists) const {
-    exists = false;
-    if (slots_.empty()) return npos;
-    const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1);
-    uint32_t pos = static_cast<uint32_t>(mix64(hash)) & mask;
-    uint32_t first_tomb = npos;
-    for (uint32_t probes = 0; probes < slots_.size(); probes++) {
-        const Slot& slot = slots_[pos];
-        if (slot.state == Empty) return first_tomb == npos ? pos : first_tomb;
-        if (slot.state == Tomb) {
-            if (first_tomb == npos) first_tomb = pos;
-        } else if (slot.hash == hash && slot.value.size() == value.n &&
-                   (value.n == 0 || std::memcmp(slot.value.data(), value.p, value.n) == 0)) {
-            exists = true;
-            return pos;
-        }
-        pos = (pos + 1) & mask;
-    }
-    return first_tomb;
+bool SetMemberTable::Growth::prepare(const SetMemberTable& table, uint64_t more) {
+    before = after = table.allocation_bytes();
+    if (!table.table_.prepare(more, slots)) return false;
+    // A place for every member that the table takes. Without memory for a larger one it can take more
+    // than its limit.
+    const uint64_t members =
+        slots ? table_rule::limit(slots.table.cap) : uint64_t(table.table_.size()) + more;
+    if (!table.dense_.prepare(members, positions)) return false;
+    after += slots.table.bytes() - slots.frees + positions.adds;
+    return true;
 }
 
-bool SetMemberTable::ensure_insert_capacity() {
-    if (slots_.empty()) return rehash(8);
-    const uint64_t occupied = static_cast<uint64_t>(live_) + tombs_ + 1;
-    if (occupied * 10 < static_cast<uint64_t>(slots_.size()) * 7) return true;
-    const bool tomb_heavy = static_cast<uint64_t>(live_ + 1) * 2 < slots_.size();
-    if (tomb_heavy) return rehash(static_cast<uint32_t>(slots_.size()));
-    if (slots_.size() > (uint32_t{1} << 30)) return false;
-    return rehash(static_cast<uint32_t>(slots_.size() * 2));
+void SetMemberTable::install(Growth& growth) {
+    dense_.install(growth.positions);
+    table_.install(growth.slots, moved());
+}
+
+bool SetMemberTable::reserve(uint32_t entries) {
+    if (entries <= size()) return true;
+    Growth growth;
+    if (!growth.prepare(*this, entries - size())) return false;
+    install(growth);
+    return true;
 }
 
 SetMemberTable::InsertResult SetMemberTable::insert(Slice value, uint64_t hash) {
@@ -138,77 +203,204 @@ SetMemberTable::InsertResult SetMemberTable::insert(Slice value, uint64_t hash) 
     } catch (const std::bad_alloc&) {
         return InsertResult::Oom;
     }
-    if (!ensure_insert_capacity()) return InsertResult::Oom;
-    // Reserve before mutating the slot so push_back below cannot throw. Grow geometrically:
-    // std::vector::reserve(n) allocates exactly n, so reserving live_ + 1 on every insert
-    // reallocated and moved the whole dense index each time (O(n) per SADD into a large set).
-    if (live_slots_.size() == live_slots_.capacity()) {
-        try {
-            live_slots_.reserve(std::max<size_t>(8, live_slots_.capacity() * 2));
-        } catch (const std::bad_alloc&) {
-            return InsertResult::Oom;
-        }
+    if (table_.full()) {
+        Growth growth;
+        if (!growth.prepare(*this, 1)) return InsertResult::Oom;
+        install(growth);
     }
-
-    bool exists = false;
-    const uint32_t pos = find_insert_slot(value, hash, exists);
-    if (exists) return InsertResult::Exists;
-    if (pos == npos) return InsertResult::Oom;
-    Slot& slot = slots_[pos];
-    if (slot.state == Tomb) tombs_--;
-    slot.value = std::move(copy);
-    slot.hash = hash;
-    slot.dense_pos = static_cast<uint32_t>(live_slots_.size());
-    slot.state = Live;
-    string_capacity_bytes_ += slot.value.capacity();
-    live_slots_.push_back(pos);
-    live_++;
+    insert_reserved(std::move(copy), hash);
     return InsertResult::Inserted;
 }
 
-bool SetMemberTable::erase_at(uint32_t slot_index, uint32_t& erased_bytes) {
-    if (slot_index >= slots_.size() || slots_[slot_index].state != Live) return false;
-    Slot& slot = slots_[slot_index];
-    erased_bytes = static_cast<uint32_t>(slot.value.size());
-    string_capacity_bytes_ -= slot.value.capacity();
-    std::string().swap(slot.value);
+// The member is not there and the room for it is. Nothing here can fail.
+void SetMemberTable::insert_reserved(std::string&& value, uint64_t hash) {
+    const uint64_t home = mix64(hash);
+    const uint32_t name = table_.take(home, moved());
+    Slot& slot = table_[name];
+    string_bytes_ += string_heap_bytes(value);
+    new (slot.text) std::string(std::move(value));
+    slot.hash = home;
+    slot.dense_pos = table_.size() - 1;
+    slot.state = Live;
+    dense_[slot.dense_pos] = name;
+}
 
-    const uint32_t dense_pos = slot.dense_pos;
-    const uint32_t moved_slot = live_slots_.back();
-    live_slots_[dense_pos] = moved_slot;
-    slots_[moved_slot].dense_pos = dense_pos;
-    live_slots_.pop_back();
-    slot.hash = 0;
-    slot.dense_pos = 0;
-    slot.state = Tomb;
-    live_--;
-    tombs_++;
+bool SetMemberTable::erase_at(uint32_t name, uint32_t& erased_bytes) {
+    if (over_ || !table_.live_at(name)) return false;
+    Slot& slot = table_[name];
+    // The member at the last position takes the position that falls free.
+    const uint32_t position = slot.dense_pos, last = table_.size() - 1;
+    const uint32_t moving = dense_[last];
+    versions_.preserve(position, [&] { return slot.value(); });
+    if (position != last) versions_.preserve(last, [&] { return table_[moving].value(); });
+    erased_bytes = static_cast<uint32_t>(slot.value().size());
+    string_bytes_ -= string_heap_bytes(slot.value());
+    dense_[position] = moving;
+    if (position != last) table_.renumbering(moving);
+    table_[moving].dense_pos = position;
+    std::destroy_at(&slot.value());
+    const uint32_t tables = table_.generation();
+    table_.remove(name, moved());
+    // A smaller table takes fewer members, and the dense index needs no more positions.
+    if (__builtin_expect(table_.generation() != tables, false)) dense_.fit(table_.room());
     return true;
 }
 
 bool SetMemberTable::erase(Slice value, uint64_t hash, uint32_t& erased_bytes) {
-    const uint32_t pos = find(value, hash);
-    return pos != npos && erase_at(pos, erased_bytes);
+    const uint32_t name = find(value, hash);
+    return name != npos && erase_at(name, erased_bytes);
 }
 
 uint32_t SetMemberTable::random_slot(uint64_t random) const {
-    if (live_slots_.empty()) return npos;
-    return live_slots_[static_cast<size_t>(random % live_slots_.size())];
+    return size() ? slot_for_dense(random % size()) : npos;
 }
 
 uint32_t SetMemberTable::slot_for_dense(uint32_t dense_index) const {
-    return dense_index < live_slots_.size() ? live_slots_[dense_index] : npos;
+    if (dense_index >= size()) return npos;
+    return over_ ? over_->at(dense_index) : dense_[dense_index];
 }
 
-bool SetMemberTable::live_at(uint32_t slot) const {
-    return slot < slots_.size() && slots_[slot].state == Live;
+bool SetMemberTable::live_at(uint32_t name) const {
+    if (!over_) return table_.live_at(name);
+    if (is_extra(name)) return (name ^ kExtra) < over_->extra.size();
+    return over_->base->live_at(name) && !over_->hides(name);
 }
 
-Slice SetMemberTable::value_at(uint32_t slot) const {
-    if (!live_at(slot)) return {};
-    const std::string& value = slots_[slot].value;
-    return Slice(value.data(), static_cast<uint32_t>(value.size()));
+Slice SetMemberTable::value_at(uint32_t name) const {
+    if (!live_at(name)) return {};
+    if (over_)
+        return is_extra(name) ? Slice(over_->extra[name ^ kExtra].text)
+                              : over_->base->value_at(name);
+    return Slice(table_[name].value());
 }
+
+uint32_t SetMemberTable::slot_count() const {
+    return over_ ? over_->base->slot_count() + static_cast<uint32_t>(over_->extra.size())
+                 : table_.places();
+}
+
+Slice SetMemberTable::member_at_place(uint32_t place, bool& live) const {
+    const Table& table = over_ ? over_->base->table_ : table_;
+    const uint32_t name =
+        place < table.places() ? table.name_of(place) : kExtra | (place - table.places());
+    live = live_at(name);
+    return value_at(name);
+}
+
+bool SetMemberTable::fork_member(SetVal& old, Slice member, bool add) {
+    auto& source = old.members();
+    const auto hash = FlatStore::hash_key(member);
+    const auto name = source.find(member, hash);
+    if ((name == npos) != add) return false;
+    auto over =
+        source.over_ ? std::make_unique<Overlay>(*source.over_) : std::make_unique<Overlay>();
+    if (!over->base) {
+        over->base = old.pin_table();
+        over->base->shared_ = true;
+    }
+    if (add)
+        over->add(member, hash);
+    else
+        over->remove(name);
+    // A base that has no room for the added members needs its next table before the candidate is
+    // admitted. Joining them to it later cannot fail.
+    if (!over->extra.empty() && over->base->table_.full(over->extra.size())) {
+        over->growth = std::make_unique<Growth>();
+        if (!over->growth->prepare(*over->base, over->extra.size())) return false;
+    }
+    over_ = std::move(over);
+    return true;
+}
+
+// Joins the differences to the base if this version alone has both: true when no other version
+// stands in the way of a write. Nothing here can fail.
+bool SetVal::join() {
+    auto& src = members();
+    const bool shared = pinned && pinned.use_count() > 1;
+    if (!src.over_) return !shared || !src.shared_;
+    if (shared || src.over_->base.use_count() != 1) return false;
+    const auto over = std::move(src.over_);
+    auto& base = *over->base;
+    // A slot gets another name when the table changes, but a member keeps its position. The added
+    // members go behind all others, and then the hidden ones leave from the last to the first, so
+    // that none of those still to go is the one that fills a gap.
+    auto& leaving = over->hidden;
+    for (uint32_t& slot : leaving) slot = base.table_[slot].dense_pos;
+    std::sort(leaving.begin(), leaving.end(), std::greater<>());
+    if (over->growth) base.install(*over->growth);
+    for (auto& member : over->extra) base.insert_reserved(std::move(member.text), member.hash);
+    uint32_t bytes;
+    for (const uint32_t position : leaving)
+        if (!base.erase_at(base.dense_[position], bytes)) std::abort();
+    src = std::move(base);
+    src.shared_ = false;
+    note_expanded_allocation(members().allocation_bytes());
+    return true;
+}
+
+// A plain write needs a table of its own. On overlap with a parked version
+// detach the writer, preserving the old dense order for its reader.
+bool SetVal::writable() try {
+    if (join()) return true;
+    auto& src = members();
+    {
+        SetMemberTable copy;
+        if (!copy.reserve(src.size())) return false;
+        for (uint32_t i = 0; i < src.size(); ++i) {
+            const auto text = src.value_at(src.slot_for_dense(i));
+            copy.insert_reserved(std::string(text.p, text.n), FlatStore::hash_key(text));
+        }
+        pinned.reset();
+        table = std::move(copy);
+    }
+    note_expanded_allocation(members().allocation_bytes());
+    return true;
+} catch (const std::bad_alloc&) {
+    return false;
+}
+
+// Prepare only missing members. Neither a failed allocation nor a quota
+// refusal may leave a larger table or a partial insertion.
+struct SetBatch {
+    static bool add(Shard& shard, Op& op, KvObj* object, uint32_t& added) {
+        auto& set = *CollectionRef(object).external_as<SetVal>();
+        auto& table = set.members();
+        struct Member {
+            uint64_t hash;
+            std::string value;
+        };
+        std::vector<Member> pending;
+        std::unordered_set<std::string_view> seen;
+        uint64_t strings = 0;
+        for (uint32_t i = 2; i < op.argc(); ++i) {
+            const auto member = op.arg(i);
+            const auto hash = FlatStore::hash_key(member);
+            if (table.find(member, hash) != SetMemberTable::npos) continue;
+            if (op.argc() == 4 && i == 3 && op.arg(2) == member) continue;
+            if (op.argc() > 4 && !seen.emplace(member.p, member.n).second) continue;
+            pending.push_back({hash, std::string(member.p, member.n)});
+            strings += string_heap_bytes(pending.back().value);
+        }
+        if (pending.empty()) return true;
+        SetMemberTable::Growth growth;
+        if (!growth.prepare(table, pending.size())) throw std::bad_alloc();
+        if (!shard.store().admit_collection_resize(object, growth.before, growth.after + strings)) {
+            reply_maxmemory_oom(op);
+            return false;
+        }
+
+        // The room for every member is there: nothing below can fail.
+        table.install(growth);
+        for (auto& [hash, value] : pending) {
+            const uint32_t length = value.size();
+            table.insert_reserved(std::move(value), hash);
+            set.note_expanded_insert(length, table.allocation_bytes());
+            set.max_member_bytes = std::max(set.max_member_bytes, length);
+        }
+        added = pending.size();
+        return true;
+    }
+};
 
 namespace {
 
@@ -328,7 +520,8 @@ bool integer_at(const CollectionRef& set, uint32_t index, int64_t& out) {
     const uint8_t width = set_int_width(set);
     const uint32_t span = static_cast<uint32_t>(width) + 1;  // one-byte ULEB length
     Compact::Entry entry;
-    if (!set.compact().at_offset(index * span, entry) || entry.value.n != width) return false;
+    if (!set.compact().at_known_offset(index * span, index, entry) || entry.value.n != width)
+        return false;
     if (width == 2) {
         int16_t value;
         std::memcpy(&value, entry.value.p, sizeof(value));
@@ -396,7 +589,7 @@ bool insert_integer_compact(CollectionRef& set, int64_t value, uint32_t position
 bool generic_find(const CollectionRef& set, Slice member, uint32_t& position,
                   Compact::Entry* found = nullptr) {
     uint32_t i = 0;
-    for (const Compact::Entry entry : set.compact()) {
+    for (const Compact::Entry& entry : set.compact()) {
         if (entry.value == member) {
             position = i;
             if (found) *found = entry;
@@ -448,7 +641,7 @@ bool promote_to_table(CollectionRef& set, uint32_t reserve_entries) {
         }
     }
     SetVal* external = set.external_as<SetVal>();
-    external->table = std::move(replacement);
+    external->members() = std::move(replacement);
     external->finish_table_promotion(logical_payload);
     return true;
 }
@@ -456,10 +649,10 @@ bool promote_to_table(CollectionRef& set, uint32_t reserve_entries) {
 AddResult add_to_table(CollectionRef& set, Slice member) {
     SetVal* external = set.external_as<SetVal>();
     const SetMemberTable::InsertResult result =
-        external->table.insert(member, FlatStore::hash_key(member));
+        external->members().insert(member, FlatStore::hash_key(member));
     if (result == SetMemberTable::InsertResult::Oom) return AddResult::Oom;
     if (result == SetMemberTable::InsertResult::Exists) return AddResult::Exists;
-    external->note_expanded_insert(member.n, external->table.allocation_bytes());
+    external->note_expanded_insert(member.n, external->members().allocation_bytes());
     set_max_member_bytes(set, std::max(set_max_member_bytes(set), member.n));
     return AddResult::Added;
 }
@@ -520,7 +713,7 @@ AddResult add_member(CollectionRef& set, Slice member, const CompactLimit& limit
 
 bool contains_member(const CollectionRef& set, Slice member) {
     if (set.encoding() == CollectionEncoding::Hashtable)
-        return set.external_as<SetVal>()->table.find(member, FlatStore::hash_key(member)) !=
+        return set.external_as<SetVal>()->members().find(member, FlatStore::hash_key(member)) !=
                SetMemberTable::npos;
     if (set_small_encoding(set) == SetSmallEncoding::Generic) {
         uint32_t position = 0;
@@ -536,8 +729,9 @@ bool remove_member(CollectionRef& set, Slice member) {
     if (set.encoding() == CollectionEncoding::Hashtable) {
         SetVal* external = set.external_as<SetVal>();
         uint32_t erased_bytes = 0;
-        if (!external->table.erase(member, FlatStore::hash_key(member), erased_bytes)) return false;
-        external->note_expanded_delete(erased_bytes, external->table.allocation_bytes());
+        if (!external->members().erase(member, FlatStore::hash_key(member), erased_bytes))
+            return false;
+        external->note_expanded_delete(erased_bytes, external->members().allocation_bytes());
         return true;
     }
 
@@ -561,7 +755,7 @@ bool remove_member(CollectionRef& set, Slice member) {
 template <typename Fn>
 bool with_member_at(const CollectionRef& set, uint32_t index, Fn&& fn) {
     if (set.encoding() == CollectionEncoding::Hashtable) {
-        const SetMemberTable& table = set.external_as<SetVal>()->table;
+        const SetMemberTable& table = set.external_as<SetVal>()->members();
         const uint32_t slot = table.slot_for_dense(index);
         if (slot == SetMemberTable::npos) return false;
         fn(table.value_at(slot));
@@ -584,9 +778,7 @@ bool with_member_at(const CollectionRef& set, uint32_t index, Fn&& fn) {
 template <typename Fn>
 void for_each_member(const CollectionRef& set, Fn&& fn) {
     if (set.encoding() == CollectionEncoding::Hashtable) {
-        const SetMemberTable& table = set.external_as<SetVal>()->table;
-        for (uint32_t slot = 0; slot < table.slot_count(); slot++)
-            if (table.live_at(slot)) fn(table.value_at(slot));
+        set.external_as<SetVal>()->members().for_each(fn);
         return;
     }
     if (set_small_encoding(set) == SetSmallEncoding::Generic) {
@@ -604,11 +796,7 @@ void for_each_member(const CollectionRef& set, Fn&& fn) {
 
 void reply_scan(Op& op, uint64_t cursor, const std::vector<uint32_t>& slots,
                 const SetMemberTable& table) {
-    reply_array_header(op.sink(), 2);
-    char text[24];
-    const uint32_t len = u64_to_dec(text, cursor);
-    reply_bulk(op.sink(), Slice(text, len));
-    reply_array_header(op.sink(), slots.size());
+    scan_header(op, cursor, slots.size());
     for (uint32_t slot : slots) reply_bulk(op.sink(), table.value_at(slot));
 }
 
@@ -629,7 +817,7 @@ bool externalize_set(Shard& shard, Op& op, KvObj*& object) {
         reply_err(op.sink(), "ERR out of memory");
         return false;
     }
-    for (const Compact::Entry entry : source.compact()) {
+    for (const Compact::Entry& entry : source.compact()) {
         if (!value->append(entry.value)) {
             delete value;
             reply_err(op.sink(), "ERR out of memory");
@@ -646,7 +834,7 @@ bool externalize_set(Shard& shard, Op& op, KvObj*& object) {
         reply_err(op.sink(), "ERR out of memory");
         return false;
     }
-    replacement->set_eviction_meta(object->eviction_meta());
+    replacement->set_eviction_meta(shard.store().eviction_score(object));
     const FlatStore::InsertResult inserted = shard.store_insert<kNotify>(op.hash, replacement);
     if (inserted != FlatStore::InsertResult::Inserted) {
         kvobj_free(replacement);
@@ -660,11 +848,7 @@ bool externalize_set(Shard& shard, Op& op, KvObj*& object) {
     return true;
 }
 
-template <bool kNotify>
-bool ensure_set_add_capacity(Shard& shard, Op& op, KvObj*& object) {
-    if (!object) return true;
-    CollectionRef set(object);
-    if (!set.is_embedded()) return true;
+bool stays_embedded(Shard& shard, Op& op, CollectionRef set, uint64_t& peak) {
     const CompactLimit& limit = shard.type_limits().set;
     const uint32_t intset_max_entries = shard.type_limits().set_intset_max_entries;
     const uint32_t hint = op.argc() - 2;
@@ -700,8 +884,7 @@ bool ensure_set_add_capacity(Shard& shard, Op& op, KvObj*& object) {
         } else {
             for (uint32_t i = 0; i < set.entries(); i++) {
                 int64_t integer = 0;
-                if (!integer_at(set, i, integer))
-                    return externalize_set<kNotify>(shard, op, object);
+                if (!integer_at(set, i, integer)) return false;
                 projected_encoded += Compact::entry_encoded_size(integer_text_length(integer));
             }
         }
@@ -712,33 +895,81 @@ bool ensure_set_add_capacity(Shard& shard, Op& op, KvObj*& object) {
     // compact set to text, integer arguments can temporarily need more bytes than the final generic
     // blob.  Account for that peak so the embedded form never reports OOM for an operation that the
     // external form can complete.
-    if (set.embedded_bytes_fit(projected_encoded) &&
-        set.embedded_bytes_fit(transient_integer_encoded) &&
+    peak = std::max(projected_encoded, transient_integer_encoded);
+    if (peak <= kCollectionEmbedMax &&
         static_cast<uint64_t>(set.entries()) + hint <=
             (generic ? limit.max_entries : intset_max_entries) &&
         (!generic || incoming_max <= limit.max_value) &&
         (set_small_encoding(set) != SetSmallEncoding::Integer ||
          static_cast<uint64_t>(set.entries()) + integer_prefix <= intset_max_entries))
         return true;
-    return externalize_set<kNotify>(shard, op, object);
+    return false;
+}
+
+bool set_writable(Shard& shard, KvObj* object) {
+    CollectionRef set(object);
+    if (set.encoding() != CollectionEncoding::Hashtable) return true;
+    auto& value = *set.external_as<SetVal>();
+    if (!value.pinned && !value.table.has_base()) return true;
+    ObjectSizeTracker tracker(shard.store(), object);
+    return value.writable();
 }
 
 template <bool kNotify>
-void cmd_sadd(Shard& shard, Op& op) {
+void cmd_sadd(Shard& shard, Op& op) try {
     KvObj* object = shard.store_find<kNotify>(op.hash, op.key());
     if (object) {
         auto sink = op.sink();
         if (!obj_type_check(object, Type::Set, sink)) return;
+        if (!set_writable(shard, object)) {
+            reply_err(op.sink(), "ERR out of memory");
+            return;
+        }
     }
 
-    if (!ensure_set_add_capacity<kNotify>(shard, op, object)) return;
+    CollectionEdit edit;
+    if (object) {
+        CollectionRef old(object);
+        if (old.encoding() == CollectionEncoding::Hashtable) {
+            if (op.argc() > 3 || shard.store().maxmemory_enabled()) {
+                ObjectSizeTracker tracker(shard.store(), object);
+                uint32_t added = 0;
+                if (!SetBatch::add(shard, op, object, added)) return;
+                if constexpr (kNotify)
+                    if (added) notify_record(shard, op, NOTIFY_SET, NotifyEventId::Sadd, op.key());
+                reply_int(op.sink(), added);
+                return;
+            }
+        } else {
+            const auto& limits = shard.type_limits();
+            const auto max = set_small_encoding(old) == SetSmallEncoding::Integer
+                                 ? limits.set_intset_max_entries
+                                 : limits.set.max_entries;
+            if (op.argc() == 3 && max && contains_member(old, op.arg(2))) {
+                reply_int(op.sink(), 0);
+                return;
+            }
+            uint64_t peak;
+            if (old.is_embedded() && stays_embedded(shard, op, old, peak)) {
+                if (op.argc() > 3 || shard.store().read_local_enabled() ||
+                    !old.embedded_bytes_fit(peak))
+                    edit.stage_embedded(object, peak);
+            } else {
+                edit.stage<SetVal>(object, [](CollectionRef source, SetVal& next) {
+                    next.small_encoding = set_small_encoding(source);
+                    next.int_width = set_int_width(source);
+                    next.max_member_bytes = set_max_member_bytes(source);
+                });
+            }
+        }
+    }
     SetVal* owned = object ? nullptr : new (std::nothrow) SetVal;
     if (!object && !owned) {
         reply_err(op.sink(), "ERR out of memory");
         return;
     }
     CollectionRef set = object ? as_set(object) : CollectionRef(owned);
-    ObjectSizeTracker size_tracker(shard.store(), object);
+    ObjectSizeTracker size_tracker(shard.store(), edit.tracked(object));
 
     const CompactLimit& limit = shard.type_limits().set;
     const uint32_t intset_max_entries = shard.type_limits().set_intset_max_entries;
@@ -748,7 +979,7 @@ void cmd_sadd(Shard& shard, Op& op) {
         if (hint > intset_max_entries || !parse_i64_strict(op.arg(2), first_integer)) {
             owned->small_encoding = SetSmallEncoding::Generic;
             if (hint > limit.max_entries || op.arg(2).n > limit.max_value) {
-                if (!owned->table.reserve(hint)) {
+                if (!owned->members().reserve(hint)) {
                     delete owned;
                     reply_err(op.sink(), "ERR out of memory");
                     return;
@@ -795,9 +1026,12 @@ void cmd_sadd(Shard& shard, Op& op) {
             return;
         }
     }
+    if (!edit.commit<kNotify>(shard, op)) return;
     if constexpr (kNotify)
         if (added) notify_record(shard, op, NOTIFY_SET, NotifyEventId::Sadd, op.key());
     reply_int(op.sink(), added);
+} catch (const std::bad_alloc&) {
+    reply_err(op.sink(), "ERR out of memory");
 }
 
 template <bool kNotify>
@@ -809,6 +1043,10 @@ void cmd_srem(Shard& shard, Op& op) {
     }
     auto sink = op.sink();
     if (!obj_type_check(object, Type::Set, sink)) return;
+    if (!set_writable(shard, object)) {
+        reply_err(op.sink(), "ERR out of memory");
+        return;
+    }
     CollectionRef set = as_set(object);
     ObjectSizeTracker size_tracker(shard.store(), object);
     uint32_t removed = 0;
@@ -856,20 +1094,6 @@ void cmd_scard(Shard& shard, Op& op) {
     reply_int(op.sink(), as_set(object).entries());
 }
 
-template <bool kNotify>
-void cmd_smembers(Shard& shard, Op& op) {
-    KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
-    if (!object) {
-        reply_set_header(op.sink(), 0, op.resp3());
-        return;
-    }
-    auto sink = op.sink();
-    if (!obj_type_check(object, Type::Set, sink)) return;
-    CollectionRef set = as_set(object);
-    reply_set_header(op.sink(), set.entries(), op.resp3());
-    for_each_member(set, [&](Slice member) { reply_bulk(op.sink(), member); });
-}
-
 int64_t popped_integer(Slice bytes) {
     if (bytes.n == 2) {
         int16_t value;
@@ -884,6 +1108,110 @@ int64_t popped_integer(Slice bytes) {
     int64_t value;
     std::memcpy(&value, bytes.p, sizeof(value));
     return value;
+}
+
+// The cursor of an expanded set (pinned_read.h): its dense rows, which writers preserve for a version.
+class SetRows final : public RowCursor<SetRows> {
+    std::shared_ptr<SetMemberTable> table_;
+    decltype(table_->pin()) version_;
+    uint32_t next_ = 0;
+    bool texts_ = false;  // members too long to stand in their slot: one more line each
+
+public:
+    explicit SetRows(SetVal& set) : table_(set.pin_table()), version_(table_->pin()) {
+        kind = slices::Set;
+        count = table_->size();
+        bytes = set.payload_bytes();
+        texts_ = bytes > count * std::string{}.capacity();
+    }
+    template <class Fn>
+    void each(uint32_t n, Fn&& fn) {
+        // The dense index names the slots in no order, so every member is a line from memory. They are
+        // asked for a gather ahead of the reader, over the end of this slice: the next one goes on there.
+        const uint32_t there = static_cast<uint32_t>(std::min<uint64_t>(count, table_->size()));
+        const bool saved = version_->has_saved();
+        std::array<std::array<uint32_t, rounds::width>, 2> slots;  // of this gather and of the next
+        const auto ask = [&](auto& to, uint32_t at) {
+            const uint32_t rows = at < there ? std::min(there - at, rounds::width) : 0;
+            for (uint32_t i = 0; i < rows; ++i)
+                table_->prefetch(to[i] = table_->slot_for_dense(at + i));
+            return rows;
+        };
+        const auto texts = [&](const auto& of, uint32_t rows) {
+            if (texts_)
+                for (uint32_t i = 0; i < rows; ++i) __builtin_prefetch(table_->value_at(of[i]).p);
+        };
+        texts(slots[0], ask(slots[0], next_));
+        for (unsigned now = 0; n; now ^= 1) {
+            const uint32_t rows = std::min(n, rounds::width),
+                           more = ask(slots[now ^ 1], next_ + rows);
+            const auto& of = slots[now];
+            for (uint32_t i = 0; i < rows; ++i) {
+                const auto* const old = saved ? version_->lookup(next_ + i) : nullptr;
+                fn(PinnedRow{old ? Slice(*old) : table_->value_at(of[i]), {}, 0});
+            }
+            texts(slots[now ^ 1], more);
+            next_ += rows;
+            n -= rows;
+        }
+    }
+    PinnedRow row(uint64_t index) const {
+        const auto at = static_cast<uint32_t>(index);
+        const auto* old = version_->lookup(at);
+        return {old ? Slice(*old) : table_->value_at(table_->slot_for_dense(at)), {}, 0};
+    }
+    // The dense index, the slot, and the text of a member that does not stand in its slot.
+    void ask(uint32_t step, uint64_t index) const {
+        const auto at = static_cast<uint32_t>(index);
+        if (at >= table_->size()) return;
+        if (!step)
+            table_->prefetch_position(at);
+        else if (step == 1)
+            table_->prefetch(table_->slot_for_dense(at));
+        else if (texts_)
+            __builtin_prefetch(table_->value_at(table_->slot_for_dense(at)).p);
+    }
+};
+
+}  // namespace
+
+PinnedReadPtr pin_set(KvObj* object) try {
+    const CollectionRef set(object);
+    if (set.encoding() == CollectionEncoding::Hashtable)
+        return std::make_shared<SetRows>(*set.external_as<SetVal>());
+    const auto text = [](Slice entry, char*) -> PinnedRow { return {entry, {}, 0}; };
+    const auto number = [](Slice entry, char* text) -> PinnedRow {
+        return {Slice(text, i64_to_dec(text, popped_integer(entry))), {}, 0};
+    };
+    if (set_small_encoding(set) == SetSmallEncoding::Generic)
+        return pin_packed(slices::Set, set.compact(), text, 0, set.entries(), false);
+    return pin_packed(slices::Set, set.compact(), number, 0, set.entries(), false);
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+namespace {
+
+[[gnu::cold]] [[gnu::noinline]] bool smembers_in_slices(Op& op, KvObj* object) {
+    return reply_rows_in_slices(op, pin_set(object), RowShape::Name);
+}
+
+template <bool kNotify>
+void cmd_smembers(Shard& shard, Op& op) {
+    KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
+    if (!object) {
+        reply_set_header(op.sink(), 0, op.resp3());
+        return;
+    }
+    auto sink = op.sink();
+    if (!obj_type_check(object, Type::Set, sink)) return;
+    CollectionRef set = as_set(object);
+    const uint32_t rows = set.entries();
+    reply_set_header(op.sink(), rows, op.resp3());
+    if (collection_yielding(op, slices::sized(slices::Set, set.payload_bytes(), rows), rows) &&
+        smembers_in_slices(op, object))
+        return;
+    for_each_member(set, [&](Slice member) { reply_bulk(op.sink(), member); });
 }
 
 // Compact populations are bounded by the Redis encoding controls. A single pick
@@ -921,7 +1249,7 @@ bool pop_compact(Op& op, CollectionRef& set, uint32_t count, bool with_count) {
         return false;
     }
     uint32_t remaining = count, index = 0;
-    for (const Compact::Entry entry : set.compact()) {
+    for (const Compact::Entry& entry : set.compact()) {
         if (random_below(set.entries() - index) < remaining) {
             selected.push_back(index);
             --remaining;
@@ -932,7 +1260,7 @@ bool pop_compact(Op& op, CollectionRef& set, uint32_t count, bool with_count) {
     if (with_count) reply_set_header(op.sink(), count, op.resp3());
     index = 0;
     uint32_t next = 0;
-    for (const Compact::Entry entry : set.compact()) {
+    for (const Compact::Entry& entry : set.compact()) {
         if (next < selected.size() && index == selected[next]) {
             reply_member(entry);
             ++next;
@@ -966,7 +1294,7 @@ bool pop_rebuilt(Shard& shard, Op& op, KvObj*& object, uint32_t count) {
         } else {
             // The iterator already carries the entry coordinates. integer_at()
             // would rediscover them by scanning/binary-searching the offset index.
-            for (const Compact::Entry entry : source.compact()) {
+            for (const Compact::Entry& entry : source.compact()) {
                 if (!integers)
                     fn(entry.value);
                 else {
@@ -1053,6 +1381,11 @@ bool pop_rebuilt(Shard& shard, Op& op, KvObj*& object, uint32_t count) {
 
 template <bool kNotify>
 void cmd_spop(Shard& shard, Op& op) {
+    // Redis has no upper bound on the arguments of SPOP; what is too much is a syntax error.
+    if (op.argc() > 3) {
+        reply_syntax(op.sink());
+        return;
+    }
     const bool with_count = op.argc() == 3;
     int64_t signed_count = 1;
     if (with_count) {
@@ -1073,6 +1406,10 @@ void cmd_spop(Shard& shard, Op& op) {
     }
     auto sink = op.sink();
     if (!obj_type_check(object, Type::Set, sink)) return;
+    if (!set_writable(shard, object)) {
+        reply_err(op.sink(), "ERR out of memory");
+        return;
+    }
     CollectionRef initial = as_set(object);
     const uint32_t size = initial.entries();
     if (!size) {
@@ -1116,12 +1453,12 @@ void cmd_spop(Shard& shard, Op& op) {
     SetVal* expanded = set.external_as<SetVal>();
     if (with_count) reply_set_header(op.sink(), count, op.resp3());
     for (uint64_t i = 0; i < count; i++) {
-        const uint32_t slot = expanded->table.random_slot(random64());
-        const Slice member = expanded->table.value_at(slot);
+        const uint32_t slot = expanded->members().random_slot(random64());
+        const Slice member = expanded->members().value_at(slot);
         reply_bulk(op.sink(), member);
         uint32_t erased_bytes = 0;
-        expanded->table.erase_at(slot, erased_bytes);
-        expanded->note_expanded_delete(erased_bytes, expanded->table.allocation_bytes());
+        expanded->members().erase_at(slot, erased_bytes);
+        expanded->note_expanded_delete(erased_bytes, expanded->members().allocation_bytes());
     }
     if constexpr (kNotify) notify_record(shard, op, NOTIFY_SET, NotifyEventId::Spop, op.key());
 }
@@ -1199,7 +1536,11 @@ void cmd_srandmember(Shard& shard, Op& op) {
     if (count < 0) {
         const uint64_t picks = static_cast<uint64_t>(-count);
         reply_array_header(op.sink(), picks);
-        for (uint64_t i = 0; i < picks; i++) {
+        if (collection_yielding(op, slices::sized(slices::Pick, set.payload_bytes(), size),
+                                picks) &&
+            reply_picks_in_slices(op, pin_set(object), RowShape::Name, picks, false, random64()))
+            return;
+        for (uint64_t i = 0; i < picks && !op.reply.failed(); i++) {
             const uint32_t pick = static_cast<uint32_t>(random_below(size));
             with_member_at(set, pick, [&](Slice member) { reply_bulk(op.sink(), member); });
         }
@@ -1210,8 +1551,19 @@ void cmd_srandmember(Shard& shard, Op& op) {
         static_cast<uint64_t>(count) >= size ? size : static_cast<uint32_t>(count);
     if (picks_count == size) {
         reply_array_header(op.sink(), size);
+        if (collection_yielding(op, slices::sized(slices::Set, set.payload_bytes(), size), size) &&
+            reply_rows_in_slices(op, pin_set(object), RowShape::Name))
+            return;
         for_each_member(set, [&](Slice member) { reply_bulk(op.sink(), member); });
         return;
+    }
+    if (collection_yielding(op, slices::sized(slices::Pick, set.payload_bytes(), size),
+                            picks_count)) {
+        reply_array_header(op.sink(), picks_count);
+        if (reply_picks_in_slices(op, pin_set(object), RowShape::Name, picks_count, true,
+                                  random64()))
+            return;
+        op.clear_reply();
     }
     std::vector<uint32_t> picks;
     if (!select_unique(size, picks_count, picks)) {
@@ -1245,7 +1597,7 @@ bool parse_scan_options(Op& op, ScanOptions& options) {
             i += 2;
         } else if (op.arg(i).eq_icase("match") && i + 1 < op.argc()) {
             options.pattern = op.arg(i + 1);
-            options.use_pattern = !(options.pattern.n == 1 && options.pattern.p[0] == '*');
+            options.use_pattern = !command_glob_all(options.pattern);
             i += 2;
         } else if (op.arg(i).eq_icase("novalues")) {
             // NOVALUES is a real option that this command does not have; redis says so rather
@@ -1257,6 +1609,18 @@ bool parse_scan_options(Op& op, ScanOptions& options) {
             return false;
         }
     }
+    return true;
+}
+
+[[gnu::cold]] [[gnu::noinline]] bool sscan_in_slices(Op& op, KvObj* object, ScanPage page) try {
+    auto set = as_set(object);
+    if (set.encoding() != CollectionEncoding::Hashtable)
+        return scan_compact_in_slices(op, slices::Sscan, page, pin_set(object));
+    yield_work(op, slices::Sscan, scan_work(op, slices::Sscan, page,
+               SetMemberTable::ScanRows(*set.external_as<SetVal>())));
+    return true;
+} catch (const std::bad_alloc&) {
+    reply_err(op.sink(), "ERR out of memory");
     return true;
 }
 
@@ -1278,7 +1642,12 @@ void cmd_sscan(Shard& shard, Op& op) {
     if (!parse_scan_options(op, options)) return;
     CollectionRef set = as_set(object);
 
-    if (set.encoding() != CollectionEncoding::Hashtable) {
+    const bool compact = set.encoding() != CollectionEncoding::Hashtable;
+    if (scan_yielding(op, slices::Set, set.payload_bytes(), set.entries(), options.count, compact) &&
+        sscan_in_slices(op, object, {cursor, options.count, options.pattern, options.use_pattern,
+                                     RowShape::Name, set.payload_bytes(), set.entries()}))
+        return;
+    if (compact) {
         uint64_t matches = 0;
         for_each_member(set, [&](Slice member) {
             if (!options.use_pattern || command_glob_match(options.pattern, member)) matches++;
@@ -1293,10 +1662,9 @@ void cmd_sscan(Shard& shard, Op& op) {
         return;
     }
 
-    const SetMemberTable& table = set.external_as<SetVal>()->table;
+    const SetMemberTable& table = set.external_as<SetVal>()->members();
     std::vector<uint32_t> matches;
     try {
-        matches.reserve(static_cast<size_t>(std::min<uint64_t>(options.count, table.size())));
         cursor = table.scan(cursor, options.count, matches);
         if (options.use_pattern) {
             size_t kept = 0;
@@ -1321,15 +1689,20 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"SISMEMBER", 3, 3, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_sismember)},
     {"SMISMEMBER", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_smismember)},
     {"SCARD", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_scard)},
-    {"SMEMBERS", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_smembers)},
-    {"SPOP", 2, 3, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_spop)},
-    {"SRANDMEMBER", 2, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_srandmember)},
-    {"SSCAN", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_sscan)},
+    {"SMEMBERS", 2, 2, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_smembers)},
+    {"SPOP", 2, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_spop)},
+    {"SRANDMEMBER", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_srandmember)},
+    {"SSCAN", 3, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_sscan)},
     {"SMOVE", 4, 4, CmdFlags::Write | CmdFlags::MultiShard, cmd_xshard_only, 1, 2, 1},
-    {"SINTER", 2, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, -1, 1},
-    {"SUNION", 2, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, -1, 1},
-    {"SDIFF", 2, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, -1, 1},
-    {"SINTERCARD", 3, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 2, -1, 1},
+    {"SINTER", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, -1, 1},
+    {"SUNION", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, -1, 1},
+    {"SDIFF", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, -1, 1},
+    {"SINTERCARD", 3, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 2, -1, 1},
     {"SINTERSTORE", 3, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard,
      cmd_xshard_only, 1, -1, 1},
     {"SUNIONSTORE", 3, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard,
@@ -1358,7 +1731,7 @@ XshardElementResult xshard_externalize_set(Shard& shard, Slice key, uint64_t has
     if (!source.is_embedded()) return XshardElementResult::Ok;
     auto* value = new (std::nothrow) SetVal;
     if (!value) return XshardElementResult::Oom;
-    for (const Compact::Entry entry : source.compact()) {
+    for (const Compact::Entry& entry : source.compact()) {
         if (!value->append(entry.value)) {
             delete value;
             return XshardElementResult::Oom;
@@ -1373,7 +1746,7 @@ XshardElementResult xshard_externalize_set(Shard& shard, Slice key, uint64_t has
         delete value;
         return XshardElementResult::Oom;
     }
-    replacement->set_eviction_meta(object->eviction_meta());
+    replacement->set_eviction_meta(shard.store().eviction_score(object));
     const FlatStore::InsertResult inserted = shard.store_insert<kNotify>(hash, replacement);
     if (inserted != FlatStore::InsertResult::Inserted) {
         kvobj_free(replacement);
@@ -1391,6 +1764,7 @@ XshardElementResult xshard_remove_set_element_impl(Shard& shard, Slice key, uint
     KvObj* object = shard.store_find<kNotify>(hash, key);
     if (!object) return XshardElementResult::Missing;
     if (static_cast<Type>(object->type) != Type::Set) return XshardElementResult::WrongType;
+    if (object && !set_writable(shard, object)) return XshardElementResult::Oom;
     CollectionRef set = as_set(object);
     ObjectSizeTracker size_tracker(shard.store(), object);
     if (!remove_member(set, member)) return XshardElementResult::Missing;
@@ -1405,6 +1779,7 @@ XshardElementResult xshard_insert_set_element_impl(Shard& shard, Slice key, uint
     KvObj* object = shard.store_find<kNotify>(hash, key);
     if (object && static_cast<Type>(object->type) != Type::Set)
         return XshardElementResult::WrongType;
+    if (object && !set_writable(shard, object)) return XshardElementResult::Oom;
     if (object && contains_member(as_set(object), member)) return XshardElementResult::Ok;
 
     // Embedded sets have fixed backing capacity. Externalize before an insertion so add_member()
@@ -1428,7 +1803,7 @@ XshardElementResult xshard_insert_set_element_impl(Shard& shard, Slice key, uint
         if (!intset_max_entries || !parse_i64_strict(member, integer)) {
             owned->small_encoding = SetSmallEncoding::Generic;
             if (limit.max_entries == 0 || member.n > limit.max_value) {
-                if (!owned->table.reserve(1)) {
+                if (!owned->members().reserve(1)) {
                     delete owned;
                     return XshardElementResult::Oom;
                 }
@@ -1459,6 +1834,35 @@ XshardElementResult xshard_insert_set_element_impl(Shard& shard, Slice key, uint
 }
 
 }  // namespace
+
+// The first owner hop captures one immutable membership change. A
+// destination already holding the member is observed but never installed.
+// Older versions may still be read. The candidate then has the changes since
+// them beside the table that they share, unless those outgrow the set itself.
+bool xshard_set_candidate(Shard& shard, KvObj* object, Slice member, bool add, KvObj*& result) try {
+    auto& source = *CollectionRef(object).external_as<SetVal>();
+    if (source.pinned || source.table.has_base()) {
+        ObjectSizeTracker tracker(shard.store(), object);
+        if (!source.join() && source.members().differs_most() && !source.writable()) return false;
+    }
+    auto next = std::make_unique<SetVal>();
+    static_cast<CompactValue&>(*next) = source;
+    next->max_member_bytes = std::max(source.max_member_bytes, member.n);
+    if (!next->table.fork_member(source, member, add)) return false;
+    const auto bytes = next->table.allocation_bytes();
+    if (add)
+        next->note_expanded_insert(member.n, bytes);
+    else
+        next->note_expanded_delete(member.n, bytes);
+    result =
+        kvobj_new_set(object->key(), next.get(), object->expire_at_ms(), object->has_ttl_slot());
+    if (!result) return false;
+    next.release();
+    result->set_eviction_meta(object->eviction_meta());
+    return true;
+} catch (const std::bad_alloc&) {
+    return false;
+}
 
 XshardElementResult xshard_remove_set_element(Shard& shard, Slice key, uint64_t hash,
                                               Slice member) {
@@ -1495,37 +1899,44 @@ SnapshotHookStatus set_snapshot_read(SnapshotSaveCursor& cursor, uint8_t* destin
     if (!cursor.object) return SnapshotHookStatus::Corrupt;
     CollectionRef set = as_set(const_cast<KvObj*>(cursor.object));
     SnapshotElementEmitter e{destination, capacity};
-    uint64_t idx = 0;
-    bool stopped = false;
-    for_each_member(set, [&](Slice member) {
-        if (stopped) {
-            idx++;
-            return;
+    e.next(cursor.resume);
+    const auto* table = set.encoding() == CollectionEncoding::Hashtable
+                            ? &set.external_as<SetVal>()->members()
+                            : nullptr;
+    const auto end = table ? table->slot_count() : set.entries();
+    while (cursor.index < end && e.out < capacity) {
+        Slice member;
+        char text[24];
+        uint32_t span = 0;
+        if (table) {
+            bool live;
+            member = table->member_at_place(cursor.index, live);
+            if (!live) {
+                ++cursor.index;
+                continue;
+            }
+        } else if (set_small_encoding(set) == SetSmallEncoding::Generic) {
+            Compact::Entry entry;
+            if (!set.compact().at_known_offset(cursor.logical, cursor.index, entry))
+                return SnapshotHookStatus::Corrupt;
+            member = entry.value;
+            span = entry.span;
+        } else {
+            int64_t integer;
+            if (!integer_at(set, cursor.index, integer)) return SnapshotHookStatus::Corrupt;
+            member = Slice(text, i64_to_dec(text, integer));
         }
-        if (idx < cursor.lane[0]) {
-            idx++;
-            return;
-        }
-        e.pos = 0;
-        e.resume = idx == cursor.lane[0] ? cursor.lane[1] : 0;
-        if (!(e.put_u32(member.n) && e.put(member.p, member.n))) {
-            cursor.lane[0] = idx;
-            cursor.lane[1] = e.pos;
-            stopped = true;
-        }
-        idx++;
-    });
-    if (!stopped) {
-        cursor.lane[0] = idx;
-        cursor.lane[1] = 0;
+        if (!e.put_u32(member.n) || !e.put(member.p, member.n)) break;
+        cursor.logical += span;
+        ++cursor.index;
+        e.next(0);
     }
-    cursor.offset += e.out;
-    written = e.out;
-    return SnapshotHookStatus::Ok;
+    return e.finish(cursor, written);
 }
 
 SnapshotHookStatus set_snapshot_load(Slice key, uint8_t encoding, int64_t expire_at_ms,
-                                     Slice payload, const TypeLimits& limits, KvObj*& result) {
+                                     Slice payload, const TypeLimits& limits, int64_t,
+                                     KvObj*& result) {
     result = nullptr;
     if (encoding != 0 || !payload.n) return SnapshotHookStatus::Corrupt;
     auto* set = new (std::nothrow) SetVal;
@@ -1571,28 +1982,25 @@ SnapshotTypeHooks set_snapshot_hooks() {
 
 CommandTable set_command_table() { return {kTable, sizeof(kTable) / sizeof(kTable[0])}; }
 
-uint64_t SetMemberTable::scan(uint64_t cursor, uint64_t count,
-                              std::vector<uint32_t>& members) const {
-    if (!live_) return 0;
-    const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1);
-    const uint64_t budget = count > UINT64_MAX / 10 ? UINT64_MAX : count * 10;
-    uint64_t probes = 0;
+uint64_t SetMemberTable::scan(uint64_t cursor, uint64_t count, std::vector<uint32_t>& members) const {
+    if (!size()) return 0;
+    const Table& table = over_ ? over_->base->table_ : table_;
+    // The members of an overlay are reported with the homes that they will have in the table.
+    const uint64_t mask = table.scan_mask();
+    const uint64_t budget = scan_home_limit(count);
+    uint64_t homes = 0, probes = 0;
     do {
-        const uint32_t home = static_cast<uint32_t>(cursor) & mask;
-        uint32_t pos = home;
-        // Complete the logical HOME bucket before advancing, including displaced members past
-        // tombstones and wraparound. Rehash preserves home hash prefixes, not physical slots.
-        // Walking the probe cluster here keeps scan bookkeeping out of insert/erase entirely.
-        do {
-            const Slot& slot = slots_[pos];
-            ++probes;
-            if (slot.state == Empty) break;
-            if (slot.state == Live && (static_cast<uint32_t>(mix64(slot.hash)) & mask) == home)
-                members.push_back(pos);
-            pos = (pos + 1) & mask;
-        } while (pos != home);
-        cursor = scan_cursor_next(cursor, mask);
-    } while (cursor && members.size() < count && probes < budget);
+        if (over_)
+            for (uint32_t i = 0; i < over_->extra.size(); ++i)
+                if (((cursor ^ mix64(over_->extra[i].hash)) & mask) == 0)
+                    members.push_back(kExtra | i);
+        cursor = table.scan_step(
+            cursor,
+            [&](const Slot&, uint32_t name) {
+                if (!over_ || !over_->hides(name)) members.push_back(name);
+            },
+            homes, probes);
+    } while (cursor && members.size() < count && homes < budget);
     return cursor;
 }
 

@@ -89,12 +89,12 @@ def run_differ(command, log_path, load_peers, save_bytes=0):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
-    parser.add_argument('--oracle', type=Path, default=Path('/tmp/claude-1000/redis74/src/redis-server'))
+    parser.add_argument('--oracle', type=Path, default=Path('/opt/redis74/src/redis-server'))
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--cores', default='112-119')
     parser.add_argument('--load-cores', default='120-127')
     parser.add_argument('--port', type=int, default=24810)
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--databases', type=int, choices=(1, 16), default=1)
     parser.add_argument('--atomic', type=int, choices=(0, 1), default=0)
     parser.add_argument('--seeds', type=int, nargs='+', default=[7])
@@ -117,8 +117,6 @@ def main():
               '--databases', str(args.databases), '--atomic', str(args.atomic),
               '--dir', str(target_dir), '--save', '',
               '--appendonly', 'yes', '--appendfsync', 'no', '--auto-aof-rewrite-percentage', '0']
-    if args.mode == '2s':
-        target += ['--ratio', '6:2']
     oracle = [str(args.oracle.resolve()), '--bind', '127.0.0.1', '--port', str(args.port + 1),
               '--dir', str(oracle_dir), '--save', '', '--appendonly', 'yes', '--appendfsync', 'no',
               '--auto-aof-rewrite-percentage', '0', '--protected-mode', 'no']

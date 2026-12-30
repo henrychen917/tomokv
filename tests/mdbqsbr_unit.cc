@@ -271,9 +271,19 @@ void shutdown_or_deadline(bool stop) {
             "t1 has not acknowledged; queue cannot be freed");
     DatabaseMapTest::expire_deadline(map);  // no wall-clock sleep in this unit
     if (stop) server.shutting_down().store(true);
-    map.monitor(server);  // missing live t1 must abort; stopped t1 must NOT wait
-    require(stop && DatabaseMapTest::backlog(map) == 1 && !map.reclamation_pending(),
-            "shutdown retains map for destruction without demanding stopped t1 ack");
+    // M10 reports lateness once. Neither reporting nor shutdown is a grace period.
+    for (int pass = 0; pass < 2; ++pass) {
+        map.monitor(server);
+        require(DatabaseMapTest::acknowledged(map, 1) == 0 && DatabaseMapTest::backlog(map) == 1,
+                "missing t1 still owns its map");
+        require(map.reclamation_pending() == !stop, "shutdown stops reclamation only");
+    }
+    if (stop) return;
+    map.quiescent(server, 1);
+    map.monitor(server);
+    require(DatabaseMapTest::acknowledged(map, 1) && DatabaseMapTest::backlog(map) == 0 &&
+                !map.reclamation_pending(),
+            "late acknowledgement releases retained map");
 }
 
 void failures() {
@@ -437,57 +447,52 @@ struct CoreConcurrencyTest {
         self.stop_flag().store(true);
     }
     static void coverage() {
-        for (bool fused : {false, true})
-            for (bool reorder : {false, true}) {
-                Fixture f;
-                f.server.cfg_.databases = 16;
-                f.server.cfg_.read_local = 0;
-                ThreadCtx self;
-                self.init(1, Role::Ifid, 8, 0, 0);
-                IoLoop io;
-                io.srv_ = &f.server;
-                io.self_ = &self;
-                Hooks::loop_pass = loop_callback;
-                load_windows = 0;
-                expected_physical = 1;
-                // The test hook returns before transport/control work; no ring/listener.
-                const auto run_io = [&] {
-                    if (reorder && fused)
-                        io.r7_run_loop<false, false, true, true>();
-                    else if (fused)
-                        io.run_loop<false, false, true, true>();
-                    else
-                        io.run_loop<false, false, true, false>();
-                };
-                run_io();
-                require(load_windows == 1 && !(f.server.client_work_epoch(1) & 1),
-                        "IO loop exits its complete scope once");
-                // Same physical participant changes role; no epoch/ack reset.
-                self.set_role(Role::Ex);
-                self.stop_flag().store(false);
-                require(f.map.swap(0, 1), "publish during IO-to-EX role gap");
-                f.ack(1);
-                require(DatabaseMapTest::backlog(f.map) == 1,
-                        "role change cannot skip even physical participant");
-                expected_physical = 0;
-                ExLoop owner;
-                owner.srv_ = &f.server;
-                owner.self_ = &self;
-                owner.run();
-                require(load_windows == 2 && !(f.server.client_work_epoch(1) & 1),
-                        "IO-to-EX role tenure uses same participant and unwinds scope");
-                self.set_role(Role::Ifid);
-                self.stop_flag().store(false);
-                require(f.map.swap(0, 1), "publish during EX-to-IO role gap");
-                f.ack(1);
-                require(DatabaseMapTest::backlog(f.map) == 1,
-                        "reverse role change still owes a fresh acknowledgement");
-                expected_physical = 1;
-                run_io();
-                require(load_windows == 3 && !(f.server.client_work_epoch(1) & 1),
-                        "EX-to-IO role tenure uses same participant and unwinds scope");
-                hooks_clear();
-            }
+        for (bool reorder : {false, true}) {
+            Fixture f;
+            f.server.cfg_.databases = 16;
+            f.server.cfg_.read_local = 0;
+            // Both IO loops bind the physical worker's optional C2 account
+            // before entering the database-map test hook.
+            f.server.fused_drain_budgets_ = std::make_unique<FusedDrainBudget[]>(8);
+            ThreadCtx self;
+            self.init(1, Role::Ifid, 8, 0);
+            IoLoop io;
+            io.srv_ = &f.server;
+            io.self_ = &self;
+            Hooks::loop_pass = loop_callback;
+            load_windows = 0;
+            expected_physical = 1;
+            // The test hook returns before transport/control work; no ring/listener.
+            const auto run_io = [&] {
+                if (reorder)
+                    io.r7_run_loop<true, false, true, true>();
+                else
+                    io.run_loop<true, false, true, true>();
+            };
+            run_io();
+            require(load_windows == 1 && !(f.server.client_work_epoch(1) & 1),
+                    "IO loop exits its complete scope once");
+            // The same fused participant owes a fresh acknowledgement after a gap.
+            self.stop_flag().store(false);
+            require(f.map.swap(0, 1), "publish during first pass gap");
+            f.ack(1);
+            require(DatabaseMapTest::backlog(f.map) == 1,
+                    "pass gap cannot skip even physical participant");
+            expected_physical = 0;
+            run_io();
+            require(load_windows == 2 && !(f.server.client_work_epoch(1) & 1),
+                    "second fused pass uses same participant and unwinds scope");
+            self.stop_flag().store(false);
+            require(f.map.swap(0, 1), "publish during second pass gap");
+            f.ack(1);
+            require(DatabaseMapTest::backlog(f.map) == 1,
+                    "second gap still owes a fresh acknowledgement");
+            expected_physical = 1;
+            run_io();
+            require(load_windows == 3 && !(f.server.client_work_epoch(1) & 1),
+                    "third fused pass uses same participant and unwinds scope");
+            hooks_clear();
+        }
     }
 };
 }  // namespace tomo

@@ -1,13 +1,12 @@
 // CPU/role placement vectors and initial shard homes, shared by Server and boot support.
 // Threads use dense ids distinct from CPU numbers. With SMT pairing enabled, validated
-// reciprocal sysfs siblings form a scheduling unit with one role; FLIP moves the pair together.
-// Runtime mutation of role vectors requires FLIP quiescence so readers need no per-access
 // mutex. Shard migration separately fences old-owner work and publishes one committed route
 // change.
 
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,29 +28,15 @@ struct ThreadPlacement {
     uint32_t domain = kNoDomain;
 };
 
-// Contract: Server owns the topology-derived thread, role, shard-home and SMT-peer vectors.
-// Boot builders require exclusive access; runtime set_runtime_role requires FLIP global
-// quiescence and reserved role-vector capacity. Methods add no atomic publication: the caller's
-// stage protocol publishes mutations. Index accessors require valid dense ids. Builders report
-// invalid inputs as false, may leave partial state on failure, and generally propagate
-// allocation exceptions; reserve_runtime_roles catches allocation failure and returns false.
+// Contract: Server owns the topology-derived thread, role and shard-home vectors.
+// Boot builds both dense worker lists before publishing the immutable placement.
 class Placement {
 public:
     // FUSED PLACEMENT. Every selected CPU owns clients and may own shards. The two dense views
     // intentionally contain the same tids: connection fanout consumes ifid_threads(),
     // while shard/snapshot fanout consumes ex_threads(). Explicit role labels remain accepted as
     // CPU selectors, but have no runtime meaning in this mode.
-    bool build_fused(const Topology& topo, const char* spec);
-
-    // Spread whole-server IO/EX counts across L3 domains using integer quotas, allowing shapes
-    // such as 15:2. Within each domain append IO threads then EX threads. Unequal domain
-    // capacities require quota redistribution. Runtime FLIP uses the same topology facts to
-    // choose role conversions; there is no intermediate node layer.
-    // Contract: Server boot (and standalone fixtures) supplies topology/counts with exclusive
-    // access. Clear prior placement, distribute quotas, then append dense threads; SMT mode
-    // delegates to build_even_smt. Capacity/shape failures print diagnostics and return false.
-    // Vector allocation can throw; no worker state is published by this builder.
-    bool build_even(const Topology& topo, uint32_t n_ifid, uint32_t n_ex, bool smt_mode = false);
+    bool build_fused(const Topology& topo, const char* spec, double quota = 0);
 
     // --place is intentionally a small, strict language. Boot configuration should fail at the
     // first typo instead of accepting a partial placement and letting unpinned threads float.
@@ -81,36 +66,12 @@ public:
     const std::vector<uint32_t>& ex_threads() const;
     bool is_executor(uint32_t tid) const;
 
-    // Resolve cpu siblings to dense thread ids after either placement frontend has run. Pair mode
-    // is a boot contract, not a best effort: a selected cpu with an absent sibling, a non-pair
-    // sysfs topology, or two sibling threads assigned different roles rejects the shape.
-    // Contract: Boot callers provide a completed placement and exclusive access. Fill dense
-    // peer ids after validating unique selected CPUs, reciprocal two-thread sysfs pairs and
-    // equal roles. Disabled mode fills no-peer sentinels. Invalid topology returns false with
-    // diagnostics where provided; allocation can throw. There is no concurrent publication in
-    // this method.
-    bool configure_smt_units(const Topology& topo, bool enabled);
-
-    uint32_t smt_peer(uint32_t tid) const;
-
-    bool reserve_runtime_roles(uint32_t total);
-
-    // Invoked only under FLIP's global quiescence barrier. Hot fan-out readers are paused while
-    // these dense vectors change, so runtime role publication does not put a mutex on their paths.
-    void set_runtime_role(uint32_t tid, Role role);
-
     Role role_of(uint32_t tid) const;
     int cpu_of_thread(uint32_t tid) const;
     uint32_t domain_of_thread(uint32_t tid) const;
     uint32_t shard_home(uint32_t sid) const;
 
 private:
-    // Contract: build_even delegates here after clearing state, with exclusive access. Collect
-    // complete same-domain reciprocal SMT pairs, distribute IO/EX pair quotas and append both
-    // siblings with the same role. Counts must be even and fit topology/channel limits. Invalid
-    // shapes return false with diagnostics; temporary/vector allocation exceptions propagate.
-    bool build_even_smt(const Topology& topo, uint32_t n_ifid, uint32_t n_ex);
-
     void clear();
 
     void append(Role role, int cpu, uint32_t domain);
@@ -123,7 +84,6 @@ private:
     std::vector<uint32_t> ifid_;
     std::vector<uint32_t> ex_;
     std::vector<uint32_t> shard_home_;
-    std::vector<uint32_t> smt_peer_;
 };
 
 #include "placement_impl.h"

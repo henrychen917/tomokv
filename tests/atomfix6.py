@@ -34,8 +34,6 @@ def boot(a, label):
     if not a.oracle:
         argv += ['--thread-mode', a.mode, '--read-local', str(a.read_local), '--atomic', '1',
                  '--shards', '16', '--net-io', a.engine]
-        if a.mode == '2s':
-            argv += ['--ratio', a.ratio]
     (a.output / (label + '-argv.json')).write_text(json.dumps(argv) + '\n')
     with (a.output / (label + '-server.log')).open('w') as log:
         process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
@@ -172,8 +170,7 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=['1s', '2s'], required=True)
+    p.add_argument('--mode', choices=['1s'], required=True)
     p.add_argument('--read-local', type=int, choices=[0, 1], required=True)
     p.add_argument('--databases', type=int, choices=[1, 16], required=True)
     p.add_argument('--engine', choices=['uring', 'epoll'], default='uring')

@@ -116,7 +116,8 @@ bool cfgfix_control_busy(const Server& server) {
 }
 bool cfgfix_control_begin(Server& server) {
     std::lock_guard lock(server.shape_transition_mutex());
-    if (server.flip_stage() != FlipStage::Idle || server.lb_stage() != LbStage::Idle ||
+    (void)server.handoff_withdraw();
+    if (server.boundary_stage() != BoundaryStage::Idle || server.lb_stage() != LbStage::Idle ||
         server.snapshot().in_progress() || server.signal_shutdown_pending() ||
         server.shutting_down().load(std::memory_order_relaxed))
         return false;

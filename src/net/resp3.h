@@ -45,7 +45,9 @@ inline void reply_map_header(Buf&& b, uint64_t n, bool resp3) {
         reply_array_header(b, n * 2);
         return;
     }
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, n));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '%';
     q += u64_to_dec(q, n);
@@ -60,7 +62,9 @@ inline void reply_set_header(Buf&& b, uint64_t n, bool resp3) {
         reply_array_header(b, n);
         return;
     }
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, n));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '~';
     q += u64_to_dec(q, n);
@@ -71,7 +75,9 @@ inline void reply_set_header(Buf&& b, uint64_t n, bool resp3) {
 
 template <typename Buf>
 inline void reply_push_header(Buf&& b, uint64_t n) {
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, n));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '>';
     q += u64_to_dec(q, n);
@@ -95,6 +101,8 @@ inline void reply_double(Buf&& b, double value, bool resp3) {
     char text[kDoubleTextMax];
     const uint32_t length = resp_double_text(text, sizeof(text), value);
     char* p = b.reserve(static_cast<size_t>(length) + 3);
+    if (!p) [[unlikely]]
+        return;
     *p = ',';
     std::memcpy(p + 1, text, length);
     p[length + 1] = '\r';
@@ -120,7 +128,9 @@ inline void reply_verbatim(Buf&& b, Slice value, const char ext[3], bool resp3) 
         return;
     }
     const uint64_t framed = static_cast<uint64_t>(value.n) + 4;
-    char* p = b.reserve(24 + static_cast<size_t>(framed) + 2);
+    char* p = b.reserve(reply_header_room(b, framed) + static_cast<size_t>(framed) + 2);
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '=';
     q += u64_to_dec(q, framed);

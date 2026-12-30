@@ -49,8 +49,6 @@ def leg(args, mode):
         probe.bind(('127.0.0.1', args.port))
     cmd = ['taskset', '-c', args.cores, str(args.binary), '--port', str(args.port), '--bind', '127.0.0.1',
            '--dir', str(data), '--save', '', '--appendonly', 'no', '--thread-mode', mode]
-    if mode == '2s':
-        cmd += ['--ratio', args.ratio]
     log = open(args.output / ('server-' + mode + '.log'), 'w')
     server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C'))
     try:
@@ -92,9 +90,8 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--modes', default='2s,1s')
+    p.add_argument('--modes', default='1s')
     args = p.parse_args()
     os.environ['LC_ALL'] = 'C'
     args.output.mkdir(parents=True, exist_ok=True)

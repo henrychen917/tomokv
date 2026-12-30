@@ -12,7 +12,7 @@ FROZEN_COMMIT=0000000000000000000000000000000000000000
 # Set NULLREFRESH_MAX_INSTANCES=24 explicitly BEFORE a fresh campaign, if desired.
 MAX_INSTANCES="${NULLREFRESH_MAX_INSTANCES:-16}"
 case "$MAX_INSTANCES" in 16|24) ;; *) echo 'Choose 16 or 24 instances' >&2; exit 2;; esac
-RUN=$(mktemp -d "$PWD/build/nullpublish-mainline-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+RUN=$(mktemp -d "$PWD/build/nullpublish-maintainer-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 STABLE="$PWD/build/tomokv-nullpublish-POST"
 GEN="$PWD/build/memtier-nullpublish-frozen"
 CELLS="$PWD/tests/headline_cells.txt"

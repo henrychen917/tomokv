@@ -2,15 +2,12 @@
 # Live manual/automatic rewrite triggers, observability, limiter, and restart matrix.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/server_end.sh
 
 PORT=${GATE_PORT:-7955}
 CORES=${GATE_CORES:-224-231}
-NCORES=$(taskset -c "$CORES" nproc)
-if [ "$NCORES" -ge 8 ]; then RATIO=4:4
-else RATIO=$(((NCORES+1)/2)):$((NCORES-(NCORES+1)/2)); fi
 CLI=${REDIS_CLI:-redis-cli}
 CANDIDATE_BINARY=${GATE_CANDIDATE_BINARY:-${TOMO_BIN:-./build/tomokv}}
-SPLIT_BINARY=${GATE_SPLIT_BINARY:-./build/split/tomokv-split}
 NET_IO=${NET_IO:-uring}
 ACTIVE_PID=
 [ -z "${GATE_LOAD_CORES:-}" ] || taskset -pc "$GATE_LOAD_CORES" "$$" >/dev/null
@@ -18,7 +15,7 @@ ACTIVE_PID=
 cleanup() {
   if [ -n "$ACTIVE_PID" ] && kill -0 "$ACTIVE_PID" 2>/dev/null; then
     kill -TERM "$ACTIVE_PID" 2>/dev/null || true
-    wait "$ACTIVE_PID" 2>/dev/null || true
+    server_end "$ACTIVE_PID" || true
     wait_for_release || true
   fi
 }
@@ -65,7 +62,7 @@ boot_server() {
 
 stop_server() {
   kill -TERM "$ACTIVE_PID"
-  wait "$ACTIVE_PID"
+  server_end "$ACTIVE_PID"
   wait_for_release
   ACTIVE_PID=
 }
@@ -88,13 +85,9 @@ done
 echo "AOF REWRITE TRIGGER MATRIX PASS: leg=$leg binary=$BIN atomic=0/1 live-config info auto backoff restart"
 }
 
-for leg in fused split; do
-  if [ "$leg" = fused ]; then
-    BIN=$CANDIDATE_BINARY; MODE_ARGS=(--thread-mode fused)
-  else
-    BIN=$SPLIT_BINARY; MODE_ARGS=(--thread-mode split --ratio "$RATIO")
-  fi
-  printf 'AOF REWRITE TRIGGER MATRIX BEGIN: leg=%s binary=%s args=' "$leg" "$BIN"
-  printf '%q ' "${MODE_ARGS[@]}"; printf '\n'
-  run_matrix
-done
+leg=fused
+BIN=$CANDIDATE_BINARY
+MODE_ARGS=(--thread-mode fused)
+printf 'AOF REWRITE TRIGGER MATRIX BEGIN: leg=%s binary=%s args=' "$leg" "$BIN"
+printf '%q ' "${MODE_ARGS[@]}"; printf '\n'
+run_matrix

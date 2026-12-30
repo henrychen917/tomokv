@@ -35,7 +35,7 @@ struct NetcmdRegression {
     static void edge(bool eof) {
         Server server;
         ThreadCtx self;
-        self.init(0, Role::Ifid, 1, 0, 0);
+        self.init(0, Role::Ifid, 1, 0);
         IoLoop loop;
         loop.srv_ = &server;
         loop.self_ = &self;

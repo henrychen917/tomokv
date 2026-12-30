@@ -1,0 +1,11 @@
+# A command that writes reads its sources as they are now: COPY found k0. The next command of its connection looked at an older moment,
+# in which k0 still had its old value or none.
+# modes: default readlocal reorder one-db
+# tries: 3000
+# open: the next read has to be as new as what the command before it has read
+place 0:0 1:0 0:0
+c1 +0 MSET k0 11 k1 11 ; MSET k0 12 k1 12 ; MSET k0 13 k1 13
+c2 +0 MSET k1 21 k0 21 ; MSET k1 22 k0 22 ; MSET k1 23 k0 23
+c3 +20 COPY k0 k2 ; GET k0
+c4 +30 COPY k0 k2 ; MGET k0 k1
+c5 +40 COPY k0 k2 ; GET k0

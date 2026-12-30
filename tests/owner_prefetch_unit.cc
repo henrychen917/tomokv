@@ -10,11 +10,12 @@
 static uint64_t owner_prefetch_passes;
 #define TOMO_OWNER_PREFETCH_WITNESS() (++owner_prefetch_passes)
 #include "src/core/ex_loop.h"
+#include "tests/fixed_window.h"
 
 namespace tomo {
 struct CoreConcurrencyTest {
-#ifdef TOMO_EX_CHAIN_TEST
-    static void chain_checks();
+#ifdef TOMO_OWNER_BATCH_TEST
+    static void batch_checks();
 #endif
     static void require(bool ok, const char* message) {
         if (!ok) {
@@ -26,10 +27,10 @@ struct CoreConcurrencyTest {
 
     struct Fixture {
         Server server;
-        ExLoopT<true> loop;
+        ExLoop loop;
         uint32_t owner;
         uint64_t key_serial = 0;
-        Fixture(ThreadMode mode, bool local) : owner(mode == ThreadMode::Fused ? 0 : 6) {
+        Fixture(ThreadMode mode, bool local) : owner(0) {
             cpu_set_t cpus;
             CPU_ZERO(&cpus);
             require(sched_getaffinity(0, sizeof(cpus), &cpus) == 0, "read test affinity");
@@ -42,12 +43,8 @@ struct CoreConcurrencyTest {
             }
             require(count == 8, "eight allowed CPUs required, no skip");
             require(server.topo_.declare(domain.c_str()), "declare fixture topology");
-            require(mode == ThreadMode::Fused ? server.placement_.build_fused(server.topo_, nullptr)
-                                              : server.placement_.build_even(server.topo_, 6, 2),
-                    "place fixture");
-            require(server.placement_.reserve_runtime_roles(8), "reserve fixture roles");
+            require(server.placement_.build_fused(server.topo_, nullptr), "place fixture");
             Config config;
-            config.wb_policy = 1;  // State-only owner fixture has no submission ring.
             config.databases = 1;
             config.thread_mode = mode;
             config.shards = 16;
@@ -55,6 +52,7 @@ struct CoreConcurrencyTest {
             config.atomic = config.key_lb = config.client_lb = 1;
             config.save.clear();
             require(server.init(config), "initialize in-memory fixture");
+            fixed_window(server);
             require(server.nthreads() == 8 && server.nshards() == 16, "gate geometry");
             loop.srv_ = &server;
             loop.self_ = &server.thread(owner);
@@ -124,7 +122,7 @@ struct CoreConcurrencyTest {
         const bool enabled = f.server.thread_mode() == ThreadMode::Fused;
         for (uint32_t n : {0u, 1u, 2u, 32u, 128u}) {
             require(f.loop.owner_prefetch_enabled(n) == (enabled && n > 1),
-                    "fused prefetch is unconditional; read-local split retains ordinary prefetch");
+                    "fused prefetch eligibility");
             f.loop.slowlog_armed_ = true;
             f.loop.slowlog_state_.escalate_batches = 1;
             require(!f.loop.owner_prefetch_enabled(n),
@@ -132,11 +130,6 @@ struct CoreConcurrencyTest {
             f.loop.slowlog_armed_ = false;
             f.loop.slowlog_state_.escalate_batches = 0;
         }
-        ExLoopT<false> split;
-        split.srv_ = &f.server;
-        if (f.server.thread_mode() == ThreadMode::Split)
-            require(!split.owner_prefetch_enabled(32),
-                    "plain split executor retains ordinary prefetch");
     }
 
     static void ordered(Fixture& f, uint32_t n) {
@@ -217,23 +210,23 @@ struct CoreConcurrencyTest {
 };
 }  // namespace tomo
 
-#ifndef TOMO_EX_CHAIN_TEST
+#ifndef TOMO_OWNER_BATCH_TEST
 int main() {
     using T = tomo::CoreConcurrencyTest;
     T::require(tomo::command_registry_init(false), "command registry");
-    for (auto mode : {tomo::ThreadMode::Fused, tomo::ThreadMode::Split}) {
+    {
+        const auto mode = tomo::ThreadMode::Fused;
         for (bool local : {false, true}) {
-            if (mode == tomo::ThreadMode::Split && local) continue;
             T::Fixture fixture(mode, local);
             T::eligibility(fixture);
-            for (uint32_t n : {0u, 1u, 2u, 3u, 31u, 32u, 127u, 128u}) T::ordered(fixture, n);
-            for (uint32_t n : {1u, 2u, 3u, 32u, 128u})
+            for (uint32_t n : {0u, 1u, 2u, 3u, 4u, 8u, 31u, tomo::kExecBatch})
+                T::ordered(fixture, n);
+            for (uint32_t n : {1u, 2u, 3u, tomo::kExecBatch})
                 for (uint32_t stop : {0u, n / 2, n - 1}) T::blocked(fixture, n, stop);
             std::printf(
-                "PASS owner prefetch %s read-local=%d reorder=0 atomic=key-lb=client-lb=1\n",
-                mode == tomo::ThreadMode::Fused ? "1s" : "2s", local);
+                "PASS owner prefetch %s read-local=%d reorder=0 atomic=key-lb=client-lb=1\n", "1s",
+                local);
         }
     }
 }
-
 #endif

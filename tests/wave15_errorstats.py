@@ -110,7 +110,6 @@ def main():
     for key in ('binary', 'oracle', 'cores'):
         p.add_argument('--' + key, required=True)
     p.add_argument('--port', required=True, type=int)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', required=True, type=Path)
     a = p.parse_args()
     os.environ['LC_ALL'] = 'C'

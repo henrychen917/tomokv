@@ -23,18 +23,32 @@ def select(spec='', partial=True, tier='full', mutation=''):
 
 
 class Subset(unittest.TestCase):
+    def test_unit_rows_wait_for_their_builds(self):
+        # A unit_ready consumer needs both the executable and its freshness check.
+        producer = GATE.split('job_production_units(){', 1)[1].split('\n}', 1)[0]
+        builds, checks = producer.split('  for target in ', 1)
+        for job in ('command_nature', 'window_model', 'units_cut', 'claims_order', 'conn_handoff'):
+            with self.subTest(job=job):
+                result = select(job)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('production_units', result.stdout.splitlines())
+                body = GATE.split('job_' + job + '(){', 1)[1].split('\n}', 1)[0]
+                target = body.split('unit_ready ', 1)[1].split()[0]
+                self.assertIn('build/' + target, builds.split())
+                self.assertIn(target, checks.split())
+
     def test_only_requested_jobs_and_transitive_builds(self):
         result = select('debug-0,debug-1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
-                         ['release', 'split_release', 'production_units', 'debug-0', 'debug-1'])
+                         ['release', 'production_units', 'debug-0', 'debug-1'])
         result = select('core_units')
         self.assertEqual(set(result.stdout.splitlines()),
-                         {'release', 'split_release', 'core_tsan_build', 'production_units', 'core_units'})
+                         {'release', 'core_tsan_build', 'production_units', 'core_units'})
 
     def test_unknown_empty_and_wrong_tier_fail_before_workers(self):
         for spec, tier in [('debug-2', 'full'), ('   ', 'full'), ('*', 'full'),
-                           ('differ-split', 'quick'), ('asan_batteries', 'quick'),
+                           ('differ-owner', 'quick'), ('asan_batteries', 'quick'),
                            ('production_units', 'full')]:
             result = select(spec, tier=tier)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -42,12 +56,12 @@ class Subset(unittest.TestCase):
 
     def test_atomic_barrier_does_not_pull_in_unrequested_work(self):
         result = select('atomic_batteries')
-        self.assertEqual(result.stdout.splitlines(), ['release', 'split_release', 'atomic_batteries'])
+        self.assertEqual(result.stdout.splitlines(), ['release', 'atomic_batteries'])
 
     def test_differ_alias_keeps_all_fold_children(self):
-        result = select('differ-split')
+        result = select('differ-owner')
         self.assertEqual(set(result.stdout.splitlines()),
-                         {'release', 'split_release', 'differ-split-0', 'differ-split-1', 'differ-equivalence'})
+                         {'release', 'differ-owner-0', 'differ-owner-1', 'differ-equivalence'})
 
     def test_disabled_selector_is_byte_identical(self):
         baseline = select(partial=False, mutation='\nselect_jobs(){ :; }\n')

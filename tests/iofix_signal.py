@@ -7,14 +7,16 @@ from _iofix import arguments, Listener, emit, info, cpu_times
 
 
 def fresh_beat(c):
+    # The elected worker looks at the schedule when somebody has changed something, once a second at most.
     before = int(info(c, 'persistence')[b'rdb_save_cron_checks'])
+    c.cmd('INCR', 'iofix:beat')
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         after = int(info(c, 'persistence')[b'rdb_save_cron_checks'])
         if after > before:
             return
         time.sleep(.003)
-    raise AssertionError('save-cron beat never opened')
+    raise AssertionError('nobody looked at the save schedule after a change')
 
 
 def run(args):

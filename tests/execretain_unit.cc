@@ -2,6 +2,9 @@
 #include "tests/execsetup_unit.cc"
 #include "src/net/idle_buffers.h"
 
+// What a connection may still hold after a burst in these tests.
+constexpr size_t kOutputRetain = 64 * 1024;
+
 Counts allocation_transaction(Server& server, Client& client, std::vector<std::unique_ptr<Request>>& requests,
                    bool consume_owner_bells = false) {
     Counts result;
@@ -51,12 +54,73 @@ Counts allocation_transaction(Server& server, Client& client, std::vector<std::u
     client.rob().drain([](Op&) {});
     return result;
 }
+// The real IO-owner visit against every order of the five events that can make a visit useful.
+// The second command still owns its slot. The first has left a heap in the preceding one.
+static void idle_orders() {
+    enum Step { Quiet, Retire, Unpin, Covered, Parsed };
+    Step order[] = {Quiet, Retire, Unpin, Covered, Parsed};
+    unsigned orders = 0;
+    do {
+        ++orders;
+        Client c(-1);
+        IdleBuffers idle;
+        c.set_last_interaction_s(10);
+        // Even with a retired prefix, the parser can have an earlier cut for buffered input.
+        require(c.rbuf(), "input storage");
+        c.rbuf()[0] = '\n';
+        c.commit_read(1);
+        auto& rob = c.rob();
+        auto* first = rob.acquire();
+        first->sink().reserve(1500);
+        first->sink().advance(1500);
+        rob.publish();
+        first->state.store(OpState::Done, std::memory_order_release);
+        rob.drain([](Op&) {});
+        auto* writes = rob.start_open_writes(0);
+        const auto key = [](uint32_t i) { return uint64_t(i); };
+        writes->add(1, 1, 500, key, [] {});
+        auto* pending = rob.acquire();
+        rob.publish();
+        require(first->reply.cap() >= 1500 && writes->bytes(), "idle model armed");
+        bool quiet = false, retired = false, pinned = true, parsed = false;
+        uint64_t cut = 6;
+        for (auto step : order) {
+            switch (step) {
+            case Quiet: quiet = true; break;
+            case Retire:
+                pending->state.store(OpState::Done, std::memory_order_release);
+                rob.drain([&](Op&) { writes->mset_over(7); });
+                retired = true;
+                break;
+            case Unpin: pinned = false; break;
+            case Covered: cut = 7; break;
+            case Parsed: c.advance_parse(1); parsed = true; break;
+            }
+            idle.visit(c, quiet ? 13000 : 12000, false, pinned, cut);
+            const bool release = quiet && !pinned && retired;
+            require((first->reply.cap() == kInlineReply) == release, "only retired, idle and unpinned replies");
+            require((writes->bytes() == 0) == (release && parsed && cut == 7), "only covered write keys");
+            if (!retired)
+                require(writes->find(1, 1, key, [](uint32_t) { return false; }) == OwnWrite::UnderWay,
+                        "an overlapping blind group still waits");
+            if (retired && cut < 7)
+                require(writes->find(2, 1, key, [](uint32_t) { return false; }) == OwnWrite::Over,
+                        "retired write above the cut still found");
+        }
+        require(writes->empty() && writes->ticket() == 7, "only the ticket remains at rest");
+        writes->add(2, 2, 1, key, [] {});
+        require(writes->find(2, 1, key, [](uint32_t) { return false; }) == OwnWrite::UnderWay,
+                "next write still on record");
+    } while (std::next_permutation(std::begin(order), std::end(order)));
+    require(orders == 120, "all five-event orders");
+}
+
 void pipeline(const char* shape, bool split) {
     require(command_registry_init(false), "pipeline registry");
     Config cfg;
     cfg.databases = 1; cfg.shards = 16;
-    cfg.thread_mode = split ? ThreadMode::Split : ThreadMode::Fused;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear(); cfg.zc_min = 0;
+    cfg.thread_mode = split ? ThreadMode::Fused : ThreadMode::Fused;
+    cfg.key_lb = cfg.client_lb = 0; cfg.save.clear(); cfg.zc_min = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "pipeline topology");
     command_bind_server(&server);
@@ -113,12 +177,12 @@ int main(int argc, char** argv) {
             size_t growths = 0;
             for (unsigned round = 0; round < 10; ++round) {
                 for (auto& op : children) {
-                    op->reply.clear();
+                    op->clear_reply();
                     if (op->reply.cap() < 8204 && round) ++growths;
-                    op->reply.reserve(8204);
-                    op->reply.advance(8204);
+                    op->sink().reserve(8204);
+                    op->sink().advance(8204);
                     op->release_recycled_burst();
-                    if (mode == "r1-children" && op->reply.cap() > 4096) op->reply.shrink_to_inline();
+                    if (mode == "r1-children" && op->reply.cap() > 4096) op->shrink();
                 }
             }
             std::printf("child allocations per EXEC after warmup=%zu/9\n", growths);
@@ -139,7 +203,18 @@ int main(int argc, char** argv) {
                 // Grow both halves, including the case of a quiet connection immediately after a burst.
                 send(256 * 1024 * 1024); send(256 * 1024 * 1024);
                 if (mode == "burst") {
+                    // Buffers uses the owner cron peak window. Keep the
+                    // connection active so idle trimming cannot mask a miss.
+                    IdleBuffers audit;
+                    client.set_last_interaction_s(1);
+                    audit.visit(client, 1000, false, false);
                     for (unsigned i = 0; i < 17; ++i) send(100);
+                    client.set_last_interaction_s(6);
+                    audit.visit(client, 6000, false, false);
+                    require(!reply_retention_releases, "burst peak preserved for one window");
+#ifndef TOMO_EXECRETAIN_REMOVED
+                    audit.visit(client, 6100, false, false);
+#endif
                 } else {
                     IdleBuffers idle;
                     idle.visit(client, 2000, false, false);
@@ -244,11 +319,11 @@ int main(int argc, char** argv) {
         auto published = session.arena;
         session.clear_queue();
         require(!session.arena && published->bytes.size() == 256 * 1024, "arena released without invalidating published generation");
-    } else if (mode == "allocations" || mode == "txnorder-claims") {
+    } else if (mode == "allocations" || mode == "txnorder-claims" || mode == "silent") {
         require(command_registry_init(false), "registry");
         Config cfg;
         cfg.databases = 1; cfg.shards = 16; cfg.thread_mode = ThreadMode::Fused;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear(); cfg.zc_min = 0;
+        cfg.key_lb = cfg.client_lb = 0; cfg.save.clear(); cfg.zc_min = 0;
         Server server;
         require(server.prepare_boot(cfg) && server.init(cfg), "topology");
         command_bind_server(&server);
@@ -256,6 +331,51 @@ int main(int argc, char** argv) {
         require(acl_initialize(server, cfg, error), "ACL");
         if (mode == "txnorder-claims") {
             txnorder_checks(server, "txnorder_claims");
+            return 0;
+        }
+        if (mode == "silent") {
+            idle_orders();
+            // What an EXEC leaves for the next one goes when the client has been silent, and only then.
+            Client client(-1); client.set_id(920000);
+            std::vector<std::unique_ptr<Request>> requests;
+            requests.push_back(std::make_unique<Request>(std::vector<std::string>{"MULTI"}));
+            for (unsigned i = 0; i < 8; ++i)
+                requests.push_back(std::make_unique<Request>(std::vector<std::string>{"SET", "silent:" + std::to_string(i), "v"}));
+            requests.push_back(std::make_unique<Request>(std::vector<std::string>{"EXEC"}));
+            allocation_transaction(server, client, requests);
+            auto& session = *client.multi_session();
+            const auto kept = [&] { return session.pool && session.pool->idle && session.arena && session.queue.capacity(); };
+            require(kept(), "something is left for the next EXEC");
+            IdleBuffers idle;
+            client.set_last_interaction_s(10);
+            idle.visit(client, 11000, false, false);
+            require(kept(), "an active client keeps it");
+            session.active = true;
+            idle.visit(client, 20000, false, false);
+            require(kept(), "and one whose transaction is open");
+            session.active = false;
+            idle.visit(client, 20000, false, true);
+            require(kept(), "and one whose output is pinned");
+            idle.visit(client, 20000, false, false);
+            require(!session.pool && !session.arena && !session.queue.capacity() && !multi_recycled_bytes(&session),
+                    "a silent client keeps nothing");
+            require(!multi_release_idle(&session), "once");
+            allocation_transaction(server, client, requests);
+            require(kept(), "and it goes on as before");
+            // The last EXEC has retired but its versions still hold it. Complete cleanup on both
+            // sides of a new command. Neither can put the old state into the client's new pool.
+            for (bool late : {false, true}) {
+                auto* old = std::exchange(session.pool->idle, nullptr);
+                old->recycling = session.pool;
+                std::weak_ptr<MultiStatePool> generation = session.pool;
+                idle.visit(client, 20000, false, false);
+                require(!session.pool && !generation.expired(), "detached while cleanup still owns it");
+                if (!late) recycle_multi_state(old);
+                allocation_transaction(server, client, requests);
+                if (late) recycle_multi_state(old);
+                require(generation.expired() && kept(), "only the new pool remains");
+            }
+            std::puts("PASS execretain");
             return 0;
         }
         for (unsigned n : {8u, 32u}) for (unsigned value_size : {256u, 1024u})
@@ -279,7 +399,7 @@ int main(int argc, char** argv) {
             for (unsigned i = 0; i < n; ++i) {
                 auto command = std::make_unique<MultiCommand>();
                 command->op = std::make_unique<Op>();
-                command->op->reply.reserve(2048);
+                command->op->sink().reserve(2048);
                 state->commands.push_back(std::move(command));
             }
             recycle_multi_state(state);
@@ -292,8 +412,8 @@ int main(int argc, char** argv) {
                     // SmallBuf uses malloc, outside the existing new counter.
                     // A retained capacity check proves reserve cannot allocate.
                     require(command->op->reply.cap() >= 1024, "warmed small reply allocation retained");
-                    command->op->reply.reserve(1024);
-                    command->op->reply.commit_raw(1024);
+                    command->op->sink().reserve(1024);
+                    command->op->sink().advance(1024);
                 }
                 recycle_multi_state(state);
             }

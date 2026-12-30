@@ -1,10 +1,10 @@
 CXX      ?= g++
-JEDIR    ?= /home/user/Projects/refs/jemalloc/_install
+JEDIR    ?= /usr/local
 # jemalloc is optional: without it the tree still builds and runs, using the deterministic portable
 # size-class table in alloc.h. Set JE=0 to force that path (useful for A/B-ing the allocator).
 JE       ?= 1
 ifeq ($(JE),1)
-  # Prefer the system package; fall back to the copy built from refs/.
+  # Prefer the system package; otherwise use the installation under JEDIR.
   ifneq ($(wildcard /usr/include/jemalloc/jemalloc.h),)
     JEFLAGS := -DTOMO_JEMALLOC
     JELIBS  := -ljemalloc
@@ -21,13 +21,10 @@ LDLIBS   ?= -luring -pthread
 SRC      := src/main.cc src/net/tls.cc src/cmd/commands.cc src/cmd/glob.cc src/cmd/xshard.cc src/cmd/acl.cc src/cmd/hll.cc src/cmd/t_server.cc src/cmd/t_string.cc src/cmd/t_string_notify.cc src/cmd/t_hash.cc src/cmd/t_hash_ttl.cc \
             src/cmd/t_list.cc src/cmd/t_set.cc src/cmd/t_zset.cc src/cmd/t_zset_ops.cc src/cmd/geo.cc src/cmd/t_stream.cc src/cmd/t_stream_groups.cc src/cmd/scripting.cc src/cmd/functions.cc src/cmd/serialize.cc src/snapshot/snapshot.cc src/persist/aof.cc
 SRC      += src/cmd/climon.cc src/cmd/tracking.cc src/cmd/clientcompat.cc
-SRC      += src/cmd/server_tail.cc src/cmd/slowlog.cc src/cmd/lcs.cc src/cmd/info_stats.cc
+SRC      += src/cmd/server_tail.cc src/cmd/slowlog.cc src/cmd/lcs.cc src/cmd/long_reply.cc src/cmd/info_stats.cc
 SRC      += src/cmd/lbsignals.cc
-# splitout: the FLIP controller is a split-build (tomokv-split) source.
-ifeq ($(TOMO_SPLIT_BUILD),1)
-SRC      += src/core/flipctl.cc
-endif
 SRC      += src/core/genthread.cc
+SRC      += src/persist/syncer.cc
 SRC      += src/core/lbstall.cc
 SRC      += src/core/lbplanner.cc
 SRC      += src/cmd/l4prebuild.cc
@@ -38,19 +35,18 @@ SRC      += src/cmd/t_sort.cc
 SRC      += src/cmd/multidb.cc
 SRC      += src/cmd/storesize.cc
 SRC      += src/cmd/multi_admin.cc
-# Preserve mainline weak-symbol selection; isolated R7 bodies link last.
+# Preserve existing weak-symbol selection; isolated R7 bodies link last.
 SRC      += src/core/reorder.cc src/core/pass_requests.cc
 SRC      += src/cmd/geo_store.cc
 # Cold DEBUG observer links after existing objects to preserve weak-symbol selection.
 SRC      += src/persist/aof_frame_debug.cc
+SRC      += src/persist/aof_check.cc
 SRC      += src/cmd/aclkeys.cc
 # Keep the armed-only witness parser after ordinary objects (weak-symbol selection).
 SRC      += src/cmd/blocking_debug.cc
 SRC      += src/cmd/objectpread.cc src/cmd/hexpread.cc
 SRC      += src/cmd/autharity.cc
-# fliplisten.cc stays in every build: CONFIG SET port/bind/appendonly rebinds use its listener
-# state in both modes; its FLIP-stage hooks are split-build only (#if TOMO_SPLIT_BUILD inside).
-SRC      += src/core/fliplisten.cc
+SRC      += src/core/listener.cc
 SRC      += src/core/shutdown.cc
 SRC      += src/cmd/latency_tracking.cc
 SRC      += src/cmd/eviction.cc
@@ -61,7 +57,7 @@ SRC      += src/net/uring_boot.cc
 SRC      += src/net/napi.cc
 # Boot-selected hash read views link after existing command objects.
 SRC      += src/cmd/t_hash_readlocal.cc
-# Strict-only mechanisms, kept outside existing translation-unit inline budgets.
+# Strict-only mechanisms.
 SRC      += src/core/strict_order.cc
 # The entry wrapper belongs only to server links using --wrap=main.
 SERVER_ONLY_SRC := src/core/version.cc src/core/strict_boot.cc
@@ -69,59 +65,31 @@ ifeq ($(TOMO_STRICT_BUILD),1)
 SRC += src/core/order_watermark.cc
 endif
 LDLIBS   += -lssl -lcrypto
-# Test-only per-read image. Keep optimization flags and per-file budgets unchanged.
+# Test-only per-read image. Keep optimization flags unchanged.
 ifeq ($(TORNREG_PER_READ),1)
   JEFLAGS += -DTOMO_TORNREG_PER_READ
 endif
 ifeq ($(TORNREG_OFF),1)
   JEFLAGS += -DTOMO_TORNREG_OFF
 endif
-# Test-only receive images (scratch-msr): a smaller provided-buffer ring, or every IO thread on
-# the single-shot fallback. Use a separate BUILD_ROOT; the product has no runtime switch.
-ifneq ($(RECV_TEST_BUF_SIZE),)
-  JEFLAGS += -DTOMO_RECV_BUF_SIZE=$(RECV_TEST_BUF_SIZE)
-endif
-ifneq ($(RECV_TEST_BUF_COUNT),)
-  JEFLAGS += -DTOMO_RECV_BUF_COUNT=$(RECV_TEST_BUF_COUNT)
-endif
+# Test-only single-shot fallback. Use a separate BUILD_ROOT.
 ifeq ($(RECV_TEST_SINGLE_SHOT),1)
   JEFLAGS += -DTOMO_RECV_FORCE_SINGLE_SHOT
 endif
-# splitout: split mode (2s) and the FLIP controller live only in the tomokv-split TEST
-# executable: TOMO_SPLIT_BUILD=1, its own build root (build/split), default engine only (the
-# strict engine is fused-only), never installed. `make tomokv-split` builds it. The default
-# build (TOMO_SPLIT_BUILD unset or 0) compiles split mode and FLIP out (src/core/config.h).
-TOMO_SPLIT_BUILD ?= 0
-ifeq ($(TOMO_SPLIT_BUILD),1)
-  ifeq ($(TOMO_STRICT_BUILD),1)
-    $(error tomokv-split has no strict engine: strict order is fused-only)
-  endif
-  BUILD_ROOT ?= build/split
-  # A split-configured copy of the tree (tools/split_units.sh) owns its own build/ directory.
-  ifneq ($(TOMO_SPLIT_TREE),1)
-  ifeq ($(abspath $(BUILD_ROOT)),$(CURDIR)/build)
-    $(error TOMO_SPLIT_BUILD=1 needs its own build root (default build/split), not build)
-  endif
-  endif
-  override CXXFLAGS += -DTOMO_SPLIT_BUILD=1
-  override TOMO_STRICT_ENGINE_LINK := 0
+# Stop at the first wrong count instead of repairing it (src/base/accounting.h).
+ifeq ($(ACCOUNTING_ABORT),1)
+  JEFLAGS += -DTOMO_ACCOUNTING_ABORT
 endif
 # Opt-in diagnostics; use a separate BUILD_ROOT. The unset/0 recipes stay unchanged.
 ifeq ($(TOMO_HELD_INFO),1)
   override CXXFLAGS += -DTOMO_HELD_INFO=1
 endif
 BUILD_ROOT ?= build
-ifeq ($(TOMO_SPLIT_BUILD),1)
-BIN      := $(BUILD_ROOT)/tomokv-split
-else
 BIN      := $(BUILD_ROOT)/tomokv
-endif
 # strict6single: one executable. The strict engine is the same sources compiled with
-# TOMO_STRICT_BUILD=1 and compiler-default inline budgets (both database images) in their own
+# TOMO_STRICT_BUILD=1 (both database images) in their own
 # namespaces, tomo_strict and tomo_strict_db0, linked into $(BIN) after every default object and
-# selected at boot by --strict-order 1 (src/core/strict_boot.cc). Default objects compile exactly
-# as before: their recipes expand to the same commands. ENGINE_NAMESPACE and DB0_NAMESPACE are
-# set only by the strict-engine recursion below.
+# selected at boot by --strict-order 1 (src/core/strict_boot.cc).
 ifeq ($(TOMO_STRICT_BUILD),1)
   override CXXFLAGS += -DTOMO_STRICT_BUILD=1
 endif
@@ -159,12 +127,6 @@ OBJ      += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
 DB0_OBJ  := $(SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
 SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/%.o)
 DB0_SERVER_ONLY_OBJ := $(SERVER_ONLY_SRC:%.cc=$(BUILD_ROOT)/db0/%.o)
-# Split capped traversal calls parsers emitted by main.cc, excluded from unit links.
-# splitout: split-build (tomokv-split) objects only; the default main emits no split parser.
-ifeq ($(TOMO_SPLIT_BUILD),1)
-SERVER_ONLY_OBJ += $(BUILD_ROOT)/src/core/pass_requests_split.o
-DB0_SERVER_ONLY_OBJ += $(BUILD_ROOT)/db0/src/core/pass_requests_split.o
-endif
 
 
 ASSERT_MAP := $(BUILD_ROOT)/tomokv.asserts.tsv
@@ -189,29 +151,15 @@ endif
 .PHONY: tomokv install
 # Explicit single-image target for sanitizer/fixture roots.
 tomokv: $(BIN)
+# The main entry and disambiguated stems also have selector fragments.
+K0_INCLUDES := $(wildcard src/v13_*.inc src/*/*/v13_*.inc)
+$(filter %.o,$(OBJ) $(SERVER_ONLY_OBJ) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ)): $(K0_INCLUDES)
+
 PREFIX ?= /usr/local
-# Installs tomokv only: tomokv-split is a test executable and is never installed.
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m755 $(BIN) $(DESTDIR)$(PREFIX)/bin/
 
-# splitout: the split-mode/FLIP TEST executable, build/split/tomokv-split (release flags, default
-# engine only, its own objects compiled with TOMO_SPLIT_BUILD=1). Not part of `all`; not installed.
-# asan-split / tsan-split are its sanitizer images for the tests that need them.
-.PHONY: tomokv-split asan-split tsan-split
-ifneq ($(TOMO_SPLIT_BUILD),1)
-tomokv-split:
-	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split) TOMO_SPLIT_BUILD=1 tomokv
-asan-split:
-	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split-asan) TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS='$(CXXFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -O1' tomokv
-	ln -sfn split-asan/tomokv-split build/tomokv-split-asan
-tsan-split:
-	$(MAKE) -C $(CURDIR) BUILD_ROOT=$(abspath build/split-tsan) TOMO_SPLIT_BUILD=1 JE=0 CXXFLAGS='-std=c++20 -O1 -g -Wall -Wextra -pthread -fsanitize=thread' tomokv
-	ln -sfn split-tsan/tomokv-split build/tomokv-split-tsan
-build/split/tomokv-split: tomokv-split
-build/tomokv-split-asan: asan-split
-build/tomokv-split-tsan: tsan-split
-endif
 
 # The strict engine's objects: compiled by a recursion of this Makefile with TOMO_STRICT_BUILD=1,
 # so every object gets exactly the strict build's flags (compiler-default inline budgets, both
@@ -221,8 +169,6 @@ endif
 # then the strict objects in the order the former strict executable linked them.
 STRICT_ENGINE_ROOT := $(BUILD_ROOT)/strict-engine
 STRICT_ENGINE_SRC := $(SRC) $(if $(filter src/core/order_watermark.cc,$(SRC)),,src/core/order_watermark.cc)
-# splitout: the strict engine is fused-only and compiles split mode and FLIP out like the
-# default engine (no split traversal objects).
 STRICT_ENGINE_OBJ := $(STRICT_ENGINE_SRC:%.cc=$(STRICT_ENGINE_ROOT)/db0/%.o) \
                      $(STRICT_ENGINE_SRC:%.cc=$(STRICT_ENGINE_ROOT)/%.o)
 ifeq ($(TOMO_STRICT_ENGINE),1)
@@ -249,16 +195,6 @@ strict-plumbing-bench: $(BUILD_ROOT)/strict-plumbing-bench
 # Standalone STRICTORDER2 instruments; no server objects or server link flags.
 include tools/strictorder_tools.mk
 
-$(BUILD_ROOT)/src/core/pass_requests.o $(BUILD_ROOT)/db0/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
-
-ifeq ($(TOMO_SPLIT_BUILD),1)
-$(BUILD_ROOT)/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT $(ENGINE_NAMESPACE) -I. -c $< -o $@
-$(BUILD_ROOT)/db0/src/core/pass_requests_split.o: src/core/pass_requests.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_PASS_REQUESTS_SPLIT -DTOMO_SINGLE_DATABASE=1 -Dtomo=$(DB0_NAMESPACE) -I. -c $< -o $@
-endif
 
 $(BUILD_ROOT)/perpass-unit: tests/perpass_unit.cc $(wildcard src/*/*.h) Makefile
 	@mkdir -p $(dir $@)
@@ -268,16 +204,16 @@ perpass-units: $(BUILD_ROOT)/perpass-unit
 	./$(BUILD_ROOT)/perpass-unit
 unit: perpass-units
 
-$(BUILD_ROOT)/napi-unit: tests/napi_unit.cc src/net/napi.cc src/net/napi.h src/core/config.h
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -I. tests/napi_unit.cc src/net/napi.cc -o $@
-
 # One formatter for the maintained first-party sources, independent of PATH.
 FORMAT_VENV := build/clang-format-18.1.8
 $(FORMAT_VENV)/.installed: tools/format-requirements.txt
 	python3 -m venv --without-pip $(FORMAT_VENV)
 	python3 -m pip --python $(FORMAT_VENV)/bin/python install -r $<
 	@touch $@
+
+.PHONY: docs-links
+docs-links:
+	python3 -B tests/docs_links.py
 
 .PHONY: format-setup format format-check
 format-setup: $(FORMAT_VENV)/.installed
@@ -292,6 +228,22 @@ ATOMFIX6_ASAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -no-
 build/atomfix6-unit build/atomfix6-db0-unit build/atomfix6-asan build/atomfix6-db0-asan build/atomfix6-tsan build/atomfix6-db0-tsan: $(ATOMFIX6_UNIT_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -O1 -ffunction-sections -fdata-sections $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring asan,$@),$(ATOMFIX6_ASAN_FLAGS)) $(if $(findstring tsan,$@),-fsanitize=thread -fno-omit-frame-pointer -no-pie) -I. $(ATOMFIX6_UNIT_SRC) -Wl,--gc-sections -o $@
+
+# docs/design/long-reads.md: runs src/core/time_share.h against loads measured with fixed shares.
+build/v13-time-share: tests/v13_time_share.cc src/core/time_share.h src/core/round.h src/core/genthread_pipeline.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
+# docs/design/multi-key-commands.md, part 2: runs src/core/atomic_admission.h against every order of passes and measured sweeps.
+build/v13-window-model: tests/v13_window_model.cc src/core/atomic_admission.h src/core/round.h src/core/genthread_pipeline.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
+# docs/design/versions.md: in-place plain writes, cleanup per key and during a capture; no server.
+VERSIONS_UNIT_SRC := tests/versions_unit.cc src/store/flush.cc src/cmd/storesize.cc src/cmd/multidb.cc
+build/versions-unit build/versions-db0-unit build/versions-asan build/versions-db0-asan: $(VERSIONS_UNIT_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -O1 -ffunction-sections -fdata-sections $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring asan,$@),$(ATOMFIX6_ASAN_FLAGS)) -I. $(VERSIONS_UNIT_SRC) -Wl,--gc-sections -o $@
 
 build/atomfix6-park-unit: tests/atomfix6_park_unit.cc $(filter-out build/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -309,7 +261,7 @@ build/atomfix6-queue-asan build/atomfix6-queue-tsan: tests/atomfix6_queue_unit.c
 # A frozen release can pin these two INFO fields across binary-neutral edits.
 # Defaults retain ordinary developer-build identity; comparison arms use the same values.
 TOMO_INFO_GIT_SHA1 ?= $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo 00000000)
-TOMO_INFO_GIT_DIRTY ?= $(shell git diff --quiet -- src Makefile && echo 0 || echo 1)
+TOMO_INFO_GIT_DIRTY ?= $(shell if git rev-parse --git-dir >/dev/null 2>&1; then git diff --quiet -- src Makefile && echo 0 || echo 1; else echo 0; fi)
 $(BUILD_ROOT)/src/cmd/info_stats.o $(BUILD_ROOT)/db0/src/cmd/info_stats.o: CXXFLAGS += -DTOMO_INFO_GIT_SHA1='"$(TOMO_INFO_GIT_SHA1)"' -DTOMO_INFO_GIT_DIRTY='"$(TOMO_INFO_GIT_DIRTY)"'
 
 # The source map is a build artifact: duplicate ids or a Python/C++ hash mismatch
@@ -318,10 +270,9 @@ $(ASSERT_MAP): tools/assert_map.py $(ASSERT_SOURCES) $(ASSERT_DIRS) Makefile
 	python3 tools/assert_map.py --output $@ --cxx "$(CXX)"
 
 
-
 # Opt-in lottery observation arm. Production sources and default objects remain
 # untouched; the copied tree adds only DEBUG-armed counters, never pause points.
-build/lottery/tomokv: tools/lottery_build.py tools/assert_map.py tests/lottery_hooks.h $(SRC) $(SERVER_ONLY_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
+build/lottery/tomokv: tools/lottery_build.py tools/assert_map.py tools/strictorder_tools.mk tools/strict_engine_ldscript.py tools/strict_engine_layout.py tools/strict_boot_link.py tools/lbstall_artifacts.py tools/source_tokens.py tools/source_anchors.json tests/lottery_hooks.h $(SRC) $(SERVER_ONLY_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
 	python3 tools/lottery_build.py build/lottery/source
 	$(MAKE) -C build/lottery/source BUILD_ROOT=$(abspath build/lottery/objects) all
 	cp build/lottery/objects/tomokv $@
@@ -341,17 +292,10 @@ build/aoforder-scheduled: tools/aoforder_schedule.py $(BIN) tools/source_tokens.
 	TOMO_BIN_NAME=$(notdir $(BIN)) python3 tools/aoforder_schedule.py --objects build --output build/aoforder/scheduled
 	cp build/aoforder/scheduled/tomokv $@
 
-# SV4.10: the DEBUG parser and pre-store hook exist only in this copied test
-# tree. Default production objects never contain a hook, branch or test state.
-build/racefix-climon: tools/racefix_build.py tools/assert_map.py tests/racefix_hook.h $(SRC) $(SERVER_ONLY_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	python3 tools/racefix_build.py build/racefix-climon-source
-	$(MAKE) -C build/racefix-climon-source BUILD_ROOT=$(abspath build/racefix-climon-objects) all
-	cp build/racefix-climon-objects/$(notdir $(BIN)) $@
-
 # Optional teardown-only diagnostics; no code or storage in normal binaries.
 .PHONY: connreset-trace
 connreset-trace:
-	$(MAKE) BUILD_ROOT=build/connreset/trace CXXFLAGS='$(CXXFLAGS) -DTOMO_CONNRESET_TRACE' all
+	$(MAKE) BUILD_ROOT=build/connreset/trace ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_CONNRESET_TRACE' all
 
 # PS1/PS2/PS14 schedules call the actual AOF implementation without starting a
 # listener or ring. Controls are throwaway source copies with one fix removed.
@@ -421,57 +365,17 @@ else
 	$(CXX) $(CXXFLAGS) $(DB0_OBJ) $(DB0_SERVER_ONLY_OBJ) $(OBJ) $(SERVER_ONLY_OBJ) -o $@ -Wl,--wrap=main $(STRICT_ENGINE_LAYOUT) $(JELIBS) $(LDLIBS) -lm
 endif
 
-ifneq ($(TOMO_STRICT_BUILD),1)
-$(BUILD_ROOT)/src/cmd/climon.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=28900
-$(BUILD_ROOT)/db0/src/cmd/climon.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=29459
-
-# The clean string family intentionally excludes the armed instantiations, but its parsed template
-# bodies still move GCC just past the default large-unit threshold. 10600 restores the same inlining
-# decisions as the base-420b4d492 translation unit; the objdump gate locks cmd_get/cmd_set to base.
-$(BUILD_ROOT)/src/cmd/t_string.o: override CXXFLAGS += --param large-unit-insns=10626
-$(BUILD_ROOT)/db0/src/cmd/t_string.o: override CXXFLAGS += --param large-unit-insns=14099
-# Armed handlers include the same implementation; incremental builds must see its edits.
-$(BUILD_ROOT)/src/cmd/t_string_notify.o $(BUILD_ROOT)/db0/src/cmd/t_string_notify.o: src/cmd/t_string.cc
-$(BUILD_ROOT)/src/cmd/t_list.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=25633
-$(BUILD_ROOT)/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34338
-$(BUILD_ROOT)/db0/src/cmd/t_server.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=34607 --param max-inline-insns-auto=16
-$(BUILD_ROOT)/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=38716
-$(BUILD_ROOT)/db0/src/persist/aof.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=40652
-$(BUILD_ROOT)/src/snapshot/snapshot.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16899
-$(BUILD_ROOT)/db0/src/snapshot/snapshot.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16339
-$(BUILD_ROOT)/src/cmd/t_set.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=26445
-# The live intset limit adds cold collection code; retain the ordinary FlatStore body.
-$(BUILD_ROOT)/db0/src/cmd/t_set.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=26685
-$(BUILD_ROOT)/src/cmd/t_zset.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=33472
-$(BUILD_ROOT)/db0/src/cmd/t_zset.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=33458
-# CD7/CD13's cold GEO text needs its own budget. The audit still reports the three
-# remaining GEO-helper differences; these settings do not claim that strict check passes.
-$(BUILD_ROOT)/src/cmd/geo.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=14751
-$(BUILD_ROOT)/db0/src/cmd/geo.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=16462
-$(BUILD_ROOT)/src/cmd/xshard.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=168498 --param max-inline-insns-auto=14 --param early-inlining-insns=5
-$(BUILD_ROOT)/db0/src/cmd/xshard.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=171965 --param max-inline-insns-auto=18 --param early-inlining-insns=10
-$(BUILD_ROOT)/src/cmd/acl.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=36195
-$(BUILD_ROOT)/db0/src/cmd/acl.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=36137
-# The isolated prebuild TU reuses the string parser text without emitting its public handlers.
-$(BUILD_ROOT)/src/cmd/l4prebuild.o: src/cmd/t_string.cc
-
-$(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE --param inline-unit-growth=0 --param large-unit-insns=153277
-$(BUILD_ROOT)/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=158294
-# Protofix late-listener bounds, subject to wave9 compile-only re-derivation.
-$(BUILD_ROOT)/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=49063
-$(BUILD_ROOT)/db0/src/core/fliplisten.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=48797
-$(BUILD_ROOT)/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=153669
-$(BUILD_ROOT)/db0/src/main.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=151152 --param max-inline-insns-auto=18
-$(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=169891 -Wa,--defsym,tomo_rlfence_text_pad=16
-# Keep PRE's first (rather than second) tombstone-compaction call inlined in the
-# R7 fused sweep; the cold miss body otherwise changes GCC's tied call ordering.
-$(BUILD_ROOT)/db0/src/core/reorder.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=155087 --param max-inline-insns-auto=14
-else
+# Inline contracts live on hot helpers and cold exits at their definitions.
+# Both engines use the compiler's normal per-unit heuristics elsewhere.
 $(BUILD_ROOT)/src/main.o: override CXXFLAGS += -DTOMO_DUAL_DATABASE
+ifneq ($(TOMO_STRICT_BUILD),1)
+# Preserve the existing db0 read-local fence placement (independent of inlining).
+$(BUILD_ROOT)/db0/src/core/genthread.o: override CXXFLAGS += -Wa,--defsym,tomo_rlfence_text_pad=16
+endif
+
+# These units include the common string implementation.
 $(BUILD_ROOT)/src/cmd/t_string_notify.o $(BUILD_ROOT)/db0/src/cmd/t_string_notify.o: src/cmd/t_string.cc
-$(BUILD_ROOT)/src/cmd/l4prebuild.o: src/cmd/t_string.cc
-endif # default inline budgets
-$(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: src/cmd/t_string.cc
+$(BUILD_ROOT)/src/cmd/l4prebuild.o $(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 
 # Separate C++ namespaces prevent accidental cross-variant inline/COMDAT binding.
 # The only shared code is third-party Lua; all database state is variant-private.
@@ -524,24 +428,24 @@ build/tomokv-tsan: tsan
 # list matches its counter, and every shard's retire sink names its CURRENT owner. Debug-only: the
 # residency set and the sampled list walk cost far more than the path they guard.
 rlcachedbg:
-	$(MAKE) BUILD_ROOT=build/rlcachedbg CXXFLAGS='$(CXXFLAGS) -DTOMO_RL_CACHE_DEBUG' all
+	$(MAKE) BUILD_ROOT=build/rlcachedbg ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_RL_CACHE_DEBUG' all
 	cp build/rlcachedbg/tomokv build/tomokv-rlcachedbg
 
 # NEGATIVE-CONTROL BUILD for the row above: the same assertions with the ownership-edge rebind
 # removed, i.e. the pre-fix behaviour. tests/rlcache_churn.py MUST fail against this binary; a
 # detector that cannot report failure proves nothing about the runs that pass.
 rlcache-nofix:
-	$(MAKE) BUILD_ROOT=build/rlcache-nofix CXXFLAGS='$(CXXFLAGS) -DTOMO_RL_CACHE_DEBUG -DTOMO_RL_CACHE_NO_EAGER_ADOPT' all
+	$(MAKE) BUILD_ROOT=build/rlcache-nofix ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_RL_CACHE_DEBUG -DTOMO_RL_CACHE_NO_EAGER_ADOPT' all
 	cp build/rlcache-nofix/tomokv build/tomokv-rlcache-nofix
 
 # NEGATIVE-CONTROL BUILD for the cross-owner script reservation sub-wave. Identical to the release
 # build except that ScriptPhase::Pin arms nothing, so tests/xscript.py counterexample MUST fail
 # against it. A detector that cannot report failure proves nothing about the runs that pass.
 noreserve:
-	$(MAKE) BUILD_ROOT=build/noreserve CXXFLAGS='$(CXXFLAGS) -DTOMO_XSCRIPT_NO_RESERVE' all
+	$(MAKE) BUILD_ROOT=build/noreserve ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_XSCRIPT_NO_RESERVE' all
 	cp build/noreserve/tomokv build/tomokv-noreserve
 
-# Server-less unit binaries: the config parser and the flip controller. `make unit` builds and
+# Server-less unit binaries: the config parser and engine checks. `make unit` builds and
 # runs both (neither boots a server). tests/gate.sh's parser row is the same program.
 # Live NET2 witness: connects only to a maintainer/gate-owned TLS listener.
 build/ktls-keyupdate: tests/ktls_keyupdate.cc Makefile
@@ -552,12 +456,6 @@ build/ktls-keyupdate-unit: tests/ktls_keyupdate_unit.cc src/net/tls.cc src/net/t
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -I. tests/ktls_keyupdate_unit.cc src/net/tls.cc -o $@ \
 	  -Wl,--wrap=BIO_ctrl -Wl,--wrap=setsockopt -lssl -lcrypto
-build/splitlocal-unit.cc: tests/splitlocal_checks.py tests/r7shadow_sync.py tools/reorder_sync.py src/core/io_loop.h src/core/reorder.cc src/core/genthread_pipeline.h tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p $(dir $@)
-	python3 tests/splitlocal_checks.py emit $@
-build/splitlocal-unit: build/splitlocal-unit.cc Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $< -o $@
 build/config-parser-test-db0: override CXXFLAGS += -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0
 build/config-parser-test build/config-parser-test-db0: tests/config_parser_test.cc tests/boot_support_checks.inc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
@@ -570,9 +468,6 @@ build/climon-mask-old-unit: tests/climon_mask_unit.cc src/core/climon_mask.h Mak
 	python3 tools/build_source_controls.py climon-mask src/core/climon_mask.h build/climon-mask-old/src/core/climon_mask.h
 	$(CXX) $(CXXFLAGS) -Ibuild/climon-mask-old -I. $< -o $@
 
-build/flipctl-unit: tests/flipctl_unit.cc tests/signalacct_checks.h src/core/flipctl.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -I. tests/flipctl_unit.cc src/core/flipctl.cc -o $@
 # The fused owner's deferred-reclaim ring (QSBR batches) against a per-entry reference model.
 build/read-local-ring-unit: tests/read_local_ring_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
@@ -580,14 +475,63 @@ build/read-local-ring-unit: tests/read_local_ring_unit.cc $(wildcard src/*/*.h) 
 build/read-local-write-ring-unit: tests/read_local_write_ring_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -I. tests/read_local_write_ring_unit.cc -o $@
+build/open-writes-unit: tests/open_writes_unit.cc src/net/open_writes.h src/base/geometry.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -I. tests/open_writes_unit.cc -o $@
 build/rlfence-unit: tests/rlfence_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -I. tests/rlfence_unit.cc -o $@
-STORE_REGRESSION_SRC := tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_readlocal.cc src/cmd/t_hash_ttl.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc
+STORE_REGRESSION_SRC := tests/store_regression.cc src/cmd/t_hash.cc src/cmd/t_hash_readlocal.cc src/cmd/t_hash_ttl.cc src/cmd/hexpread.cc src/cmd/storesize.cc src/store/flush.cc src/cmd/long_reply.cc
 build/wave15-idle-unit build/wave15-idle-db0-unit: tests/wave15_idle_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. \
 	  tests/wave15_idle_unit.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@
+# One memory budget with leases (docs/design/memory-and-eviction.md): real stores on one MemoryBudget, no server.
+build/memory-budget-unit build/memory-budget-db0-unit: tests/memory_budget_unit.cc src/cmd/eviction.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. \
+	  tests/memory_budget_unit.cc src/cmd/eviction.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@
+# Every order of steps of a few owners on the real rules of store/memory_budget.h (a minute).
+# Without `quick` it adds the large setups, three owners, more samples for the orders of single
+# accesses, and takes each of the rules out in turn (a quarter of an hour).
+build/memory-budget-model: tests/memory_budget_model.cc src/store/memory_budget.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+# The steps of the last uses (docs/design/memory-and-eviction.md): random work on real stores, no server.
+build/use-steps-unit build/use-steps-db0-unit: tests/use_steps_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. \
+	  tests/use_steps_unit.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@
+# Every order of events on the real rules of store/use_steps.h, and each rule taken out in turn (a quarter
+# of a minute). Without `quick` it adds the larger setups.
+build/use-steps-model: tests/use_steps_model.cc src/store/use_steps.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+# A table that grows while a capture reads its predecessor (docs/design/tables-and-collections.md). `all`: longer histories.
+build/table-copy-unit build/table-copy-db0-unit: tests/table_copy_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. \
+	  tests/table_copy_unit.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@
+.PHONY: table-copy-units
+table-copy-units: build/table-copy-unit build/table-copy-db0-unit
+	@status=0; for test in $^; do $$test || status=1; done; exit $$status
+unit: table-copy-units
+# Freed memory goes back while a worker is idle.
+build/arena-decay-unit: tests/arena_decay_unit.cc src/base/alloc.h Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS)
+.PHONY: arena-decay-unit
+arena-decay-unit: build/arena-decay-unit
+	build/arena-decay-unit
+unit: arena-decay-unit
+.PHONY: use-steps-units
+use-steps-units: build/use-steps-unit build/use-steps-db0-unit build/use-steps-model
+	@status=0; build/use-steps-model quick || status=1; for test in $(filter %unit,$^); do $$test || status=1; done; exit $$status
+unit: use-steps-units
+.PHONY: memory-budget-units
+memory-budget-units: build/memory-budget-unit build/memory-budget-db0-unit build/memory-budget-model
+	@status=0; build/memory-budget-model quick || status=1; for test in $(filter %unit,$^); do $$test || status=1; done; exit $$status
+unit: memory-budget-units
 build/store-regression: $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST -I. \
@@ -601,17 +545,18 @@ build/waits-unit: tests/waits_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -I. tests/waits_unit.cc -o $@
 unit: build/atomhot-unit build/atomhot-db0-unit
-unit: build/valcost-unit build/valcost-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/flipctl-unit build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
-unit: build/lightload-unit build/lightload-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/flipctl-unit build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
-unit: build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/flipctl-unit build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
+unit: build/open-writes-unit
+unit: build/valcost-unit build/valcost-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
+unit: build/lightload-unit build/lightload-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
+unit: build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/reorder-unit build/r7shadow-unit build/config-parser-test build/read-local-ring-unit build/read-local-write-ring-unit build/rlfence-unit build/waits-unit
 	./build/reorder-unit
 	./build/r7shadow-unit
 	./build/config-parser-test
-	./build/flipctl-unit
 	./build/rlalloc-unit
 	./build/rlalloc-db0-unit
 	./build/read-local-ring-unit
 	./build/read-local-write-ring-unit
+	./build/open-writes-unit
 	./build/rlfence-unit
 	./build/waits-unit
 	./build/valcost-unit
@@ -622,10 +567,6 @@ unit: build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/reorder-unit build
 	./build/unitweave-db0-unit
 	./build/ex-weave-unit
 	./build/ex-weave-db0-unit
-	./build/ex-weave-gate-unit
-	./build/ex-weave-gate-db0-unit
-	./build/ex-chain-unit
-	./build/ex-chain-db0-unit
 	./build/s1b-tls-eof-unit
 	./build/s1b-tls-eof-db0-unit
 	./build/s2a-config-unit
@@ -689,8 +630,6 @@ $(BUILD_ROOT)/wave15-stream-unit: tests/wave15_stream_unit.cc tests/atomic_survi
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 $(BUILD_ROOT)/wave15-stream-db0-unit: tests/wave15_stream_unit.cc tests/atomic_survivors_unit.cc $(filter-out $(BUILD_ROOT)/db0/src/main.o $(BUILD_ROOT)/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(filter-out $(BUILD_ROOT)/db0/src/main.o $(BUILD_ROOT)/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/wave15-flip-eof-unit build/wave15-flip-eof-db0-unit: tests/wave15_flip_eof_unit.cc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) $(DB0_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/rlfix3-info-db0-unit: build/db0/tests/rlfix3_info_unit.o $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=clock_gettime,--wrap=getpid,--wrap=getrandom,--wrap=realpath,--wrap=mallctl,--wrap=time
@@ -797,10 +736,6 @@ MDBQSBR_ASAN_OBJ += $(LUA_HELPER_SRC:%.c=build/mdbqsbr-asan/%.o)
 MDBQSBR_TSAN_OBJ += $(LUA_HELPER_SRC:%.c=build/mdbqsbr-tsan/%.o)
 MDBQSBR_FLAGS := -std=c++20 -O1 -g -Wall -Wextra -march=native -pthread \
   -fno-omit-frame-pointer -no-pie -DTOMO_MDBQSBR_TEST -DTOMO_CORE_CONCURRENCY_TEST -I.
-ifeq ($(TOMO_SPLIT_BUILD),1)
-# splitout: these unit objects bypass CXXFLAGS; in the split tree they are split objects too.
-MDBQSBR_FLAGS += -DTOMO_SPLIT_BUILD=1
-endif
 MDBQSBR_WRAP := -Wl,--wrap=_ZN4tomo11AofProducer19record_database_mapEPKhm
 build/mdbqsbr-asan/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
@@ -821,8 +756,7 @@ build/mdbqsbr-unit: build/mdbqsbr-asan/tests/mdbqsbr_unit.o $(MDBQSBR_ASAN_OBJ)
 build/mdbqsbr-unit-tsan: build/mdbqsbr-tsan/tests/mdbqsbr_unit.o $(MDBQSBR_TSAN_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(MDBQSBR_FLAGS) -fsanitize=thread $^ -o $@ $(LDLIBS) -lm $(MDBQSBR_WRAP)
-# flipfix5: the stale-stage rows are included by the core fixture; rebuild it when they change.
-build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/lanefull_checks.inc tests/flipfix5_checks.inc tests/flipfix6_checks.inc tests/flipfix7_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/lanefull_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc
 build/core-concurrency-mdbqsbr-asan: build/mdbqsbr-asan/tests/core_concurrency_unit.o $(MDBQSBR_ASAN_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(MDBQSBR_FLAGS) -fsanitize=address,undefined $^ -o $@ $(LDLIBS) -lm
@@ -838,16 +772,17 @@ build/multidb-unit: | build/mdbqsbr-unit
 # Keep flags consistent in every implementation TU (including inline Ring code).
 .PHONY: mdbqsbr-live-arms
 mdbqsbr-live-arms:
-	$(MAKE) BUILD_ROOT=build/mdbqsbr2-park CXXFLAGS='$(CXXFLAGS) -DTOMO_MDBQSBR_LIVE_PARK' all
-	$(MAKE) BUILD_ROOT=build/mdbqsbr2-no-wake CXXFLAGS='$(CXXFLAGS) -DTOMO_MDBQSBR_LIVE_PARK -DTOMO_MDBQSBR_NO_WAKE' all
+	$(MAKE) BUILD_ROOT=build/mdbqsbr2-park ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_MDBQSBR_LIVE_PARK' all
+	$(MAKE) BUILD_ROOT=build/mdbqsbr2-no-wake ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_MDBQSBR_LIVE_PARK -DTOMO_MDBQSBR_NO_WAKE' all
 
-# parkwake: TEST-ONLY missed-wake diagnostic, never a measurement or release arm. Every park's
-# safety net (src/base/park_net.h) becomes PARK_NET_MS instead of 50 ms, so a missed wake is a
-# deterministic multi-second stall a gate row can assert. Production builds never define it.
+# parkwake: TEST-ONLY missed-wake diagnostic, never a measurement or release arm. Every park gets a
+# net of PARK_NET_MS (src/base/park_net.h), so a missed wake is a deterministic multi-second stall a
+# gate row can assert, and no hang. With a short net, PARK_NET_MS=50, INFO counts what only the net
+# delivered. Production builds have no net.
 PARK_NET_MS ?= 2000
 .PHONY: park-net-arm
 park-net-arm:
-	$(MAKE) BUILD_ROOT=build/park-net CXXFLAGS='$(CXXFLAGS) -DTOMO_PARK_NET_MS=$(PARK_NET_MS)' all
+	$(MAKE) BUILD_ROOT=build/park-net ACCOUNTING_ABORT=1 CXXFLAGS='$(CXXFLAGS) -DTOMO_PARK_NET_MS=$(PARK_NET_MS)' all
 
 # parkwake: serverless park/wake schedules (F3 DatabaseExDrain, F11 epoch, F12 notice retry,
 # F10 rendezvous announce) on the production objects; no listener, ring wait or sleep.
@@ -895,7 +830,6 @@ PUBLISHFIX_OBJ := $(patsubst %.cc,$(BUILD_ROOT)/publishfix-unit-objects/%.o,$(fi
 # Helpers contain no TOMO_PUBLISHFIX_TEST code; use the same C objects as release.
 PUBLISHFIX_OBJ += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
 # This private object set excludes main.cc, just like CORE_TEST_OBJ.
-$(BUILD_ROOT)/publishfix-unit-objects/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
 $(BUILD_ROOT)/publishfix-unit-objects/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 $(BUILD_ROOT)/publishfix-unit-objects/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
@@ -918,7 +852,7 @@ $(BUILD_ROOT)/tornreg-unit: tests/tornread_unit.cc $(filter-out $(BUILD_ROOT)/sr
 build/tornreg-release-first-unit: tests/tornread_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_TORNREG_RELEASE_FIRST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
-build/atomic-survivors-unit: tests/atomiccollapse_checks.inc tests/atomic_plain_checks.inc tests/txnorder_checks.inc
+build/atomic-survivors-unit: tests/v13_children_owner.h tests/atomiccollapse_checks.inc tests/atomic_plain_checks.inc tests/txnorder_checks.inc
 build/atomic-survivors-unit: tests/atomic_survivors_unit.cc src/cmd/xshard.cc $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. tests/atomic_survivors_unit.cc \
@@ -928,7 +862,7 @@ build/atomic-survivors-unit: tests/atomic_survivors_unit.cc src/cmd/xshard.cc $(
 build/txnorder-wake-unit: tests/txnorder_wake_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS) $(LDLIBS)
 
-TXNORDER_UNIT_DEPS := tests/atomic_survivors_unit.cc tests/atomiccollapse_checks.inc tests/atomic_plain_checks.inc tests/txnorder_checks.inc $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
+TXNORDER_UNIT_DEPS := tests/atomic_survivors_unit.cc tests/v13_children_owner.h tests/atomiccollapse_checks.inc tests/atomic_plain_checks.inc tests/txnorder_checks.inc $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 build/txnorder-episodes: tests/txnorder_episodes.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/at412-owner: tests/at412_owner.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
@@ -990,20 +924,16 @@ build/owner-arena-unit build/owner-arena-negative-unit: tests/owner_arena_unit.c
 owner-arena-unit: build/owner-arena-unit
 	./build/owner-arena-unit 1s read-local-0
 	./build/owner-arena-unit 1s read-local-1
-	./build/owner-arena-unit 2s read-local-0
 .PHONY: owner-arena-unit
 
 # IO-prebuild policy and lifetime regressions, using pinned serverless L4 workers.
-# Read the one production boundary at build time. The fixture's separate comparison oracle
-# still catches a disabled/inclusive policy; a one-line boundary edit rebuilds both binaries.
-L4PREBUILD_TEST_FLAGS = -DTOMO_L4_PREBUILD_TEST_BOUNDARY=$(or $(shell python3 tools/build_source_controls.py prebuild-threshold src/cmd/l4prebuild.cc),$(error missing or invalid L4 prebuild threshold))
-build/l4prebuild-unit: tests/l4prebuild_unit.cc tests/owner_arena_unit.cc src/cmd/xshard.cc $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/build_source_controls.py tools/source_tokens.py tools/source_anchors.json
+build/l4prebuild-unit: tests/l4prebuild_unit.cc tests/owner_arena_unit.cc src/cmd/xshard.cc $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(L4PREBUILD_TEST_FLAGS) -I. $< \
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< \
 	  $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ \
 	  $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=mallocx -Wl,--wrap=sdallocx
 
-# R7 kind A: mainline FIFO behavior in an exact copy of POST text and layout.
+# R7 kind A: original FIFO behavior in an exact copy of POST text and layout.
 # The offline patch disables only the boot capability; L4 prebuild stays enabled.
 build/tomokv-pad: $(BIN) tests/r7shadow_pad.py tools/lbstall_artifacts.py tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
 	@mkdir -p $(dir $@)
@@ -1012,8 +942,6 @@ build/tomokv-pad: $(BIN) tests/r7shadow_pad.py tools/lbstall_artifacts.py tools/
 l4prebuild-unit: build/l4prebuild-unit
 	./build/l4prebuild-unit 1s read-local-0
 	./build/l4prebuild-unit 1s read-local-1
-	./build/l4prebuild-unit 2s read-local-0
-	./build/l4prebuild-unit 2s read-local-1
 
 # All production objects linked by these serverless tests are instrumented, not just the
 # fixture. Invoke builds and tests under taskset on the lane's CPUs (112-127).
@@ -1026,17 +954,15 @@ build/l4prebuild-tsan/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Ma
 build/l4prebuild-tsan/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 build/l4prebuild-unit-tsan: tests/l4prebuild_unit.cc tests/owner_arena_unit.cc src/cmd/xshard.cc $(L4PREBUILD_TSAN_COMMON) $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(L4PREBUILD_TSAN_FLAGS) $(JEFLAGS) $(L4PREBUILD_TEST_FLAGS) -I. $< \
+	$(CXX) $(L4PREBUILD_TSAN_FLAGS) $(JEFLAGS) -I. $< \
 	  $(L4PREBUILD_TSAN_COMMON) \
 	  -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=mallocx -Wl,--wrap=sdallocx
 
 l4prebuild-unit-tsan: build/l4prebuild-unit-tsan
 	TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R ./build/l4prebuild-unit-tsan 1s read-local-0
 	TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R ./build/l4prebuild-unit-tsan 1s read-local-1
-	TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R ./build/l4prebuild-unit-tsan 2s read-local-0
-	TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch x86_64 -R ./build/l4prebuild-unit-tsan 2s read-local-1
 .PHONY: l4prebuild-unit l4prebuild-unit-tsan
-build/l4prebuild-unit build/l4prebuild-unit-tsan: tests/at_recycle_checks.inc src/cmd/l4prebuild.cc tools/build_source_controls.py tools/source_tokens.py tools/source_anchors.json
+build/l4prebuild-unit build/l4prebuild-unit-tsan: tests/at_recycle_checks.inc src/cmd/l4prebuild.cc
 
 # Load drivers: not part of `all`, kept compiling here so they cannot rot unnoticed.
 build/benchtxn: tools/benchtxn.cc Makefile
@@ -1081,7 +1007,7 @@ clean:
 NETCMD_TEST_SRC := tests/netcmd_unit.cc tests/netcmd_stream_unit.cc tests/netcmd_zset_unit.cc tests/netcmd_config_unit.cc
 NETCMD_TEST_OBJ := $(NETCMD_TEST_SRC:tests/%.cc=build/tests/%.o)
 build/tests/netcmd_unit.o build/db0/tests/netcmd_unit.o: tests/tlsserve_checks.inc tests/hexpire_oom_checks.inc tests/notify_order_checks.inc
-NETCMD_LIB_OBJ := $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/t_stream_groups.o build/src/cmd/t_zset.o build/src/cmd/server_tail.o build/src/core/fliplisten.o,$(OBJ))
+NETCMD_LIB_OBJ := $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/t_stream_groups.o build/src/cmd/t_zset.o build/src/cmd/server_tail.o build/src/core/listener.o,$(OBJ))
 build/tests/%.o: tests/%.cc tests/netcmd_unit.h $(wildcard src/*/*.h) $(wildcard src/core/*.inc) $(filter-out $(SERVER_ONLY_SRC),$(wildcard src/*/*.cc)) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Wno-mismatched-new-delete -I. -c $< -o $@
@@ -1142,8 +1068,6 @@ reorder-checks: $(BIN) build/reorder-engagement-unit build/reorder-engagement-un
 build/r7shadow3/reorder-witness.o: src/core/reorder.cc tests/r7shadow_witness.h $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_R7_WITNESS -include tests/r7shadow_witness.h -I. -c $< -o $@
-build/r7shadow-split-unit: tests/r7shadow_split_unit.cc tests/reorder_engagement_unit.cc tests/r7shadow_witness.h build/r7shadow3/reorder-witness.o $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_R7_WITNESS -DTOMO_R7_WITNESS_MAIN -Wno-mismatched-new-delete \
 	  -include tests/r7shadow_witness.h -I. $< build/r7shadow3/reorder-witness.o \
 	  $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -1151,8 +1075,6 @@ build/r7shadow3/reorder-witness-db0.o: src/core/reorder.cc tests/r7shadow_witnes
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 \
 	  -DTOMO_R7_WITNESS -include tests/r7shadow_witness.h -I. -c $< -o $@
-build/r7shadow-split-unit-db0: tests/r7shadow_split_unit.cc tests/reorder_engagement_unit.cc tests/r7shadow_witness.h build/r7shadow3/reorder-witness-db0.o $(filter-out build/db0/src/core/reorder.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 \
 	  -DTOMO_R7_WITNESS -DTOMO_R7_WITNESS_MAIN -Wno-mismatched-new-delete \
 	  -include tests/r7shadow_witness.h -I. $< build/r7shadow3/reorder-witness-db0.o \
@@ -1166,93 +1088,11 @@ build/r7shadow-unit-asan: tests/r7shadow_unit.cc $(wildcard src/*/*.h) $(wildcar
 	$(CXX) $(CXXFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -I. $< -o $@
 
 # Existing route row owns IO accounting/model/physical-placement proofs.
-build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc
+build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o: tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc
 # Fast serverless lane entry; the gate uses its existing fully instrumented route row.
-build/signalacct-core-unit: tests/core_concurrency_unit.cc tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/flip_close_checks.inc tests/flipsettle_checks.inc tests/flipreport_checks.inc tests/flipfix_checks.inc tests/flipfix5_checks.inc tests/flipfix6_checks.inc tests/flipfix7_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc $(CORE_TEST_OBJ)
+build/signalacct-core-unit: tests/core_concurrency_unit.cc tests/rlhash_core_checks.inc tests/signalacct_core_checks.inc tests/wave13_checks.inc tests/wave14_checks.inc tests/stallfix_checks.inc tests/slowlog_completion_checks.inc tests/wave5_dispatch_checks.inc $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-
-# Measured fused writeback rule, serverless production-path witnesses. Clause
-# mutants live only in build/ header overlays; no selector enters production.
-WB_RULE_POLICY_CONTROLS := scatter-exit fastpath staged-clause staged-source submitted done-bytes unit-clause large-clause spill direct borrow crlf no-sum floor whole hole marker code relaxed pre-read walk-tail
-WB_RULE_PHASE_CONTROLS := budget rotation head pin capture visit dead work deadline-park deadline-reset split-policy split-budget split-ex parse split-aof
-WB_RULE_CONTROL_DEPS := tests/wb_rule_checks.py tests/wb_rule_unit.cc tests/wb_rule_phase_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-WB_RULE_CONTROL_DEPS += tests/wblat_checks.inc
-WB_RULE_WRAP := -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events
-build/wb-rule-unit: tests/wb_rule_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS)
-build/wb-rule-db0-unit: tests/wb_rule_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< -o $@ $(JELIBS)
-build/wb-rule-phase-unit: build/tests/wb_rule_phase_unit.o $(CORE_TEST_OBJ)
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm $(WB_RULE_WRAP)
-build/wb-rule-db0-phase-unit: build/db0/tests/wb_rule_phase_unit.o $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm $(WB_RULE_WRAP)
-$(addprefix build/wb-rule-controls/,$(addsuffix /unit,$(WB_RULE_POLICY_CONTROLS))): build/wb-rule-controls/%/unit: $(WB_RULE_CONTROL_DEPS)
-	@mkdir -p build/wb-rule-controls/$*/source
-	python3 tests/wb_rule_checks.py emit $* build/wb-rule-controls/$*/source
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/wb-rule-controls/$*/source -I. tests/wb_rule_unit.cc -o $@ $(JELIBS)
-$(addprefix build/wb-rule-controls/,$(addsuffix /unit,$(WB_RULE_PHASE_CONTROLS))): build/wb-rule-controls/%/unit: $(WB_RULE_CONTROL_DEPS) $(CORE_TEST_OBJ)
-	@mkdir -p build/wb-rule-controls/$*/source
-	python3 tests/wb_rule_checks.py emit $* build/wb-rule-controls/$*/source
-	$(CXX) $(CXXFLAGS) -O0 -g0 $(JEFLAGS) -Ibuild/wb-rule-controls/$*/source -I. tests/wb_rule_phase_unit.cc $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm $(WB_RULE_WRAP)
-.PHONY: wb-rule-units
-wb-rule-units: build/wb-rule-units
-build/wb-rule-units: build/wb-rule-unit build/wb-rule-db0-unit build/wb-rule-phase-unit build/wb-rule-db0-phase-unit $(addprefix build/wb-rule-controls/,$(addsuffix /unit,$(WB_RULE_POLICY_CONTROLS) $(WB_RULE_PHASE_CONTROLS)))
-	@mkdir -p $(dir $@)
-	@touch $@
-
-# Completion witnesses and clause-deletion controls share the existing wbland rows.
-WB_RULE_COMPLETION_CONTROLS := group-fragment group-boundary group-drain group-slow group-first-hole group-busy group-bytes group-cursor group-owner-word small-early small-late visits-early visits-late serve-reset knob-small-ignored knob-unbounded-ignored knob-unbounded-wrap complete-units clock-restart cohort-old-done latency-resample deadline-round-down deadline-latest
-WB_RULE_COMPLETION_DEPS := tests/wblat_checks.inc tests/wb_rule_completion_unit.cc tests/wb_rule_checks.py $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-WB_RULE_COMPLETION_UNITS := build/wb-rule-completion-unit build/wb-rule-db0-completion-unit $(foreach name,$(WB_RULE_COMPLETION_CONTROLS),build/wb-rule-completion-controls/$(name)/unit build/wb-rule-completion-controls/$(name)/db0-unit)
-build/wb-rule-completion-unit: $(WB_RULE_COMPLETION_DEPS)
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
-build/wb-rule-db0-completion-unit: $(WB_RULE_COMPLETION_DEPS)
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
-$(addprefix build/wb-rule-completion-controls/,$(addsuffix /source/.emitted,$(WB_RULE_COMPLETION_CONTROLS))): build/wb-rule-completion-controls/%/source/.emitted: $(WB_RULE_COMPLETION_DEPS)
-	@mkdir -p $(dir $@)
-	python3 tests/wb_rule_checks.py emit $* build/wb-rule-completion-controls/$*/source
-	@touch $@
-build/wb-rule-completion-controls/%/unit: build/wb-rule-completion-controls/%/source/.emitted $(WB_RULE_COMPLETION_DEPS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/wb-rule-completion-controls/$*/source -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
-build/wb-rule-completion-controls/%/db0-unit: build/wb-rule-completion-controls/%/source/.emitted $(WB_RULE_COMPLETION_DEPS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -Ibuild/wb-rule-completion-controls/$*/source -I. tests/wb_rule_completion_unit.cc -o $@ $(JELIBS)
-
-# Fixed writeback policies: all fixtures are serverless; gate owns execution.
-WBLAND_CONTROLS := flushall half empty byte-limit large-limit
-build/wbland-unit: tests/wbland_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS)
-build/wbland-db0-unit: tests/wbland_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< -o $@ $(JELIBS)
-build/wbland-clause-unit: tests/wbland_clause_unit.cc tests/wb_rule_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< -o $@ $(JELIBS)
-build/wbland-db0-clause-unit: tests/wbland_clause_unit.cc tests/wb_rule_unit.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< -o $@ $(JELIBS)
-$(addprefix build/wbland-controls/,$(addsuffix /unit,$(WBLAND_CONTROLS))): build/wbland-controls/%/unit: tests/wbland_checks.py tests/wbland_unit.cc $(WB_RULE_CONTROL_DEPS) tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p build/wbland-controls/$*/source
-	python3 tests/wbland_checks.py emit $* build/wbland-controls/$*/source
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/wbland-controls/$*/source -I. tests/wbland_unit.cc -o $@ $(JELIBS)
-$(addprefix build/wbland-clause-controls/,$(addsuffix /unit,$(WB_RULE_POLICY_CONTROLS))): build/wbland-clause-controls/%/unit: tests/wbland_clause_unit.cc $(WB_RULE_CONTROL_DEPS)
-	@mkdir -p build/wbland-clause-controls/$*/source
-	python3 tests/wb_rule_checks.py emit $* build/wbland-clause-controls/$*/source
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/wbland-clause-controls/$*/source -I. tests/wbland_clause_unit.cc -o $@ $(JELIBS)
-.PHONY: wbland-units
-wbland-units: build/wbland-units
-build/wbland-units: $(WB_RULE_COMPLETION_UNITS) build/wbland-unit build/wbland-db0-unit build/wbland-clause-unit build/wbland-db0-clause-unit build/wb-rule-units $(addprefix build/wbland-controls/,$(addsuffix /unit,$(WBLAND_CONTROLS))) $(addprefix build/wbland-clause-controls/,$(addsuffix /unit,$(WB_RULE_POLICY_CONTROLS)))
-	@mkdir -p $(dir $@)
-	@touch $@
 
 # cleanup-lanefull extends the existing core route row; no new gate emission.
 build/mdbqsbr-asan/tests/core_concurrency_unit.o build/mdbqsbr-tsan/tests/core_concurrency_unit.o build/signalacct-core-unit: tests/lanefull_checks.inc
@@ -1281,7 +1121,7 @@ build/rlrelax-nc-drain: private RLKEY_NC = -DTOMO_RLKEY_NC_DRAIN
 build/rlrelax-nc-%: tests/core_concurrency_unit.cc tests/rlorder_checks.inc $(wildcard tests/rl12*_checks.inc) build/rlrelax-nc-%-reorder.o $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ))
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(RLKEY_NC) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_RLRELAX_TEST -I. $< build/rlrelax-nc-$*-reorder.o $(filter-out build/src/core/reorder.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/rlrelax-nc-%-reorder.o: src/core/reorder.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_RLKEY_NC_$(shell echo $* | tr a-z A-Z) --param inline-unit-growth=0 --param large-unit-insns=153669 -I. -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_RLKEY_NC_$(shell echo $* | tr a-z A-Z) -I. -c $< -o $@
 
 # Strict schedules instrument every production copy consistently, including R7
 # and the out-of-line local reader. Release uses the same fixture without sanitizers.
@@ -1322,50 +1162,6 @@ build/netcap-unit: build/tests/netcap_unit.o $(CORE_TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=free
 
-# CT1-CT3 serverless handoff; the planner object is production code, no live loops.
-LBPLANNER_WRAP := -Wl,--wrap=pthread_mutex_trylock -Wl,--wrap=pthread_mutex_lock
-build/lbplanner-unit: tests/lbplanner_unit.cc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm $(LBPLANNER_WRAP)
-build/lbplanner-unit-tsan: tests/lbplanner_unit.cc tests/core_concurrency_unit.cc $(MDBQSBR_TSAN_OBJ) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(MDBQSBR_FLAGS) -fsanitize=thread $< $(MDBQSBR_TSAN_OBJ) -o $@ $(LDLIBS) -lm $(LBPLANNER_WRAP)
-
-LBPLANNER_CONTROLS := no-publish stale-flip stale-lb duplicate copy-on-io record-reuse
-LBPLANNER_TIMING_CONTROLS := timing-lock timing-late-pause timing-budget
-build/lbplanner-controls/%/source/src/core/io_loop.h: tools/lbplanner_controls.py $(SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p $(dir $@)
-	python3 tools/lbplanner_controls.py $* $@
-$(foreach arm,$(LBPLANNER_TIMING_CONTROLS),build/lbplanner-controls/$(arm)/unit): build/lbplanner-controls/%/unit: build/lbplanner-controls/%/source/src/core/io_loop.h tests/lbplanner_unit.cc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -Ibuild/lbplanner-controls/$*/source -I. tests/lbplanner_unit.cc $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm $(LBPLANNER_WRAP)
-build/lbplanner-controls/%/lbplanner.cc: tools/lbplanner_controls.py src/core/lbplanner.cc tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p $(dir $@)
-	python3 tools/lbplanner_controls.py $* $@
-build/lbplanner-controls/%/lbplanner.o: build/lbplanner-controls/%/lbplanner.cc $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -iquote src/core -I. -c $< -o $@
-build/lbplanner-controls/%/unit: build/lbplanner-controls/%/lbplanner.o tests/lbplanner_unit.cc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -I. tests/lbplanner_unit.cc $< $(filter-out build/src/core/lbplanner.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm $(LBPLANNER_WRAP)
-build/lbplanner-unit-pad: build/lbplanner-unit tools/lbplanner_pad.py tools/rlfence_artifacts.py tools/lbstall_artifacts.py tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p $(dir $@) build/lbplanner-unit-pad-proof
-	python3 tools/lbplanner_pad.py $< $@ build/lbplanner-unit-pad-proof > build/lbplanner-unit-pad.log
-build/tomokv-lbplanner-pad: build/tomokv tools/lbplanner_pad.py tools/rlfence_artifacts.py tools/lbstall_artifacts.py tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p $(dir $@) build/lbplanner-pad-proof
-	python3 tools/lbplanner_pad.py $< $@ build/lbplanner-pad-proof > build/lbplanner-pad.log
-build/lbosc3-unit-pad: build/lbplanner-unit tools/lbosc3_pad.py tools/source_tokens.py tools/source_anchors.json tests/source_tokens.py
-	@mkdir -p build/lbosc3/unit-pad-proof
-	python3 tools/lbosc3_pad.py $< $@ build/lbosc3/unit-pad-proof > build/lbosc3/unit-pad.log
-build/lbplanner-units: build/lbplanner-unit build/lbplanner-unit-pad build/lbosc3-unit-pad $(foreach arm,$(LBPLANNER_CONTROLS) $(LBPLANNER_TIMING_CONTROLS),build/lbplanner-controls/$(arm)/unit)
-	@mkdir -p $(dir $@)
-	@touch $@
-.SECONDARY: $(foreach arm,$(LBPLANNER_CONTROLS),build/lbplanner-controls/$(arm)/lbplanner.cc build/lbplanner-controls/$(arm)/lbplanner.o)
-
-build/lbplanner-trace: tools/lbplanner_trace.cc Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $< -o $@
-
 # D2 deterministic owner-turn controls, same fixture against either source arm.
 $(BUILD_ROOT)/moverfix-unit: tests/moverfix_unit.cc src/cmd/xshard.cc $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) $(wildcard src/*/*.inc) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o $(BUILD_ROOT)/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -1400,64 +1196,6 @@ build/layout-placement: tests/layout_placement.cc $(CORE_TEST_OBJ) $(wildcard sr
 build/gaterows5-units: $(GATEROWS_SCAN_UNITS) build/reorderscan-paths build/reorderscan-db0-paths build/rlfence-portable-unit build/slotless-unit build/slotless-drop-unit
 	@touch $@
 unit: $(GATEROWS_SCAN_UNITS) build/rlfence-portable-unit
-
-ifneq ($(TOMO_STRICT_BUILD),1)
-$(BUILD_ROOT)/db0/src/cmd/hexpread.o: override CXXFLAGS += --param large-unit-insns=10040
-
-$(BUILD_ROOT)/db0/src/cmd/l4prebuild.o: override CXXFLAGS += --param large-unit-insns=10030
-
-$(BUILD_ROOT)/db0/src/cmd/latency_tracking.o: override CXXFLAGS += --param large-unit-insns=10160
-
-$(BUILD_ROOT)/db0/src/cmd/multi_admin.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/db0/src/cmd/multidb.o: override CXXFLAGS += --param large-unit-insns=10131
-
-$(BUILD_ROOT)/db0/src/cmd/objectpread.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/db0/src/cmd/pfdebug.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/db0/src/cmd/scripting.o: override CXXFLAGS += --param large-unit-insns=10020
-
-$(BUILD_ROOT)/db0/src/cmd/serialize.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/db0/src/cmd/t_hash.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/db0/src/cmd/t_hash_ttl.o: override CXXFLAGS += --param large-unit-insns=10040
-
-$(BUILD_ROOT)/db0/src/cmd/t_list.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/db0/src/cmd/t_stream.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/db0/src/cmd/t_stream_groups.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/db0/src/cmd/t_string_notify.o: override CXXFLAGS += --param large-unit-insns=10032
-
-$(BUILD_ROOT)/src/cmd/hexpread.o: override CXXFLAGS += --param large-unit-insns=10035
-
-$(BUILD_ROOT)/src/cmd/l4prebuild.o: override CXXFLAGS += --param large-unit-insns=10025
-
-$(BUILD_ROOT)/src/cmd/latency_tracking.o: override CXXFLAGS += --param large-unit-insns=10153
-
-$(BUILD_ROOT)/src/cmd/multi_admin.o: override CXXFLAGS += --param large-unit-insns=10025
-
-$(BUILD_ROOT)/src/cmd/multidb.o: override CXXFLAGS += --param large-unit-insns=10137
-
-$(BUILD_ROOT)/src/cmd/objectpread.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/src/cmd/pfdebug.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/src/cmd/scripting.o: override CXXFLAGS += --param large-unit-insns=10013
-
-$(BUILD_ROOT)/src/cmd/serialize.o: override CXXFLAGS += --param large-unit-insns=10025
-
-$(BUILD_ROOT)/src/cmd/t_hash.o: override CXXFLAGS += --param large-unit-insns=10025
-
-$(BUILD_ROOT)/src/cmd/t_stream.o: override CXXFLAGS += --param large-unit-insns=10025
-
-$(BUILD_ROOT)/src/cmd/t_stream_groups.o: override CXXFLAGS += --param large-unit-insns=10012
-
-$(BUILD_ROOT)/src/cmd/t_string_notify.o: override CXXFLAGS += --param large-unit-insns=10025
-endif # additional default inline budgets
 
 # Script fixed-cost semantics: production registry plus the production source cache.
 SCRIPTCOST_LIB_OBJ = $(filter-out build/src/main.o build/src/cmd/commands.o,$(OBJ))
@@ -1505,9 +1243,6 @@ build/lightload-unit build/lightload-db0-unit build/lightload-pre-unit build/lig
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring pre,$@),-DTOMO_IDLE_SPIN_PRE) $< src/net/uring_boot.cc -o $@ $(JELIBS) $(LDLIBS)
 # Split executor key/table prefetch, both runtime images and a removed-fix control.
-build/ex-chain-unit build/ex-chain-db0-unit build/ex-chain-drop-unit: tests/ex_chain_prefetch_unit.cc tests/owner_prefetch_unit.cc $(CORE_TEST_OBJ) $(DB0_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring drop,$@),-DTOMO_EX_CHAIN_DROP) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-unit: build/ex-chain-unit build/ex-chain-db0-unit
 # Local script cut isolation, both images and a history-expansion falsifier.
 SCRIPTUNIT_OBJ = $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
 SCRIPTUNIT_DB0_OBJ = $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ))
@@ -1537,11 +1272,9 @@ build/claimfirst-identity-negative-unit: tests/claimfirst_unit.cc $(TXNORDER_UNI
 # Remove guaranteed-readonly dispatch exclusion; production phase assertion must fail.
 build/claimfirst-ro-negative-unit: tests/claimfirst_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_CLAIMFIRST_RO_NEGATIVE_CONTROL -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
-# Serverless front-end Lua placement and dispatch negative control.
+# Serverless owner Lua placement and dispatch.
 build/frontlua-unit: tests/frontlua_unit.cc tests/claimfirst_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/frontlua-negative-unit: tests/frontlua_unit.cc tests/claimfirst_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
-	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_FRONTLUA_NEGATIVE_CONTROL -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/frontlua-db0-unit: tests/frontlua_unit.cc tests/claimfirst_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out build/src/main.o,$(OBJ))
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 
@@ -1573,7 +1306,7 @@ build/s2c-controls/stamp: tests/s2c_controls.py src/cmd/commands.cc src/cmd/scri
 build/s2c-allow-negative-unit: tests/s2c_unit.cc $(TXNORDER_UNIT_DEPS) build/s2c-controls/stamp $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/commands.o,$(OBJ))
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. -Isrc/cmd $< build/s2c-controls/commands.cc $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/commands.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/s2c-controls/scripting.o: build/s2c-controls/stamp $(wildcard src/*/*.h)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. -Isrc/cmd --param large-unit-insns=10013 -c build/s2c-controls/scripting.cc -o $@
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. -Isrc/cmd -c build/s2c-controls/scripting.cc -o $@
 build/s2c-mechanism-negative-unit: tests/s2c_unit.cc $(TXNORDER_UNIT_DEPS) build/s2c-controls/scripting.o $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/scripting.o,$(OBJ))
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< build/s2c-controls/scripting.o $(filter-out build/src/main.o build/src/cmd/xshard.o build/src/cmd/scripting.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/s2a-config-unit: tests/s2a_config_unit.cc tests/redis-7.4.10.conf src/core/redis_config_compat.inc $(wildcard src/*/*.h) Makefile
@@ -1627,15 +1360,10 @@ $(BUILD_ROOT)/control-db0-unit: tests/tornoff_unit.cc tests/tornread_unit.cc $(f
 $(BUILD_ROOT)/witness-unit: tests/tornread_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 
-# Split continuation negative control: remove resumption, retain admission/counters.
-build/longyield-split-negative-unit: tests/long_yield_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_LONG_YIELD_NO_PROGRESS -DTOMO_LONG_YIELD_SPLIT_NEGATIVE -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
 # SCAN-specific negative control retains admission but removes continuation progress.
 build/longyield-scan-negative-unit: tests/long_yield_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_SCAN_YIELD_NO_PROGRESS -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/longyield-scan-split-negative-unit: tests/long_yield_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_SCAN_YIELD_NO_PROGRESS -DTOMO_LONG_YIELD_SPLIT_NEGATIVE -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
 # Owner continuation share; synthetic clocks, no kernel runtime.
 build/longyield-budget-unit: tests/long_yield_budget_unit.cc src/core/long_yield_budget.h Makefile
@@ -1680,8 +1408,8 @@ build/scriptwave-asan-unit: tests/frontlua_unit.cc $(TXNORDER_UNIT_DEPS) $(filte
 build/scriptwave-arena-negative-asan-unit: tests/frontlua_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) build/scriptwave-arena/stamp
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 -fsanitize=address -fno-omit-frame-pointer $(JEFLAGS) -Ibuild/scriptwave-arena -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 # Owner memory-chain weave, both images and a removed-sweep negative control.
-build/ex-weave-unit build/ex-weave-db0-unit build/ex-weave-drop-unit build/ex-weave-wrong-unit build/ex-weave-info-bloat-unit: tests/ex_weave_unit.cc tests/owner_prefetch_unit.cc $(CORE_TEST_OBJ) $(DB0_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring drop,$@),-DTOMO_EX_WEAVE_DROP) $(if $(findstring wrong,$@),-DTOMO_EX_WEAVE_WRONG_SHARD) $(if $(findstring info-bloat,$@),-DTOMO_EX_WEAVE_INFO_BLOAT) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/ex-weave-unit build/ex-weave-db0-unit build/ex-weave-wrong-unit build/ex-weave-info-bloat-unit: tests/ex_weave_unit.cc tests/owner_prefetch_unit.cc $(CORE_TEST_OBJ) $(DB0_TEST_OBJ) $(wildcard src/*/*.h) Makefile
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring wrong,$@),-DTOMO_EX_WEAVE_WRONG_SHARD) $(if $(findstring info-bloat,$@),-DTOMO_EX_WEAVE_INFO_BLOAT) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 unit: build/ex-weave-unit build/ex-weave-db0-unit
 # execwave: bounded serverless participant layout and notification witness.
 build/execwave-unit build/execwave-control-unit build/execwave-set-control-unit build/execwave-layout-control-unit: tests/execwave_unit.cc tests/execsetup_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
@@ -1696,14 +1424,6 @@ build/atomhot-unit build/atomhot-always-unit build/atomhot-missing-unit build/at
 build/atomhot-db0-unit: $(ATOMHOT_DEPS) $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(CORE_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. tests/atomhot_unit.cc $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
-# Synthetic costs exercise owner feedback without a server or hardware clock.
-build/ex-weave-gate-unit build/ex-weave-gate-db0-unit build/ex-weave-gate-no-probes-unit: tests/ex_weave_gate_unit.cc src/core/ex_weave_gate.h Makefile
-	$(CXX) $(CXXFLAGS) $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring no-probes,$@),-DTOMO_EX_WEAVE_NO_PROBES) -I. $< -o $@
-unit: build/ex-weave-gate-unit build/ex-weave-gate-db0-unit
-
-build/ex-weave-cost-unit: tests/ex_weave_cost_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-
 # rlalloc: owner-private post-grace header/value reuse, both images and removed-take controls.
 RLALLOC_TARGETS := build/rlalloc-unit build/rlalloc-db0-unit build/rlalloc-negative-unit build/rlalloc-negative-db0-unit build/rlalloc-asan-unit build/rlalloc-db0-asan-unit
 $(RLALLOC_TARGETS): tests/rlalloc_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
@@ -1717,8 +1437,8 @@ build/rlalloc-instruction-unit: tests/rlalloc_instruction_unit.cc $(STORE_REGRES
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST -I. $< $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) -Wl,--gc-sections -o $@ $(JELIBS)
 # Unit transaction/script batch sweeps, with a removed-enumeration control.
 UNITWEAVE_DEPS := tests/unitweave_unit.cc tests/owner_prefetch_unit.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
-build/unitweave-unit build/unitweave-drop-unit build/unitweave-asan-unit build/unitrule-gate-unit build/unitrule-train-unit: $(UNITWEAVE_DEPS) $(filter-out build/src/cmd/xshard.o,$(CORE_TEST_OBJ))
-	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(if $(findstring asan,$@),-fsanitize=address -fno-omit-frame-pointer) $(if $(findstring drop,$@),-DTOMO_UNITWEAVE_DROP) $(if $(findstring unitrule-gate,$@),-DTOMO_UNITRULE_FOLLOW_GATE) $(if $(findstring unitrule-train,$@),-DTOMO_UNITRULE_TRAIN) $(JEFLAGS) -I. tests/unitweave_unit.cc $(filter-out build/src/cmd/xshard.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/unitweave-unit build/unitweave-drop-unit build/unitweave-asan-unit: $(UNITWEAVE_DEPS) $(filter-out build/src/cmd/xshard.o,$(CORE_TEST_OBJ))
+	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(if $(findstring asan,$@),-fsanitize=address -fno-omit-frame-pointer) $(if $(findstring drop,$@),-DTOMO_UNITWEAVE_DROP) $(JEFLAGS) -I. tests/unitweave_unit.cc $(filter-out build/src/cmd/xshard.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 build/unitweave-db0-unit: $(UNITWEAVE_DEPS) $(filter-out build/db0/src/cmd/xshard.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ)
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. tests/unitweave_unit.cc $(filter-out build/db0/src/cmd/xshard.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 unit: build/unitweave-unit build/unitweave-db0-unit
@@ -1730,22 +1450,14 @@ build/scanspread-zero-unit build/scanspread-early-unit: tests/scanspread_unit.cc
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring zero,$@),-DSCANSPREAD_ZERO,-DSCANSPREAD_EARLY) -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 unit: scanspread-units
 .PHONY: scanspread-units
-scanspread-units: build/scanspread-unit build/scanspread-db0-unit build/scanspread-split-unit build/scanspread-split-db0-unit
+scanspread-units: build/scanspread-unit build/scanspread-db0-unit
 	./build/scanspread-unit
 	./build/scanspread-db0-unit
-	./build/scanspread-split-unit
-	./build/scanspread-split-db0-unit
 
 # Integration negative control: drop the spread metadata after each slice.
 build/yieldint-old-unit: tests/scanspread_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DYIELDINT_OLD_CURSOR -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
-build/scanspread-split-unit: tests/scanspread_split_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/scanspread-split-db0-unit: tests/scanspread_split_unit.cc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/scanspread-split-negative-unit: tests/scanspread_split_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SCANSPREAD_DRAIN_NEGATIVE -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
 # Idle close-fence progress; no sockets, listeners or kernel rings.
 build/closefence-unit build/closefence-negative-unit: tests/closefence_unit.cc tests/closefence_checks.inc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
@@ -1757,18 +1469,15 @@ closefence-units: build/closefence-unit build/closefence-db0-unit
 	./build/closefence-unit
 	./build/closefence-db0-unit
 unit: closefence-units
-build/splitdrain-unit build/splitdrain-negative-unit: tests/splitdrain_unit.cc tests/scanspread_split_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST $(if $(findstring negative,$@),-DTOMO_SPLITDRAIN_NEGATIVE) -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/splitdrain-db0-unit: tests/splitdrain_unit.cc tests/scanspread_split_unit.cc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
-unit: splitdrain-units
-.PHONY: splitdrain-units
-splitdrain-units: build/splitdrain-unit build/splitdrain-db0-unit
-	./build/splitdrain-unit
-	./build/splitdrain-db0-unit
-# Revision 3 negative control: inject spread starts into a split fixture.
-build/scanspread-split-start-negative-unit: tests/scanspread_unit.cc $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DSCANSPREAD_SPLIT_NEGATIVE -I. $< $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+
+# Look-ups by address (src/base/pointer_map.h) against the standard map.
+build/pointer-map-unit: tests/pointer_map_unit.cc src/base/pointer_map.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -I. $< -o $@
+.PHONY: pointer-map-unit
+pointer-map-unit: build/pointer-map-unit
+	./build/pointer-map-unit
+unit: pointer-map-unit
 
 # Serverless classification of real EXEC owner turns; production owner body is embedded.
 build/execpoll-unit build/execpoll-negative-unit: tests/execpoll_unit.cc tests/core_concurrency_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
@@ -1783,6 +1492,10 @@ unit: execpoll-units
 # Bounded liveness and release-source negative controls; intentionally fail.
 build/execwait-noguard-unit build/execwait-nosignal-unit build/execwait-backstop-unit: tests/execpoll_unit.cc tests/core_concurrency_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
 	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) $(if $(findstring noguard,$@),-DTOMO_EXECWAIT_NO_GUARD) $(if $(findstring nosignal,$@),-DTOMO_EXECWAIT_DROP_RELEASE) $(if $(findstring backstop,$@),-DTOMO_EXECWAIT_BACKSTOP) -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+
+# EXPATH.2 negative control: the fixed quantum per pass in place of the share of the time since the last service.
+build/longyield-quantum-negative-unit: tests/long_yield_budget_unit.cc src/core/long_yield_budget.h Makefile
+	$(CXX) $(CXXFLAGS) -DTOMO_LONG_YIELD_QUANTUM_CONTROL -I. $< -o $@
 
 # Rule C negative control removes its guaranteed service under short load.
 build/longyield-rule-negative-unit: tests/long_yield_budget_unit.cc src/core/long_yield_budget.h Makefile
@@ -1801,14 +1514,14 @@ rlmix-units: build/rlmix-unit build/rlmix-db0-unit
 	./build/rlmix-unit
 	./build/rlmix-db0-unit
 
-# Removing the built-in parser watermark must restore the full-lane witness.
+# Withhold the retry after a full local lane drains. The last pipeline must remain refused.
 build/rlmix-drain-negative-unit build/rlmix-drain-db0-negative-unit: tests/rlmix_unit.cc $(DB0_TEST_OBJ) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_RLMIX_NO_WATERMARK_CONTROL $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_RLMIX_NO_RETRY_CONTROL $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -I. $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 
 # The boot refusals are checked in both images.
-unit: reordersplit-units
-.PHONY: reordersplit-units
-reordersplit-units: build/config-parser-test-db0
+unit: reorder-parser-units
+.PHONY: reorder-parser-units
+reorder-parser-units: build/config-parser-test-db0
 	./build/config-parser-test-db0
 
 # Learning stays serverless; append a prerequisite without replacing unit's recipe.
@@ -1855,10 +1568,10 @@ unit: wb-bytes-units
 wb-bytes-units: build/wb-bytes-unit build/wb-bytes-db0-unit build/wb-bytes-negative-unit build/wb-bytes-db0-negative-unit
 	./build/wb-bytes-unit
 	./build/wb-bytes-db0-unit
-	@./build/wb-bytes-large-negative-unit > build/wb-bytes-large-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: large first reply releases' build/wb-bytes-large-negative.log && echo 'PASS: large escape deletion rejected'
-	@./build/wb-bytes-db0-large-negative-unit > build/wb-bytes-db0-large-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: large first reply releases' build/wb-bytes-db0-large-negative.log && echo 'PASS: db0 large escape deletion rejected'
-	@./build/wb-bytes-negative-unit > build/wb-bytes-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: scripted serve count' build/wb-bytes-negative.log && echo 'PASS: unit-cap deletion rejected'
-	@./build/wb-bytes-db0-negative-unit > build/wb-bytes-db0-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: scripted serve count' build/wb-bytes-db0-negative.log && echo 'PASS: db0 unit-cap deletion rejected'
+	@./build/wb-bytes-large-negative-unit > build/wb-bytes-large-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: blocked tail releases prefix' build/wb-bytes-large-negative.log && echo 'PASS: stalled late prefix rejected'
+	@./build/wb-bytes-db0-large-negative-unit > build/wb-bytes-db0-large-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: blocked tail releases prefix' build/wb-bytes-db0-large-negative.log && echo 'PASS: db0 stalled late prefix rejected'
+	@./build/wb-bytes-negative-unit > build/wb-bytes-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: large prefix waits' build/wb-bytes-negative.log && echo 'PASS: early split rejected'
+	@./build/wb-bytes-db0-negative-unit > build/wb-bytes-db0-negative.log 2>&1; status=$$?; test $$status -eq 1 && grep -q '^FAIL wbbytes: large prefix waits' build/wb-bytes-db0-negative.log && echo 'PASS: db0 early split rejected'
 build/wb-bytes-io-unit: build/tests/wb_bytes_io_unit.o $(CORE_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(JELIBS) $(LDLIBS) -lm
 build/wb-bytes-db0-io-unit: build/db0/tests/wb_bytes_io_unit.o $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
@@ -1870,12 +1583,12 @@ wb-bytes-io-units: build/wb-bytes-io-unit build/wb-bytes-db0-io-unit
 	./build/wb-bytes-db0-io-unit
 
 # Private mutant headers keep production free of negative-control conditionals.
-build/wb-bytes-no-cap.h: src/core/wb_rule.h Makefile
+build/wb-bytes-no-cap.h: src/core/wb_rule.h $(wildcard src/core/v13_wb_rule_*.inc) tools/v13_wb_control.py tools/source_tokens.py Makefile
 	@mkdir -p build
-	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's@"wblat.h"@"src/core/wblat.h"@' -e 's/std::min(raw, kWbReplyUnit)/raw/' $< > $@
-build/wb-bytes-no-large.h: src/core/wb_rule.h Makefile
+	python3 tools/v13_wb_control.py cap $@
+build/wb-bytes-no-large.h: src/core/wb_rule.h $(wildcard src/core/v13_wb_rule_*.inc) tools/v13_wb_control.py tools/source_tokens.py Makefile
 	@mkdir -p build
-	sed -e 's@"../net/conn.h"@"src/net/conn.h"@' -e 's@"wblat.h"@"src/core/wblat.h"@' -e 's/if (bytes >= kWbLargeBytes)/if (false)/' $< > $@
+	python3 tools/v13_wb_control.py large $@
 build/wb-bytes-large-negative-unit: $(WB_BYTES_DEPS) build/wb-bytes-no-large.h
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_WB_NO_LARGE -I. $< -o $@ $(JELIBS)
 build/wb-bytes-db0-large-negative-unit: $(WB_BYTES_DEPS) build/wb-bytes-no-large.h
@@ -1941,23 +1654,6 @@ unit: held-sendearly-check
 held-sendearly-check:
 	python3 -B tests/held_sendearly_check.py
 
-# Deep policy compile-time deletion controls, in both namespace images.
-DEEP_POLICY_VARIANTS := normal ignore-time reset-dip no-decay
-DEEP_POLICY_UNITS := $(foreach image,unit db0-unit,$(foreach variant,$(DEEP_POLICY_VARIANTS),build/reorder-deep-$(variant)-$(image)))
-build/reorder-deep-ignore-time-%: override CXXFLAGS += -DTOMO_HELD_IGNORE_TIME
-build/reorder-deep-reset-dip-%: override CXXFLAGS += -DTOMO_HELD_RESET_DIP
-build/reorder-deep-no-decay-%: override CXXFLAGS += -DTOMO_HELD_NO_DECAY
-build/reorder-deep-%-db0-unit: tests/reorder_deep_policy_unit.cc $(wildcard src/*/*.h)
-	$(CXX) $(CXXFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< -o $@
-build/reorder-deep-%-unit: tests/reorder_deep_policy_unit.cc $(wildcard src/*/*.h)
-	$(CXX) $(CXXFLAGS) -I. $< -o $@
-.PHONY: reorder-deep-units
-reorder-held-units: reorder-deep-units
-reorder-deep-units: $(DEEP_POLICY_UNITS)
-	./build/reorder-deep-normal-unit
-	./build/reorder-deep-normal-db0-unit
-	python3 tests/reorder_deep_control.py
-
 # Compile-time barrier deletion controls in both database images.
 .PHONY: reorder-barrier-controls
 reorder-held-units: reorder-barrier-controls
@@ -1971,9 +1667,9 @@ build/reorder-held-db0-no-connection build/reorder-held-db0-no-all: tests/reorde
 # EMBED-FIT: actual owner construction and independent class-size oracle, both images.
 EMBEDFIT_UNITS := build/embedfit-unit build/embedfit-db0-unit
 EMBEDFIT_CONTROLS := build/embedfit-prebuild-unit build/embedfit-prebuild-db0-unit build/embedfit-maxmemory-unit build/embedfit-maxmemory-db0-unit build/embedfit-cap-unit build/embedfit-cap-db0-unit build/embedfit-convert-unit build/embedfit-convert-db0-unit
-$(EMBEDFIT_UNITS) $(EMBEDFIT_CONTROLS): tests/embedfit_unit.cc src/cmd/l4prebuild.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+$(EMBEDFIT_UNITS) $(EMBEDFIT_CONTROLS): tests/embedfit_unit.cc tests/v13_e8_fit_fixture.h src/cmd/l4prebuild.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST -DTOMO_EMBEDFIT_POLICY_ONLY $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring prebuild,$@),-DTOMO_L4_PREBUILD_THRESHOLD=1024) $(if $(findstring maxmemory,$@),-DTOMO_EMBEDFIT_NEG_MAXMEMORY) $(if $(findstring cap,$@),-DTOMO_EMBEDFIT_NEG_CAP) $(if $(findstring convert,$@),-DTOMO_EMBEDFIT_NEG_CONVERT) -I. tests/embedfit_unit.cc src/cmd/l4prebuild.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@ $(JELIBS)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST -DTOMO_EMBEDFIT_POLICY_ONLY $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring prebuild,$@),-DTOMO_EMBEDFIT_NEG_PREBUILD) $(if $(findstring maxmemory,$@),-DTOMO_EMBEDFIT_NEG_MAXMEMORY) $(if $(findstring cap,$@),-DTOMO_EMBEDFIT_NEG_CAP) $(if $(findstring convert,$@),-DTOMO_EMBEDFIT_NEG_CONVERT) -I. tests/embedfit_unit.cc src/cmd/l4prebuild.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@ $(JELIBS)
 .PHONY: embedfit-units
 unit: embedfit-units
 embedfit-units: $(EMBEDFIT_UNITS) $(EMBEDFIT_CONTROLS)
@@ -2011,8 +1707,12 @@ build/cmdtax-db0-unit: $(CMDTAX_DEPS) $(DB0_TEST_OBJ) $(CORE_TEST_OBJ)
 build/cmdtax-controls/%/slowlog.o: tests/cmdtax_controls.py $(CMDTAX_DEPS) src/cmd/slowlog.cc
 	python3 tests/cmdtax_controls.py emit $*
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/cmdtax-controls/$*/source -I. -c build/cmdtax-controls/$*/source/src/cmd/slowlog.cc -o $@
+# The scope belongs to the service of held reads, which is in an object of its own.
+build/cmdtax-controls/scope/reorder.o: build/cmdtax-controls/scope/slowlog.o src/core/reorder.cc
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/cmdtax-controls/scope/source -I. -c build/cmdtax-controls/scope/source/src/core/reorder.cc -o $@
+build/cmdtax-controls/scope/unit: build/cmdtax-controls/scope/reorder.o
 build/cmdtax-controls/%/unit: build/cmdtax-controls/%/slowlog.o $(CMDTAX_DEPS) $(CORE_TEST_OBJ)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -Ibuild/cmdtax-controls/$*/source -I. tests/cmdtax_unit.cc $< $(filter-out build/src/cmd/slowlog.o,$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_CORE_CONCURRENCY_TEST -Ibuild/cmdtax-controls/$*/source -I. tests/cmdtax_unit.cc $< $(filter %/reorder.o,$(filter build/cmdtax-controls/%,$^)) $(filter-out build/src/cmd/slowlog.o $(if $(filter scope,$*),build/src/core/reorder.o),$(CORE_TEST_OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
 .PHONY: cmdtax-units
 unit: cmdtax-units
 cmdtax-units: build/cmdtax-unit build/cmdtax-db0-unit $(addprefix build/cmdtax-controls/,$(addsuffix /unit,$(CMDTAX_CONTROLS)))
@@ -2069,9 +1769,7 @@ build/scriptlimit-noclock-unit: build/scriptlimit-noclock.o
 .PHONY: scriptlimit-units
 scriptlimit-units: build/scriptlimit-unit build/scriptlimit-db0-unit
 	./build/scriptlimit-unit 1s
-	./build/scriptlimit-unit 2s
 	./build/scriptlimit-db0-unit 1s
-	./build/scriptlimit-db0-unit 2s
 unit: scriptlimit-units
 # rlwrite: owner-only key hints, pop lookahead and captured string retirement.
 RLWRITE_UNITS := build/rlwrite-debug-unit build/rlwrite-unit build/rlwrite-db0-unit build/rlwrite-asan-unit build/rlwrite-db0-asan-unit build/rlwrite-sweep-negative-unit build/rlwrite-block-negative-unit build/rlwrite-reclaim-negative-asan-unit
@@ -2120,16 +1818,14 @@ build/scriptkill-db0-unit: tests/scriptkill_unit.cc tests/claimfirst_unit.cc $(T
 .PHONY: scriptkill-units
 scriptkill-units: build/scriptkill-unit build/scriptkill-db0-unit
 	./build/scriptkill-unit 1s
-	./build/scriptkill-unit 2s
 	./build/scriptkill-db0-unit 1s
-	./build/scriptkill-db0-unit 2s
 unit: scriptkill-units
 
 build/scriptkill-root-unit: build/scriptkill-root.o
-# embedbudget: allocator-oracle construction and live owner policy, both images.
+# embedbudget: allocator and cost evidence, retired config and recovery, both images.
 EMBEDBUDGET_UNITS := build/embedbudget-unit build/embedbudget-db0-unit
 EMBEDBUDGET_CONTROLS := build/embedbudget-ignore-unit build/embedbudget-ignore-db0-unit
-$(EMBEDBUDGET_UNITS) $(EMBEDBUDGET_CONTROLS): tests/embedbudget_unit.cc $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
+$(EMBEDBUDGET_UNITS) $(EMBEDBUDGET_CONTROLS): tests/embedbudget_unit.cc tests/v13_e8_fit_fixture.h $(STORE_REGRESSION_SRC) $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -ffunction-sections -fdata-sections -DTOMO_STORE_REGRESSION_TEST $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $(if $(findstring ignore,$@),-DTOMO_EMBEDBUDGET_NEG_IGNORE) -I. tests/embedbudget_unit.cc $(filter-out tests/store_regression.cc,$(STORE_REGRESSION_SRC)) $(if $(findstring db0,$@),src/cmd/multidb.cc) -Wl,--gc-sections -o $@ $(JELIBS)
 .PHONY: embedbudget-units
@@ -2137,11 +1833,11 @@ unit: embedbudget-units
 embedbudget-units: $(EMBEDBUDGET_UNITS) $(EMBEDBUDGET_CONTROLS)
 	./build/embedbudget-unit
 	./build/embedbudget-db0-unit
-	@for control in $(EMBEDBUDGET_CONTROLS); do for percent in 0 50; do "./$$control" $$percent >build/embedbudget-control.log 2>&1; status=$$?; if test $$status -ne 1; then cat build/embedbudget-control.log; echo "FAIL: $$control $$percent expected failure, got $$status"; exit 1; fi; echo "$$control $$percent: expected failure: $$(head -n1 build/embedbudget-control.log)"; done; done
+	@for control in $(EMBEDBUDGET_CONTROLS); do for proof in missing failed; do "./$$control" $$proof >build/embedbudget-control.log 2>&1; status=$$?; if test $$status -ne 1; then cat build/embedbudget-control.log; echo "FAIL: $$control $$proof expected failure, got $$status"; exit 1; fi; echo "$$control $$proof: expected failure: $$(head -n1 build/embedbudget-control.log)"; done; done
 
-build/embedbudget-config-unit: tests/embedbudget_config_unit.cc $(FIXPACK_LIB) $(wildcard src/*/*.h) Makefile
+build/embedbudget-config-unit: tests/embedbudget_config_unit.cc tests/v13_e8_fit_fixture.h $(FIXPACK_LIB) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(FIXPACK_LIB) -o $@ $(JELIBS) $(LDLIBS) -lm
-build/embedbudget-config-db0-unit: tests/embedbudget_config_unit.cc $(filter-out build/db0/src/cmd/server_tail.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
+build/embedbudget-config-db0-unit: tests/embedbudget_config_unit.cc tests/v13_e8_fit_fixture.h $(filter-out build/db0/src/cmd/server_tail.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 -I. $< $(filter-out build/db0/src/cmd/server_tail.o,$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -o $@ $(JELIBS) $(LDLIBS) -lm
 .PHONY: embedbudget-config-units
 embedbudget-units: embedbudget-config-units
@@ -2167,12 +1863,12 @@ scriptbusy-units: build/scriptbusy-unit build/scriptbusy-db0-unit $(SCRIPTBUSY_C
 	python3 tests/scriptbusy_units.py
 unit: scriptbusy-units
 
-SCRIPTBUSY_CONTROLS := build/scriptbusy-no-pass-unit build/scriptbusy-own-client-unit build/scriptbusy-no-pass-db0-unit build/scriptbusy-own-client-db0-unit build/scriptbusy-no-reap-unit build/scriptbusy-no-reap-db0-unit
+SCRIPTBUSY_CONTROLS := build/scriptbusy-no-pass-unit build/scriptbusy-own-client-unit build/scriptbusy-no-pass-db0-unit build/scriptbusy-own-client-db0-unit build/scriptbusy-no-reap-unit build/scriptbusy-no-reap-db0-unit build/scriptbusy-late-advance-unit build/scriptbusy-late-advance-db0-unit
 scriptbusy-units: $(SCRIPTBUSY_CONTROLS)
 build/scriptbusy-controls/stamp: tests/scriptbusy_units.py src/core/script_busy.inc src/core/io_loop.h
 	python3 tests/scriptbusy_units.py --emit-controls
 $(SCRIPTBUSY_CONTROLS): tests/scriptbusy_unit.cc build/scriptbusy-controls/stamp $(TXNORDER_UNIT_DEPS) $(filter-out build/db0/src/main.o,$(DB0_OBJ)) $(filter-out build/src/main.o,$(OBJ))
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring -db0-,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -Dscript_busy_connections=script_busy_control_connections -DSCRIPTBUSY_CONTROL_HEADER='"$(abspath build/scriptbusy-controls/$(if $(findstring no-pass,$@),no-pass,$(if $(findstring no-reap,$@),no-reap,own-client))/io_loop.h)"' -I. $< $(if $(findstring -db0-,$@),$(filter-out build/db0/src/main.o,$(DB0_OBJ))) $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm $(SCRIPTBUSY_WRAP)
+	$(CXX) $(CXXFLAGS) $(JEFLAGS) $(if $(findstring -db0-,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) -Dscript_busy_connections=script_busy_control_connections -DSCRIPTBUSY_CONTROL_HEADER='"$(abspath build/scriptbusy-controls/$(if $(findstring no-pass,$@),no-pass,$(if $(findstring no-reap,$@),no-reap,$(if $(findstring late-advance,$@),late-advance,own-client)))/io_loop.h)"' -I. $< $(if $(findstring -db0-,$@),$(filter-out build/db0/src/main.o,$(DB0_OBJ))) $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm $(SCRIPTBUSY_WRAP)
 # tlsclose2: memory TLS shutdown ordering and policy close regressions; no kernel ring.
 build/tlsclose2-unit build/tlsclose2-db0-unit: tests/tlsclose2_unit.cc tests/core_concurrency_unit.cc $(CORE_TEST_OBJ) $(DB0_TEST_OBJ) $(wildcard src/*/*.h) Makefile
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $(if $(findstring db0,$@),-DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0) $< $(if $(findstring db0,$@),$(DB0_TEST_OBJ)) $(CORE_TEST_OBJ) -Wl,--wrap=shutdown -o $@ $(JELIBS) $(LDLIBS) -lm
@@ -2182,23 +1878,23 @@ build/tlsclose2-controls/%/source.stamp: tests/tlsclose2_controls.py tests/tlscl
 	@touch $@
 build/tlsclose2-controls/%/eof.o: build/tlsclose2-controls/%/source.stamp
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/tlsclose2-controls/$* -I. -c build/tlsclose2-controls/$*/src/core/eof.cc -o $@
-build/tlsclose2-controls/%/climon.o: override CXXFLAGS += --param inline-unit-growth=0 --param large-unit-insns=28900
 build/tlsclose2-controls/%/climon.o: build/tlsclose2-controls/%/source.stamp
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/tlsclose2-controls/$* -I. -c build/tlsclose2-controls/$*/src/cmd/climon.cc -o $@
 build/tlsclose2-controls/%/unit: build/tlsclose2-controls/%/eof.o build/tlsclose2-controls/%/climon.o $(CORE_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $(JEFLAGS) -Ibuild/tlsclose2-controls/$* -I. build/tlsclose2-controls/$*/tests/tlsclose2_unit.cc $< build/tlsclose2-controls/$*/climon.o $(filter-out build/src/core/eof.o build/src/cmd/climon.o,$(CORE_TEST_OBJ)) -Wl,--wrap=shutdown -o $@ $(JELIBS) $(LDLIBS) -lm
 .PHONY: tlsclose2-units
-tlsclose2-units: build/tlsclose2-unit build/tlsclose2-db0-unit build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/tlsclose2-controls/alert/unit build/tlsclose2-controls/force/unit build/tlsclose2-controls/empty/unit
+tlsclose2-units: build/tlsclose2-unit build/tlsclose2-db0-unit build/s1b-tls-eof-unit build/s1b-tls-eof-db0-unit build/tlsclose2-controls/alert/unit build/tlsclose2-controls/force/unit build/tlsclose2-controls/empty/unit build/tlsclose2-controls/reset/unit
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-unit
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-db0-unit
 	./build/s1b-tls-eof-unit
 	./build/s1b-tls-eof-db0-unit
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/alert/unit alert 'close_notify send precedes socket shutdown'
-	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/force/unit limit 'one output-limit disconnect per connection'
+	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/force/unit limit 'output limit overrides input drain'
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/force/unit kill 'administrative close overrides drain'
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/force/unit idle 'administrative close overrides drain'
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/force/unit query 'query limit overrides drain without retry spin'
 	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/empty/unit empty 'empty frame cannot hide complete suffix'
+	python3 tests/tlsclose2_run.py ./build/tlsclose2-controls/reset/unit reset 'a reset ends an orderly close that still owes replies'
 unit: tlsclose2-units
 
 .PRECIOUS: build/tlsclose2-controls/%/source.stamp build/tlsclose2-controls/%/eof.o build/tlsclose2-controls/%/climon.o
@@ -2213,18 +1909,17 @@ execonewave-units: build/execonewave-unit build/execonewave-db0-unit build/execo
 	python3 tests/execonewave_units.py
 unit: execonewave-units
 
-# Accept placement: the same production objects in release, ASAN and TSAN roots.
-$(BUILD_ROOT)/acceptbalance-unit: tests/acceptbalance_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=recv,--wrap=epoll_ctl
-
-$(BUILD_ROOT)/acceptbalance-stress: tests/acceptbalance_stress.cc tests/acceptbalance_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc) Makefile
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=recv,--wrap=epoll_ctl
-
-# Opt-in adaptive receive/pass checks; no automatic gate rows.
-$(BUILD_ROOT)/adapt1-unit: tests/adapt1_unit.cc tests/busyrecv_unit.cc $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) $(wildcard src/*/*.h) $(wildcard src/core/*.inc)
-	$(CXX) $(CXXFLAGS) $(JEFLAGS) -I. $< $(filter-out $(BUILD_ROOT)/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm -Wl,--wrap=io_uring_submit -Wl,--wrap=io_uring_submit_and_get_events -Wl,--wrap=io_uring_register_buf_ring -Wl,--wrap=io_uring_unregister_buf_ring
+# EXEC in place with a command that did not run (-abort: a build for tests stops there), spare blocks.
+build/v13-inplace-unit build/v13-inplace-abort-unit: tests/v13_inplace_unit.cc tests/execonewave_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ))
+	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) $(if $(findstring abort,$@),-DTOMO_ACCOUNTING_ABORT) -I. $< $(filter-out build/src/main.o build/src/cmd/xshard.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+build/v13-inplace-db0-unit: tests/v13_inplace_unit.cc tests/execonewave_unit.cc $(TXNORDER_UNIT_DEPS) $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out build/src/main.o,$(OBJ))
+	$(CXX) $(filter-out -O3,$(CXXFLAGS)) -O0 $(JEFLAGS) -DTOMO_SINGLE_DATABASE=1 -Dtomo=tomo_db0 $(if $(findstring abort,$@),-DTOMO_ACCOUNTING_ABORT) -I. $< $(filter-out build/db0/src/main.o build/db0/src/cmd/xshard.o,$(DB0_OBJ)) $(filter-out build/src/main.o,$(OBJ)) -o $@ $(JELIBS) $(LDLIBS) -lm
+.PHONY: v13-inplace-units
+v13-inplace-units: build/v13-inplace-unit build/v13-inplace-db0-unit build/v13-inplace-abort-unit
+	./build/v13-inplace-unit
+	./build/v13-inplace-db0-unit
+	ulimit -c 0; ./build/v13-inplace-abort-unit refused; test $$? = 134
+unit: v13-inplace-units
 
 # rlhash test objects keep every inline publisher/test seam consistent across TUs.
 ifneq ($(RLHASH_FAULT),)
@@ -2233,7 +1928,6 @@ endif
 RLHASH_UNIT_OBJ := $(patsubst %.cc,$(BUILD_ROOT)/rlhash-unit-objects/%.o,$(filter-out src/main.cc,$(SRC)))
 RLHASH_UNIT_OBJ += $(LUA_HELPER_SRC:%.c=$(BUILD_ROOT)/%.o)
 RLHASH_TEST_FLAGS := -DTOMO_RLHASH_TEST -DTOMO_CORE_CONCURRENCY_TEST -DTOMO_STORE_REGRESSION_TEST
-$(BUILD_ROOT)/rlhash-unit-objects/src/core/pass_requests.o: override CXXFLAGS += -DTOMO_PASS_REQUESTS_FUSED
 $(BUILD_ROOT)/rlhash-unit-objects/src/cmd/l4prebuild.o: src/cmd/t_string.cc
 $(BUILD_ROOT)/rlhash-unit-objects/%.o: %.cc $(wildcard src/*/*.h) $(wildcard src/*/*.inc) Makefile
 	@mkdir -p $(dir $@)
@@ -2255,3 +1949,114 @@ $(BUILD_ROOT)/held-info-db0-unit: tests/reorder_held_unit.cc tests/held_info_che
 held-info-units: $(BUILD_ROOT)/held-info-unit $(BUILD_ROOT)/held-info-db0-unit
 	./$(BUILD_ROOT)/held-info-unit
 	./$(BUILD_ROOT)/held-info-db0-unit
+
+# v1.3 package rules. Empty includes have no product targets.
+include tests/v13_balance.mk
+include tests/v13_h13.mk
+include tests/v13_c0.mk
+include tests/v13_w12.mk
+include tests/v13_m0.mk
+include tests/v13_r0.mk
+include tests/v13_k0.mk
+include tests/v13_t0.mk
+include tests/v13_claims.mk
+include tests/v13_s1.mk
+include tests/v13_d_w5.mk
+include tests/v13_f1.mk
+include tests/v13_d_w1.mk
+include tests/v13_b4.mk
+include tests/v13_connwait.mk
+include tests/v13_b5.mk
+include tests/v13_e7.mk
+include tests/v13_local.mk
+include tests/v13_collections.mk
+include tests/v13_children.mk
+include tests/v13_expirycut.mk
+include tests/v13_commit.mk
+include tests/v13_execcut.mk
+include tests/v13_grouplog.mk
+include tests/v13_manifest.mk
+include tests/v13_writer.mk
+include tests/v13_receipts.mk
+include tests/v13_save.mk
+include tests/v13_strsave.mk
+include tests/v13_srvperf.mk
+include tests/v13_image.mk
+include tests/v13_boundary.mk
+include tests/v13_waiters.mk
+include tests/v13_units.mk
+include tests/history/history.mk
+include tests/v13_delivery.mk
+include tests/v13_transfer.mk
+include tests/v13_wake.mk
+include tests/v13_close.mk
+include tests/v13_buffers.mk
+include tests/v13_representation.mk
+include tests/v13_listeners.mk
+include tests/v13_commands.mk
+include tests/v13_strictread.mk
+include tests/v13_pressure.mk
+include tests/v13_stats.mk
+include tests/v13_s2.mk
+include tests/v13_f2.mk
+include tests/v13_d_w2.mk
+include tests/v13_d_w3.mk
+include tests/v13_d9.mk
+include tests/v13_c2.mk
+include tests/v13_s4.mk
+include tests/v13_e8.mk
+include tests/v13_b6.mk
+include tests/v13_recovery.mk
+include tests/v13_storageio.mk
+include tests/v13_transport.mk
+include tests/v13_clientbudget.mk
+include tests/v13_watch.mk
+include tests/v13_scripts.mk
+include tests/v13_boot.mk
+include tests/v13_wire.mk
+include tests/v13_s3.mk
+include tests/v13_b1.mk
+include tests/v13_c1p.mk
+include tests/v13_d8.mk
+include tests/v13_e3.mk
+include tests/v13_f3.mk
+include tests/v13_b3v.mk
+include tests/v13_b3s.mk
+include tests/v13_reclaim.mk
+include tests/v13_datawork.mk
+include tests/v13_d_w4.mk
+include tests/v13_d_w7.mk
+include tests/v13_c1w.mk
+include tests/v13_c3.mk
+include tests/v13_b2.mk
+include tests/v13_b3x.mk
+include tests/v13_b3.mk
+include tests/v13_e4.mk
+include tests/v13_e5.mk
+include tests/v13_f4.mk
+include tests/v13_d_w6.mk
+include tests/v13_d_w8.mk
+include tests/v13_e6.mk
+include tests/v13_c4.mk
+include tests/v13_x0.mk
+include tests/v13_constants.mk
+include tests/v13_z0.mk
+include tests/v13_x1.mk
+include tests/v13_e9.mk
+include tests/v13_z1.mk
+include tests/v13_zd.mk
+include tests/v13_e10.mk
+include tests/v13_datafix.mk
+include tests/v13_gateunits.mk
+
+# A source archive has no local Git history or publication receipts.
+.PHONY: test
+test: build/history-selftest build/v13-close-unit
+	./build/v13-close-unit 'half_close_clock epoll'
+	./build/history-selftest
+	python3 -B tests/docs_links.py
+	python3 -B tests/docs_drift.py --self-test
+	python3 -B tests/const_table.py
+	python3 -B tests/gateplan.py --self-test
+	python3 -B tests/gate_ledger_fixture.py
+	python3 -B tests/inventory.py

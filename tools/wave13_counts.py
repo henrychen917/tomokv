@@ -21,14 +21,13 @@ def symbols(binary):
         if len(f)==4 and f[2] in ('t','T','w','W'): rows.append([int(f[0],16),int(f[0],16)+int(f[1],16),f[3]])
     names=subprocess.check_output(['c++filt'],input='\n'.join(r[2] for r in rows),text=True).splitlines()
     return [r+[name] for r,name in zip(rows,names)]
-def build(label,source,objects,namespace,fixture,*,split=False):
+def build(label,source,objects,namespace,fixture):
     dest=BUILD/'scopes'/(label+'-'+namespace);dest.mkdir(parents=True,exist_ok=True)
-    image=objects/('tomokv-split' if split else 'tomokv')
+    image=objects/'tomokv'
     recipe=subprocess.check_output(['make','-C',str(source),'BUILD_ROOT='+str(objects),
-        *(['TOMO_SPLIT_BUILD=1'] if split else []),'-n','-W',str(objects/'src/main.o'),'all'],text=True)
+        '-n','-W',str(objects/'src/main.o'),'all'],text=True)
     link=shlex.split(next(l for l in recipe.splitlines() if ' -o '+str(image)+' ' in l))
     flags=['g++','-std=c++20','-O2','-g','-march=native','-pthread','-DTOMO_JEMALLOC','-I'+str(source)]
-    if split:flags+=['-DTOMO_SPLIT_BUILD=1']
     if namespace=='db0':flags+=['-DTOMO_SINGLE_DATABASE=1','-Dtomo=tomo_db0']
     compile=flags+['-c',str(ROOT/fixture),'-o',str(dest/'probe.o')]
     rename=['objcopy','--redefine-sym','main=scriptfix3_original_main',str(objects/'db0/src/main.o'),str(dest/'original-main.o')]
@@ -106,8 +105,8 @@ def main():
             prepared=prepare(binary,a.objects,ns,domain)
             cases=[]
             for c in commands:
-                if a.kind=='control':cases.append((c,'2s',1,1));continue
-                for mode in (('1s',) if c=='READLOCAL-GET' else ('1s','2s')):
+                if a.kind=='control':cases.append((c,'1s',1,1));continue
+                for mode in (('1s',) if c=='READLOCAL-GET' else ('1s',)):
                     batches=(1,2,4) if c.startswith('EXEC') and a.kind!='session' else ((1,32) if c in ('GET','SET','INCR','MGET','MSET','READLOCAL-GET') or a.kind=='session' else (1,))
                     for batch in batches:
                         for atomic in ((1,) if c=='READLOCAL-GET' else (0,1)):

@@ -17,7 +17,7 @@ import socket
 import sys
 import time
 
-from _lib import debug_load, wait_flip_idle
+from _lib import debug_load, wait_placement_idle
 
 HOST = sys.argv[1]
 PORT = int(sys.argv[2])
@@ -528,7 +528,7 @@ def arm_snapshot_expiry(c):
     # require the successful save/load to finish BEFORE expiry. Never count an expired setup
     # as a persistence witness or inflate CHECKS with retries.
     for _ in range(3):
-        wait_flip_idle(c)
+        wait_placement_idle(c)
         c.cmd("FLUSHALL")
         past = int(time.time() * 1000) + 500
         c.cmd("HSET", "mix", "gone", "1", "stays", "2")

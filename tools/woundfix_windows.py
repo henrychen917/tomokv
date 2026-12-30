@@ -31,10 +31,9 @@ def main():
     # the other half of cancellation, between the epoch and aborted stores.
     insert(group, "if (attempt->phase.compare_exchange_strong(placing, TxnPhase::Wounded, std::memory_order_acq_rel)) {",
            "\n            ::woundfix_pause(2, &state);")
-    insert(multi, "std::memory_order_acq_rel)) {\n                if (!Arrival && state.shards.size() > 1)\n"
-           "                    state.server->note_exec_onewave(state.server->worker_of_shard(shard.id()),\n"
-           "                                                    Server::ExecOnewaveCounter::BlindRestarts);\n"
-           "                state.backoff.store(true, std::memory_order_relaxed);",
+    # Anchor the EXEC pause to the winning phase change. First-visit accounting can change independently.
+    insert(multi, "if (state.decision.phase.compare_exchange_strong(placing, TxnPhase::Wounded, "
+           "std::memory_order_acq_rel)) {",
            "\n                ::woundfix_pause(3, &state);")
     # Epoch-to-aborted seams are anchored within their function, not a global
     # substitution over unrelated abort paths.

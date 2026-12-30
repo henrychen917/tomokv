@@ -109,16 +109,20 @@ struct TxnChainTest {
         auto* registry = blocking_registry_get(shard, true);
         require(registry && registry->add(shard, serve, 0), "real parked BLPOP registry entry");
         shard.set_blocking_dirty();
-        require(!loop.template service_txn_boundary<false>(),
-                "held claim refuses serve and closes chain");
-        require(!loop.template service_txn_boundary<false>(),
-                "note retries even after dirty bit was consumed");
+        // The upkeep serves. A refusal leaves a note, and every boundary turns it into a new visit.
+        for (int turn = 0; turn < 2; ++turn) {
+            (void)loop.template sweep<>();
+            require(shard.txn_boundary_notes() & Shard::TxnServeNote, "held claim refuses serve");
+            require(loop.template service_txn_boundary<false>(), "a boundary takes the note");
+        }
+        (void)loop.template sweep<>();
         require(serve.phase.load() == BlockingPhase::Parked && shard.has_blocking_waiters() &&
                     serve.refs.load() == 2 && (shard.txn_boundary_notes() & Shard::TxnServeNote),
                 "refused BLPOP retains its FIFO slot and pin");
         holder->decision.epoch.store(f.server.atomic_commit());
         shard.watch_finish_unit(holder->claims[sid], holder);
-        require(loop.template service_txn_boundary<false>(), "next boundary serves BLPOP");
+        require(loop.template service_txn_boundary<false>(), "next boundary asks for BLPOP");
+        (void)loop.template sweep<>();
         require(serve.phase.load() == BlockingPhase::Completed && !shard.has_blocking_waiters() &&
                     serve.refs.load() == 1,
                 "BLPOP completes and retires exactly one registry pin");
@@ -128,8 +132,9 @@ struct TxnChainTest {
         std::puts("PASS H3 BLPOP refusal, FIFO retention and boundary serve");
     }
 
+    enum class End { Handoff, Anchor, Group, Close, Wound, Restart, Oom };
     template <bool Fused>
-    static void hot_handoff() {
+    static void hot_handoff(End end) {
         CoreConcurrencyTest::Fixture<Fused> f(false);
         command_bind_server(&f.server);
         std::string error;
@@ -145,6 +150,8 @@ struct TxnChainTest {
         MultiExecState* states[2]{};
         Op* carriers[2]{};
         Client* clients[]{&first, &next};
+        std::optional<ScatterRun> group;
+        fixed_window(f.server);
         for (unsigned i = 0; i != 2; ++i) {
             multi_io(f.server, *clients[i], {"MULTI"});
             multi_io(f.server, *clients[i], {"INCR", key});
@@ -156,26 +163,152 @@ struct TxnChainTest {
             require(carriers[i], "hot carrier");
             carriers[i]->spec = request.op.spec;
             carriers[i]->attach_multi_state(states[i]);
+            clients[i]->atomic_group_started();
             clients[i]->rob().publish();
             multi_dispatch_started(*clients[i], states[i]);
+            if (!i && end == End::Group) {
+                const auto other = f.key(f.server.thread(f.destination).shards()[0]->id());
+                group.emplace(f.server, std::vector<std::string>{"RENAME", key, other}, false);
+            }
         }
+        auto& admitted = f.server.thread(f.io_id).atomic_admission_state();
+        const auto gross = admitted.keys;
+        fixed_window(f.server, gross);
+        require((group ? gross >= 2 : gross == 2) && !f.server.atomic_window_room(f.io_id),
+                "real receipts fill the window");
         require(execute_watch_phase(*states[0], shard, nullptr),
                 "first unit placed before execution");
         states[0]->decision.phase.store(TxnPhase::Executing);
         states[0]->execution_noted[states[0]->slot(sid)] |= 8;
+        if (group)
+            require(!txn_group_ready(*group->state, shard, group->request.op) &&
+                        group->state->group_attempt()->slots.at(sid).local()[0].waiter.waiting,
+                    "deferred group stands between two EXECs");
         require(loop.execute(multi_make_task(&next, 0, sid, states[1])),
                 "next unit meets held predecessor");
-        require(!loop.multi_retries_.empty() && states[1]->tasks_pending.load(),
-                "younger hot EXEC really waits for held predecessor");
-        require(loop.execute(multi_make_task(&first, 0, sid, states[0])), "predecessor finishes");
+        auto& lane = loop.multi_retries_;
+        require(lane.lines && lane.lines->head && !lane.count && states[1]->tasks_pending.load(),
+                "younger hot EXEC really stands behind a live pin");
+        require(carriers[1]->state.load() == OpState::Waits && states[1]->room.returned() &&
+                    admitted.keys == gross && f.server.atomic_window_room(f.io_id),
+                "join tells write-back once and returns room without retiring either receipt");
+        const auto skips = f.server.txn_counter(TxnCounter::PollSkips);
+        for (bool idle : {false, true, false, true})
+            require(loop.template service_multi_retries<false>(idle) == 0 && lane.lines &&
+                        f.server.txn_counter(TxnCounter::PollSkips) == skips,
+                    "neither a pass nor a last look polls the line");
+        require(loop.handoff_residue(sid), "handoff sees a shard with only a standing task");
+        auto& audit = f.server.idle_stats(f.source).audit;
+        audit.store(IdleStats::Watch);
+        loop.template service_multi_retries<false>(true);
+        audit.store(IdleStats::Off);
+        require(lane.lines && f.server.txn_counter(TxnCounter::PollSkips) == skips + 1,
+                "timer audit independently looks at the hidden task");
+        uint64_t extra = 0;
+        if (end == End::Handoff)
+            require(f.server.atomic_try_admit(f.io_id, extra, 1, true) &&
+                        !f.server.atomic_window_room(f.io_id),
+                    "a different client can immediately use the room");
+        if (end == End::Close) {
+            multi_close_entry(f.io, next);
+            require(states[1]->room.returned(), "closing a published client leaves the owner its task");
+        }
+        if (end == End::Wound || end == End::Restart || end == End::Oom) {
+            states[1]->decision.phase.store(TxnPhase::Wounded);
+            multi_cancel_decision(states[1]->decision, f.server.thread(f.destination).shards()[0]->id());
+            loop.template service_multi_retries<false>(true);
+            require(lane.empty() && states[1]->doomed && states[1]->room.returned() &&
+                        f.server.multi_retry_lane(f.io_id).head.load(),
+                    "remote cancellation finds the hidden task and leaves its mark on restart");
+        }
+        if (end == End::Restart || end == End::Oom) {
+            multi_retry_lane_note_pending();
+            allocation_failed = false;
+            if (end == End::Oom) fail_new_after = 0;
+            multi_owner_pass_entry(f.io);
+            fail_new_after = -1;
+            if (end == End::Oom) {
+                require(allocation_failed && states[1]->final_reply == MultiFinalReply::ExecOom &&
+                            carriers[1]->state.load() == OpState::Done && states[1]->room.returned(),
+                        "failed rebuild leaves the original mark until error retirement");
+            } else {
+                auto* retry = static_cast<MultiExecState*>(carriers[1]->multi_state());
+                require(retry && retry != states[1] && retry->admitted && retry->room.returned(),
+                        "the new attempt inherits the one mark");
+                states[1] = retry;
+                f.server.thread(f.source).drain_tasks_unmasked([&](const Task& t) {
+                    require(loop.execute(t), "redispatched fragment");
+                });
+                require(lane.lines && admitted.keys == 2 && f.server.atomic_window_room(f.io_id),
+                        "second refusal leaves both receipts and returns no extra room");
+            }
+        }
+        const Task task = multi_make_task(&first, 0, sid, states[0]);
+        if (end == End::Anchor) {
+            require(multi_execute_task_fused(f.server, task, shard, f.source,
+                                             f.server.thread(f.source).domain(), nullptr, nullptr) ==
+                        MultiTaskResult::Final && lane.ready_head && !lane.lines,
+                    "release without an EXEC promoter still finds the waiting head");
+            carriers[0]->state.store(OpState::Done);
+            loop.template service_multi_retries<false>();
+        } else {
+            require(loop.execute(task), "predecessor finishes");
+        }
+        if (group) {
+            require(lane.lines && txn_group_ready(*group->state, shard, group->request.op) &&
+                        lane.lines, "the deferred head places ahead of the EXEC");
+            group->state->aborted.store(true, std::memory_order_release);
+            require(shard.store().atomic_cleanup_unit_intents() && lane.ready_head && !lane.lines,
+                    "group anchor cleanup promotes the next EXEC without a callback");
+            loop.template service_multi_retries<false>();
+            group.reset();
+        }
         require(loop.multi_retries_.empty() && !states[0]->tasks_pending.load() &&
                     !states[1]->tasks_pending.load(),
                 "next-in-line finishes in predecessor's owner turn");
-        require(local(f.server, {"GET", key}) == "$1\r\n2\r\n",
-                "both hot writes execute exactly once");
-        for (unsigned i = 0; i != 2; ++i) carriers[i]->detach_scatter_state();
         release_records(f.server);
-        for (auto* state : states) destroy_multi_state(state);
+        if (extra) {
+            require(admitted.keys == 3 && !states[1]->room.returned() &&
+                        !f.server.atomic_window_room(f.io_id),
+                    "placement reclaimed the charge even above the limit");
+            f.server.atomic_retire_group(f.io_id, extra);
+        }
+        if (end == End::Restart) multi_owner_reap_entry(f.io);
+        if (end == End::Wound) {
+            multi_shutdown_entry(f.io);
+            require(carriers[1]->state.load() == OpState::Done && admitted.keys == 1 &&
+                        f.server.atomic_window_room(f.io_id),
+                    "shutdown retires the wounded receipt");
+        } else {
+            if (end == End::Oom) {
+                require(local(f.server, {"GET", key}) == "$1\r\n1\r\n",
+                        "a failed rebuild executes no write");
+            } else {
+                require(!states[1]->room.returned() && !f.server.atomic_window_room(f.io_id),
+                        "last placement reclaims room before retirement");
+                require(local(f.server, {"GET", key}) == "$1\r\n2\r\n",
+                        "both hot writes execute exactly once");
+            }
+            carriers[1]->detach_scatter_state();
+            next.atomic_group_finished();
+            destroy_multi_state(states[1]);
+        }
+        carriers[0]->detach_scatter_state();
+        first.atomic_group_finished();
+        destroy_multi_state(states[0]);
+        require(!admitted.keys, "both receipts retired");
+        fixed_window(f.server, 1);
+        uint64_t receipt = 0;
+        require(f.server.atomic_try_admit(f.io_id, receipt, 1, true) &&
+                    !f.server.atomic_window_room(f.io_id), "no returned room leaked into a fresh receipt");
+        f.server.atomic_retire_group(f.io_id, receipt);
+    }
+
+    template <bool Fused>
+    static void hot_handoff() {
+        for (auto end : {End::Handoff, End::Anchor, End::Group, End::Close, End::Wound,
+                         End::Restart, End::Oom})
+            hot_handoff<Fused>(end);
         std::puts("PASS hot predecessor and one-turn handoff");
     }
 
@@ -246,10 +379,9 @@ struct TxnChainTest {
                 "WATCH completes cleanly at boundary");
         shard.watch_write_committed(slice(key));
         require(watcher.watch_dirty(), "later writer observes boundary registration");
-        for (const auto& watched : watch->watched)
-            f.server.shard(watched.shard)
-                .watch_remove(Slice(watched.key.data(), watched.key.size(), watched.ns), &watcher,
-                              watch->watch_generation);
+        for (const auto& list : watch->watched)
+            for (const auto& group : list->groups)
+                f.server.shard(group.shard).watch_remove(*list, false);
         carrier->detach_scatter_state();
         release_records(f.server);
         destroy_multi_state(watch);

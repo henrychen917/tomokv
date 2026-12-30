@@ -26,7 +26,10 @@ struct Client {};
 struct Sig {
     unsigned wakes_sent = 0;
 };
-struct Node {};
+struct Node {
+    uint32_t io = kIo;
+    void* unit = nullptr;
+};
 struct Group {
     int32_t shard = -1;
 };
@@ -42,9 +45,11 @@ struct State {
     int32_t shards[8] = {};
     uint32_t count = 0;
     State* group_attempt() { return this; }
+    struct Server* server = nullptr;
 };
 using MultiExecState = State;
 using ScatterState = State;
+using MultiRetryNode = Node;
 State* live = nullptr;
 
 struct Task {
@@ -90,7 +95,7 @@ struct ThreadCtx {
     Ring* ring() { return &ring_; }
     Sig& sig() { return sig_; }
     uint32_t id() const { return tid; }
-    void wake_if_parked(Ring&, Sig&) {
+    void tell(ThreadCtx&, Ring&) {
         if (tid != kIo) fail("wake sent to the wrong thread");
         if (destroyed != 1) fail("wake before the hand-off");
         ++wakes;
@@ -115,7 +120,6 @@ struct Server {
     uint32_t worker_of_shard(int32_t sid) { return static_cast<uint32_t>(sid) % 4; }
 };
 
-void multi_enqueue_retry(State&) { destroy_now(); }
 void multi_enqueue_node(Server&, uint32_t io, Node&) {
     if (io != kIo) fail("enqueued on the wrong lane");
     destroy_now();
@@ -150,9 +154,9 @@ struct Loop {
     Server server;                                                             \
     live = new State;                                                          \
     State& state = *live;                                                      \
-    [[maybe_unused]] auto* attempt = state.group_attempt();                    \
-    ThreadCtx& self = server.thread(1);                                        \
-    Ring& ring = *self.ring();                                                 \
+    state.server = &server;                                                    \
+    [[maybe_unused]] ThreadCtx& self = server.thread(1);                       \
+    [[maybe_unused]] Ring& ring = *self.ring();                                \
     [[maybe_unused]] const uint32_t owner_thread_id = 1;
 #define HANDOFF_POST_WAKE \
     if (destroyed != 1 || wakes != 1) fail("hand-off or wake missing");

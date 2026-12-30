@@ -3,6 +3,7 @@
 // fixture against PRE/POST in both namespaces.
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 #include "src/cmd/xshard.cc"
+#include "tests/fixed_window.h"
 #include <cstdio>
 #include <cstdlib>
 using namespace tomo;
@@ -41,7 +42,7 @@ std::string local(Server& server, std::vector<std::string> args, uint64_t conn =
     Request r(std::move(args));
     const int shard_id = r.args.size() > 1 ? sid(server, r.args[1]) : 0;
     Shard& shard = server.shard(shard_id);
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     r.op.shard = shard_id;
     r.op.hash = r.args.size() > 1 ? FlatStore::hash_key(r.op.arg(1)) : 0;
     if (local_multi) r.op.mark_local_xshard();
@@ -62,7 +63,7 @@ struct Move {
     Move(Server& s, std::vector<std::string> args, uint64_t id)
         : server(s), request(std::move(args)) {
         // Keep a registered cut, as a concurrent EXEC does on the default lane.
-        require(server.atomic_try_admit(0, admission, true), "activity admission");
+        require(server.atomic_try_admit(0, admission, 1, true), "activity admission");
         client.set_id(id);
         ScatterDispatch dispatch;
         require(xshard_prepare(server, request.op, pool, 0, id, dispatch) == ScatterPrepare::Ready,
@@ -95,28 +96,16 @@ void race(Server& server, std::string verb, bool left, bool to_left, int count) 
     require(server.worker_of_shard(0) != server.worker_of_shard(1), "distinct owners");
     local(server, {"DEL", a});
     local(server, {"DEL", b});
-    const bool pop = verb == "LMPOP" || verb == "ZMPOP";
     const bool set = verb == "SMOVE";
     if (verb == "BLMOVE") verb = "LMOVE";
     if (verb == "BRPOPLPUSH") verb = "RPOPLPUSH";
-    std::vector<std::string> seed{set ? "SADD" : verb == "ZMPOP" ? "ZADD" : "RPUSH", a};
-    for (int i = 0; i < count; ++i) {
-        if (verb == "ZMPOP") seed.push_back(std::to_string(i));
-        seed.push_back("v" + std::to_string(i));
-    }
+    std::vector<std::string> seed{set ? "SADD" : "RPUSH", a};
+    for (int i = 0; i < count; ++i) seed.push_back("v" + std::to_string(i));
     local(server, seed);
     std::vector<std::string> command{verb, a, b};
     if (verb == "LMOVE" || verb == "PUSH")
         command.insert(command.end(), {left ? "LEFT" : "RIGHT", to_left ? "LEFT" : "RIGHT"});
     if (set) command.push_back("v0");
-    if (pop)
-        command = {verb,
-                   "2",
-                   a,
-                   b,
-                   verb == "ZMPOP" ? (left ? "MIN" : "MAX") : (left ? "LEFT" : "RIGHT"),
-                   "COUNT",
-                   "3"};
     Move first(server, command, 101), second(server, command, 102);
     // Both phase-one source observations have happened, before either mutation.
     require(first.state->images[0].present && second.state->images[0].present,
@@ -128,15 +117,12 @@ void race(Server& server, std::string verb, bool left, bool to_left, int count) 
     auto& source = server.shard(0).store();
     const auto hash = FlatStore::hash_key(slice(a));
     require(source.atomic_script_pin(hash, slice(a)), "retain contended source version");
-    ScatterTaskResult early = ScatterTaskResult::Defer;
-    if (!pop) early = second.turn(1);
+    const ScatterTaskResult early = second.turn(1);
     require(first.turn(0) == ScatterTaskResult::Complete, "first source claim");
     require(second.turn(0) == ScatterTaskResult::Complete, "second source claim");
-    if (!pop) {
-        require(first.turn(1) == ScatterTaskResult::Complete, "first destination");
-        if (early == ScatterTaskResult::Defer)
-            require(second.turn(1) == ScatterTaskResult::Complete, "deferred destination resumed");
-    }
+    require(first.turn(1) == ScatterTaskResult::Complete, "first destination");
+    if (early == ScatterTaskResult::Defer)
+        require(second.turn(1) == ScatterTaskResult::Complete, "deferred destination resumed");
     finish_phase2(*first.state);
     finish_phase2(*second.state);
     source.atomic_script_unpin(hash, slice(a));
@@ -145,15 +131,6 @@ void race(Server& server, std::string verb, bool left, bool to_left, int count) 
                 "SMOVE exactly one actual removal and winner");
         require(local(server, {"SMEMBERS", b}) == "*1\r\n$2\r\nv0\r\n",
                 "SMOVE destination conservation");
-    } else if (pop) {
-        const auto& x = first.state->result->members;
-        const auto& y = second.state->result->members;
-        std::vector<std::string> got = x;
-        got.insert(got.end(), y.begin(), y.end());
-        std::sort(got.begin(), got.end());
-        require(got.size() == unsigned(count) &&
-                    std::adjacent_find(got.begin(), got.end()) == got.end(),
-                "pop claims conserve all members without duplicate delivery");
     } else {
         require(early == ScatterTaskResult::Defer, "destination arriving first must defer");
         require(first.state->final_reply == FinalReply::Bulk, "first claimed reply");
@@ -226,11 +203,10 @@ int main(int argc, char** argv) {
     cfg.atomic = 0;
     cfg.shards = 16;
     cfg.databases = kSingleDatabase ? 1 : 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
+
     const bool fused = std::string(argv[1]) == "1s";
-    cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.thread_mode = ThreadMode::Fused;
+    cfg.key_lb = cfg.client_lb = 0;
     cpu_set_t allowed;
     require(sched_getaffinity(0, sizeof(allowed), &allowed) == 0, "affinity");
     std::string placement;
@@ -246,6 +222,7 @@ int main(int argc, char** argv) {
     cfg.place = placement.c_str();
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "boot geometry");
+    fixed_window(server);  // several moves are open at once, and no worker loop looks for the room
     command_bind_server(&server);
     std::string error;
     require(acl_initialize(server, cfg, error), "ACL");
@@ -254,10 +231,7 @@ int main(int argc, char** argv) {
         for (bool left : {false, true})
             for (bool to_left : {false, true})
                 for (int count : {1, 2})
-                    race(server, verb, left, to_left,
-                         verb == "SMOVE"                        ? 1
-                         : (verb == "LMPOP" || verb == "ZMPOP") ? (count == 1 ? 3 : 6)
-                                                                : count);
+                    race(server, verb, left, to_left, verb == "SMOVE" ? 1 : count);
     if (verb == "LMOVE" || verb == "PUSH")
         for (bool from_left : {false, true})
             for (bool push_left : {false, true})

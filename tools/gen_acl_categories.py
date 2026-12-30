@@ -39,7 +39,6 @@ COMMAND_SOURCES = [
 # TomoKV-only commands have no Redis source row to inherit. Keep their categories here so the
 # generated registry table remains reproducible against the pinned vanilla Redis 7.4 oracle.
 TOMOKV_COMMAND_CATEGORIES = {
-    "FLIP": ("WRITE", "ADMIN", "SLOW", "DANGEROUS"),
 }
 
 
@@ -235,7 +234,7 @@ def generated_text(repo_root: pathlib.Path, redis_root: pathlib.Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--redis-root", default="/tmp/claude-1000/redis74")
+    parser.add_argument("--redis-root", default="/opt/redis74")
     parser.add_argument("--repo-root", default=str(pathlib.Path(__file__).resolve().parents[1]))
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--output")

@@ -87,8 +87,10 @@ int main() {
                     return true;
                 }, [] { return true; }, [&] { ++probes; return busy; }, sampled);
             };
+            // Rule C: paused work is served as long as everything else took since its last
+            // service, whether that was less than the quantum or more (EXPATH.2).
             const uint64_t guarantee = rule == 0 ? std::max(since, uint64_t(50000)) :
-                rule == 1 ? 10000 : std::min(since, uint64_t(50000));
+                rule == 1 ? 10000 : since;
             auto busy = run(true);
             require(rule != 0 || probes == 0, "rule A never inspects short work");
             require(busy.elapsed == guarantee, "each rule guaranteed share and short wait bound");
@@ -97,7 +99,7 @@ int main() {
             const auto next_rule = selected;
             auto next = run(true);
             const auto expected = next_rule == 0 ? std::max(since, uint64_t(50000)) :
-                next_rule == 1 ? 10000 : std::min(since, uint64_t(50000));
+                next_rule == 1 ? 10000 : since;
             require(next.elapsed == expected, "updated rule takes effect at next service");
             selected = rule; now = 0;
             auto idle = run(false);
@@ -123,5 +125,70 @@ int main() {
             require(done == std::vector<unsigned>({0,1,2,3}), "all rules complete oldest first");
         }
     }
+    // Behind a pass of 15 ms with work waiting all the time: 15 ms of service, not one quantum,
+    // and the first slice is told how much of it is left, so that it can be one long slice.
+    now = 0;
+    uint64_t told = 0;
+    auto share = long_yield_service(15000000, 50000, [&] { return now; }, [&](uint64_t rest) {
+        if (!told) told = rest;
+        now += 1000000;
+        return true;
+    }, [] { return true; }, [] { return true; }, 2);
+    require(share.elapsed == 15000000 && share.slices == 15 && share.gave_way && told == 15000000,
+            "the guarantee is the time the others took, and a slice hears what is left of it");
+    // Twenty such passes serve 300 ms of paused work; the fixed quantum served one millisecond.
+    uint64_t served = 0;
+    for (unsigned pass = 0; pass < 20; ++pass) {
+        now = 0;
+        served += long_yield_service(15000000, 50000, [&] { return now; }, [&](uint64_t) {
+            now += 50000;
+            return true;
+        }, [] { return true; }, [] { return true; }, 2).elapsed;
+    }
+    require(served == 20 * 15000000ULL, "the share of paused work does not fall with the length of a pass");
+    // The account: equal turns in the long run, whatever the lengths of the passes and of the slices.
+    {
+        LongYieldAccount account;
+        uint64_t others = 0, paused = 0;
+        unsigned served = 0;
+        for (unsigned pass = 0; pass < 4000; ++pass) {  // passes of 1 us, slices of 4 us
+            others += 1000;
+            const auto turn = account.turn(1000, 4000, true);
+            if (!turn) continue;
+            ++served;
+            paused += turn;
+            account.settle(turn, true);
+        }
+        require(served == 1000 && paused == others, "short passes are carried over until they are worth a slice");
+        account = {};
+        others = paused = 0;
+        for (unsigned pass = 0; pass < 1000; ++pass) {  // a slice cannot be cut and takes 100 us
+            others += 7000;
+            if (!account.turn(7000, 4000, true)) continue;
+            paused += 100000;
+            account.settle(100000, true);
+        }
+        require(paused <= others + 100000 && paused + 100000 >= others, "a slice that is too long is paid back");
+        account = {};
+        account.turn(5000, 4000, false);
+        account.settle(1000000000, false);
+        require(account.owed == 0 && account.turn(4000, 4000, true) == 4000, "what nobody else wanted is owed to nobody");
+        account = {};
+        require(account.turn(1, 0, true) == 1, "without a measured slice every turn is served");
+        require(LongYieldAccount{}.turn(UINT64_MAX, 4000, true) > 0, "an absurd time does not wrap");
+    }
+    // Looking up costs one part in the width of a gather, whatever a look costs here: a pass that found nothing.
+    for (uint64_t look : {600ULL, 1500ULL, 6000ULL}) {
+        LongYieldQuiet quiet;
+        require(quiet.span(15000000, true, 4000, 1) == 32 * 4000, "before the first look a pass counts up to one gather");
+        uint64_t span = 0;
+        for (unsigned i = 0; i < 1000; ++i) span = quiet.span(look, false, 4000, 1);
+        require(span >= 32 * look && span <= 32 * look + 32, "then the last 32 looks together");
+        require(quiet.span(15000000, true, 4000, 1) == span && quiet.span(1, true, 4000, 1) == span,
+                "a pass that found work says nothing about a look");
+        require(quiet.span(1, false, 4000, 1) > span * 15 / 16, "one very short look does not make every slice pay for a pass");
+        require(quiet.span(9000000, false, 4000, 1) <= span + look, "one that was interrupted counts twice at most");
+    }
+    require(LongYieldQuiet{}.span(0, false, 0, 1) == 32, "a clock without resolution still gives a span");
     std::puts("longyield quantum: PASS");
 }

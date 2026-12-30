@@ -85,7 +85,9 @@ struct CoreConcurrencyTest {
         clock_hook = {};
         clock_step = clock_ns = 0;
         std::printf("shutsave join %s: PASS (8 s virtual completion, old bound 2700 ms)\n",
-                    aof ? "AOF final sync" : rewrite ? "rewrite" : "snapshot");
+                    aof       ? "AOF final sync"
+                    : rewrite ? "rewrite"
+                              : "snapshot");
     }
 
     static void retire(bool hang) {
@@ -119,14 +121,14 @@ struct CoreConcurrencyTest {
              {Phase::Preparing, Phase::Freeze, Phase::Mark, Phase::Capture, Phase::Failed}) {
             phase(server, current);
             require(!server.database_boundary_begin(client, 0, 1) &&
-                        server.flip_stage() == FlipStage::Idle,
+                        server.boundary_stage() == BoundaryStage::Idle,
                     "SWAPDB cannot arm a namespace-drain timer during a snapshot");
             clock_ns += 4'000'000'000ull;
             server.databases().monitor(server);
         }
         phase(server, Phase::Idle);
         require(!server.database_boundary_begin(client, 0, 1) &&
-                    server.flip_stage() == FlipStage::DatabaseIoDrain,
+                    server.boundary_stage() == BoundaryStage::DatabaseIoDrain,
                 "SWAPDB arms its drain after snapshot completion");
         server.database_boundary_end(client, 1);
         clock_ns = 0;
@@ -146,9 +148,8 @@ struct CoreConcurrencyTest {
         cfg.shards = 16;
         cfg.databases = 16;
         cfg.atomic = 1;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.net_io = uring ? NetIoEngine::Uring : NetIoEngine::Epoll;
         cfg.dir = directory;
         cfg.key_lb = cfg.client_lb = 0;
@@ -167,7 +168,7 @@ struct CoreConcurrencyTest {
         struct Driver {
             Server& server;
             std::vector<std::thread>& workers;
-            std::vector<std::unique_ptr<ExLoopT<Fused>>> owners;
+            std::vector<std::unique_ptr<ExLoop>> owners;
             std::string action;
             Phase stop_phase;
             bool armed = false, fired = false;
@@ -213,7 +214,7 @@ struct CoreConcurrencyTest {
             }
         } driver{*server, workers, {}, action, stop_phase};
         for (auto tid : server->placement().ex_threads()) {
-            auto owner = std::make_unique<ExLoopT<Fused>>();
+            auto owner = std::make_unique<ExLoop>();
             owner->srv_ = server.get();
             owner->self_ = &server->thread(tid);
             require(owner->ring_.init(64), "owner snapshot mailbox");
@@ -336,7 +337,7 @@ struct CoreConcurrencyTest {
 }
 
 int main(int argc, char** argv) {
-    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
     static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     require(argc >= 2,
@@ -344,9 +345,10 @@ int main(int argc, char** argv) {
     const std::string selection = argv[1];
     if (selection == "join" || selection == "rewrite" || selection == "hang" ||
         selection == "hung-worker" || selection == "aof" || selection == "aof-hang")
-        CoreConcurrencyTest::join(selection != "hung-worker",
-                                  selection == "hang" || selection == "hung-worker" || selection == "aof-hang",
-                                  selection == "rewrite", selection == "aof" || selection == "aof-hang");
+        CoreConcurrencyTest::join(
+            selection != "hung-worker",
+            selection == "hang" || selection == "hung-worker" || selection == "aof-hang",
+            selection == "rewrite", selection == "aof" || selection == "aof-hang");
     else if (selection == "retire" || selection == "retire-hang")
         CoreConcurrencyTest::retire(selection == "retire-hang");
     else if (selection == "boundary")

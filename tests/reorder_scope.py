@@ -13,6 +13,7 @@ instrument for both reorder forks and both modes; instrumented rates are invalid
 performance evidence. The capture marker excludes setup without changing config.
 """
 
+import source_tokens as cpp
 import argparse
 import csv
 import hashlib
@@ -270,7 +271,7 @@ def prepare(path, revision=None):
         original = subprocess.check_output(
             ["git", "show", revision + ":src/core/ex_loop.h"], cwd=ROOT, text=True)
     else:
-        original = (ROOT / "src/core/ex_loop.h").read_text()
+        original = str(cpp.read((ROOT / "src/core/ex_loop.h")))
     if any(marker in original for marker in
            ("    uint32_t drain_tasks_reordered(",
             "    uint32_t r7_drain_tasks_reordered(",

@@ -45,7 +45,11 @@ def replication(c, run, label):
     actual = fields(c, 'REPLICATION')
     if run.oracle:
         run.reference = actual
-    expected = run.reference
+        expected = actual
+    else:
+        expected = {key: run.reference[key] for key in (b'role', b'master_replid')}
+        run.check(label + ' standalone identity', actual.get(b'master_replid'),
+                  fields(c, 'SERVER')[b'run_id'])
     run.check(label + ' replication field set', sorted(actual), sorted(expected))
     for name, value in actual.items():
         if name in (b'master_replid', b'master_replid2'):
@@ -408,7 +412,6 @@ def main():
     p.add_argument('--oracle', required=True)
     p.add_argument('--port', required=True, type=int)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', required=True, type=Path)
     a = p.parse_args()
     a.output = a.output.resolve()

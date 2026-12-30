@@ -3,11 +3,9 @@
 // Release/acquire tail and head frontiers protect slot publication/reuse. The retired frontier
 // separately tracks callback completion. Repartition checks are deliberately absent from every
 // push/pop path: base/mask/capacity are read without synchronization or generation checks.
-// remask_quiesced runs at boot from init_local, or at FLIP's ExDrain -> ExInstall barrier:
-// the consumer's ExLoopT::flip_control_pass remasks in ExInstall after acknowledging ExDrain
-// with every retired frontier at tail. IO dispatch stays parked until all ExInstall ACKs;
-// a remask failure there aborts. Block addresses remain stable for the whole role tenure.
+// The fused boot geometry is immutable across ownership transfers.
 #pragma once
+#include "../base/wide_counter.h"
 
 #include <atomic>
 #include <bit>
@@ -31,8 +29,8 @@ static_assert(kMaskedQueueCacheLine == tomo::kCacheLine);
 struct MaskedQueueDiagnostics {
     uint32_t lane_high_water = 0;
     uint64_t lane_full_events = 0;
-    uint64_t arena_occupancy_at_lane_full_sum = 0;
-    uint64_t arena_capacity_at_lane_full_sum = 0;
+    WideCount arena_occupancy_at_lane_full_sum = 0;
+    WideCount arena_capacity_at_lane_full_sum = 0;
 
     double arena_occupancy_at_lane_full() const {
         return arena_capacity_at_lane_full_sum
@@ -57,16 +55,9 @@ class MaskedSpscArray {
     static_assert(kMaskedQueueCacheLine % sizeof(T) == 0,
                   "slot size must tile a cache line so producer blocks cannot share one");
 
-    // Direct owner-to-owner waves (scatter phase 2, script apply and stale-owner
-    // forwarding).  They are not IO traffic and must not be relayed through IO, so each live EX
-    // keeps one small private block in this same allocation.  256 is the largest owner-grouped
-    // task bundle and is cache-line granular for Task's 32-byte footprint.
-    static constexpr uint32_t kInternalProducerSlots = 256;
-    static_assert(std::has_single_bit(kInternalProducerSlots));
-
     // Consumer-written frontiers/cache and diagnostics. base/mask/capacity are installed only
     // while quiesced; producers acquire head before reusing slots. The consumer's own
-    // quiescence checks (flip_quiesced before its ExDrain ACK, remask_quiesced) acquire
+    // quiescence checks (owner_quiesced before its ExDrain ACK, remask_quiesced) acquire
     // retired against each producer's tail.
     struct alignas(kMaskedQueueCacheLine) ConsumerLine {
         std::atomic<uint32_t> head{0};
@@ -75,7 +66,7 @@ class MaskedSpscArray {
         uint32_t base = 0;
         uint32_t mask = 0;
         uint32_t capacity = 0;
-        uint32_t lane_high_water = 0;
+        std::atomic<uint32_t> lane_high_water{0};
     };
 
     // Sole-producer frontiers, reservation ceiling and counters. Consumers acquire tail before
@@ -89,12 +80,14 @@ class MaskedSpscArray {
         // Reservations lower this producer-private ceiling; publication/cancellation restores it.
         uint32_t available_capacity = 0;
 
-        // A lane has one physical producer for its whole tenure, so these diagnostics remain plain
-        // single-writer counters just like head_cached. Only a full lane scans the complete
-        // arena for diagnostics; successful pushes publish only the tail.
-        uint64_t lane_full_events = 0;
-        uint64_t arena_occupancy_at_lane_full_sum = 0;
-        uint64_t arena_capacity_at_lane_full_sum = 0;
+        // A 32-bit arena times a 64-bit refusal count needs at most
+        // 96 bits for either sum. Only a failed push samples the arena.
+        // Both extensions fit in the existing producer line.
+        std::atomic<uint64_t> lane_full_events{0};
+        std::atomic<uint64_t> arena_occupancy_at_lane_full_sum{0};
+        std::atomic<uint64_t> arena_capacity_at_lane_full_sum{0};
+        std::atomic<uint32_t> occupied_high{0}, capacity_high{0};
+        std::atomic<bool> sampling{false};
     };
 
     // Owns two isolated metadata lines for one SPSC pair; slot storage belongs to the arena.
@@ -118,7 +111,7 @@ public:
     bool init_local(uint32_t producers, uint32_t slots_per_thread, const std::vector<uint32_t>& io,
                     const std::vector<uint32_t>& ex) {
         if (slots_ || !producers || producers > MaxProducers ||
-            slots_per_thread < kInternalProducerSlots)
+            !std::has_single_bit(slots_per_thread))
             return false;
         producers_ = producers;
         const uint64_t wanted = static_cast<uint64_t>(producers) * slots_per_thread;
@@ -130,17 +123,30 @@ public:
         return false;
     }
 
-    // Fused owners use every physical thread as both a client producer and an executor producer.
-    // One producer id still has exactly one SPSC lane into this consumer, including the self lane;
-    // give every lane SlotsPerProducer slots, independent of split-role partitioning.
-    template <uint32_t SlotsPerProducer>
+    template <uint32_t Slots>
     bool init_local_fused(uint32_t producers) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        static_assert(SlotsPerProducer >= kInternalProducerSlots);
-        if (slots_ || !producers || producers > MaxProducers) return false;
-        const uint64_t wanted = static_cast<uint64_t>(producers) * SlotsPerProducer;
-        if (wanted > UINT32_MAX || !allocate_slots(static_cast<uint32_t>(wanted))) return false;
+        return init_local_fused(producers, Slots);
+    }
+
+    // One physical producer, one immutable ring, even for self posts. The
+    // stride may contain trailing cache-line padding that is never spendable.
+    bool init_local_fused(uint32_t producers, uint32_t slots) {
+        if (slots_ || !producers || producers > MaxProducers || !std::has_single_bit(slots) ||
+            slots > UINT32_MAX / 2)
+            return false;
+        constexpr uint32_t line = kMaskedQueueCacheLine / sizeof(T);
+        const uint32_t stride = slots < line ? line : slots;
+        const uint64_t wanted = uint64_t(producers) * stride;
+        if (wanted > UINT32_MAX || wanted > SIZE_MAX / sizeof(T) ||
+            !allocate_slots(static_cast<uint32_t>(wanted)))
+            return false;
         producers_ = producers;
+        install_uniform(slots, stride);
+        return true;
+    }
+
+private:
+    void install_uniform(uint32_t slots, uint32_t stride) {
         uint32_t cursor = 0;
         for (uint32_t p = 0; p < producers_; p++) {
             ConsumerLine& c = lanes_[p].consumer;
@@ -149,19 +155,19 @@ public:
             c.retired.store(0, std::memory_order_relaxed);
             c.tail_cached = 0;
             c.base = cursor;
-            c.mask = SlotsPerProducer - 1;
-            c.capacity = SlotsPerProducer;
+            c.mask = slots - 1;
+            c.capacity = slots;
             q.tail.store(0, std::memory_order_relaxed);
             q.head_cached = 0;
             q.base = cursor;
-            q.mask = SlotsPerProducer - 1;
-            q.capacity = SlotsPerProducer;
-            q.available_capacity = SlotsPerProducer;
-            cursor += SlotsPerProducer;
+            q.mask = slots - 1;
+            q.capacity = slots;
+            q.available_capacity = slots;
+            cursor += stride;
         }
-        return true;
     }
 
+public:
     // Cold growth hook.  No caller may use it outside the same parked/quiesced discipline as
     // remask_quiesced(); push() checks lane capacity but never grows or allocates storage.
     bool grow_quiesced(uint32_t wanted, const std::vector<uint32_t>& io,
@@ -183,69 +189,23 @@ public:
         return true;
     }
 
-    // Contract: the consumer repartitions a quiesced arena while all producers are parked and
-    // no reservations remain. io/ex must be disjoint and cover every producer. IO receives the
-    // power-of-two share left after direct-EX reserves. Invalid inputs/capacity return false
-    // before installing lanes; relaxed frontier resets rely on the external role barrier for
-    // publication. No storage is allocated and no in-flight Task may survive the reset.
+    // Legacy cold fixtures exercise quiescent growth. Roles never allocate
+    // separate banks or change a producer's share of this allocation.
     bool remask_quiesced(const std::vector<uint32_t>& io, const std::vector<uint32_t>& ex) {
-        if (!slots_ || io.empty() || ex.empty() || io.size() + ex.size() != producers_ ||
-            !all_quiesced())
+        if (!slots_ || !producers_ || io.size() + ex.size() != producers_ || !all_quiesced())
             return false;
-
-        bool assigned[MaxProducers] = {};
-        bool io_producer[MaxProducers] = {};
-        for (uint32_t p : io) {
-            if (p >= producers_ || assigned[p]) return false;
-            assigned[p] = true;
-            io_producer[p] = true;
-        }
-        for (uint32_t p : ex) {
-            if (p >= producers_ || assigned[p]) return false;
-            assigned[p] = true;
-        }
-        for (uint32_t p = 0; p < producers_; p++)
-            if (!assigned[p]) return false;
-
-        const uint64_t internal = static_cast<uint64_t>(ex.size()) * kInternalProducerSlots;
-        if (internal >= total_slots_) return false;
-        const uint32_t io_share = static_cast<uint32_t>((total_slots_ - internal) / io.size());
-        const uint32_t io_capacity = std::bit_floor(io_share);
-        if (!io_capacity || io_capacity * sizeof(T) < kMaskedQueueCacheLine) return false;
-
-        // kInternalProducerSlots is also the largest owner-grouped bundle.  Keep the relationship
-        // executable: a future allocation/split constant change must fail boot or ExInstall here,
-        // where the caller reports/aborts the remask, rather than strand an oversized push_batch
-        // forever behind a bank that can never accept it.
-        const uint32_t min_bank_capacity =
-            io_capacity < kInternalProducerSlots ? io_capacity : kInternalProducerSlots;
-        if (min_bank_capacity < kInternalProducerSlots) return false;
-
-        uint32_t cursor = 0;
-        auto install = [&](uint32_t p, uint32_t capacity) {
-            ConsumerLine& c = lanes_[p].consumer;
-            ProducerLine& q = lanes_[p].producer;
-            c.head.store(0, std::memory_order_relaxed);
-            c.retired.store(0, std::memory_order_relaxed);
-            c.tail_cached = 0;
-            c.base = cursor;
-            c.mask = capacity - 1;
-            c.capacity = capacity;
-            q.tail.store(0, std::memory_order_relaxed);
-            q.head_cached = 0;
-            q.base = cursor;
-            q.mask = capacity - 1;
-            q.capacity = capacity;
-            q.available_capacity = capacity;
-            cursor += capacity;
-        };
-        // Tid order makes the mask deterministic and keeps every producer's block contiguous.
-        for (uint32_t p = 0; p < producers_; p++)
-            if (io_producer[p])
-                install(p, io_capacity);
-            else
-                install(p, kInternalProducerSlots);
-        return cursor <= total_slots_;
+        bool assigned[MaxProducers]{};
+        for (const auto* ids : {&io, &ex})
+            for (auto p : *ids) {
+                if (p >= producers_ || assigned[p]) return false;
+                assigned[p] = true;
+            }
+        for (uint32_t p = 0; p < producers_; ++p)
+            if (lanes_[p].producer.available_capacity != lanes_[p].producer.capacity) return false;
+        const uint32_t slots = std::bit_floor(total_slots_ / producers_);
+        if (slots < kMaskedQueueCacheLine / sizeof(T) || slots > UINT32_MAX / 2) return false;
+        install_uniform(slots, slots);
+        return true;
     }
 
     // Producer side.  This is ExQueue::push with only the slot address changed to base+(tail&mask).
@@ -292,6 +252,7 @@ public:
         ProducerLine& p = lanes_[producer].producer;
         ConsumerLine& c = lanes_[producer].consumer;
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        if (count > p.available_capacity) return false;
         const uint32_t next = tail + count;
         if (next - p.head_cached > p.available_capacity) {
             p.head_cached = c.head.load(std::memory_order_acquire);
@@ -312,6 +273,7 @@ public:
         ProducerLine& p = lanes_[producer].producer;
         ConsumerLine& c = lanes_[producer].consumer;
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        if (count > p.available_capacity) return false;
         const uint32_t next = tail + count;
         if (next - p.head_cached > p.available_capacity) {
             p.head_cached = c.head.load(std::memory_order_acquire);
@@ -329,124 +291,111 @@ public:
         return true;
     }
 
-    // The 1s iofused-family boot shape is lifetime-fixed: every physical thread is both a producer
-    // and a consumer, FLIP is unavailable, and init_local_fused() gives producer p exactly
-    // [p * SlotsPerProducer, (p + 1) * SlotsPerProducer). Private entry points use that fixed
-    // block and must not mix with reservations: they never read or update capacity credits.
-    // Callers that reserve capacity use the reservation-aware entry points above.
-    template <uint32_t SlotsPerProducer>
+    // The two names describe the same physical SPSC lane. Private callers
+    // must also observe in-call reservations made by earlier local reads.
+    template <uint32_t>
     bool push_fused_private(uint32_t producer, T value) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        ProducerLine& p = lanes_[producer].producer;
-        ConsumerLine& c = lanes_[producer].consumer;
-        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
-        const uint32_t next = tail + 1;
-        if (next - p.head_cached > SlotsPerProducer) {
-            p.head_cached = c.head.load(std::memory_order_acquire);
-            if (next - p.head_cached > SlotsPerProducer) {
-                note_lane_full(p);
-                return false;
-            }
-        }
-        slots_[producer * SlotsPerProducer + (tail & (SlotsPerProducer - 1))] = value;
-        p.tail.store(next, std::memory_order_release);
-        return true;
+        return push(producer, value);
     }
 
-    template <uint32_t SlotsPerProducer, typename Prepare>
+    template <uint32_t, typename Prepare>
     bool push_fused_private_prepared(uint32_t producer, T value, Prepare&& prepare) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        ProducerLine& p = lanes_[producer].producer;
-        ConsumerLine& c = lanes_[producer].consumer;
-        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
-        const uint32_t next = tail + 1;
-        if (next - p.head_cached > SlotsPerProducer) {
-            p.head_cached = c.head.load(std::memory_order_acquire);
-            if (next - p.head_cached > SlotsPerProducer) {
-                note_lane_full(p);
-                return false;
-            }
-        }
-        prepare(value);
-        slots_[producer * SlotsPerProducer + (tail & (SlotsPerProducer - 1))] = value;
-        p.tail.store(next, std::memory_order_release);
-        return true;
+        return push_prepared(producer, value, static_cast<Prepare&&>(prepare));
     }
-
-    template <uint32_t SlotsPerProducer>
+    template <uint32_t>
     bool push_fused_private_batch(uint32_t producer, const T* values, uint32_t count) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        if (!count) return true;
-        ProducerLine& p = lanes_[producer].producer;
-        ConsumerLine& c = lanes_[producer].consumer;
-        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
-        const uint32_t next = tail + count;
-        if (next - p.head_cached > SlotsPerProducer) {
-            p.head_cached = c.head.load(std::memory_order_acquire);
-            if (next - p.head_cached > SlotsPerProducer) {
-                note_lane_full(p);
-                return false;
-            }
-        }
-        for (uint32_t i = 0; i < count; i++)
-            slots_[producer * SlotsPerProducer + ((tail + i) & (SlotsPerProducer - 1))] = values[i];
-        p.tail.store(next, std::memory_order_release);
-        return true;
+        return push_batch(producer, values, count);
     }
-
-    template <uint32_t SlotsPerProducer, typename Prepare>
+    template <uint32_t, typename Prepare>
     bool push_fused_private_batch_prepared(uint32_t producer, const T* values, uint32_t count,
                                            Prepare&& prepare) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        if (!count) return true;
-        ProducerLine& p = lanes_[producer].producer;
-        ConsumerLine& c = lanes_[producer].consumer;
-        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
-        const uint32_t next = tail + count;
-        if (next - p.head_cached > SlotsPerProducer) {
-            p.head_cached = c.head.load(std::memory_order_acquire);
-            if (next - p.head_cached > SlotsPerProducer) {
-                note_lane_full(p);
-                return false;
-            }
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            T value = values[i];
-            prepare(value);
-            slots_[producer * SlotsPerProducer + ((tail + i) & (SlotsPerProducer - 1))] = value;
-        }
-        p.tail.store(next, std::memory_order_release);
-        return true;
+        return push_batch_prepared(producer, values, count, static_cast<Prepare&&>(prepare));
+    }
+    template <uint32_t>
+    uint32_t fused_private_free_slots(uint32_t producer) const {
+        return producer_free_slots(producer);
     }
 
-    template <uint32_t SlotsPerProducer>
-    uint32_t fused_private_free_slots(uint32_t producer) const {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        const ProducerLine& p = lanes_[producer].producer;
-        const ConsumerLine& c = lanes_[producer].consumer;
-        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
-        const uint32_t head = c.head.load(std::memory_order_acquire);
-        return SlotsPerProducer - (tail - head);
-    }
+    uint32_t capacity(uint32_t producer) const { return lanes_[producer].consumer.capacity; }
 
     uint32_t producer_free_slots(uint32_t producer) const {
         const ProducerLine& p = lanes_[producer].producer;
         const ConsumerLine& c = lanes_[producer].consumer;
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
         const uint32_t head = c.head.load(std::memory_order_acquire);
-        return p.available_capacity - (tail - head);
+        const auto outstanding = tail - head;
+        return outstanding < p.available_capacity ? p.available_capacity - outstanding : 0;
+    }
+
+    // An uninterrupted producer can fill a private prefix in place. No other
+    // producer operation (including a reservation) may intervene before
+    // publish. The acquired head only advances, so the budget covers both
+    // existing reservations and the IO's older demand throughout the run.
+    // The consumer writes its position all the time. It is asked for only
+    // when the room known so far is less than the run may need.
+    struct FreshRun {
+        ProducerLine* line;
+        T* slots;
+        uint32_t tail, remaining;
+        // Built in place: a copy from the stack would be one wide load behind several stores, with
+        // the wait that one_store.h describes.
+        template <class... Args>
+        bool append(Args&&... args) {
+            if (!remaining) return false;
+            std::construct_at(&slots[tail++ & line->mask], std::forward<Args>(args)...);
+            --remaining;
+            return true;
+        }
+        void publish() { line->tail.store(tail, std::memory_order_release); }
+    };
+    FreshRun fresh_run(uint32_t producer, uint32_t floor, uint32_t wanted) {
+        auto& lane = lanes_[producer];
+        auto& p = lane.producer;
+        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        const auto room = [&] {
+            const uint32_t used = tail - p.head_cached;
+            const uint32_t free = used < p.available_capacity ? p.available_capacity - used : 0;
+            return free > floor ? free - floor : 0;
+        };
+        uint32_t known = room();
+        if (known < wanted) {
+            p.head_cached = lane.consumer.head.load(std::memory_order_acquire);
+            known = room();
+        }
+        return {&p, slots_ + p.base, tail, known};
     }
 
     // Reserve capacity without publishing a tail or manufacturing an unreadable hole. Ordinary
     // pushes remain legal and account for reserved above; push_reserved() later publishes at the
     // then-current tail and cannot fail. All methods are called by the lane's sole producer.
+    // A fresh point must leave the older waiters' floor in addition to
+    // outstanding reservations. One acquired head suffices for both tests:
+    // only this producer can consume space and the consumer only adds it.
+    [[gnu::always_inline]] bool reserve_fresh(uint32_t producer, uint32_t floor) {
+        auto& lane = lanes_[producer];
+        auto& p = lane.producer;
+        const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        const auto full = [&] {
+            const uint32_t outstanding = tail - p.head_cached;
+            return outstanding >= p.available_capacity ||
+                   p.available_capacity - outstanding <= floor;
+        };
+        if (full()) {
+            p.head_cached = lane.consumer.head.load(std::memory_order_acquire);
+            if (full()) return false;
+        }
+        --p.available_capacity;
+        return true;
+    }
+
     bool reserve(uint32_t producer, uint32_t count) {
         if (!count) return true;
         ProducerLine& p = lanes_[producer].producer;
         ConsumerLine& c = lanes_[producer].consumer;
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
         p.head_cached = c.head.load(std::memory_order_acquire);
-        if (tail + count - p.head_cached > p.available_capacity) return false;
+        if (count > p.available_capacity || tail - p.head_cached > p.available_capacity - count)
+            return false;
         p.available_capacity -= count;
         return true;
     }
@@ -459,8 +408,8 @@ public:
 
     void push_reserved(uint32_t producer, T value) {
         ProducerLine& p = lanes_[producer].producer;
-        if (p.available_capacity == p.capacity) std::abort();
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        if (p.available_capacity >= p.capacity || tail - p.head_cached >= p.capacity) std::abort();
         slots_[p.base + (tail & p.mask)] = value;
         p.tail.store(tail + 1, std::memory_order_release);
         p.available_capacity++;
@@ -469,9 +418,9 @@ public:
     template <typename Prepare>
     void push_reserved_prepared(uint32_t producer, T value, Prepare&& prepare) {
         ProducerLine& p = lanes_[producer].producer;
-        if (p.available_capacity == p.capacity) std::abort();
-        prepare(value);
         const uint32_t tail = p.tail.load(std::memory_order_relaxed);
+        if (p.available_capacity >= p.capacity || tail - p.head_cached >= p.capacity) std::abort();
+        prepare(value);
         slots_[p.base + (tail & p.mask)] = value;
         p.tail.store(tail + 1, std::memory_order_release);
         p.available_capacity++;
@@ -479,21 +428,9 @@ public:
 
     // Consumer side.  Per-producer head/tail caches are the scan points used by both the summary
     // bitmap drain and the mask-independent full sweep.
-    template <uint32_t SlotsPerProducer>
+    template <uint32_t>
     bool pop_fused_private_unretired(uint32_t producer, T& out) {
-        static_assert(std::has_single_bit(SlotsPerProducer));
-        ConsumerLine& c = lanes_[producer].consumer;
-        ProducerLine& p = lanes_[producer].producer;
-        const uint32_t head = c.head.load(std::memory_order_relaxed);
-        if (head == c.tail_cached) {
-            c.tail_cached = p.tail.load(std::memory_order_acquire);
-            if (head == c.tail_cached) return false;
-            const uint32_t observed_depth = c.tail_cached - head;
-            if (observed_depth > c.lane_high_water) c.lane_high_water = observed_depth;
-        }
-        out = slots_[producer * SlotsPerProducer + (head & (SlotsPerProducer - 1))];
-        c.head.store(head + 1, std::memory_order_release);
-        return true;
+        return pop_unretired(producer, out);
     }
 
     bool pop_unretired(uint32_t producer, T& out) {
@@ -504,7 +441,8 @@ public:
             c.tail_cached = p.tail.load(std::memory_order_acquire);
             if (head == c.tail_cached) return false;
             const uint32_t observed_depth = c.tail_cached - head;
-            if (observed_depth > c.lane_high_water) c.lane_high_water = observed_depth;
+            if (observed_depth > c.lane_high_water.load(std::memory_order_relaxed))
+                c.lane_high_water.store(observed_depth, std::memory_order_relaxed);
         }
         out = slots_[c.base + (head & c.mask)];
         c.head.store(head + 1, std::memory_order_release);
@@ -512,6 +450,23 @@ public:
     }
 
     bool pop(uint32_t producer, T& out) { return pop_unretired(producer, out); }
+
+    // Consumer only, for a task whose publication the caller has seen (a captured depth). The line
+    // of the producer's tail, which the producer writes with every post, stays untouched.
+    const T& peek(uint32_t producer, uint32_t ahead) const {
+        const ConsumerLine& c = lanes_[producer].consumer;
+        return slots_[c.base + ((c.head.load(std::memory_order_relaxed) + ahead) & c.mask)];
+    }
+
+    // Consumer only. The producer cannot reuse this slot until pop releases
+    // head. The caller must finish inspecting it before that pop or a remask.
+    const T* front(uint32_t producer) const {
+        const auto& lane = lanes_[producer];
+        const auto& c = lane.consumer;
+        const uint32_t head = c.head.load(std::memory_order_relaxed);
+        if (head == lane.producer.tail.load(std::memory_order_acquire)) return nullptr;
+        return &slots_[c.base + (head & c.mask)];
+    }
 
     void retire(uint32_t producer) {
         ConsumerLine& c = lanes_[producer].consumer;
@@ -528,15 +483,27 @@ public:
         const ProducerLine& p = lanes_[producer].producer;
         return c.retired.load(std::memory_order_acquire) == p.tail.load(std::memory_order_acquire);
     }
+    // A finite prefix of one lane, as in ExQueue.
+    uint32_t posted(uint32_t producer) const {
+        return lanes_[producer].producer.tail.load(std::memory_order_acquire);
+    }
+    bool finished(uint32_t producer, uint32_t position) const { return !left(producer, position); }
+    uint32_t left(uint32_t producer, uint32_t position) const {
+        const auto ahead = static_cast<int32_t>(
+            position - lanes_[producer].consumer.retired.load(std::memory_order_acquire));
+        return ahead > 0 ? ahead : 0;
+    }
     bool all_quiesced() const {
         for (uint32_t p = 0; p < producers_; p++)
             if (!quiesced(p)) return false;
         return true;
     }
+    // The consumer can read the entries up to this depth (peek): the load of the tail is the one that
+    // the producer's publication is paired with. On x86 it is an ordinary load.
     uint32_t depth(uint32_t producer) const {
         const ConsumerLine& c = lanes_[producer].consumer;
         const ProducerLine& p = lanes_[producer].producer;
-        return p.tail.load(std::memory_order_relaxed) - c.head.load(std::memory_order_relaxed);
+        return p.tail.load(std::memory_order_acquire) - c.head.load(std::memory_order_relaxed);
     }
 
     // Consumer-only: the 100us full-lane sweep records its sampled depth as a high-water mark.
@@ -546,18 +513,19 @@ public:
         const ProducerLine& p = lanes_[producer].producer;
         const uint32_t depth =
             p.tail.load(std::memory_order_relaxed) - c.head.load(std::memory_order_relaxed);
-        if (depth > c.lane_high_water) c.lane_high_water = depth;
+        if (depth > c.lane_high_water.load(std::memory_order_relaxed))
+            c.lane_high_water.store(depth, std::memory_order_relaxed);
         return depth;
     }
 
     template <typename Extract>
-    uint32_t newest_nonzero(uint32_t producer, Extract&& extract) const {
+    uint64_t newest_nonzero(uint32_t producer, Extract&& extract) const {
         const ConsumerLine& c = lanes_[producer].consumer;
         const ProducerLine& p = lanes_[producer].producer;
         const uint32_t head = c.head.load(std::memory_order_relaxed);
         uint32_t tail = p.tail.load(std::memory_order_acquire);
         while (tail != head) {
-            const uint32_t value = extract(slots_[c.base + ((--tail) & c.mask)]);
+            const uint64_t value = extract(slots_[c.base + ((--tail) & c.mask)]);
             if (value) return value;
         }
         return 0;
@@ -567,21 +535,30 @@ public:
 
     size_t reserved_bytes() const { return mapping_bytes(size_t(total_slots_) * sizeof(T)); }
     size_t touched_bytes() const { return mapping_resident_bytes(slots_, reserved_bytes()); }
-    const void* storage_address() const { return slots_; } // cold residency inspection
+    const void* storage_address() const { return slots_; }  // cold residency inspection
 
     MaskedQueueDiagnostics diagnostics() const {
         MaskedQueueDiagnostics out;
         for (uint32_t p = 0; p < producers_; p++) {
             const ConsumerLine& consumer = lanes_[p].consumer;
             const ProducerLine& line = lanes_[p].producer;
-            const uint32_t high_water =
-                __atomic_load_n(&consumer.lane_high_water, __ATOMIC_RELAXED);
+            const uint32_t high_water = consumer.lane_high_water.load(std::memory_order_relaxed);
             if (high_water > out.lane_high_water) out.lane_high_water = high_water;
-            out.lane_full_events += __atomic_load_n(&line.lane_full_events, __ATOMIC_RELAXED);
-            out.arena_occupancy_at_lane_full_sum +=
-                __atomic_load_n(&line.arena_occupancy_at_lane_full_sum, __ATOMIC_RELAXED);
-            out.arena_capacity_at_lane_full_sum +=
-                __atomic_load_n(&line.arena_capacity_at_lane_full_sum, __ATOMIC_RELAXED);
+            // One nonblocking observation. Include both weights or
+            // neither if this diagnostic overlapped a refused push.
+            const auto events = line.lane_full_events.load(std::memory_order_acquire);
+            out.lane_full_events += events;
+            const WideCount occupied =
+                (WideCount(line.occupied_high.load(std::memory_order_acquire)) << 64) |
+                line.arena_occupancy_at_lane_full_sum.load(std::memory_order_acquire);
+            const WideCount capacity =
+                (WideCount(line.capacity_high.load(std::memory_order_acquire)) << 64) |
+                line.arena_capacity_at_lane_full_sum.load(std::memory_order_acquire);
+            if (line.sampling.load(std::memory_order_acquire) ||
+                events != line.lane_full_events.load(std::memory_order_acquire))
+                continue;
+            out.arena_occupancy_at_lane_full_sum += occupied;
+            out.arena_capacity_at_lane_full_sum += capacity;
         }
         return out;
     }
@@ -593,11 +570,22 @@ private:
             const ConsumerLine& c = lanes_[lane].consumer;
             const ProducerLine& q = lanes_[lane].producer;
             const uint32_t head = c.head.load(std::memory_order_acquire);
-            occupancy += q.tail.load(std::memory_order_acquire) - head;
+            // A different lane may have moved both frontiers since
+            // the head load. Count at most that lane's physical capacity.
+            occupancy += std::min(q.capacity, q.tail.load(std::memory_order_acquire) - head);
         }
-        p.arena_capacity_at_lane_full_sum += total_slots_;
-        p.arena_occupancy_at_lane_full_sum += occupancy;
-        p.lane_full_events++;
+        auto add = [](auto& low, auto& high, uint64_t delta) {
+            const auto next = low.load(std::memory_order_relaxed) + delta;
+            if (next < delta)
+                high.store(high.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            low.store(next, std::memory_order_release);
+        };
+        p.sampling.store(true, std::memory_order_release);
+        add(p.arena_capacity_at_lane_full_sum, p.capacity_high, total_slots_);
+        add(p.arena_occupancy_at_lane_full_sum, p.occupied_high, occupancy);
+        p.lane_full_events.store(p.lane_full_events.load(std::memory_order_relaxed) + 1,
+                                 std::memory_order_release);
+        p.sampling.store(false, std::memory_order_release);
     }
 
     static T* allocate(uint32_t count) {

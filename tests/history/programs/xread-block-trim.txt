@@ -1,0 +1,8 @@
+# XREAD BLOCK beside an EXEC with XADD MAXLEN 2: one entry comes back, where the stream always had two (also v1.2.1).
+# modes: default
+# tries: 1500
+place 0:0 1:0
+start XADD k0 7-* f 11 ; XADD k0 7-* f 12 ; XADD k1 7-* f 13
+c1 +0 MULTI ; XADD k1 7-* f 21 ; XADD k0 MAXLEN 2 7-* f 22 ; EXEC ; MULTI ; XADD k1 7-* f 23 ; XADD k0 MAXLEN 2 7-* f 24 ; EXEC ; MULTI ; XADD k1 7-* f 25 ; XADD k0 MAXLEN 2 7-* f 26 ; EXEC
+c2 +0 XREAD BLOCK 0 STREAMS k0 0 ; XREAD BLOCK 0 STREAMS k0 0 ; XREAD BLOCK 0 STREAMS k0 0
+c3 +0 XREAD BLOCK 0 STREAMS k0 0 ; XREAD BLOCK 0 STREAMS k0 0 ; XREAD BLOCK 0 STREAMS k0 0

@@ -18,7 +18,7 @@ LOAD_PER_SLOT = 2
 # plain writers on per-CPU driver processes) were validated with eight load CPUs. The
 # planner reserves one such slot whenever the other slots keep their two-CPU minimum.
 WIDE_LOAD_PER_SLOT = 8
-PORTS_PER_SLOT = 3
+PORTS_PER_SLOT = 8  # at least; a slot gets its equal share of --ports. The hungriest test boots eight servers
 MIN_PHYSICAL = 16
 MAX_PHYSICAL = 128
 ROOT = Path(__file__).resolve().parent.parent
@@ -265,6 +265,8 @@ def make_plan(args, *, topology=None, available=None, check_available=True):
     if last - first + 1 < required:
         raise ValueError(f"--ports {args.ports} has {last-first+1} ports; {count} correctness slots "
                          f"need {required} ({PORTS_PER_SLOT} per slot); widen the port range")
+    # What a slot does not own belongs to a neighbour's servers (tests/_lib.py, own_port).
+    share = (last - first + 1) // count if args.tier != "perf" else PORTS_PER_SLOT
     slots = []
     # The last slot owns exactly WIDE_LOAD_PER_SLOT load cores when the others still keep
     # LOAD_PER_SLOT each; a single slot keeps every load core and is wide if it has enough.
@@ -284,7 +286,7 @@ def make_plan(args, *, topology=None, available=None, check_available=True):
         smt = [cpu for cpu in axes["load_smt"] if topology[cpu] in groups]
         slots.append({"server_cores": cpu_string(servers), "load_cores": cpu_string(loads),
                       "load_smt": cpu_string(smt), "load_cpus": cpu_string(loads + smt),
-                      "port": first + PORTS_PER_SLOT * index})
+                      "port": first + share * index})
     if wide is None and count == 1 and len(load) >= WIDE_LOAD_PER_SLOT:
         wide = 0
     wide_slot = -1 if wide is None else wide
@@ -323,7 +325,7 @@ def make_plan(args, *, topology=None, available=None, check_available=True):
     reference = executable(args.reference_binary, "--reference-binary")
     build_cpus = sorted({cpu for values in axes.values() for cpu in values})
     header = (f"{total} physical cores; {count} correctness slots = min({len(server)}/8 server, "
-              f"{len(load)}/2 load), 8 server threads at ratio {correctness_ratio} and 3 ports per slot; "
+              f"{len(load)}/2 load), 8 server threads at ratio {correctness_ratio} and {share} ports per slot; "
               f"correctness load is modest protocol traffic (at least 2 physical cores per slot), "
               f"server SMT reserved; isolated ABBA {subset}: {len(perf_server)} server + "
               f"{len(perf_load)} load physical cores, {len(perf_load_smt)} load SMT threads "
@@ -343,7 +345,7 @@ def make_plan(args, *, topology=None, available=None, check_available=True):
             "shared_correctness": shared,
             "physical_cores": total, "slot_count": count, "correctness_ratio": correctness_ratio,
             "server_per_slot": SERVER_PER_SLOT, "load_min_per_slot": LOAD_PER_SLOT,
-            "ports_per_slot": PORTS_PER_SLOT, "ports_first": first, "ports_last": last,
+            "ports_per_slot": share, "ports_first": first, "ports_last": last,
             "wide_slot": wide_slot, "wide_load_per_slot": WIDE_LOAD_PER_SLOT,
             "axes": {key: cpu_string(value) for key, value in axes.items()}, "slots": slots,
             "perf": perf, "candidate_binary": candidate or str(ROOT / "build/tomokv"),
@@ -357,7 +359,7 @@ def shell_plan(plan):
                "GATE_SHARED_CORRECTNESS_CPUS": int(plan.get("shared_correctness", False)),
                "GATE_PHYSICAL_CORES": plan["physical_cores"], "GATE_RATIO": plan["correctness_ratio"],
                "GATE_SLOTS": plan["slot_count"], "GATE_WIDE_SLOT": plan.get("wide_slot", -1),
-               "GATE_PORT_FIRST": plan["ports_first"],
+               "GATE_PORT_FIRST": plan["ports_first"], "GATE_SLOT_PORTS": plan["ports_per_slot"],
                "GATE_PORT_LAST": plan["ports_last"], "CANDIDATE_BINARY": plan["candidate_binary"],
                "REFERENCE_BINARY": plan["reference_binary"], "PERF_THREADS": plan["perf"]["threads"],
                "BUILD_CANDIDATE": plan["build_candidate"], "BUILD_CORES": plan["build_cores"],
@@ -560,7 +562,7 @@ def self_test():
                 self.assertFalse(topology[cpu] & set(range(16)))
 
         def test_minimum_budget(self):
-            plan = self.plan("quick", "--server-cores", "0-7", "--load-cores", "8-15", "--ports", "9000-9002")
+            plan = self.plan("quick", "--server-cores", "0-7", "--load-cores", "8-15", "--ports", "9000-9007")
             self.assertEqual(plan["slot_count"], 1)
             self.assertEqual(plan["perf"]["threads"], 8)
             self.assertEqual(plan["perf"]["split_ratio"], "")
@@ -591,12 +593,12 @@ def self_test():
 
         def test_planned_port_overrides_stale_abba_environment(self):
             import abbagate
-            plan = self.plan("--server-cores", "0-31", "--load-cores", "32-47", "--ports", "9000-9011")
+            plan = self.plan("--server-cores", "0-31", "--load-cores", "32-47", "--ports", "9000-9031")
             _, _, *argv = self.argv(plan)
             with mock.patch.dict(os.environ, {"GATE_ABBA_PORT": "65000"}, clear=True), \
                  mock.patch.object(sys, "argv", ["abbagate.py", *argv]):
                 parsed = abbagate.parse_args()
-            self.assertEqual(abbagate.select_port(parsed.ports, parsed.port), (9000, (9000, 9011)))
+            self.assertEqual(abbagate.select_port(parsed.ports, parsed.port), (9000, (9000, 9031)))
 
         def test_wide_load_slot(self):
             # The 10-slot landing iteration: the last slot owns eight load cores, the
@@ -630,7 +632,7 @@ def self_test():
                 self.assertEqual(len(parse_cpu_range(slot["server_cores"])), 8)
                 self.assertFalse(current & cpus)
                 cpus |= current
-                current_ports = set(range(slot["port"], slot["port"] + PORTS_PER_SLOT))
+                current_ports = set(range(slot["port"], slot["port"] + plan["ports_per_slot"]))
                 self.assertFalse(current_ports & ports)
                 ports |= current_ports
 
@@ -702,8 +704,8 @@ def self_test():
             self.assertTrue(all("1000" not in slot["server_cores"] for slot in plan["slots"]))
 
         def test_insufficient_ports_does_not_reduce_concurrency(self):
-            with self.assertRaisesRegex(ValueError, "12 correctness slots need 36"):
-                self.plan("--ports", "9000-9034")
+            with self.assertRaisesRegex(ValueError, "12 correctness slots need 96"):
+                self.plan("--ports", "9000-9094")
 
         def test_no_correctness_slot(self):
             with self.assertRaisesRegex(ValueError, "cannot fit one correctness slot"):

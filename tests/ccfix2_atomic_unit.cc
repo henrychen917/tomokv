@@ -10,17 +10,16 @@ int main(int argc, char** argv) {
     require(command_registry_init(false), "registry");
     Config cfg;
     cfg.databases = 1;
-    cfg.thread_mode =
-        argc == 3 && std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "gate geometry");
     command_bind_server(&server);
-    server.pubsub_active_channel_added();  // subscriber witness, without any socket
+    server.pubsub_active_channel_added();
+    notify_subscription("__key*", true, true);  // subscriber witness, without any socket
     for (uint32_t i = 0; i < server.nshards(); ++i)
         server.shard(i).set_notify_mask(NOTIFY_KEYEVENT | NOTIFY_KEY_MISS);
 

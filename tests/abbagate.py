@@ -8,8 +8,8 @@ in ONE session on ONE box removes drift, thermal state and machine configuration
 only difference left between the arms is the code.
 
 THE REFERENCE is the caller's --reference-binary, whose digest is recorded and matched against a
-last-push manifest pin when available. Without that argument, origin/cpp is resolved to a full
-commit id, then matched against /home/user/Projects/bench-bins/MANIFEST.md. A filename containing
+last-push manifest pin when available. Without that argument, origin/HEAD is resolved to a full
+commit id, then matched against /opt/bench-bins/MANIFEST.md. A filename containing
 "headline" is NOT evidence of identity; two different digests for one commit are ambiguous and skip.
 Missing or unbuildable reference => loud SKIP, never a pass: a correctness-only run must not be able
 to call itself a clean gate.
@@ -110,8 +110,7 @@ READ_LOCAL_THRESHOLD_FLOOR_PCT = 5.0
 
 
 #
-# SATURATION IS ESTABLISHED BY A RATE PLATEAU, NOT BY A BUSY PERCENTAGE ALONE (owner ruling
-# 2026-09-10). Demanding >=98% busy in every run fails a candidate FOR BEING FASTER: a quicker
+# SATURATION IS ESTABLISHED BY A RATE PLATEAU, NOT BY A BUSY PERCENTAGE ALONE. Demanding >=98% busy in every run fails a candidate FOR BEING FASTER: a quicker
 # server does the same offered work with less CPU, so on 2026-09-10 the h12 SET cell sat at 97.1%
 # busy while delivering 24.6 Mops/s against the reference's 22.2 at 98.4% -- an 11% gain the gate
 # refused to certify. Adding 50% more load generator threads did not move it; the server simply
@@ -318,7 +317,7 @@ def read_cells(path, *, placement=None, measurements=None, instrument_sha256=Non
                     path.resolve() == (ROOT / "tests/headline_cells.txt").resolve()):
                 raise ValueError(f"{path}:{lineno}: OP:BYTES requires a private 15-field cell")
             op, data_bytes = sized[1], int(sized[2])
-        if (not re.fullmatch(r"[A-Za-z0-9_-]+", ident) or mode not in ("1s", "2s")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", ident) or mode != "1s"
                 or op not in ("GET", "SET", "MGET", "MSET", "MSETNX", "MIX", "MIX8", "REORDER")
                 or not re.fullmatch(r"p[1-9][0-9]*", depth)
                 or not re.fullmatch(r"[1-9][0-9]*", conns)
@@ -376,15 +375,12 @@ def selected_cells(cells, subset, only=""):
     return selected
 
 
-def selected_split_ratio(args, threads):
+
+def placement_ratio_metadata(threads):
+    """Keep the historical floor key for reviewed geometries, never a server flag."""
     measurements = load_measurements()
     if str(threads) not in measurements["geometries"]["abba"]:
-        cells = selected_cells(read_cells(args.cells, measurements=measurements), args.subset, args.only)
-        if all(cell.mode == "1s" for cell in cells):
-            # A fused-only diagnostic has no IO/ex split to invent or calibrate.
-            # Preserve the reviewed ratio in existing geometries and still refuse
-            # an unknown geometry if even one selected cell actually boots split.
-            return "not-applicable (1s only)"
+        return "not-applicable (1s only)"
     return measured_ratio("abba", threads, measurements)
 
 
@@ -1294,7 +1290,7 @@ def manifest_reference(directory, commit):
                 matches.append(binary.resolve())
     matches = sorted(set(matches))
     if len(matches) > 1 and len({sha256(p) for p in matches}) != 1:
-        raise Skip(f"ambiguous manifest: multiple different binaries for origin/cpp {commit}")
+        raise Skip(f"ambiguous manifest: multiple different binaries for origin/HEAD {commit}")
     return matches[0] if matches else None
 
 
@@ -1360,28 +1356,28 @@ def resolve_reference(args, out):
         provenance = {"source": "explicit --reference-binary", "path": str(binary),
                       "sha256": sha256(binary), "commit": "caller-supplied, unverified"}
         try:
-            commit = git("rev-parse", "--verify", "origin/cpp^{commit}")
+            commit = git("rev-parse", "--verify", "origin/HEAD^{commit}")
             provenance["last_pushed_commit"] = commit
             pinned = manifest_reference(args.bench_bins, commit)
             if pinned and sha256(pinned) == provenance["sha256"]:
-                provenance.update(commit=commit, ref="origin/cpp",
+                provenance.update(commit=commit, ref="origin/HEAD",
                                   manifest=str(args.bench_bins / "MANIFEST.md"))
         except (RuntimeError, Skip):
             pass
         return binary, provenance
     try:
-        commit = git("rev-parse", "--verify", "origin/cpp^{commit}")
+        commit = git("rev-parse", "--verify", "origin/HEAD^{commit}")
     except RuntimeError as e:
-        raise Skip(f"no origin/cpp reference: {e}") from e
+        raise Skip(f"no origin/HEAD reference: {e}") from e
     # The released identity is reviewed with the other measured inputs. A changed
     # filename, byte stream or last-push commit must not silently choose a new arm.
-    if args.bench_bins.resolve() == Path("/home/user/Projects/bench-bins"):
+    if args.bench_bins.resolve() == Path("/opt/bench-bins"):
         try:
             return configured_reference(commit)
         except ValueError as error:
             raise Skip(str(error)) from error
     binary = manifest_reference(args.bench_bins, commit)
-    provenance = {"commit": commit, "ref": "origin/cpp", "manifest": str(args.bench_bins / "MANIFEST.md")}
+    provenance = {"commit": commit, "ref": "origin/HEAD", "manifest": str(args.bench_bins / "MANIFEST.md")}
     if binary:
         provenance.update(source="pinned MANIFEST.md binary", path=str(binary))
     elif args.build_reference:
@@ -1413,10 +1409,10 @@ def resolve_reference(args, out):
         if rc:
             raise Skip(f"could not build reference {commit}; see reference-build.log")
         binary = src / "build/tomokv"
-        provenance.update(source="built origin/cpp", path=str(binary), build_argv=argv,
+        provenance.update(source="built origin/HEAD", path=str(binary), build_argv=argv,
                           compiler=capture(["g++", "--version"]).stdout.splitlines()[0])
     else:
-        raise Skip(f"NO REFERENCE BINARY for origin/cpp {commit}; no matching MANIFEST.md pin; "
+        raise Skip(f"NO REFERENCE BINARY for origin/HEAD {commit}; no matching MANIFEST.md pin; "
                    "enable --build-reference 1 or refresh the pin. This is NOT a pass.")
     provenance["sha256"] = sha256(binary)
     return binary, provenance
@@ -1538,7 +1534,7 @@ def busy_between(start, end):
 def busy_deltas(start, end):
     busy_between(start, end)  # Keep the same role/topology/reset validation.
     # Raw role-specific counters are diagnostic evidence, not a new saturation
-    # rule. Read-local can leave split executors idle; flipctl.cc also documents
+    # rule. Read-local can leave split executors idle; the split scheduler also had
     # the historical submit/reap gap, now covered by IO tenure busy_ns. Retain both counters plus the
     # observed snapshot interval so live results can distinguish those cases
     # from insufficient generator capacity before anyone changes the instrument.
@@ -1860,11 +1856,7 @@ class Runner:
                    "--dir", str(folder)]
         # Defaults are made explicit so changes to placement cannot masquerade as code gains.
         ex = 0
-        if cell.mode == "2s":
-            split_ratio = measured_ratio("abba", len(self.server_cpus))
-            ex = int(split_ratio.split(":")[1])
-            command += ["--ratio", split_ratio, "--flip-auto", "0"]
-        command += ["--shards", str(min(8 * (ex if cell.mode == "2s" else len(self.server_cpus)), 256))]
+        command += ["--shards", str(min(8 * len(self.server_cpus), 256))]
         for name, value in knobs.items():
             command += [f"--{name}", str(value)]
         extra_arguments = server_arguments(cell.server_flags)
@@ -2228,14 +2220,14 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--subset", choices=("smoke", "full"), default="full",
-                   help="smoke is the 18-cell iteration design; full is required for push/release")
+                   help="smoke is the 11-cell iteration design; full is required for push/release")
     p.add_argument("--list-cells", action="store_true", help="print selected coverage as JSON without CPU work")
     p.add_argument("--candidate-binary", "--candidate", dest="candidate", type=Path,
                    default=Path(os.getenv("GATE_ABBA_CANDIDATE", ROOT / "build/tomokv")))
     p.add_argument("--reference-binary", type=Path,
                    default=Path(os.environ["GATE_ABBA_REFERENCE"]) if os.getenv("GATE_ABBA_REFERENCE") else None)
     p.add_argument("--cells", type=Path, default=Path(os.getenv("GATE_ABBA_CELLS", ROOT / "tests" / "headline_cells.txt")))
-    p.add_argument("--bench-bins", type=Path, default=Path(os.getenv("GATE_ABBA_BINS", "/home/user/Projects/bench-bins")))
+    p.add_argument("--bench-bins", type=Path, default=Path(os.getenv("GATE_ABBA_BINS", "/opt/bench-bins")))
     p.add_argument("--build-reference", type=int, choices=(0, 1), default=int(os.getenv("GATE_ABBA_BUILD_REFERENCE", "1")))
     # The gate supplies its planned highest-budget geometry, capped at 32 physical server cores.
     # Standalone derives the same 32-real-core limit from topology, with all
@@ -2369,7 +2361,7 @@ def main(args, *, diagnostic_monitor=None, diagnostic_profile=0,
         # The driver also generates control traffic and collects counters. Keep it on load CPUs
         # even when invoked from a shell that was pinned to a correctness worker's server slot.
         os.sched_setaffinity(0, load_cpus)
-        split_ratio = selected_split_ratio(args, len(server_cpus))
+        split_ratio = placement_ratio_metadata(len(server_cpus))
         placement = dict(server_physical=server_physical, server_smt=server_smt,
                          load_physical=load_physical, load_smt=load_smt, split_ratio=split_ratio)
         cells = read_cells(args.cells, placement=placement)
@@ -2474,15 +2466,13 @@ def main(args, *, diagnostic_monitor=None, diagnostic_profile=0,
         report["environment"] = {"uname": list(os.uname()),
                                  "python_runtime": report["instrument_fingerprint"]["python"],
                                  "server_cpus": server_cpus,
-                                 "server_physical": server_physical, "server_smt": server_smt,
-                                 "load_physical": load_physical, "load_smt": load_smt,
+                                 **placement,
                                  "load_instance_ceiling": min(args.max_instances, len(load_physical)),
                                  "load_cpus": load_cpus, "port": args.port,
                                  "permitted_ports": permitted_ports, "keys": workload_keys(cells),
                                  "data_bytes": workload_data_bytes(cells),
                                  "key_pattern": "P:P", "atomic": "per-cell",
-                                 "split_ratio": split_ratio,
-                                 "split_flip_auto": 0, "memtier_path": args.memtier,
+                                 "memtier_path": args.memtier,
                                  "memtier_sha256": sha256(Path(args.memtier)),
                                  "memtier_version": capture([args.memtier, "--version"]).stdout.strip(),
                                  "measurements_sha256": sha256(ROOT / "tests/gate_measurements.json"),
@@ -2498,7 +2488,7 @@ def main(args, *, diagnostic_monitor=None, diagnostic_profile=0,
               f"server-smt={args.server_smt or '(reserved)'} ({len(server_cpus)} threads) "
               f"load={args.load_cores} load-smt={args.load_smt or '(reserved)'} "
               f"port={args.port} allowed={permitted_ports[0]}-{permitted_ports[1]}; "
-              f"Cell connections are TOTAL, shared across load instances. Split uses reviewed ratio {split_ratio}, flip=0.", flush=True)
+              f"Cell connections are TOTAL, shared across load instances.", flush=True)
         quiet.check()
         support = {arm: {name: accepted(binary, name, value) for name, value in
                         (("thread-mode", "1s"), ("read-local", 0), ("reorder", 0), ("x-ex-sched", 0),
@@ -2831,11 +2821,11 @@ def self_test():
 
         def test_optional_cell_fields_are_strict_and_part_of_calibration_shape(self):
             from gate_measurements import shape
-            original = read_cells(ROOT / "docs/lbplanner/generic-cells.txt")
+            original = read_cells(ROOT / "tests/fixtures/lb-generic-cells.txt")
             self.assertEqual(len(original), 14)
             self.assertTrue(all(not (c.server_flags or c.dbs or c.poll or c.keys) for c in original))
             self.assertNotIn("dbs", coverage(original))
-            template = (ROOT / "docs/lbplanner/generic-cells.txt").read_text().splitlines()[0]
+            template = (ROOT / "tests/fixtures/lb-generic-cells.txt").read_text().splitlines()[0]
             with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
                 source = Path(directory) / "cells.txt"
                 source.write_text(template + " | srv=--databases 16 | dbs=-1 | poll=info1hz | keys=40000000\n")
@@ -2856,12 +2846,21 @@ def self_test():
             self.assertEqual(server_arguments('--logfile "literal $(touch nope)"'),
                              ["--logfile", "literal $(touch nope)"])
 
+        def multidb_cells(self):
+            # The archived study also measured two split-only cells. Exercise
+            # every fused line verbatim without changing that study's recipe.
+            study = (ROOT / "tests/fixtures/lb-multidb-cells.txt").read_text().splitlines()
+            with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+                source = Path(directory) / "multidb.txt"
+                source.write_text("\n".join(line for line in study if " | 2s | " not in line))
+                return read_cells(source)
+
         def test_multidb_cell_inventory_and_exact_connection_assignment(self):
-            cells = read_cells(ROOT / "docs/lbplanner/multidb-cells.txt")
+            cells = self.multidb_cells()
             self.assertEqual([c.id for c in cells],
-                ["h05m", "h06m", "p8gm", "p8sm", "d32gm_l1", "d32sm_l1", "x9m_32_l0", "m8gm_l0"])
-            self.assertEqual([(c.mode, c.read_local) for c in cells[4:6]], [("2s", 1)] * 2)
-            self.assertEqual(cells[6].mix, "9:1")
+                ["h05m", "h06m", "p8gm", "p8sm", "x9m_32_l0", "m8gm_l0"])
+            self.assertEqual([(c.mode, c.read_local) for c in cells], [("1s", 0)] * 6)
+            self.assertEqual(cells[4].mix, "9:1")
             self.assertTrue(all((c.dbs, c.conns, c.instances, c.metric) == (16, 512, 8, "rate") for c in cells))
             self.assertTrue(all(sum(c.database_keys(d) for d in range(16)) == KEYS for c in cells))
             for n in (1, 2, 4, 8, 12, 16, 24):
@@ -2877,16 +2876,16 @@ def self_test():
                     self.assertEqual(sorted(indices), list(range(conns)))
                     self.assertEqual(len(layout), max(n, 16))
                     self.assertEqual(sorted(assigned_cpus), list(range(32, 112)))
-            mainline = load_layout(list(range(32, 112)), 8, 512, 16)
+            maintainer = load_layout(list(range(32, 112)), 8, 512, 16)
             smoke = load_layout(list(range(120, 128)), 8, 512, 16)
-            self.assertEqual(sum(p["threads"] for p in mainline), 64)
+            self.assertEqual(sum(p["threads"] for p in maintainer), 64)
             self.assertEqual(sum(p["threads"] for p in smoke), 16)
-            self.assertTrue(all(p["threads"] * p["clients"] == 32 for p in mainline + smoke))
+            self.assertTrue(all(p["threads"] * p["clients"] == 32 for p in maintainer + smoke))
 
         def test_multidb_population_and_select_witness_reject_db0_only_load(self):
             import copy
             from types import SimpleNamespace
-            cell = read_cells(ROOT / "docs/lbplanner/multidb-cells.txt")[1]
+            cell = self.multidb_cells()[1]
             selected = [0]
             def reply(*args):
                 if args[0] == "SELECT":
@@ -2931,7 +2930,7 @@ def self_test():
 
         def test_server_flags_reach_both_arm_boots(self):
             from types import SimpleNamespace
-            cell = read_cells(ROOT / "docs/lbplanner/multidb-cells.txt")[1]
+            cell = self.multidb_cells()[1]
             with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
                 children = mock.Mock()
                 children.start.side_effect = RuntimeError("intercepted before boot")
@@ -2944,15 +2943,6 @@ def self_test():
                     command = children.start.call_args.args[0]
                     self.assertEqual(command[-2:], ["--databases", "16"])
                     self.assertEqual(command[3], runner.binaries[arm])
-
-        def test_fused_only_smoke_needs_no_unmeasured_split_ratio(self):
-            from types import SimpleNamespace
-            args = SimpleNamespace(cells=ROOT / "docs/lbplanner/multidb-cells.txt", subset="full", only="h06m")
-            self.assertEqual(selected_split_ratio(args, 8), "not-applicable (1s only)")
-            self.assertEqual(selected_split_ratio(args, 32), measured_ratio("abba", 32))
-            args.only = "d32gm_l1"
-            with self.assertRaisesRegex(ValueError, "no reviewed abba io:ex ratio"):
-                selected_split_ratio(args, 8)
 
         def test_info_poller_cadence_bad_replies_and_throughput_exclusion(self):
             import copy
@@ -3086,7 +3076,7 @@ def self_test():
                     load_physical=list(range(32, 112)), load_smt=[], split_ratio="16:16")
                 environment = dict(**placement, server_cpus=list(range(32)), load_cpus=list(range(32, 112)),
                     load_instance_ceiling=16, port=8700, permitted_ports=[8700, 8700], keys=KEYS,
-                    data_bytes=64, key_pattern="P:P", atomic="per-cell", split_flip_auto=0,
+                    data_bytes=64, key_pattern="P:P", atomic="per-cell",
                     uname=list(os.uname()), python_runtime=fingerprint["python"],
                     memtier_sha256=sha256(Path(sys.executable).resolve()), memtier_version="unit",
                     memtier_path=str(Path(sys.executable).resolve()), population_by_arm={"B": "wire"},
@@ -3189,27 +3179,25 @@ def self_test():
         def test_full_coverage_preserves_original_axes_and_restores_multikey(self):
             from itertools import product
             cells = read_cells(ROOT / "tests/headline_cells.txt")
-            self.assertEqual(len(cells), 181)   # t00 is the reported-only tail warmup
-            self.assertTrue(all(cell.read_local == cell.reorder == 0
-                                for cell in cells if cell.mode == "2s"))
+            self.assertEqual(len(cells), 92)   # t00 is the reported-only tail warmup
             original = [cell for cell in cells if cell.id.startswith("h")]
-            self.assertEqual(len(original), 64)
+            self.assertEqual(len(original), 32)
             axes = lambda cell: (cell.mode, cell.read_local, cell.overlap, cell.reorder, cell.op, cell.depth)
             self.assertEqual({axes(cell) for cell in original},
                              {(mode, rl if mode == "1s" else 0, ov, ro if mode == "1s" else 0, op, depth)
-                              for mode, rl, ov, ro, op, depth in product(("1s", "2s"), (0, 1), (0,), (0, 1), ("GET", "SET"), (1, 32))})
+                              for mode, rl, ov, ro, op, depth in product(("1s",), (0, 1), (0,), (0, 1), ("GET", "SET"), (1, 32))})
             multi = [cell for cell in cells if cell.id.startswith("m")]
             self.assertEqual({axes(cell) for cell in multi},
                              {(mode, rl if mode == "1s" else 0, ov, ro if mode == "1s" else 0, op, depth)
-                              for mode, rl, ov, ro, op, depth in product(("1s", "2s"), (0, 1), (0,), (0, 1), ("MGET", "MSET"), (1, 8, 32))})
-            self.assertEqual(len(multi), 96)
+                              for mode, rl, ov, ro, op, depth in product(("1s",), (0, 1), (0,), (0, 1), ("MGET", "MSET"), (1, 8, 32))})
+            self.assertEqual(len(multi), 48)
             self.assertEqual({cell.atomic for cell in cells}, {0, 1})
             self.assertEqual({cell.conns for cell in cells}, {512, 2048})
 
-        def test_smoke_is_eighteen_justified_cells_not_a_cross_product(self):
+        def test_smoke_is_eleven_justified_cells_not_a_cross_product(self):
             cells = selected_cells(read_cells(ROOT / "tests/headline_cells.txt"), "smoke")
-            self.assertEqual(len(cells), 18)
-            for mode in ("1s", "2s"):
+            self.assertEqual(len(cells), 11)
+            for mode in ("1s",):
                 sweep = [cell for cell in cells if cell.mode == mode and cell.op == "GET"]
                 self.assertEqual({(cell.read_local, cell.overlap, cell.reorder) for cell in sweep},
                                  ({(1, 0, 1), (0, 0, 1), (0, 0, 0)} if mode == "1s" else {(0, 0, 0)}))
@@ -3225,7 +3213,9 @@ def self_test():
             synergy = {(c.read_local, c.overlap, c.reorder) for c in cells
                        if c.op == "REORDER" and c.read_local}
             self.assertEqual(synergy, {(1, 0, 1), (1, 0, 0)})
-            self.assertEqual({cell.op for cell in cells}, {"GET", "SET", "MGET", "MSET", "REORDER"})
+            self.assertEqual({cell.op for cell in cells}, {"GET", "SET", "MSET", "REORDER"})
+            self.assertEqual([cell.id for cell in cells],
+                             "t00 h01 h07 h11 h15 h48 m47 t01 t02 t05 t06".split())
             self.assertIn(1, {cell.depth for cell in cells})
 
         def test_arbitrary_workloads_issue_eight_keys_and_correct_mix_direction(self):
@@ -3269,9 +3259,9 @@ def self_test():
             from itertools import product
             from types import SimpleNamespace
             cells = read_cells(ROOT / "tests/l4_cells.txt")
-            self.assertEqual(len(cells), 16)
+            self.assertEqual(len(cells), 8)
             self.assertEqual({(c.mode, c.op, c.data_bytes) for c in cells},
-                             set(product(("1s", "2s"), ("MSET", "MSETNX", "GET", "MGET"), (256, 1024))))
+                             set(product(("1s",), ("MSET", "MSETNX", "GET", "MGET"), (256, 1024))))
             self.assertTrue(all((c.read_local, c.overlap, c.reorder, c.atomic, c.depth, c.conns,
                                  c.instances, c.metric) == (0, 0, 0, 1, 8, 512, 0, "rate") for c in cells))
             self.assertEqual(workload_data_bytes(cells), {c.id: c.data_bytes for c in cells})
@@ -3411,7 +3401,7 @@ def self_test():
             cell = replace(self.cell, mode='1s', op='REORDER', read_local=1, reorder=1)
             before = {'cmdstat_get': 'calls=10', 'cmdstat_bitcount': 'calls=10'}
             after = {'cmdstat_get': 'calls=100', 'cmdstat_bitcount': 'calls=20'}
-            mode = dict(reorder='1', read_local='1', reorder_shadow='1',
+            mode = dict(reorder='1', read_local='1', reorder_held_admissions='0', reorder_held_peak='0',
                         reorder_permuted_runs='0', reorder_batches='10')
             end = {**mode, 'reorder_batches': '20'}
             control = dict(verdict='PASS', mode='1s', read_local=1, controls=[0, 1],
@@ -3431,6 +3421,10 @@ def self_test():
                 witness(proof=None)
             for field, value in (('mode', '2s'), ('read_local', 0)):
                 with self.assertRaises(RuntimeError): witness(c=replace(cell, **{field: value}))
+            for field in ('reorder_held_admissions', 'reorder_held_peak'):
+                partial = dict(end)
+                del partial[field]
+                with self.assertRaises(RuntimeError): witness(finish=partial)
             for field in ('reorder', 'read_local', 'reorder_shadow'):
                 with self.assertRaises(RuntimeError): witness(finish={**end, field: '0'})
             for batches in ('10', '9'):
@@ -3806,7 +3800,7 @@ def self_test():
             cases = ((0, "0", True), (1, "1", True), (1, "0", False), (0, "1", False),
                      (0, None, False), (1, None, False), (1, "", False),
                      (1, "01", False), (1, "2", False), (1, 1, False), (1, True, False))
-            for mode, op in ((mode, op) for mode in ("1s", "2s") for op in ("GET", "SET", "MSET")):
+            for mode, op in ((mode, op) for mode in ("1s",) for op in ("GET", "SET", "MSET")):
                 for arm in ("A", "B"):
                     for requested, effective, matches in cases:
                         with self.subTest(mode=mode, op=op, arm=arm, requested=requested, effective=effective), \
@@ -4025,7 +4019,7 @@ def self_test():
                         # allowance; only raw observations establish null resolution.
                         report = {"cells": [dict(cell=cell_receipt(cell), assessment={"verdict": "PASS", "threshold_pct": 99},
                                                  rounds=[dict(instances=4, runs=runs)])]}
-                        # Owner ruling: a null MEASURES resolution, it does not fail on it. Both signs
+                        # A null MEASURES resolution, it does not fail on it. Both signs
                         # are recorded with their spreads; a comparison inherits them as floors.
                         checks = null_resolution(report)
                         scored = next(row for row in checks if row["metric"] == metric)
@@ -4148,7 +4142,7 @@ def self_test():
         def test_missing_required_knob_refuses_both_arms_even_when_off(self):
             support = {arm: {name: True for name in ("thread-mode", "read-local", "reorder")}
                        for arm in ("A", "B")}
-            cell = Cell("strict", "2s", 0, 0, 0, "SET", 32, 512)
+            cell = Cell("strict", "1s", 0, 0, 0, "SET", 32, 512)
             for arm in ("A", "B"):
                 for name in ("read-local", "reorder"):
                     for value in (0, 1):
@@ -4162,7 +4156,7 @@ def self_test():
         def test_retired_overlap_refuses_enabled_recipes_and_boots(self):
             support = {arm: {name: True for name in ("thread-mode", "read-local", "reorder")}
                        for arm in ("A", "B")}
-            cell = Cell("strict", "2s", 0, 0, 0, "SET", 32, 512)
+            cell = Cell("strict", "1s", 0, 0, 0, "SET", 32, 512)
             with self.assertRaisesRegex(KnobNotAccepted, "RETIRED_KNOB: overlap=1"):
                 knob_plan(replace(cell, overlap=1), support)
             plans, notes = knob_plan(cell, support)
@@ -4178,14 +4172,14 @@ def self_test():
                             require_retired_overlap_off({field: value}, arm)
 
         def test_a_pinned_cell_needs_no_second_rung(self):
-            pinned = Cell("hp", "2s", 0, 1, 0, "SET", 32, 512, instances=2)
-            rounds = [self.round([100, 100, 100, 100], 2, mode="2s")]
+            pinned = Cell("hp", "1s", 0, 0, 0, "SET", 32, 512, instances=2)
+            rounds = [self.round([100, 100, 100, 100], 2, mode="1s")]
             self.assertEqual(assess(pinned, rounds)["verdict"], "PASS")
 
         def test_a_pin_that_stops_saturating_fails_and_says_how_to_fix_it(self):
             # A candidate fast enough to outgrow its pinned load must not be measured in headroom.
-            pinned = Cell("hp", "2s", 0, 1, 0, "SET", 32, 512, instances=2)
-            rounds = [self.round([100] * 4, 2, busy=BUSY_FLOOR - 5, mode="2s")]
+            pinned = Cell("hp", "1s", 0, 0, 0, "SET", 32, 512, instances=2)
+            rounds = [self.round([100] * 4, 2, busy=BUSY_FLOOR - 5, mode="1s")]
             a = assess(pinned, rounds)
             self.assertEqual(a["verdict"], "FAIL")
             self.assertTrue(any("re-pin" in r for r in a["reasons"]), a["reasons"])
@@ -4215,18 +4209,14 @@ def self_test():
                         rounds[0]["runs"][index]["saturation"] = saturation_record(score=50)
                         self.assertEqual(assess(cell, rounds)["verdict"], "FAIL")
 
-        def test_split_local_io_can_saturate_with_idle_executors(self):
-            cell = replace(self.cell, mode="2s", instances=1)
-            block = self.round([100] * 4, mode="2s")
+        def test_retired_split_evidence_cannot_saturate_a_fused_cell(self):
+            cell = replace(self.cell, instances=1)
+            block = self.round([100] * 4)
             for run in block["runs"]:
-                run["busy_pct"] = 49.5
                 run["saturation"] = saturation_record("2s", inactive_roles=("ex",))
             result = assess(cell, [block])
-            self.assertEqual(result["verdict"], "PASS", result["reasons"])
-            self.assertEqual(result["busy_pct_abba"], [49.5] * 4)
-            self.assertTrue(all(value >= BUSY_FLOOR for value in result["saturation_pct_abba"]))
-            # The corrected role witness does not remove the higher-capacity probe.
-            self.assertEqual(assess(replace(cell, instances=0), [block])["verdict"], "FAIL")
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertIn("saturation roles differ", str(result["reasons"]))
 
         def test_legacy_busy_cannot_replace_missing_or_forged_saturation_evidence(self):
             for absent in (True, False):
@@ -4265,14 +4255,14 @@ def self_test():
             self.assertEqual(assess(self.cell, rounds)["threshold_pct"], 0)
 
         def test_depth_one_uses_latency_and_is_exempt(self):
-            c = Cell("p1", "2s", 0, 0, 0, "GET", 1, 512)
-            a = assess(c, [self.round([100] * 4, busy=10, latency=[1, 1.1, 1.1, 1.001], mode="2s")])
+            c = Cell("p1", "1s", 0, 0, 0, "GET", 1, 512)
+            a = assess(c, [self.round([100] * 4, busy=10, latency=[1, 1.1, 1.1, 1.001], mode="1s")])
             self.assertEqual(a["verdict"], "FAIL")
             self.assertTrue(a["saturation_exempt"])
             self.assertGreater(a["loss_pct"], 9)
-            self.assertEqual(assess(c, [self.round([100] * 4, busy=10, mode="2s")])["verdict"], "PASS")
+            self.assertEqual(assess(c, [self.round([100] * 4, busy=10, mode="1s")])["verdict"], "PASS")
             # This escalation repair must not add a throughput score to the p1 latency gate.
-            self.assertEqual(assess(c, [self.round([100, 100, 100, 120], busy=10, mode="2s")])["verdict"], "PASS")
+            self.assertEqual(assess(c, [self.round([100, 100, 100, 120], busy=10, mode="1s")])["verdict"], "PASS")
 
         def test_worst_failure_not_an_average(self):
             rows = [{"cell": {"id": "slow"}, "verdict": "FAIL", "assessment": {"margin_pct": 3}}]
@@ -4853,7 +4843,7 @@ def self_test():
                 source = directory / "cells"
                 source.write_text(
                     "n1 | 1s | rl=1 | ov=0 | ro=1 | GET | p32 | 512 | - | - | 4 | atomic=1 | score=rate | mix=- | smoke=1\n"
-                    "n2 | 2s | rl=0 | ov=0 | ro=1 | SET | p32 | 512 | - | - | 4 | atomic=1 | score=rate | mix=- | smoke=0\n")
+                    "n2 | 1s | rl=0 | ov=0 | ro=1 | SET | p32 | 512 | - | - | 4 | atomic=1 | score=rate | mix=- | smoke=0\n")
                 epoch, ticks = int(time.time()) - 10000, [0.]
                 original_gmtime = time.gmtime
                 sequence = [0]
@@ -5044,7 +5034,7 @@ def self_test():
                 self.assertEqual((rc, len(calls), report["verdict"]), (3, 8, "PARTIAL"))
                 self.assertIn("24 hours", report["standing_null"]["reason"])
                 # Execute the gate's actual ABBA classifier with the collection's exit 3. The row
-                # REPORTS and does not gate (owner ruling 2026-09-13), so it must count neither a
+                # REPORTS and does not gate, so it must count neither a
                 # pass nor a failure, for any exit code -- the tally is untouched either way.
                 gate = (ROOT / "tests/gate.sh").read_text()
                 block = gate[gate.index('case "$ABBA_RC" in'):gate.index("\nphase abba-end")]

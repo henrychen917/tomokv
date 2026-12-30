@@ -42,14 +42,8 @@ extern "C" int __cxa_atexit(void (*)(void*), void*, void*);
 extern "C" void* __dso_handle;
 
 extern "C" [[gnu::cold, gnu::noinline, gnu::used]] int tomokv_strict_engine_absent(int, char**) {
-#if TOMO_SPLIT_BUILD
-    // tomokv-split links the default engine only: strict order is fused-only and lives in tomokv.
-    std::fprintf(stderr, "--strict-order 1 is unavailable in tomokv-split: the strict engine is "
-                         "fused-only and lives in tomokv\n");
-#else
     std::fprintf(stderr, "--strict-order 1: this image was linked without the strict engine "
                          "(TOMO_STRICT_ENGINE_LINK=0)\n");
-#endif
     return 1;
 }
 

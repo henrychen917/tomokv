@@ -48,15 +48,14 @@ struct Fixture {
     Client client{-1};
     std::vector<MultiExecState*> deferred;
     uint32_t io = 0;
-    explicit Fixture(bool fused, int atomic) {
+    explicit Fixture(int atomic) {
         Config cfg;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.atomic = atomic;
         cfg.databases = kSingleDatabase ? 1 : 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         cfg.enable_debug_command = DebugCommandMode::Yes;
         cpu_set_t allowed;
@@ -65,7 +64,7 @@ struct Fixture {
         for (int cpu = 0; cpu < CPU_SETSIZE && selected < 8; ++cpu) {
             if (!CPU_ISSET(cpu, &allowed)) continue;
             if (selected) placement += ',';
-            placement += (fused || selected < 6) ? "ifid@" : "ex@";
+            placement += "ifid@";
             placement += std::to_string(cpu);
             ++selected;
         }
@@ -212,7 +211,7 @@ void check_subexpiry(Fixture& f, bool resp3) {
                         MultiIoAction::Backpressure &&
                     f.server.database_boundary_active(),
                 "SWAPDB boundary actually armed");
-        f.server.flip_set_stage(FlipStage::DatabaseRun);
+        f.server.boundary_set_stage(BoundaryStage::DatabaseRun);
         require(f.multi({"EXEC"}) == "*4\r\n:1\r\n" +
                                          bulk("# Keyspace\r\n" + keyspace_row(1, 1, 1), resp3) +
                                          "+OK\r\n" + bulk(body(1, 1), resp3),
@@ -246,18 +245,22 @@ void check(Fixture& f, bool resp3, const std::string& only) {
                         "default/all INFO sections");
             // These counters previously escaped Stats: before its header, or
             // after Keyspace in INFO ALL. Check ownership as well as presence.
-            for (const char* field : {"split_drains_bounded:", "scan_walks_started:",
-                                      "long_yield_rule:", "long_yield_scan_commands:",
-                                      "long_yield_commands:", "wb_served_complete:"}) {
+            // Stats names the selected rule in its slice counter, with no separate rule setting.
+            const auto rule = "long_yield_rule_" + std::to_string(kLongYieldRule) + "_slices:";
+            require(body.find("long_yield_rule:") == std::string::npos, "retired rule setting");
+            for (const char* field :
+                 {"scan_walks_started:", rule.c_str(),
+                  "long_yield_scan_commands:", "long_yield_commands:", "wb_served_complete:"}) {
                 const auto at = body.find(field);
                 const bool stats = !*section || std::string(section) == "all" ||
-                    std::string(section) == "default" || std::string(section) == "stats";
+                                   std::string(section) == "default" ||
+                                   std::string(section) == "stats";
                 require((at != std::string::npos) == stats, "INFO counter section selection");
                 if (stats) {
                     const auto header = body.rfind("# ", at);
-                    require(header != std::string::npos &&
-                                body.compare(header, 9, "# Stats\r\n") == 0,
-                            "INFO counter belongs inside Stats");
+                    require(
+                        header != std::string::npos && body.compare(header, 9, "# Stats\r\n") == 0,
+                        "INFO counter belongs inside Stats");
                 }
             }
             if (std::string(section) == "server")
@@ -266,9 +269,11 @@ void check(Fixture& f, bool resp3, const std::string& only) {
                         "INFO server section selection");
             if (std::string(section) == "keyspace")
                 require(body == "# Keyspace\r\n", "empty keyspace");
-            if (std::string(section) == "no-such-section")
-                require(body.empty(), "unknown INFO section");
-            if (*section && std::string(section) != "no-such-section") {
+            if (std::string(section) == "no-such-section" || std::string(section) == "flipctl") {
+                require(body.empty(), "unknown or retired INFO section");
+                continue;
+            }
+            if (*section) {
                 require(body.starts_with("# "), "requested INFO section is present");
                 if (std::string(section) != "all" && std::string(section) != "default") {
                     const auto end = body.find("\r\n");
@@ -374,22 +379,23 @@ void check(Fixture& f, bool resp3, const std::string& only) {
 }
 int main(int argc, char** argv) {
     require(argc >= 2 && argc <= 3,
-            "usage: at15-unit 1s|2s [info|sleep|controls|config|keyspace|metadata|subexpiry]");
+            "usage: at15-unit 1s [info|sleep|controls|config|keyspace|metadata|subexpiry]");
     const std::string mode = argv[1], only = argc == 3 ? argv[2] : "";
-    require(mode == "1s" || mode == "2s", "thread mode");
+    require(mode == "1s", "thread mode");
     require(command_registry_init(false), "registry");
+    require(!command_lookup(Slice("FLIP")), "retired command must be absent");
     // Redis 7.4 generated metadata, not route flags or the audit's command-name guesses.
     for (const char* name :
-         {"INFO", "DEBUG", "SUBSCRIBE", "SSUBSCRIBE", "MULTI", "WATCH", "SAVE", "FLIP"}) {
+         {"INFO", "DEBUG", "SUBSCRIBE", "SSUBSCRIBE", "MULTI", "WATCH", "SAVE"}) {
         Request request({name});
-        const bool expected = std::string(name) == "SAVE" || std::string(name) == "FLIP";
+        const bool expected = std::string(name) == "SAVE";
         command_metadata_reply_info(request.op, command_metadata_for(*request.op.spec));
         require((request.reply().find("+no_multi\r\n") != std::string::npos) == expected,
                 "generated no_multi flag");
     }
     for (int atomic : {0, 1})
         for (bool resp3 : {false, true}) {
-            Fixture f(mode == "1s", atomic);
+            Fixture f(atomic);
             if (resp3) f.client.set_resp3(true);
             check(f, resp3, only);
             std::printf("PASS at15 db=%s mode=%s atomic=%d resp=%d case=%s\n",

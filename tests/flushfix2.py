@@ -19,20 +19,9 @@ import snapfix2_flush as original
 from _lib import Conn, RespError, encode
 
 
-# 1.1 (claim11b): a writing multi-shard script claims its keys first, then runs and applies in
-# one wave; it reaches the optimistic PIN/READ/VALIDATE protocol only when its identity carries a
-# warm read-only hint on the connection's IO thread. The post-case falsifier therefore proves the
-# FLUSH race twice:
-#   claim_first  the writing two-owner script is held claimed and run but not applied
-#                (SCRIPT-APPLY-DEFER) when the FLUSH arrives. The FLUSH must wait for its claims
-#                (atomic_txn_place_waits) without deciding, a reader in that window must be
-#                answered at once (still inside it) with the pre-script pair [5, 5], and the
-#                result must be the serial order "script first, then FLUSH": reply [6, 6], FLUSH
-#                OK, then [nil, nil]. No v1.0 gate run ever raced a FLUSH with a claim-first script.
-#   optimistic   the v1.0 window, which still exists for a script dispatched from a read-only hint:
-#                the same connection seeds the hint, the writing call pins a pre-flush cut
-#                (SCRIPT-STAGE-DEFER / -WATCH), the FLUSH decides inside it, and the OCC retry must
-#                run on the post-flush image ([1, 1]) and keep the post-FLUSH write.
+# A hinted writer now reruns under claims without validating the speculative run (de5a6035c2).
+# Hold a known writer at APPLY to show FLUSH waits. Hold a hinted reader across FLUSH to
+# expose a missing cut directly, then a hinted writer to check the new run and its writes.
 CLAIM_HOLD_US = 1000000
 HINTED_WRITE = ("if ARGV[1] == 'w' then "
                 "return {redis.call('INCR',KEYS[1]),redis.call('INCR',KEYS[2])} end "
@@ -82,7 +71,7 @@ def falsify_claim_first(b, args):
              contextlib.closing(Conn('127.0.0.1', b.port, timeout=args.stall)) as reader:
             for conn in (script, flush, reader):
                 conn.must('SELECT', db)
-            # Warm metadata and interpreter on this connection, as the optimistic leg does.
+            # Warm metadata and interpreter on this connection, as the hinted calls do.
             sha = script.must('SCRIPT', 'LOAD', s.WRITE)
             c.must('MSET', pair[0], 5, pair[1], 5)
             warm = [script.must('EVALSHA', sha, 2, *pair), script.must('EVALSHA', sha, 2, *pair)]
@@ -152,86 +141,104 @@ def falsify_claim_first(b, args):
     raise AssertionError(('claim-first FLUSH window did not open on fresh attempts', history))
 
 
-def falsify_optimistic(b, args):
-    """Pin a pre-flush script cut, then read/write under the committed range.
-
-    Counter acknowledgements, not sleep, establish each edge. Fresh scripts and
-    keys bound rearming; a window that never opened is always a failure.
-    """
+def falsify_hinted(b, args, action):
+    """FLUSH must decide after PIN and before Lua sees the gathered keys."""
     c = b.c
     db = flush_db(args)
     c.must('SELECT', db)
     history = []
+    writing = action == 'w'
     for attempt in range(4):
-        pair, _ = s.keys_for(c, f'flushfix2:armed:{attempt}', False, 2)
-        for key in pair:
-            c.must('SET', key, 5)
-        before = s.stats(c)
+        pair, _ = s.keys_for(c, f'flushfix2:{action}:{attempt}', False, 2)
         with contextlib.closing(Conn('127.0.0.1', b.port, timeout=args.stall)) as script, \
              contextlib.closing(Conn('127.0.0.1', b.port, timeout=args.stall)) as flush:
             script.must('SELECT', db)
             flush.must('SELECT', db)
-            # Wave12: the range/OCC witness must also cover scriptfix3's warm
-            # metadata and persistent interpreter. Compile on this connection,
-            # reuse its SHA, then restore the original fixture before pinning.
-            # 1.1: the two non-writing calls also seed this IO's read-only hint
-            # (the first claims, the second already runs from the hint).
+            # Seed this IO's read-only hint and reuse the compiled chunk on the same connection.
+            c.must('MSET', pair[0], 5, pair[1], 5)
             sha = script.must('SCRIPT', 'LOAD', HINTED_WRITE)
             seeded = [script.must('EVALSHA', sha, 2, *pair, 'r') for _ in range(2)]
             assert seeded == [[b'5', b'5'], [b'5', b'5']], ('hint seed replies', seeded)
             c.must('MSET', pair[0], 5, pair[1], 5)
             before = s.stats(c)
             c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 500000)
-            c.must('DEBUG', 'SCRIPT-STAGE-WATCH', script.must('CLIENT', 'ID'))
-            script.raw(encode('EVALSHA', sha, 2, *pair, 'w'))
-            s.wait(lambda: s.stats(c)['script_stage_watch_tasks'] > 0, 'script never gathered', args.stall)
-            pinned = s.stats(c)
-            dispatch = [pinned['script_readonly_hint_uses'] - before['script_readonly_hint_uses'],
-                        pinned['script_claim_first_starts'] - before['script_claim_first_starts']]
-            assert dispatch == [1, 0], ('the pinned writer was not dispatched from its read-only '
-                                        'hint (hint uses, claim-first starts)', dispatch)
-            flush.raw(encode(args.command, args.flush_mode))
-            s.wait(lambda: s.stats(c).get('atomic_flush_units', 0) > before.get('atomic_flush_units', 0),
-                   'flush never decided', args.stall)
-            # These commands run after T while the old script still protects its
-            # cut. A separate key avoids legitimately aborting the script here.
-            key = f'flushfix2:post:{attempt}'
-            assert c.must('GET', key) is None
-            # The old script cut keeps the FLUSH range resident across both
-            # CONFIG barriers. All three memory-family values must apply on
-            # the owners before the following admission decision.
-            c.must('CONFIG', 'SET', 'maxmemory', 1,
-                   'maxmemory-policy', 'noeviction', 'maxmemory-samples', 7)
-            denied = c.cmd('SET', key, 'must-not-exist')
-            assert isinstance(denied, RespError) and denied.message.startswith(b'OOM'), denied
-            c.must('CONFIG', 'SET', 'maxmemory', 0,
-                   'maxmemory-policy', 'allkeys-lru', 'maxmemory-samples', 9)
-            assert c.must('SET', key, 'post') == b'OK'
-            c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
+            try:
+                c.must('DEBUG', 'SCRIPT-STAGE-WATCH', script.must('CLIENT', 'ID'))
+                script.raw(encode('EVALSHA', sha, 2, *pair, action))
+                def first_owner_read():
+                    now = s.stats(c)
+                    return (now['script_stage_watch_tasks'] > 0 and
+                            now['script_stage_owner_tasks'] > before['script_stage_owner_tasks'])
+                s.wait(first_owner_read, 'script never gathered', args.stall)
+                pinned = s.stats(c)
+                dispatch = [pinned[k] - before[k] for k in
+                            ('script_readonly_hint_uses', 'script_claim_first_starts')]
+                assert dispatch == [1, 0], ('expected a hinted call', dispatch)
+                flush.raw(encode(args.command, args.flush_mode))
+                s.wait(lambda: s.stats(c)['atomic_flush_units'] > before['atomic_flush_units'],
+                       'flush never decided', args.stall)
+                decided = s.stats(c)
+            finally:
+                c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
+                c.must('DEBUG', 'SCRIPT-STAGE-WATCH', 0)
+            # The first owner read before FLUSH, and the delayed owner must still owe its read.
+            staged = decided['script_stage_owner_tasks'] - before['script_stage_owner_tasks']
+            if staged != 1 or decided['script_run_attempts'] != before['script_run_attempts']:
+                # The delay ended too early to establish the order. Drain both replies before rearming.
+                early = script.read()
+                assert early in ([[6, 6], [1, 1]] if writing else [[b'5', b'5']]), early
+                assert flush.read() == b'OK'
+                history.append(plain(dict(early=early, dispatch=dispatch, staged=staged)))
+                continue
+
+            if writing:
+                # A separate key probes admission and preservation of a post-FLUSH write.
+                key = f'flushfix2:post:{attempt}'
+                assert c.must('GET', key) is None
+                c.must('CONFIG', 'SET', 'maxmemory', 1,
+                       'maxmemory-policy', 'noeviction', 'maxmemory-samples', 7)
+                denied = c.cmd('SET', key, 'must-not-exist')
+                assert isinstance(denied, RespError) and denied.message.startswith(b'OOM'), denied
+                c.must('CONFIG', 'SET', 'maxmemory', 0,
+                       'maxmemory-policy', 'allkeys-lru', 'maxmemory-samples', 9)
+                assert c.must('SET', key, 'post') == b'OK'
+            else:
+                # A new reader sees the empty namespace while the delayed owner owes the old pair.
+                assert c.must('MGET', *pair) == [None, None], 'FLUSH invisible to a new reader'
+
             reply = script.read()
-            assert reply in ([1, 1], [6, 6]), reply
             assert flush.read() == b'OK'
-            c.must('CONFIG', 'SET', 'maxmemory-policy', 'noeviction', 'maxmemory-samples', 5)
+            if writing:
+                c.must('CONFIG', 'SET', 'maxmemory-policy', 'noeviction', 'maxmemory-samples', 5)
+                assert reply == [1, 1], ('claimed rerun used pre-FLUSH values', reply)
+                assert c.must('MGET', *pair) == [b'1', b'1'], 'claimed writes did not survive'
+                assert c.must('GET', key) == b'post', 'collapse discarded a post-FLUSH write'
+            else:
+                assert reply == [b'5', b'5'], ('pinned reader lost its pre-FLUSH cut', reply)
+                assert c.must('MGET', *pair) == [None, None], 'old values reappeared after FLUSH'
+
             after = s.stats(c)
-            delta = {k: after.get(k, 0) - before.get(k, 0) for k in (
-                'atomic_flush_units', 'atomic_flush_range_reads', 'atomic_flush_post_versions',
-                'atomic_flush_script_conflicts', 'atomic_flush_slow_collapses',
-                'script_chunk_cache_hits')}
-            history.append(plain(dict(delta, script_reply=reply, dispatch=dispatch)))
-            if all(delta[k] > 0 for k in delta):
-                assert reply == [1, 1], ('OCC retry used the pre-flush script image', reply)
-                got = c.must('GET', key)
-                assert got == b'post', ('collapse discarded a post-flush write', got)
+            expected = dict(atomic_flush_units=1, script_run_attempts=1 + writing,
+                            script_group_occ_retries=int(writing), script_escalations=int(writing),
+                            script_escalated_commits=int(writing))
+            witnesses = ['atomic_flush_range_reads', 'script_chunk_cache_hits']
+            if writing:
+                witnesses += ['atomic_flush_post_versions', 'atomic_flush_slow_collapses']
+            delta = {k: after[k] - before[k] for k in [*expected, *witnesses]}
+            history.append(plain(dict(delta, script_reply=reply, dispatch=dispatch, staged=staged)))
+            assert all(delta[k] == v for k, v in expected.items()), ('script runs', history)
+            if all(delta[k] > 0 for k in witnesses):
                 return history
     raise AssertionError(('flush window did not fire on fresh attempts', history))
 
 
 def falsify(b, args, record=None):
-    """Both 1.1 FLUSH windows; every leg must open each one. `record` receives what each leg
-    observed even when one of them fails, so falsifiers.json always shows both."""
+    """Record all windows, even if an earlier one failed."""
     record = {} if record is None else record
     failures = []
-    for name, leg in (('claim_first', falsify_claim_first), ('optimistic', falsify_optimistic)):
+    for name, leg in (('claim_first', falsify_claim_first),
+                      ('pinned_read', lambda b, args: falsify_hinted(b, args, 'r')),
+                      ('optimistic', lambda b, args: falsify_hinted(b, args, 'w'))):
         try:
             record[name] = leg(b, args)
         except Exception as error:  # noqa: BLE001 -- recorded, then re-raised below
@@ -352,7 +359,7 @@ def main():
     p.add_argument('--cores', default='0-7')
     p.add_argument('--port', type=int, default=20100)
     p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--modes', nargs='+', default=['1s', '2s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     p.add_argument('--databases', type=int, choices=[1, 16], default=16)

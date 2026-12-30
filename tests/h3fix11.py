@@ -148,76 +148,56 @@ def oom_sequence(srv):
     return out
 
 
-def per_shard(srv, args):
-    """TomoKV-only: the queue-time and EXEC decisions agree with the owner's standalone admission
-    for the command's own shard (Redis has one budget; its oracle cannot answer these rows)."""
+def one_budget(srv, args):
+    """The queue-time and EXEC decisions agree with the owner's standalone admission: by what the
+    whole server holds, whichever shard a key is on. (Until 1.2 by the share of the key's shard.)"""
     c, admin = srv.conn(10), srv.conn(10)
     names = ['ps:%d' % i for i in range(512)]
     sid = {k: row[0] for k, row in zip(names, c.cmd('DEBUG', 'SHARDS', *names))}
-    shards = max(sid.values()) + 1
     big = names[0]
     same = [k for k in names[1:] if sid[k] == sid[big]]
     other = [k for k in names[1:] if sid[k] != sid[big]]
-    # The big key's shard ends over its share. Enabling maxmemory also charges each shard that
-    # holds keys about 18 KB (the OBJECT IDLETIME clock); 100 KB keeps every other shard under.
     c.cmd('SET', big, 'x' * 300000)
-    low, high = str(shards * 100000), str(shards * 10 ** 7)
+    low, room, high = '200000', '400000', '100000000'
     admin.cmd('CONFIG', 'SET', 'maxmemory-policy', 'noeviction')
-    admin.cmd('CONFIG', 'SET', 'maxmemory', low)
-    check('standalone: a SET into the full shard is refused', c.ask('SET', same[0], '1') == OOM)
-    check('standalone: a SET into another shard is admitted', c.ask('SET', other[0], '1') == 'OK')
+    admin.cmd('CONFIG', 'SET', 'maxmemory', room)
+    check('standalone: beside a value of 3/4 of the limit, its shard takes a SET', c.ask('SET', same[0], '1') == 'OK')
+    check('standalone: and so does another', c.ask('SET', other[0], '1') == 'OK')
     r = srv.conn(10)
     r.cmd('MULTI')
-    check('MULTI: SET into the full shard is refused at queue time', r.ask('SET', same[1], '1') == OOM)
-    check('MULTI: SET into another shard is QUEUED', r.ask('SET', other[1], '1') == 'QUEUED')
+    check('MULTI: both are QUEUED', (r.ask('SET', same[1], '1'), r.ask('SET', other[1], '1')) == ('QUEUED', 'QUEUED'))
+    check('MULTI: and executed', r.ask('EXEC') == ['OK', 'OK'])
+    admin.cmd('CONFIG', 'SET', 'maxmemory', low)
+    check('standalone: a SET into the full server is refused on that shard', c.ask('SET', same[2], '1') == OOM)
+    check('standalone: and on any other', c.ask('SET', other[2], '1') == OOM)
+    r.cmd('MULTI')
+    check('MULTI: SET into the full server is refused at queue time', r.ask('SET', other[2], '1') == OOM)
     check('MULTI: EXEC after the refusal aborts', r.ask('EXEC') == EXECABORT_PREVIOUS)
-    check('MULTI: nothing of it was written', c.ask('EXISTS', other[1]) == 0)
-    r.cmd('MULTI')
-    r.ask('SET', other[2], '1')
-    check('MULTI: a transaction on other shards executes', r.ask('EXEC') == ['OK'])
-    # EXEC decides on the same per-shard state at EXEC time.
+    check('MULTI: nothing of it was written', c.ask('EXISTS', same[2], other[2]) == 0)
+    # EXEC decides on the same state at EXEC time.
     admin.cmd('CONFIG', 'SET', 'maxmemory', high)
     r.cmd('MULTI')
-    check('EXEC: SET into the big shard is QUEUED while its share is large', r.ask('SET', same[2], '1') == 'QUEUED')
+    check('EXEC: SET is QUEUED while the limit is large', r.ask('SET', other[3], '1') == 'QUEUED')
     admin.cmd('CONFIG', 'SET', 'maxmemory', low)
-    check('EXEC: refused with the OOM reason once that shard is full', r.ask('EXEC') == EXECABORT_OOM)
-    admin.cmd('CONFIG', 'SET', 'maxmemory', high)
-    r.cmd('MULTI')
-    r.ask('SET', other[3], '1')
-    admin.cmd('CONFIG', 'SET', 'maxmemory', low)
-    check('EXEC: a transaction on non-full shards executes', r.ask('EXEC') == ['OK'])
-    # SELECT inside MULTI moves the following commands to that database's shards.
+    check('EXEC: refused with the OOM reason once the server is full', r.ask('EXEC') == EXECABORT_OOM)
+    # SELECT inside MULTI moves the following commands to another database, not to another budget.
     if args.databases > 1:
-        s3 = srv.conn(10)
-        s3.cmd('SELECT', '3')
-        sid3 = {k: row[0] for k, row in zip(names, s3.cmd('DEBUG', 'SHARDS', *names))}
-        moved = next((k for k in same[3:] if sid3[k] != sid[big]), None)
-        if check('a key of the full shard lives on another shard in db 3', moved is not None):
-            r.cmd('MULTI')
-            r.ask('SELECT', '3')
-            check('MULTI: after SELECT 3, SET goes by db 3 shards (QUEUED)', r.ask('SET', moved, '1') == 'QUEUED')
-            check('MULTI: and executes', r.ask('EXEC') == ['OK', 'OK'], None)
-            r.cmd('SELECT', '0')
-            r.cmd('MULTI')
-            check('MULTI: the same key in db 0 is refused', r.ask('SET', moved, '1') == OOM)
-            r.ask('DISCARD')
-            admin.cmd('CONFIG', 'SET', 'maxmemory', high)
-            r.cmd('MULTI')
-            r.ask('SELECT', '3')
-            r.ask('SET', moved, '2')
-            admin.cmd('CONFIG', 'SET', 'maxmemory', low)
-            check('EXEC replays SELECT: db 3 shard not full, executes', r.ask('EXEC') == ['OK', 'OK'])
-            r.cmd('SELECT', '0')
+        admin.cmd('CONFIG', 'SET', 'maxmemory', room)
+        r.cmd('MULTI')
+        r.ask('SELECT', '3')
+        check('MULTI: after SELECT 3, SET is QUEUED', r.ask('SET', other[4], '1') == 'QUEUED')
+        admin.cmd('CONFIG', 'SET', 'maxmemory', low)
+        check('EXEC replays SELECT: refused, the server is full', r.ask('EXEC') == EXECABORT_OOM)
+        r.cmd('SELECT', '0')
     # An evicting policy is assumed to make room at queue time; the owner decides when the command
-    # runs (it evicts a bounded number of sampled victims per command, so that outcome is not
-    # asserted here).
+    # runs.
     admin.cmd('CONFIG', 'SET', 'maxmemory-policy', 'allkeys-lru')
     r.cmd('MULTI')
-    check('allkeys-lru: SET into the full shard is QUEUED', r.ask('SET', same[4], '1') == 'QUEUED')
+    check('allkeys-lru: SET into the full server is QUEUED', r.ask('SET', same[4], '1') == 'QUEUED')
     r.ask('DISCARD')
     admin.cmd('CONFIG', 'SET', 'maxmemory', '1')
     r.cmd('MULTI')
-    check('allkeys-lru, budget below one key per shard: refused', r.ask('SET', same[5], '1') == OOM)
+    check('allkeys-lru, a limit below one key: refused', r.ask('SET', same[5], '1') == OOM)
     r.ask('DISCARD')
     admin.cmd('CONFIG', 'SET', 'maxmemory', '0')
     admin.cmd('CONFIG', 'SET', 'maxmemory-policy', 'noeviction')
@@ -235,7 +215,7 @@ def case_oommulti(args):
         got = oom_sequence(srv)
         for key in ref:
             check('%s: answers like Redis' % key, got.get(key) == ref[key], (got.get(key), ref[key]))
-        per_shard(srv, args)
+        one_budget(srv, args)
         check('server alive', srv.alive())
     finally:
         srv.stop()
@@ -355,7 +335,7 @@ def case_latency(args):
     check('oracle: an uninterrupted script records with its nested commands',
           ref['EVAL with tracking on'][1] == {'eval': 1, 'incrby': 2}, ref)
     srv = hb.Server(args, args.binary, args.port, args.cores, args.mode,
-                    extra=('--key-lb', '0', '--client-lb', '0', '--flip-auto', '0'))
+                    extra=('--key-lb', '0', '--client-lb', '0'))
     try:
         got = error_rows(srv, cross_pair(srv.conn(10), 'err'))
         for key in ref:
@@ -384,11 +364,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--case', required=True, choices=sorted(CASES))
     p.add_argument('--binary', required=True)
-    p.add_argument('--oracle', default='/tmp/claude-1000/redis74/src/redis-server')
-    p.add_argument('--mode', choices=['1s', '2s'], required=True)
+    p.add_argument('--oracle', default='/opt/redis74/src/redis-server')
+    p.add_argument('--mode', choices=['1s'], required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--oracle-cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--net-io', default=os.environ.get('GATE_NET_IO', 'uring'))
     p.add_argument('--databases', type=int, default=16)
     p.add_argument('--port', type=int, required=True)

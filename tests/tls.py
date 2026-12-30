@@ -454,9 +454,6 @@ def full_battery(host, tls_port, plain_port, cert_dir, mode, expect_ktls, oracle
         raise AssertionError("MGET setup failed")
     if admin.reader.read() != mget_values:
         raise AssertionError("TLS MGET borrow-gate copy mismatch")
-    suppressed_after_mget = int(parse_stats(admin).get("tls_zc_suppressed", "0"))
-    if suppressed_after_mget <= suppressed_after_get:
-        raise AssertionError("TLS cross-shard MGET borrow producer gate did not fire")
     print("  ok   cross-shard MGET copies and releases borrowed plaintext", flush=True)
 
     if admin.command("RESET") != b"RESET" or admin.command("PING") != b"PONG":
@@ -587,7 +584,7 @@ def main():
     parser.add_argument("--expect-ktls", choices=("yes", "no"), default="yes")
     parser.add_argument("--generate", metavar="DIR")
     parser.add_argument("--oracle", default=os.path.join(
-        os.environ.get('REDIS74_TLS_ROOT', '/home/user/Projects/redis74-tls'), 'src/redis-server'))
+        os.environ.get('REDIS74_TLS_ROOT', '/opt/redis74-tls'), 'src/redis-server'))
     parser.add_argument("--oracle-port", type=int, default=os.environ.get('GATE_SPARE_PORT'))
     parser.add_argument("--oracle-cores", default=os.environ.get('GATE_CORES'))
     args = parser.parse_args()

@@ -12,6 +12,8 @@
 #include <deque>
 #include <fcntl.h>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <string>
 #include <sys/random.h>
 #include <sys/stat.h>

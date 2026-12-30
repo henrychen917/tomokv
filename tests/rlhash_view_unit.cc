@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 #include "src/core/shard.h"
 #include "src/core/config.h"
@@ -39,12 +41,12 @@ struct Fixture {
     KvBlockCache blocks;
     std::vector<Retired> retired;
     Shard shard;
-    explicit Fixture(uint32_t slots = 256) {
+    explicit Fixture(uint32_t slots = 256, uint64_t limit = UINT64_MAX) {
         shard.init(nullptr, 0, 0, kNumBuckets, 0, TypeLimits{}, StreamLimits{});
         shard.set_cached_now_ms(1000);
         auto& s = shard.store();
         require(s.prepare_read_local(), "prepare store");
-        require(s.prepare_read_local_hash_views(slots), "prepare view cache");
+        require(s.prepare_read_local_hash_views(slots, UINT64_MAX, limit), "prepare view cache");
         s.configure_read_local(true, {this, [](void* ctx, void* owner, void* payload, size_t size,
                                               ReadLocalRetireSink::ReclaimFn reclaim) {
             auto& f = *static_cast<Fixture*>(ctx);
@@ -71,9 +73,16 @@ struct Fixture {
     HashReadView* view(const std::string& key) { return shard.store().hash_view_acquire(FlatStore::hash_key(slice(key))); }
     HashViewCache& cache() { return *shard.store().hash_view_cache_owner(); }
     uint64_t count(HashViewCounter c) { return static_cast<const HashViewCache&>(cache()).count(c); }
-    void warm(const std::string& key) {
-        command({"HGETALL", key}); command({"HGETALL", key});
-        require(view(key) && view(key)->key_hash == FlatStore::hash_key(slice(key)), "view admission fired");
+    // Two reads pay for it. A read of all fields in one step may add as many to the view as it has answered.
+    unsigned warm(const std::string& key) {
+        const unsigned fields = std::stoul(command({"HLEN", key}, false).substr(1));
+        unsigned reads = 0;
+        for (; !view(key); ++reads) {
+            require(reads < 2 + fields / 32, "view admission fired");
+            command({"HGETALL", key});
+        }
+        require(view(key)->key_hash == FlatStore::hash_key(slice(key)), "the view of this key");
+        return reads;
     }
 };
 
@@ -126,20 +135,58 @@ static void replies() {
     std::printf("PASS rlhash U1 replies %u exact owner/view comparisons\n", checks);
 }
 
-static void caps() {
-    Fixture f;
-    for (unsigned fields : {128u, 129u}) {
-        const auto key = "cap-" + std::to_string(fields);
-        std::vector<std::string> put{"HSET", key};
-        for (unsigned i = 0; i < fields; ++i) { put.push_back(std::to_string(i)); put.push_back(""); }
-        f.command(put); f.command({"HGETALL", key}); f.command({"HGETALL", key});
-        require(bool(f.view(key) && f.view(key)->key_hash == FlatStore::hash_key(slice(key))) == (fields == 128),
-                "entry cap is exact");
+static std::vector<std::string> hash_of(const std::string& key, unsigned fields, unsigned bytes) {
+    std::vector<std::string> put{"HSET", key};
+    for (unsigned i = 0; i < fields; ++i) {
+        put.push_back("field" + std::to_string(i));
+        put.push_back(std::string(bytes, 'v'));
     }
-    f.command({"HSET", "wide", "f", std::string(4096, 'x')});
-    f.command({"HGETALL", "wide"}); f.command({"HGETALL", "wide"});
-    require(!f.shard.store().hash_view_present(FlatStore::hash_key(Slice("wide"))), "byte cap refused");
-    require(f.count(HashViewCounter::RefusedCap) >= 2, "cap refusals observed");
+    return put;
+}
+static uint64_t held(Fixture& f) {
+    const auto usage = f.cache().usage();
+    return usage.physical + usage.reserved;
+}
+
+static void caps() {
+    // Neither a number of fields nor a size of its own: a hash is served if its image fits.
+    Fixture f(16, 256 * 1024);
+    for (auto [fields, bytes] : {std::pair{10u, 100u}, {129u, 0u}, {1000u, 8u}, {1u, 4096u}, {8u, 20000u}}) {
+        const auto key = "size-" + std::to_string(fields) + "-" + std::to_string(bytes);
+        f.command(hash_of(key, fields, bytes));
+        f.warm(key);
+        require(f.view(key)->entries == fields, "whole hash in the view");
+    }
+    // One that cannot fit is refused, and is not looked at again on every read.
+    for (auto [key, fields, bytes] : {std::tuple{"huge-value", 1u, 300000u}, {"many-fields", 12000u, 8u}}) {
+        f.command(hash_of(key, fields, bytes));
+        const auto before = f.count(HashViewCounter::RefusedCap);
+        for (unsigned i = 0; i < 1000; ++i) f.command({"HLEN", key});
+        const auto refused = f.count(HashViewCounter::RefusedCap) - before;
+        require(refused >= 1 && refused <= 11, "1000 reads of a hash that is too large ask a few times");
+        require(!f.shard.store().hash_view_present(FlatStore::hash_key(Slice(key))), "too large for the limit");
+    }
+    // Building never copies more than the owner has sent, however the reads and writes alternate.
+    Fixture paid(16);
+    paid.command(hash_of("written", 10, 100));
+    uint64_t sent = 0;
+    for (unsigned i = 0; i < 2000; ++i) {
+        paid.command({"HSET", "written", "field1", std::to_string(i)});
+        sent += std::max<uint64_t>(64, paid.command({"HGET", "written", "field2"}).size());
+    }
+    const auto built = paid.count(HashViewCounter::Built);
+    require(built && built * 10 * 100 <= sent, "builds are paid for by replies");
+    paid.reclaim();
+    paid.command(hash_of("long", 200, 100));
+    const auto earlier = paid.count(HashViewCounter::Built);
+    sent = 0;
+    for (unsigned i = 0; i < 40000; ++i) {
+        if (i % 1000 == 0) paid.command({"HSET", "long", "field1", std::to_string(i)});
+        sent += std::max<uint64_t>(64, paid.command({"HGET", "long", "field2"}).size());
+        paid.reclaim();
+    }
+    const auto longer = paid.count(HashViewCounter::Built) - earlier;
+    require(longer && longer * 200 * 100 <= sent, "builds in goes are paid for as well");
     f.command({"HSET", "ttl", "f", "v"}); f.warm("ttl");
     f.command({"HPEXPIRE", "ttl", "100000", "FIELDS", "1", "f"});
     f.command({"HLEN", "ttl"}); f.command({"HLEN", "ttl"});
@@ -149,15 +196,17 @@ static void caps() {
     for (unsigned fault = 0; fault < 3; ++fault) {
         Fixture broken;
         const unsigned count = fault == 1 ? 129 : 1;
+        const std::vector<std::string> read{"HGETALL", "refused-build"};
         std::vector<std::string> put{"HSET", "refused-build"};
         for (unsigned i = 0; i < count; ++i) { put.push_back(std::to_string(i)); put.push_back("v"); }
-        broken.command(put); broken.command({"HLEN", "refused-build"});
+        broken.command(put); broken.command(read);
+        const auto expected = broken.command(read, false);
         hash_view_test_entries = fault == 0 ? 2 : fault == 1 ? 128 : -1;
         hash_view_test_extra_bytes = fault == 2 ? 1 : 0;
-        require(broken.command({"HLEN", "refused-build"}) == ":" + std::to_string(count) + "\r\n",
+        require(broken.command(read) == expected,
                 "refusing inconsistent view construction preserves owner reply");
         hash_view_test_entries = -1; hash_view_test_extra_bytes = 0;
-        require(broken.count(fault == 1 ? HashViewCounter::RefusedCap : HashViewCounter::RefusedUnsafe) == 1,
+        require(broken.count(HashViewCounter::RefusedUnsafe) == 1,
                 "inconsistent count, overflow or encoder length counted once");
         require(!broken.cache().live.load() && !broken.cache().bytes.load() && !broken.view("refused-build"),
                 "refused build publishes and retains no allocation");
@@ -166,32 +215,137 @@ static void caps() {
     std::puts("PASS rlhash U1 caps and TTL refusal");
 }
 
+// A build that is longer than one go is spread over the reads, and whatever drops a view drops it.
+static void long_builds() {
+    const auto read = [](Fixture& f, const std::vector<std::string>& command) {
+        Op op; args(op, command);
+        const auto* view = f.view(command[1]);
+        require(view && read_local_hash_fits(op, *view), "answered from the view");
+        read_local_hash_reply(op, view);
+        return std::string(op.reply.data(), op.reply.size());
+    };
+    // Nobody but HLENs: they pay with 64 bytes each and have nothing to answer. Counts those that built something.
+    const auto by_short_reads = [](Fixture& f, const std::string& key) {
+        unsigned goes = 0;
+        for (unsigned reads = 0; !f.view(key); ++reads) {
+            require(reads < 20000, "short reads build a view as well");
+            f.command({"HLEN", key});
+            goes += f.cache().draft || f.view(key);
+        }
+        return goes;
+    };
+    for (unsigned fields : {32u, 33u, 1000u, 2300u, 8192u}) {
+        Fixture f(16);
+        const auto put = hash_of("many", fields, 8);
+        for (size_t at = 2; at < put.size(); at += 1000) {
+            std::vector<std::string> some{"HSET", "many"};
+            some.insert(some.end(), put.begin() + at, put.begin() + std::min(put.size(), at + 1000));
+            f.command(some);
+        }
+        require(by_short_reads(f, "many") == (fields + 31) / 32, "a short read does one go, here a gather of rows");
+        f.command({"HSET", "many", "field5", "changed"});
+        require(f.warm("many") <= 3, "a read of all fields does all of it");
+        for (unsigned i = 0; i < fields; ++i) {
+            const auto name = "field" + std::to_string(i);
+            require(read(f, {"HGET", "many", name}) == f.command({"HGET", "many", name}, false), "every field is found");
+            require(!f.view("many")->find(slice("no" + name)), "and no other");
+        }
+        Op op; args(op, {"HGETALL", "many"});
+        const bool whole = read_local_hash_fits(op, *f.view("many"));
+        require(whole == (fields <= 1000), "a reader copies what it may copy in one go");
+        if (whole) {
+            require(read(f, {"HGETALL", "many"}).size() == f.command({"HGETALL", "many"}, false).size(), "the whole hash");
+            require(read(f, {"HKEYS", "many"}).size() == f.command({"HKEYS", "many"}, false).size(), "its names");
+        }
+        f.reclaim();
+        require(held(f) == f.cache().directory.load() + f.cache().bytes.load() && !f.cache().usage().reserved, "charged once");
+    }
+    // What may happen in the middle. Nothing stays reserved, and what is built afterwards is right.
+    const std::vector<std::pair<const char*, void (*)(Fixture&)>> events{
+        {"a field is written", [](Fixture& f) { f.command({"HSET", "h", "field7", "new"}); }},
+        {"a field is added", [](Fixture& f) { f.command({"HSET", "h", "more", "new"}); }},
+        {"a field goes", [](Fixture& f) { f.command({"HDEL", "h", "field9"}); }},
+        {"the hash is replaced", [](Fixture& f) { f.command({"DEL", "h"}); f.command(hash_of("h", 300, 5)); }},
+        {"everything goes", [](Fixture& f) { f.shard.store().hash_view_clear_all(); }},
+        {"memory is short", [](Fixture& f) { require(f.shard.store().hash_view_shed(), "there was something to give"); f.cache().draining = false; }},
+        {"a transaction", [](Fixture& f) { f.shard.store().hash_view_drop(FlatStore::hash_key(Slice("h")), HashViewDrop::Atomic); }}};
+    for (const auto& [name, event] : events)
+        for (unsigned goes : {0u, 1u, 5u}) {
+            Fixture f(16);
+            f.command(hash_of("h", 700, 12));
+            unsigned reads = 0;
+            while (!f.cache().draft) { f.command({"HLEN", "h"}); require(++reads < 1000, "a build begins"); }
+            for (unsigned i = 0; i < goes; ++i) f.command({"HGET", "h", "field3"});
+            require(f.cache().draft && f.cache().usage().reserved, "under way");
+            event(f);
+            require(!f.cache().draft && !f.cache().usage().reserved && !f.view("h"), name);
+            f.warm("h");
+            for (const char* field : {"field7", "more", "field9", "field3", "field299", "field699"})
+                require(read(f, {"HGET", "h", field}) == f.command({"HGET", "h", field}, false), name);
+            f.reclaim();
+        }
+    // A hash that is due helps to finish the build that stands in its way, also if nobody reads that one any more.
+    Fixture two(16);
+    two.command(hash_of("a", 700, 12));
+    two.command(hash_of("b", 700, 12));
+    while (!two.cache().draft) two.command({"HLEN", "a"});
+    (void)by_short_reads(two, "b");
+    require(two.view("a") && !two.cache().draft, "and the first is finished");
+    // One value that is too long to be copied at once goes to the owner, the others do not.
+    Fixture wide(16);
+    wide.command({"HSET", "w", "large", std::string(70000, 'l'), "small", "s"});
+    wide.warm("w");
+    for (auto [command, fits] : {std::pair{std::vector<std::string>{"HGET", "w", "large"}, false}, {{"HGET", "w", "small"}, true},
+                                 {{"HMGET", "w", "small", "large"}, false}, {{"HMGET", "w", "small", "none"}, true}, {{"HLEN", "w"}, true},
+                                 {{"HGETALL", "w"}, false}, {{"HSTRLEN", "w", "large"}, true}}) {
+        Op op; args(op, command);
+        require(read_local_hash_fits(op, *wide.view("w")) == fits, "what a reader copies in one go");
+    }
+    std::puts("PASS rlhash U1 long builds go by go, their ends in the middle, and what a reader answers");
+}
+
 static void cache_tests() {
-    Fixture f(16);
+    // Room for nine small views, not for a larger directory.
+    Fixture f(16, FlatStore::hash_view_directory_bytes(16) + 9 * good_size(80) + 200);
     f.command({"HSET", "door", "f", "old"});
     f.command({"HGET", "door", "f"}); require(!f.view("door"), "first owner read never admits");
     f.command({"HGET", "door", "f"}); require(f.view("door"), "second owner read admits");
-    auto* old = f.view("door"); old->used.store(1);
+    auto* old = f.view("door"); f.cache().mark_used(f.cache().index(old->key_hash), true);
     f.command({"HSET", "door", "f", "new"});
-    require(f.view("door") && f.view("door") != old && f.count(HashViewCounter::Rebuilt) == 1,
-            "used view replaced after write");
+    require(!f.view("door") && f.count(HashViewCounter::DroppedWrite) == 1, "a write drops the view");
     require(old->find(Slice("f")) && std::string(old->items(), old->items_bytes).find("old") != std::string::npos,
             "retired view retained until explicit grace");
-    // A colliding key receives a CLOCK second chance; exact source identity is still required.
+    f.command({"HGET", "door", "f"});
+    require(f.view("door") && f.count(HashViewCounter::Built) == 2, "the next owner read builds a new one");
+    // Hashes on the same line live side by side. For one more than it holds a view that was read since
+    // the last look stays, once; exact source identity is still required.
     const uint64_t h = FlatStore::hash_key(Slice("door"));
-    std::string collision;
-    for (unsigned i = 0; i < 100000; ++i) {
+    std::vector<std::string> same;
+    for (unsigned i = 0; i < 1000000 && same.size() < HashViewCache::kWays; ++i) {
         auto key = "collision-" + std::to_string(i);
-        if (f.cache().index(FlatStore::hash_key(slice(key))) == f.cache().index(h)) { collision = key; break; }
+        if ((f.cache().index(FlatStore::hash_key(slice(key))) ^ f.cache().index(h)) < HashViewCache::kWays)
+            same.push_back(key);
     }
-    require(!collision.empty(), "collision found, no skip");
-    f.view("door")->used.store(1);
-    f.command({"HSET", collision, "f", "other"});
-    f.command({"HLEN", collision}); f.command({"HLEN", collision});
-    require(f.view("door")->key_hash == h && !f.view("door")->used.load(), "CLOCK second chance fired");
-    f.command({"HLEN", collision});
-    require(f.view(collision)->key_hash != h && f.count(HashViewCounter::EvictedClock) == 1,
+    require(same.size() == HashViewCache::kWays, "collisions found, no skip");
+    for (const auto& key : same) f.command({"HSET", key, "f", "other"});
+    const std::string collision = same.back();
+    same.back() = "door";
+    f.reclaim();
+    for (const auto& key : same) if (!f.view(key)) f.warm(key);
+    for (const auto& key : same) require(f.view(key), "hashes share a line");
+    for (const auto& key : same)
+        f.cache().mark_used(f.cache().find(FlatStore::hash_key(slice(key))), true);
+    unsigned reads = 0;
+    bool spared = false;
+    while (!f.view(collision) && reads < 12) {
+        f.command({"HLEN", collision}); ++reads;
+        spared |= !f.view(collision) && f.view("door") && !f.cache().used(f.cache().find(h));
+    }
+    require(spared, "CLOCK second chance fired");
+    require(f.view(collision) && f.count(HashViewCounter::EvictedClock) == 1 && f.cache().live.load() == HashViewCache::kWays,
             "CLOCK replacement fired");
+    for (const auto& key : same)
+        f.shard.store().hash_view_drop(FlatStore::hash_key(slice(key)), HashViewDrop::Write);
     require(f.cache().live.load() == 1, "collision live accounting");
     f.shard.store().hash_view_drop(FlatStore::hash_key(slice(collision)), HashViewDrop::Write);
     require(f.cache().bytes.load() == 0 && f.cache().live.load() == 0, "drop accounting balanced");
@@ -205,17 +359,78 @@ static void cache_tests() {
 #endif
     f.reclaim();
     std::puts("PASS rlhash U2 doorkeeper CLOCK collisions OOM and QSBR payload ownership");
-    Fixture budget(4096);
-    for (unsigned i = 0; i < 300; ++i) {
-        auto key = "budget-" + std::to_string(i);
-        budget.command({"HSET", key, "f", std::string(3800, 'v')});
-        budget.command({"HLEN", key}); budget.command({"HLEN", key});
-    }
-    require(budget.cache().bytes.load() <= kHashViewStoreBudget &&
-                budget.count(HashViewCounter::RefusedBudget) > 0, "per-store byte budget fired");
+    // One limit for everything. The directory grows with the views, up to the limit and no further.
+    constexpr uint64_t limit = 512 * 1024;
+    Fixture budget(kHashViewFirstSlots, limit);
+    auto name = [](unsigned i) { return "budget-" + std::to_string(i); };
+    constexpr unsigned total = 1000;
+    for (unsigned i = 0; i < total; ++i) budget.command(hash_of(name(i), 10, 100));
+    auto read = [&](unsigned i) {
+        const auto key = name(i);
+        if (auto* view = budget.view(key)) { view->note_used(); return true; }
+        budget.command({"HGETALL", key});
+        require(held(budget) <= limit, "never over the limit");
+        budget.reclaim();
+        return false;
+    };
+    for (unsigned round = 0; round < 3; ++round)
+        for (unsigned i = 0; i < 200; ++i) read(i);
+    unsigned fit = 0;
+    for (unsigned i = 0; i < 200; ++i) fit += read(i);
+    require(fit >= 196, "200 hashes of ten fields fit");
+    require(budget.cache().view_directory().mask >= 2 * 200 - 1, "directory grew with the views");
+    for (unsigned round = 0; round < 3; ++round)
+        for (unsigned i = 200; i < total; ++i) read(i);
+    require(budget.cache().live.load() > 250 && budget.count(HashViewCounter::EvictedClock) > 0,
+            "limit reached and in use");
+    // Those that nobody reads any more give way to those that are read now.
+    for (unsigned round = 0; round < 40; ++round)
+        for (unsigned i = 0; i < 100; ++i) read(i);
+    unsigned served = 0;
+    for (unsigned i = 0; i < 100; ++i) served += read(i);
+    require(served >= 95, "cold views do not hold the limit");
     budget.shard.store().hash_view_clear_all();
     require(!budget.cache().live.load() && !budget.cache().bytes.load(), "clear balances gauges");
-    std::puts("PASS rlhash U2 per-store budget and clear");
+    // More hashes than fit, all read alike: no view is better than another, so taking each other's
+    // places must die down. It must not keep out hashes that are then read more than the others.
+    Fixture even(kHashViewFirstSlots, limit);
+    for (unsigned i = 0; i < 4 * total; ++i) even.command(hash_of(name(i), 10, 100));
+    unsigned seed = 1;
+    auto visit = [&](unsigned among) {
+        seed = seed * 1664525 + 1013904223;
+        const auto key = name((seed >> 8) % among);
+        if (auto* view = even.view(key)) { view->note_used(); return true; }
+        even.command({"HGETALL", key});
+        even.reclaim();
+        return false;
+    };
+    for (unsigned among : {2 * total / 3, 4 * total}) {
+        for (unsigned i = 0; i < 40000; ++i) visit(among);
+        const auto before = even.count(HashViewCounter::Built);
+        for (unsigned i = 0; i < 40000; ++i) visit(among);
+        const auto built = even.count(HashViewCounter::Built) - before;
+        std::printf("even reads of %u hashes: %llu views built in 40000 reads\n", among, (unsigned long long)built);
+        require(built < 40000 / 10, "hashes that are read alike leave each other's views alone");
+    }
+    for (unsigned i = 0; i < 20000; ++i) visit(100);
+    unsigned local = 0;
+    for (unsigned i = 0; i < 1000; ++i) local += visit(100);
+    require(local >= 950, "hashes that are read more than others get their views");
+    // Many hashes, each read field by field and none again before all the others: the notes about
+    // them must outlast one round, or no view is ever built.
+    Fixture round_robin(kHashViewFirstSlots, 1024 * 1024);
+    for (unsigned i = 0; i < 1500; ++i) round_robin.command(hash_of(name(i), 1, 10));
+    for (unsigned round = 0; round < 4; ++round)
+        for (unsigned i = 0; i < 1500; ++i)
+            if (!round_robin.view(name(i))) round_robin.command({"HGET", name(i), "field0"});
+    require(round_robin.cache().live.load() > 1450, "notes grow with the hashes that are read");
+    Fixture scanned(kHashViewFirstSlots, 256 * 1024);
+    for (unsigned i = 0; i < 20000; ++i) {
+        scanned.command({"HSET", name(i), "field0", "v"});
+        scanned.command({"HGET", name(i), "field0"});
+    }
+    require(scanned.cache().directory.load() <= 256 * 1024 / 3, "notes leave most of the limit to views");
+    std::puts("PASS rlhash U2 one limit, growth, replacement and clear");
 }
 
 static void config() {
@@ -236,9 +451,8 @@ static void config() {
     shard.init(nullptr, 0, 0, kNumBuckets, 0, TypeLimits{}, StreamLimits{});
     require(!shard.store().hash_view_cache_owner(), "disarmed store allocates no hash cache");
     require(shard.store().prepare_read_local() &&
-                shard.store().prepare_read_local_hash_views(kHashViewAutoSlots) &&
+                shard.store().prepare_read_local_hash_views(kHashViewFirstSlots) &&
                 shard.store().hash_view_cache_owner(), "armed lane prepares its automatic hash cache");
-    static_assert(kHashViewAutoSlots == 256);
     std::puts("PASS rlhash U5 integrated read-local grammar, layout and cache allocation");
 }
 
@@ -300,7 +514,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
     if (mode == "registry0" || mode == "registry1") { config(); registry(mode == "registry1"); return 0; }
     require(command_registry_init(false), "baseline registry");
-    if (mode == "all" || mode == "view") { replies(); caps(); }
+    if (mode == "all" || mode == "view") { replies(); caps(); long_builds(); }
     if (mode == "all" || mode == "cache") cache_tests();
     return 0;
 }

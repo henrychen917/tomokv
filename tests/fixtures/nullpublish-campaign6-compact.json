@@ -3,7 +3,7 @@
   "reporting_only": true,
   "promotable": false,
   "parent": {
-    "path": "build/nullrefresh5-mainline-20260929T224208Z/null/results.json",
+    "path": "build/nullrefresh5-maintainer-20260929T224208Z/null/results.json",
     "bytes": 83048481,
     "sha256": "501cefeeba9d1f3bb9a2d07ddfd8e6a9f641c422f1758c24f6d0d4fcadfecbb5"
   },

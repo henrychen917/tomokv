@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Owned smoke matrix and black-box cross-version repetition for this lane."""
+"""Owned smoke matrix and black-box cross-version repetition for this change."""
 import argparse
 import json
 import os
@@ -12,8 +12,8 @@ import time
 from _chaos11_runner import ORACLE, ROOT, RUNS, V10, V11, Server, cpu_list, port_free, run_tool
 
 SHAPES = (
-    ('split-a1-db16', ['--ratio', '6:2'], 1, 16),
-    ('split-a0-db1', ['--ratio', '6:2'], 0, 1),
+    ('split-a1-db16', [], 1, 16),
+    ('split-a0-db1', [], 0, 1),
     ('fused-a1-db16', ['--thread-mode', 'fused'], 1, 16),
     ('local-a1-db1', ['--thread-mode', 'fused', '--read-local', '1'], 1, 1),
 )

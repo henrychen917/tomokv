@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prove one externally started mode cell, including actual multi-client permutations.
 
-orthog.py HOST PORT 1s|2s READ_LOCAL REORDER [--output FILE]
-Requires atomic 1, DEBUG enabled, key/client LB and automatic FLIP disabled.
+orthog.py HOST PORT 1s READ_LOCAL REORDER [--output FILE]
+Requires atomic 1, DEBUG enabled and key/client LB disabled.
 No throughput measurement, server lifecycle, or gate invocation lives here.
 """
 import argparse
@@ -12,6 +12,8 @@ import threading
 import time
 
 import _lib
+from _gate_process import delta
+from feature_gate import check_info_fields, check_reorder
 
 
 def require(condition, message):
@@ -35,7 +37,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
     parser.add_argument("port", type=int)
-    parser.add_argument("mode", choices=("1s", "2s"))
+    parser.add_argument("mode", choices=('1s',))
     for name in ("read_local", "reorder"):
         parser.add_argument(name, type=int, choices=(0, 1))
     parser.add_argument("--output")
@@ -47,23 +49,19 @@ def main():
         cfg = ctl.must("CONFIG", "GET", "*")
         cfg = dict(zip(cfg[::2], cfg[1::2]))
         expected = {"thread-mode": args.mode, "read-local": args.read_local,
-                    "reorder": 0 if _lib.info(ctl, "server").get("reorder_retired") == "1" else args.reorder,
-                    "atomic": 1,
-                    "key-lb": 0, "client-lb": 0, "flip-auto": 0}
+                    "reorder": args.reorder, "atomic": 1, "key-lb": 0, "client-lb": 0}
+        require(b"flip-auto" not in cfg, "retired flip-auto still configurable")
         for name, value in expected.items():
             require(cfg.get(name.encode()) == str(value).encode(), "CONFIG mismatch: " + name)
         for _ in range(200):
             before = _lib.info(ctl, "server")
-            expected_active = int(before["io_threads"]) if args.mode == "2s" else int(before["fused_threads"])
+            expected_active = int(before["fused_threads"])
             if not args.read_local or int(before.get("read_local_active_threads", 0)) == expected_active:
                 break
             time.sleep(0.01)
         for name in ("thread_mode", "read_local", "reorder", "atomic"):
-            wanted = args.mode if name == "thread_mode" else 1 if name == "atomic" else expected[name.replace("_", "-")] if name == "reorder" else getattr(args, name)
-            require(before[name] == str(wanted), "INFO mismatch: " + name)
-        nthreads = int(before["io_threads"]) + int(before["ex_threads"]) if args.mode == "2s" else int(before["fused_threads"])
-        require(int(before.get("schedule_stats_threads", 0)) == (nthreads if expected["reorder"] else 0),
-                "disabled schedule knobs allocated witnesses, or enabled witnesses are absent")
+            require(before[name] == str(expected[name.replace("_", "-")]), "INFO mismatch: " + name)
+        nthreads = int(before["fused_threads"])
         topo = _lib.topology(ctl)
         prefix = "orthog:%d" % time.time_ns()
         a, b, _, _ = _lib.cross_owner_pair(ctl, prefix + ":local")
@@ -77,9 +75,6 @@ def main():
             for tid, row in initial_rows.items():
                 owned = list(topo.shard_owner.values()).count(tid)
                 require(int(row["shards"]) == owned, "INFO ownership mismatch")
-                if args.mode == "2s":
-                    require((row["role"] == "ifid") == (tid in active), "role/lane mismatch")
-                    require(tid not in active or owned == 0, "split IO owns shards")
             found = set()
             for _ in range(32 + 16 * len(active)):
                 conn = _lib.Conn(args.host, args.port, timeout=20)
@@ -102,9 +97,6 @@ def main():
                         (tid, initial_rows[tid], local_rows[tid], _lib.info(ctl, "stats")))
                 require(int(local_rows[tid]["mget_hits_total"]) - int(initial_rows[tid]["mget_hits_total"]) == 16,
                         "reader %d did not complete local MGET" % tid)
-            if args.mode == "2s":
-                require(all(int(row["hits_total"]) == 0 for tid, row in local_rows.items() if tid not in active),
-                        "an executor served a local read before any FLIP")
         else:
             require(not initial_rows and "read_local_active_threads" not in before,
                     "disabled read-local retained lane telemetry")
@@ -117,6 +109,7 @@ def main():
         # share a real owner; 8-deep concurrent batches permit legal cross-client permutations.
         # An absent witness gets fresh keys/connections, bounded; wrong replies never get retried.
         start = _lib.info(ctl, "server")
+        check_info_fields(start)
         for attempt in range(4):
             owner = min(topo.owners)
             chosen = []
@@ -148,21 +141,10 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(chosen)) as pool:
                 list(pool.map(worker, enumerate(chosen)))
             final = _lib.info(ctl, "server")
-            reordered = not args.reorder or start.get("reorder_retired") == "1" or (
-                int(final.get("reorder_permuted_runs", 0)) >
-                int(start.get("reorder_permuted_runs", 0)))
-            if reordered:
+            if not args.reorder or delta(start, final, "reorder_permuted_runs") > 0:
                 break
-        require(final.get("reorder_retired") in ("0", "1"), "missing reorder capability")
-        reorder_on = args.reorder and final["reorder_retired"] == "0"
-        require(final.get("reorder") == str(int(bool(reorder_on))), "wrong effective reorder mode")
-        if reorder_on:
-            require(int(final.get("reorder_permuted_runs", 0)) >
-                    int(start.get("reorder_permuted_runs", 0)), "R7 never permuted either queue")
-        else:
-            require(all(name not in final for name in
-                        ("reorder_batches", "reorder_multi_client_runs", "reorder_permuted_runs", "reorder_max_batch")),
-                    "disabled reorder exposed counters")
+        check_info_fields(final)
+        check_reorder(start, final, args.reorder, nthreads)
         require(all(name not in final for name in ("overlap", "overlap_enabled", "overlap_schedule",
                                                    "overlap_passes", "overlap_interleaved_passes")),
                 "retired overlap INFO field is visible")

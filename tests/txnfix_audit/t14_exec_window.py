@@ -1,5 +1,5 @@
 # T14 (round-3 AT12): at --atomic 0, EXEC is admitted through the atomics window
-# (min(16*shards,1024) = 256 at 16 shards). 400 connections each send one cross-owner EXEC at once
+# (4096 keys divided among workers). 400 connections each send one cross-owner EXEC at once
 # while DEBUG ATOMIC-COMMIT-DELAY slows commits; INFO atomic_window_stalls / atomic_groups move.
 import sys, threading, time
 from resp import *
@@ -8,7 +8,7 @@ srv = Server(port, ["--thread-mode", "2s", "--atomic", atomic, "--enable-debug-c
 try:
     c = srv.conn(timeout=60)
     i0 = info(c)
-    print("atomic=%s credit_pool(idle)=%s window_stalls=%s groups=%s" % (atomic, i0.get("atomic_credit_pool"), i0.get("atomic_window_stalls"), i0.get("atomic_groups")))
+    print("atomic=%s window_stalls=%s groups=%s" % (atomic, i0.get("atomic_window_stalls"), i0.get("atomic_groups")))
     cands = ["w%d" % i for i in range(1, 400)]
     geo = c.cmd("DEBUG", "SHARDS", *cands)
     owner = {cands[i]: geo[i][1] for i in range(len(cands))}
@@ -18,7 +18,7 @@ try:
     for x in conns: x.send_many([["MULTI"], ["INCR", k1], ["INCR", k2], ["EXEC"]])
     time.sleep(0.2)
     mid = info(c)
-    print("mid-burst: credit_pool=%s inflight=%s window_stalls=%s" % (mid.get("atomic_credit_pool"), mid.get("atomic_inflight"), mid.get("atomic_window_stalls")))
+    print("mid-burst: inflight=%s window_stalls=%s" % (mid.get("atomic_inflight"), mid.get("atomic_window_stalls")))
     for x in conns:
         r = [x.read() for _ in range(4)]
     c.cmd("DEBUG", "ATOMIC-COMMIT-DELAY", 0)

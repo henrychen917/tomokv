@@ -84,18 +84,13 @@ def main():
         raise SystemExit(bool(result['positive_protected']))
     source = ROOT / 'build/rlfix5/pre/source' if a.arm in ('pre', 'pad-a') else ROOT
     objects = ROOT / 'build/rlfix5/pre/objects' if a.arm in ('pre', 'pad-a') else ROOT / 'build'
-    # The schedule fixture keeps both parser legs. The 1.2 release image omits
-    # split parsing; use its separate split objects instead of dropping that leg.
-    split = a.arm == 'post'
-    if split:
-        objects = ROOT / 'build/split'
     scatter = a.action.startswith('scatter-')
     label = a.arm + ('-scatter' if scatter else '')
     rows = []
     for ns in ('normal', 'db0'):
         if a.action.endswith('build'):
             census.build(label, source, objects, ns,
-                         'tests/blockfix4_scope.cc' if scatter else 'tests/rlfix5_scope.cc', split=split)
+                         'tests/blockfix4_scope.cc' if scatter else 'tests/rlfix5_scope.cc')
             if a.arm == 'pad-a':
                 # Use the same PRE objects, cold alignment and unexecuted pad as
                 # the frozen behaviour twin; never pair it with a POST witness.
@@ -131,14 +126,14 @@ def main():
         prepared = census.prepare(binary, objects, ns, 'lua')
         if scatter:
             cases = [(command, mode, batch, atomic) for command in ('MGET', 'MSET')
-                     for mode in ('1s', '2s') for batch in (1, 32) for atomic in (0, 1)]
+                     for mode in ('1s',) for batch in (1, 32) for atomic in (0, 1)]
             with ThreadPoolExecutor(max_workers=8) as pool:
                 rows += list(pool.map(lambda c: census.trace(prepared, label, ns, 'lua', *c), cases))
             continue
         verbs = a.only.split(',') if a.only else ('GET', 'SET', 'INCR', 'MGET', 'MSET',
                                                  'STRLEN', 'EXISTS', 'GETRANGE', 'TYPE', 'TTL', 'OBJECT')
         cases = [(cmd, mode, batch, local, tracking) for cmd in verbs
-                 for mode in ('1s', '2s') for batch in (1, 32)
+                 for mode in ('1s',) for batch in (1, 32)
                  for local, tracking in ((0, 0), (0, 1), (1, 0), (1, 1))]
         with ThreadPoolExecutor(max_workers=8) as pool:
             rows += list(pool.map(lambda case: trace(prepared, a.arm, ns, case), cases))

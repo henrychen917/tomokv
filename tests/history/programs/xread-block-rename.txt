@@ -1,0 +1,7 @@
+# XREAD BLOCK of two streams beside a RENAME of one into the other: the entry is in both or in neither.
+# modes: default
+# tries: 1500
+place 0:0 1:0
+start XADD k0 7-* f 11
+c1 +0 RENAME k0 k1
+c2 +0 XREAD BLOCK 0 STREAMS k0 k1 0 0

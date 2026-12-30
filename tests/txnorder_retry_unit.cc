@@ -63,6 +63,16 @@ int main() {
                 if (random() & 1) enqueue(t.op_id, random() & 1);
             };
             for (unsigned i = 0; i < prefix; ++i) {
+                if (random() & 1) {
+                    auto& head = *queues.fast_head;
+                    need(head.task.op_id == reference.front().op_id);
+                    queues.make_runnable(head);
+                    queues.rotate_fast();
+                    need(!head.runnable && !queues.ready_head && !queues.ready_tail);
+                    need(queues.fast_tail == &head && head.lane.load() == &queues);
+                    std::rotate(reference.begin(), reference.begin() + 1, reference.begin() + fast);
+                    continue;
+                }
                 const Task task = queues.pop(true);
                 need(task.op_id == reference.front().op_id);
                 reference.pop_front();
@@ -84,6 +94,39 @@ int main() {
     foreign.promote(nodes[0]);
     need(foreign.fast_count == 1);
     need(foreign.pop(true).op_id == 9 && foreign.empty());
+    // One owner's third list, two shards. The old poll prefix must be unchanged.
+    TxnRetryLine left, right;
+    auto stand = [&](int id, int sid, bool soon) {
+        queues.stand(nodes[id], Task{nullptr, uint64_t(id), int16_t(sid), nullptr}, soon,
+                     sid ? right : left);
+    };
+    stand(0, 0, false);
+    stand(1, 0, true);
+    stand(2, 0, false);
+    stand(3, 1, true);
+    stand(4, 1, false);
+    need(!queues.empty() && !queues.count && !queues.fast_count && !queues.ready_head);
+    need(queues.lines == &right && right.next == &left && left.prev == &right);
+    foreign.make_runnable(nodes[1]);
+    need(foreign.empty() && nodes[1].line == &left);
+    queues.make_runnable(nodes[1]);  // middle, used to be fast
+    queues.make_runnable(nodes[1]);  // a second key in the same unit
+    need(queues.fast_count == 1 && queues.pop_runnable().op_id == 1 && !queues.ready_head);
+    need(left.head == &nodes[0] && left.head->next == left.tail && left.tail->prev == left.head);
+    queues.poll_again(right);        // first blind record, only that shard
+    need(!right.head && !right.lane && queues.lines == &left && !left.prev && !left.next);
+    need(queues.count == 2 && queues.pop(true).op_id == 3 && queues.pop(false).op_id == 4);
+    queues.promote(nodes[2]);        // wounded, even away from the head
+    need(queues.pop(true).op_id == 2 && left.head == left.tail && !left.head->next);
+    queues.poll_again(left);         // stale route
+    const auto moved = queues.pop(false);
+    need(moved.op_id == 0 && queues.empty() && !queues.joined && !left.lane);
+    foreign.stand(nodes[0], moved, true, left);
+    queues.make_runnable(nodes[0]);
+    need(queues.empty() && !foreign.count);
+    foreign.make_runnable(nodes[0]);
+    need(foreign.pop_runnable().op_id == 0 && foreign.empty());
+    std::puts("PASS third list, two shards, repeated promotion, cancellation and move");
     need(polls > 100000 && promotions > 100000);
     std::printf("retry events=1000000 polls=%llu promotions=%llu mismatches=0 migration=pass\n",
                 (unsigned long long)polls, (unsigned long long)promotions);

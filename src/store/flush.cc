@@ -8,7 +8,8 @@
 #include <optional>
 
 namespace tomo {
-int64_t atomic_flush_now_ms() { return now_realtime_ms(); }
+#include "flush_reclaim.inc"
+int64_t atomic_flush_now_ms() { return CommandClock::now(); }
 bool atomic_flush_covers(const AtomicEntry& entry, Slice key) {
     return atomic_range_covers(entry, key);
 }
@@ -51,6 +52,7 @@ AtomicEntry* FlatStore::atomic_install_flush(ScatterState* group, int ns,
 // activity are decremented with release ordering before the record returns to its pool.
 void FlatStore::atomic_flush_release(AtomicEntry* entry) {
     if (!entry || !entry->namespace_range || !entry->linked) std::abort();
+    if (!atomic_refused(*entry)) atomic_note_cleaned(atomic_epoch(*entry));
     if (entry->prev)
         entry->prev->next = entry->next;
     else
@@ -68,16 +70,16 @@ void FlatStore::atomic_flush_release(AtomicEntry* entry) {
             remaining += e->namespace_range;
         atomic_pending_->ranges = remaining;
     }
-    --atomic_pending_->live;
-    if (!atomic_pending_->live && !atomic_pending_->script_intent_count && atomic_activity_)
+    atomic_drop_live();
+    if (!atomic_pending_->live && !atomic_pending_->intents() && atomic_activity_)
         atomic_activity_->fetch_sub(1, std::memory_order_release);
     if (read_local_enabled_) foreign_read_poison_close();
-    if (atomic_records_freed_) ++*atomic_records_freed_;
+    if (atomic_records_freed_) owner_increment(*atomic_records_freed_);
     entry->group_refs->fetch_sub(1, std::memory_order_release);
     atomic_free_entry(entry);
 }
 
-// Called after the resumable snapshot gate copied the covered residents.
+// The range protects pre-cut readers until the floor admits logical detachment.
 // Claims already retired at the decision; no cut holder waits on collapse.
 bool FlatStore::atomic_flush_ready(AtomicEntry* range, uint64_t floor, uint64_t cutoff) {
     if (range->group_aborted->load(std::memory_order_acquire)) return true;
@@ -88,12 +90,12 @@ bool FlatStore::atomic_flush_ready(AtomicEntry* range, uint64_t floor, uint64_t 
         // at them, including when their namespace differs from this one.
         for (auto* e = atomic_pending_->head; e != range; e = e->next)
             if (e->namespace_range) return false;
-        // Capture has already preserved every covered physical preimage;
-        // ordinary records installed during capture used the same COW gate.
+        // Ordinary records installed during capture used the COW gate.
+        // The generation cut itself leaves frozen slot words untouched.
         if (read_local_enabled_)
-            atomic_collapse_impl<true>(floor, cutoff, true);
+            atomic_collapse_impl<true>(floor, cutoff);
         else
-            atomic_collapse_impl<false>(floor, cutoff, true);
+            atomic_collapse_impl<false>(floor, cutoff);
     }
     return atomic_pending_->head == range;
 }
@@ -215,7 +217,7 @@ class FlushPostIndex {
 
 public:
     FlushPostIndex(size_t occurrences, uint64_t& work) : work_(work) {
-        size_t capacity = 32;
+        size_t capacity = 1;
         while (capacity / 2 < occurrences) capacity *= 2;
         slots_.resize(capacity);
         work_ += capacity;  // include scratch initialization in the work witness
@@ -245,26 +247,32 @@ public:
     }
     template <class Fn>
     void for_each(Fn&& fn) {
+        visit([&](uint64_t, Slice, KvObj** parked) { fn(parked); });
+    }
+    template <class Fn>
+    void visit(Fn&& fn) {
         for (const auto& slot : slots_) {
             ++work_;
-            if (slot.parked) fn(slot.parked);
+            if (slot.parked) fn(slot.hash, slot.key, slot.parked);
         }
         for (const auto& node : overflow_) {
             ++work_;
-            if (node.bit == UINT64_MAX) fn(node.value.parked);
+            if (node.bit == UINT64_MAX) fn(node.value.hash, node.value.key, node.value.parked);
         }
     }
 };
 }  // namespace
 
 // execute_flush calls on the shard owner after atomic_flush_ready admits the decided range;
-// covered snapshot preimages must already be captured. Build scratch before mutating anything:
+// frozen words stay in their table until capture finishes. Build scratch before any mutation:
 // overflow/allocation failure returns false so the owner task can defer, without replying OOM
 // for a decided FLUSH. The first later key occurrence owns its pre-flush predecessor; clearing
 // that slot makes later abort restore absence. Owner-local list mutation needs no publication;
 // read-local physical erasure release-stores a tombstone before QSBR retirement under range poison.
 // Retirement can encounter deferred-ring back-pressure; unarmed retirement preserves send borrows.
-bool FlatStore::/* TOMO_TOOL_BIND atomic_flush_erase */ atomic_flush_erase(AtomicEntry& range) {
+bool FlatStore::/* TOMO_TOOL_BIND atomic_flush_erase */ atomic_flush_erase(AtomicEntry& range,
+                                                                           bool sync) {
+    if (flush_busy()) return false;
 #if TOMO_STRICT_BUILD
     strict_mark_epoch();
 #endif
@@ -298,43 +306,28 @@ bool FlatStore::/* TOMO_TOOL_BIND atomic_flush_erase */ atomic_flush_erase(Atomi
         atomic_flush_counters.slow_work.fetch_add(work, std::memory_order_relaxed);
         return false;
     }
-    // Raw slot traversal cannot reap TTLs, emit per-key events, shrink, or
-    // move the snapshot cursor. The range poison protects foreign probes.
-    for (int table = 0; table < 2; ++table) {
-        if (!tab_[table]) continue;
-        for (uint32_t slot = 0; slot < cap_[table]; ++slot) {
-            ++work;
-            KvObj* object = ptr_of(tab_[table][slot]);
-            if (!object || !atomic_range_covers(range, object->key())) continue;
-            const Slice key = object->key();
-            const uint64_t hash = hash_key(key);
-            if (first_post->find(hash, key)) continue;
-            // The slot is already known. Keep erase_in's accounting and QSBR
-            // order, without probing the physical table again for each slot.
-            if constexpr (!kSingleDatabase) storesize_replace(object, nullptr);
-            untrack_expire(hash);
-            if (read_local_enabled_) {
-                hash_view_clear_all();
-                read_local_slot_store(&tab_[table][slot], kTombBit);
-                retire_obj_read_local(object);
-            } else {
-                retire_obj(object);
-                tab_[table][slot] = kTombBit;
-            }
-            --live_[table];
-            ++tombs_[table];
-        }
+    size_t displaced = 0;
+    first_post->for_each([&](KvObj** parked) { displaced += *parked != nullptr; });
+    if (displaced > UINT32_MAX) return false;
+    auto& state = *storesize_state();
+    if (displaced) {
+        // Do not enter a full retirement ring from a suffix walk. Park the
+        // displaced values, independent of their records' remaining lifetime.
+        state.flush_post = static_cast<KvObj**>(std::malloc(displaced * sizeof(KvObj*)));
+        if (!state.flush_post) return false;
+        pending_bytes_ += malloc_usable_size(state.flush_post);
     }
-    // Includes keys whose post-flush version deleted their physical slot.
-    first_post->for_each([&](KvObj** parked) {
+    begin_flush(range.range_all ? -1 : range.key_ns, sync);
+    first_post->visit([&](uint64_t hash, Slice key, KvObj** parked) {
+        preserve_post(hash, key, work);
+        // Also handles a post-cut deletion with no resident slot.
         if (!*parked) return;
         KvObj* old = *parked;
         *parked = nullptr;
-        atomic_gauge_sub(kvobj_size(old));
-        if (read_local_enabled_)
-            retire_detached_obj_read_local(old);
-        else
-            retire_detached_obj(old);
+        const auto bytes = kvobj_size(old);
+        atomic_gauge_sub(bytes);
+        pending_bytes_ += bytes;
+        state.flush_post[state.flush_post_count++] = old;
     });
     atomic_flush_counters.slow_work.fetch_add(work, std::memory_order_relaxed);
     atomic_flush_counters.slow_collapses.fetch_add(1, std::memory_order_relaxed);
@@ -355,15 +348,14 @@ uint64_t FlatStore::/* TOMO_TOOL_BIND atomic_flush_resolved_size */ atomic_flush
 // Resolve one key, including namespace ranges, for atomic_resolve_internal on the shard owner.
 // Pending records/physical objects and the per-store origin/read context must remain valid through
 // this walk. Acquire loads of group_aborted and group_epoch supply decisions; ordinary chain state
-// is owner-local. Returns a borrowed visible value (or null), preserving same-connection ordering
+// is owner-local. Returns a borrowed visible value (or null) of any age, preserving same-connection ordering
 // and private-write precedence. No allocation or normal-path waiting occurs. Armed diagnostics
 // can re-poll an undecided ticket at most 4096 times; they do not change the selected answer.
-AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, uint64_t snapshot,
-                                               bool count_predecessor) {
+AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, KvObj* physical_value,
+                                               uint64_t snapshot, bool count_predecessor) {
     // Phase 1: capture the physical fallback and initialize version ranking.
-    KvObj* physical_value = atomic_find_physical(hash, key);
     if (!atomic_pending_ || !atomic_pending_->live)
-        return AtomicResolved{atomic_live_value(physical_value), false, true};
+        return AtomicResolved{physical_value, false, true};
     const uint64_t bit = atomic_membership_bit(hash);
     KvObj* base = nullptr;
     KvObj* winner = nullptr;
@@ -378,14 +370,12 @@ AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, uint64_
     // disagree; otherwise an older cross-shard group can hide a later transaction's write.
     // Load-bearing: removal can look free when cleanup wins the race (as at 16 target cores).
     // tests/multires.py at the gate's eight-core geometry detects it; the cost is deliberate
-    // (historical measurements in docs/decisions/readability-a9.md, resolver ordering).
+    // (resolver ordering).
     uint64_t prev_conn_id = 0;
     uint64_t prev_epoch = 0;
     auto consider = [&](AtomicEntry& owner, KvObj* candidate, bool is_physical) {
-        if (owner.group_epoch && owner.group_aborted &&
-            owner.group_aborted->load(std::memory_order_acquire))
-            return;
         uint64_t epoch = atomic_epoch(owner);
+        if (atomic_refused(owner)) return;
         // Applied BEFORE the visibility tests below: a snapshot excluding a connection's
         // earlier record must exclude its later one too, which is what lifting the epoch
         // does. Epoch 0 is an own still-private candidate -- it carries no ticket, so it
@@ -412,7 +402,7 @@ AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, uint64_
                                          owner.origin_conn_id);
             return;
         }
-        if (!(epoch <= snapshot || own_committed)) {
+        if (!atomic_finds(owner, epoch, snapshot)) {
             // Armed diagnostic for exclusion above the read cut. In a single-connection
             // workload, missing or stale origin context can incorrectly exclude an own write.
             if (__builtin_expect(atomic_tripwire_enabled(), false))
@@ -470,11 +460,14 @@ AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, uint64_
         }
     }
     // Phase 3: select the visible version and account for a predecessor read.
-    if (!matched) return AtomicResolved{atomic_live_value(physical_value), false, true};
+    if (!matched) return AtomicResolved{physical_value, false, true};
+#if TOMO_STRICT_BUILD
+    if (winner_set && winner_epoch > snapshot) order::resolved_above = winner_epoch;
+#endif
     KvObj* value = winner_set ? winner : base;
     const bool from_physical = winner_set && winner_physical;
     if (!from_physical && count_predecessor && atomic_predecessor_reads_)
-        (*atomic_predecessor_reads_)++;
+        owner_increment(*atomic_predecessor_reads_);
     // Phase 4: when armed, diagnose finite-cut predecessor answers against pending decisions.
     // Count each answer with an older decided group and retain the first answer/ticket pair in
     // the process-wide one-shot. This is observation, not a correctness verdict. The armed check
@@ -533,7 +526,7 @@ AtomicResolved FlatStore::atomic_resolve_range(uint64_t hash, Slice key, uint64_
             }
         }
     }
-    return AtomicResolved{atomic_live_value(value), true, from_physical};
+    return AtomicResolved{value, true, from_physical};
 }
 
 }  // namespace tomo

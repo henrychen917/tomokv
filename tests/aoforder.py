@@ -29,6 +29,14 @@ def wait_for(predicate, reason, seconds=5):
     raise AssertionError(reason)
 
 
+def calls(client, command):
+    """Executions so far. Under always a reader of a value that is not in the log waits with it (C.C19)."""
+    for line in client.cmd('INFO', 'commandstats').decode().splitlines():
+        if line.startswith(f'cmdstat_{command}:calls='):
+            return int(line.split('=')[1].split(',')[0])
+    return 0
+
+
 def keys_on_two_owners(client, excluded=(), prefix='aoforder:'):
     owners = _lib.topology(client).shard_owner
     keys = {}
@@ -81,8 +89,10 @@ def single():
                 armed = wait_for(lambda: (s if (s := stats(admin))['atomic_pending_entries'] >= 2
                                          else None), 'group did not install on both shards')
                 assert not select.select([group.s], [], [], 0)[0], 'held group replied'
+                ran = calls(admin, 'set')
                 writer.send('SET', keys[victim], '9')
-                ordered = operation in ('MSETNX', 'RENAME') and 'atomic_txn_writer_waits' in before
+                ordered = (operation in ('MSETNX', 'DEL', 'UNLINK', 'RENAME') and
+                           'atomic_txn_writer_waits' in before)
                 if ordered:
                     # D1/TO-B holds this writer until the admitted group decides.
                     # Keep the installed, undecided-group witness above; waiting
@@ -92,12 +102,18 @@ def single():
                     assert not select.select([writer.s], [], [], 0)[0], 'writer bypassed held unit'
                     expected[victim] = b'9'
                     # Redis 7.4 exact group-then-SET replies are recorded in
-                    # `git show v1.0:docs/txnorder2/oracle-sequencing/result.json`.
+                    # the sequencing check.
+                elif h.ARGS.policy == 'always':
+                    wait_for(lambda: calls(admin, 'set') > ran,
+                             'plain SET did not execute beneath the undecided group')
+                    reader = server.client(timeout=10)
+                    reader.send('GET', keys[victim])
+                    assert not select.select([reader.s], [], [], .3)[0], 'a value without a record in the log was shown'
                 else:
                     wait_for(lambda: admin.cmd('GET', keys[victim]) == b'9',
                              'plain SET did not execute beneath the undecided group')
+                # Under appendfsync always a read of these keys waits for the decision too.
                 h.emit('armed', before=before, after=armed, writer_ordered=ordered,
-                       held_values=admin.cmd('MGET', *keys),
                        plain_reply_ready=bool(select.select([writer.s], [], [], 0)[0]))
             finally:
                 # The before-manifest hook parks the writer thread itself. Release it
@@ -193,12 +209,15 @@ def pop():
         assert admin.cmd('RPUSH', keys[0], 'x', 'y') == 2
         assert admin.cmd('DEBUG', 'ATOMIC-COMMIT-HOLD', '1') == b'OK'
         try:
+            always, popped, ran = h.ARGS.policy == 'always', calls(admin, 'lmpop'), calls(admin, 'set')
             group.send('LMPOP', 2, *keys, 'LEFT')
-            wait_for(lambda: admin.cmd('LRANGE', keys[0], 0, -1) == [b'y'],
+            wait_for(lambda: calls(admin, 'lmpop') > popped if always else
+                     admin.cmd('LRANGE', keys[0], 0, -1) == [b'y'],
                      'LMPOP did not execute before its AOF decision')
             assert not select.select([group.s], [], [], 0)[0]
             writer.send('SET', keys[0], '9')
-            wait_for(lambda: admin.cmd('TYPE', keys[0]) == b'string' and
+            wait_for(lambda: calls(admin, 'set') > ran if always else
+                     admin.cmd('TYPE', keys[0]) == b'string' and
                      admin.cmd('GET', keys[0]) == b'9', 'plain write did not execute')
             h.emit('pop_armed', remaining=['y'], plain='9')
         finally:
@@ -220,14 +239,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--case', choices=('single', 'crossing', 'rewrite'), default='single')
     parser.add_argument('--operation', choices=('MSET', 'MSETNX', 'DEL', 'UNLINK', 'RENAME', 'LMPOP'),
                         default='MSET')
     parser.add_argument('--policy', choices=('no', 'everysec', 'always'), default='everysec')
     parser.add_argument('--engine', choices=('uring', 'epoll'), default='uring')
     parser.add_argument('--cores', default='96-103')
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--port', type=int, default=25700)
     parser.add_argument('--databases', type=int, choices=(1, 16), default=16)
     args = parser.parse_args()

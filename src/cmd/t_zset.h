@@ -47,10 +47,21 @@ inline bool zset_resolve_limit_offset(int64_t offset, uint64_t available, bool /
     return resolved < available;
 }
 
-// Owner-thread-only bridge used by GEO. Entries are copied out so no pointer can escape the
-// shard, and replacement is built completely before the live key is relinked.
-// Replacement callers supply the destination's current eviction bits without another touch.
-// expanded is true only when updating an already-expanded GEOADD source; STORE may compact.
+// Point queries borrow the owner's already resolved object for one call.
+// GEOADD validates every coordinate before handing its scores to ZADD.
+class Op;
+struct ZsetScoreMember {
+    double score;
+    Slice member;
+};
+bool zset_member_score(KvObj* object, Slice member, double& score);
+// The ranks of the members of an expanded set with min <= score < end; false: there are none.
+bool zset_rank_span(KvObj* object, double min, double end, uint64_t& rank, uint64_t& count);
+void zset_geoadd(Shard& shard, Op& op, const std::vector<ZsetScoreMember>& pairs, bool nx, bool xx,
+                 bool ch, bool notify);
+
+// Range queries and STORE still materialize an ordered result.
+ZsetOwnerResult zset_copy_entries(KvObj* object, std::vector<ZsetEntry>& entries);
 ZsetOwnerResult zset_owner_read(Shard& shard, Slice key, uint64_t hash, bool notify,
                                 bool read_stats, std::vector<ZsetEntry>& entries,
                                 int64_t& expire_at_ms, bool* reserve_ttl_slot = nullptr);

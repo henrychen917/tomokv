@@ -30,9 +30,12 @@ static void block11_snapshot_order(unsigned databases, unsigned atomic, unsigned
         std::string name = "block11-second-" + std::to_string(i);
         if (f.server.router().shard_of(FlatStore::hash_key(slice(name))) == sid) key2 = name;
     }
+    // Many frames long, so that a pre-image takes many owner passes and the write waits for it. (A
+    // short one is ready at once: then there is no backlog.) One snapshot_progress(1 << 20) ends it.
+    const std::string old_value(900'000, 'b');
     require(!key2.empty() &&
-                command(f, client, {Slice("SET"), slice(key), Slice("before-cut")}) == "+OK\r\n" &&
-                command(f, client, {Slice("SET"), slice(key2), Slice("k2-old")}) == "+OK\r\n" &&
+                command(f, client, {Slice("SET"), slice(key), slice(old_value)}) == "+OK\r\n" &&
+                command(f, client, {Slice("SET"), slice(key2), slice(old_value)}) == "+OK\r\n" &&
                 command(f, client, {Slice("SET"), slice(other), Slice("other-old")}) == "+OK\r\n",
             "seed the connection's keys");
     FlatStore& store = f.server.shard(sid).store();
@@ -185,7 +188,7 @@ static void block11_snapshot_order(unsigned databases, unsigned atomic, unsigned
     }
     owner.snapshot_owner_state_ = OwnerState::None;
     multi_owner_reap_entry(f.io);
-    flipfix6_owner_drain(f);
+    drain_owner_sessions(f);
     store.snapshot_cancel();
     // An atomic-1 MSET's records keep its scatter arena until cleanup; release them as the
     // stallfix fixture does before reaping the pool.

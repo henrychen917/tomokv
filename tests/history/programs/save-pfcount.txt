@@ -1,0 +1,13 @@
+# In strict order PFCOUNT inside EXEC is a read, but it writes the count that it has worked out back into the key. Nobody asked the save
+# for it, and a key that the save had not reached was missing in the file. What the file holds is one look at all keys.
+# modes: strict strict-epoll
+# tries: 60
+# hunt: --reader
+place 0:0 1:0 2:0
+side +150 bgsave
+start PFADD k0 f ; PFADD k1 c
+c1 +0 COPY k0 k2 REPLACE
+c2 +0 MULTI ; PFCOUNT k2 ; PFCOUNT k1 k0 k2 ; PFCOUNT k0 k1 ; EXEC
+c3 +0 MULTI ; PFCOUNT k2 ; PFCOUNT k1 k0 k2 ; PFCOUNT k0 k1 ; EXEC
+c4 +0 PFADD k0 f g ; PFADD k1 h ; COPY k0 k2 REPLACE
+c5 +0 MULTI ; PFCOUNT k0 ; PFCOUNT k1 ; PFCOUNT k2 ; PFCOUNT k0 k1 ; EXEC

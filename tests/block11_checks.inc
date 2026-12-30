@@ -22,7 +22,7 @@ static void block11_resume_cut_fifo(unsigned databases) {
 
     // 1. The connection's own cross-shard read meets a full eight-cut window and joins the FIFO.
     uint64_t generation = 0;
-    require(f.server.atomic_try_admit(f.io_id, generation), "active atomic work arms the cut window");
+    require(f.server.atomic_try_admit(f.io_id, generation, 1), "active atomic work arms the cut window");
     SnapshotCut cuts[8];
     for (auto& cut : cuts) {
         cut.snapshot = f.server.atomic_snapshot();
@@ -49,7 +49,7 @@ static void block11_resume_cut_fifo(unsigned databases) {
     require(lane.cut_waiting && pool.can_register_snapshot() && f.server.atomic_can_admit(f.io_id),
             "only the stale member remains: the window has room and credit");
 
-    // 3. The same connection's BLMOVE parks; an LPUSH wakes it. The waiter leaves the registry
+    // 3. The same connection's BLMOVE parks; an LPUSH wakes it. The move retains queue priority
     //    and is handed to its IO as MoveRequested.
     Op& op = prepare(
         client,
@@ -89,8 +89,8 @@ static void block11_resume_cut_fifo(unsigned databases) {
     blocking_bind_executor(&f.server, &owner, &f.io.ring_);
     push.spec->handler(f.server.shard(sid), push);
     require(std::string(push.reply.data(), push.reply.size()) == ":1\r\n" &&
-                f.server.blocking_waiters() == 0,
-            "LPUSH claims the waiter and removes it from the registry");
+                f.server.blocking_waiters() == 1,
+            "LPUSH preserves queue position until move retirement");
 
     // 4. The IO retries the continuation on every pass. A stale member must not refuse it.
     bool resumed = false;
@@ -137,7 +137,9 @@ static void block11_resume_cut_fifo(unsigned databases) {
                 !client.scatter_barrier(),
             "exact BLMOVE reply and barrier release");
     client.rob().drain([](Op&) {});
-    flipfix6_owner_drain(f);
+    drain_owner_sessions(f);
+    blocking_owner_cycle(f.server, owner, f.io.ring_, 0, false);
+    require(!f.server.blocking_waiters(), "settled move leaves the registry");
     script_window_forget(f.server, f.io_id, client);
     f.server.thread(f.io_id).release_wb_slot(client.wb_slot());
     blocking_bind_executor(nullptr, nullptr, nullptr);

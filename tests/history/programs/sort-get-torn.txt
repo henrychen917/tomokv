@@ -1,0 +1,9 @@
+# SORT reads the list and then the values that it leads to, in two steps at one cut. An MSET on one shard changed its keys where they are in
+# between, and the reply was the list of one moment with the values of another. (Also in 1.2.1.)
+# modes: default readlocal reorder one-db epoll
+# tries: 500
+place 0:0 0:0 0:0
+start SORTSET k2 k0 k1
+c1 +0 SORTGET k2 k0 k1
+c2 +0 MSET k1 714 k2 714
+c3 +10 MSET k2 722 k0 722

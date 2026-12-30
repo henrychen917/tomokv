@@ -7,20 +7,20 @@
 // key conflicts and conservative routes use the owner/demotion protocol.
 if constexpr (Fused) {
     if (read_local_enabled) {
+        // Only an owner route can need reservations or rollback. A read
+        // staying on the lane, or a frame held at its fence, needs neither.
+        const auto start_plan = [&] {
+            read_local_demotion.emplace();
+            ++read_local_plan_constructions_;
+        };
         // Phase 1: classify the command and its older owner-route conflicts.
         constexpr uint32_t kWriteHazards = CmdFlags::Write | CmdFlags::SnapshotWrite |
                                            CmdFlags::Transaction | CmdFlags::ScriptRoute;
-        constexpr uint32_t kNonPointRoutes = CmdFlags::AllShards | CmdFlags::RandomShard |
-                                             CmdFlags::CursorShard | CmdFlags::ConfigRoute |
-                                             CmdFlags::MultiShard | CmdFlags::ScriptRoute |
-                                             CmdFlags::Blocking | CmdFlags::Transaction |
-                                             CmdFlags::StreamRoute | CmdFlags::SubcmdRoute;
         constexpr uint32_t kReplaySensitiveClimon =
             Server::kClimonMonitor | Server::kClimonTracking | Server::kClimonReply;
         const bool write_hazard = (spec->flags & kWriteHazards) != 0;
         read_local_write_hazard = write_hazard;
-        const bool point_route = (spec->flags & kNonPointRoutes) == 0 && spec->first_key > 0 &&
-                                 spec->last_key == spec->first_key && spec->key_step == 1;
+        const bool point_route = command_point_route(*op);
         if (point_route) {
             op->hash = FlatStore::hash_key(op->arg(static_cast<uint32_t>(spec->first_key)));
             op->shard = srv_->router().shard_of(op->hash);
@@ -61,19 +61,16 @@ if constexpr (Fused) {
                     return overlaps;
 #endif
                 });
-            if (nonoverlap && !conflict)
-                srv_->rl_drain_counters(self_->id()).note_key_admit();
+            if (nonoverlap && !conflict) srv_->rl_drain_counters(self_->id()).note_key_admit();
             return !conflict ? ReadLocalFallbackReason::None
-                   : broad  ? ReadLocalFallbackReason::ContextRoute
-                            : ReadLocalFallbackReason::ContextOwnerKey;
+                   : broad   ? ReadLocalFallbackReason::ContextRoute
+                             : ReadLocalFallbackReason::ContextOwnerKey;
         };
 
         // Phase 2: stage write hazards and reserve any conflicting read demotion.
         if (write_hazard) {
-            // Stage write hazards before the stateful climon gate. Arity validation allows a
-            // one-key owner route or blind MSET keyset to refine the conservative write marker;
-            // other multi-key writes remain conservative.
-            rob.mark_current_write();
+            staged_write.target = &rob;
+            const bool recording = rob.mark_current_write();
             const bool ordinary_point_write =
                 point_route && (spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) != 0 &&
                 !(spec->flags & CmdFlags::ConnLocal);
@@ -86,68 +83,38 @@ if constexpr (Fused) {
                 const bool reserve_owner_fenced_current =
                     read_local_owner_conflict &&
                     (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
-                // An evicting maxmemory policy can mutate unnamed keys, so its write remains
-                // conservative even on a one-owner route. Reserve the current append with the demoted
-                // reads to make the post-climon commit infallible.
-                //
-                // Key precision and write-ring capacity are distinct: with eviction off, a point write
-                // touches only op->hash even if the ring cannot record another hash for later reads.
-                // Select older pending reads by key overlap; a full RYOW ring must not turn that
-                // selection into a demotion of unrelated reads. refine_current_write_hash separately
-                // records whether later reads can use a precise descriptor.
-                // Conservative write conflicts are observable as INFO read_local_fallback_inflight_write.
-                const bool point_write_exact = fused_executor_->read_local_point_writes_precise();
-                // Still gated: with an evicting policy the write may touch keys it
-                // never names, so it must stay a conservative ring generation and no
-                // later read may be cleared against its hash alone.
-                if (point_write_exact) {
-                    (void)rob.refine_current_write_hash(op->hash);
-                    op->mark_read_local_precise_write();
+                // Eviction and expiry are outside connection order. Demote
+                // only overlapping reads, even if the policy changes at the owner.
+                rob.refine_current_write_hash(op->hash);
+                if ((reserve_owner_fenced_current && op->shard >= 0) ||
+                    (rob.has_pending_read_local() && rob.read_local_pending_may_touch(op->hash))) {
+                    start_plan();
+                    if (!read_local_demotion->prepare(*this, c, op->hash, true, op->shard,
+                                                      ReadLocalFallbackReason::InflightWrite,
+                                                      reserve_owner_fenced_current))
+                        break;
+                    read_local_commit_at_ordinary = true;
                 }
-                // A demotion plan is needed only to reserve the current owner append or to move a
-                // possibly overlapping pending local read. Otherwise prepare() returns with loop_ null
-                // and commit_reads() has no work. These predicates must stay the exact negation of
-                // prepare()'s early exits for this call (no intersect command, fallback seeds or
-                // caller-supplied filter miss). Skipping it changes no behaviour; it only avoids
-                // the out-of-line call and its validation prologue.
-                const bool needs_demotion_plan =
-                    (reserve_owner_fenced_current && op->shard >= 0) ||
-                    (rob.has_pending_read_local() &&
-                     (!point_write_exact || rob.read_local_pending_may_touch(op->hash)));
-                if (needs_demotion_plan &&
-                    !read_local_demotion->prepare(*this, c, op->hash, point_write_exact, op->shard,
-                                                 ReadLocalFallbackReason::InflightWrite,
-                                                 reserve_owner_fenced_current))
-                    break;
-                read_local_commit_at_ordinary = true;
-            } else if (read_local_command_is_precise_mset(*op) &&
-                       fused_executor_->read_local_point_writes_precise()) {
-                const uint32_t key_count = (op->argc() - 1) / 2;
-                bool intersect_filter_miss = false;
-                uint64_t filter = 0;
-                if (key_count <= ReadLocalRobState::kMaxPreciseKeysetKeys) {
-                    const bool pending_reads = rob.has_pending_read_local();
-                    bool pending_filter_hit = false;
-                    for (uint32_t arg = 1; arg < op->argc(); arg += 2) {
-                        const uint64_t hash = FlatStore::hash_key(op->arg(arg));
-                        filter |= ReadLocalRobState::keyset_filter(hash);
-                        if (pending_reads && !pending_filter_hit)
-                            pending_filter_hit = rob.read_local_pending_may_touch(hash);
-                    }
-                    intersect_filter_miss = !pending_reads || !pending_filter_hit;
-                }
-                const bool keyset_precise = rob.refine_current_write_keyset(filter, key_count);
-                if (keyset_precise) op->mark_read_local_precise_write();
-                if (!read_local_demotion->prepare(*this, c, 0, false, -1,
-                                                 ReadLocalFallbackReason::InflightWrite, false,
-                                                 nullptr, nullptr, 0, keyset_precise ? op : nullptr,
-                                                 keyset_precise && intersect_filter_miss))
-                    break;
-                read_local_commit_before_lowering = true;
-            } else if (!read_local_demotion->prepare(*this, c, 0, false, -1,
-                                                    ReadLocalFallbackReason::InflightWrite)) {
-                break;
             } else {
+                start_plan();
+                // Use the same ordered, namespace-stamped key spans as scatter.
+                // No slot boundary depends on key count. Unknowns stay all-keys.
+                const auto keys = recording ? command_keys(*op) : XshardKeyPlan{};
+                bool keyset = false, filter_miss = false;
+                uint64_t hash = 0;
+                if (keys.key_count == 1) {
+                    hash = FlatStore::hash_key(command_key(*op, keys, 0));
+                    rob.refine_current_write_hash(hash);
+                } else if (keys.key_count) {
+                    keyset = rob.refine_current_write_keyset(
+                        keys.key_count,
+                        [&](uint32_t i) { return FlatStore::hash_key(command_key(*op, keys, i)); },
+                        filter_miss);
+                }
+                if (!read_local_demotion->prepare(*this, c, hash, keys.key_count == 1, -1,
+                                                  ReadLocalFallbackReason::InflightWrite, false,
+                                                  nullptr, nullptr, 0, keyset, filter_miss))
+                    break;
                 read_local_commit_before_lowering = true;
             }
         } else if ((spec->flags & CmdFlags::ReadLocalEligible) != 0 ||
@@ -156,18 +123,13 @@ if constexpr (Fused) {
             // Phase 3: evaluate local-read safety and capacity before admitting this read.
             const bool mget = command_is_read_local_mget(*spec);
             read_local_mget_candidate = mget;
-            // MGET owns a one-command latest-read boundary in both outcomes: local
-            // success publishes its freshly copied vector, while demotion resolves the
-            // whole command at this pass's pinned cut. Do not let an older local GET
-            // from the same pass complete at a newer world and then follow it with an
-            // MGET fallback at the older cut. Leave this frame unconsumed; after the
-            // local lane resolves, reparsing samples a fresh pass cut.
             if (mget) {
-                if (rob.has_pending_read_local()) break;
+                if constexpr (Strict || kStrictBuild)
+                    if (rob.has_pending_read_local()) break;
                 op->hash = FlatStore::hash_key(op->arg(1));
                 op->shard = srv_->router().shard_of(op->hash);
                 read_local_point_prehashed = true;
-                read_local_lane_demand = std::min<uint32_t>(op->argc() - 1, srv_->nshards());
+                read_local_lane_demand = op->argc() - 1;
             } else if (!point_route)
                 std::abort();
             read_local_owner_conflict_reason = owner_conflict_for_command();
@@ -185,13 +147,11 @@ if constexpr (Fused) {
                     const uint64_t hash = arg == 1 ? op->hash : FlatStore::hash_key(op->arg(arg));
                     const int32_t shard = arg == 1 ? op->shard : srv_->router().shard_of(hash);
                     read_local_pending_keys.add(hash);
-                    write_conflict |=
-                        rob.read_local_write_conflicts(hash, read_local_command_touches_hash);
+                    write_conflict |= rob.read_local_write_conflicts(hash);
                     mget_atomic_pending |= srv_->shard(shard).store().foreign_read_key_unsafe(hash);
                 }
             } else {
-                write_conflict =
-                    rob.read_local_write_conflicts(op->hash, read_local_command_touches_hash);
+                write_conflict = rob.read_local_write_conflicts(op->hash);
             }
             if (extend_read_local_batch) {
                 read_local_eligible = !write_conflict && !read_local_owner_conflict;
@@ -203,13 +163,7 @@ if constexpr (Fused) {
                 }
             } else {
                 read_local_eligible = true;
-                if (slowlog_arm_.latency_tracking) {
-                    // Timing requires owner execution, but this read still participates
-                    // in the boot-latched session-ordering protocol. In particular its
-                    // owner slot must survive a later switch back to local execution.
-                    read_local_fallback_reason = ReadLocalFallbackReason::ContextRoute;
-                    read_local_eligible = false;
-                } else if (multi_session_watch_size(conn) != 0) {
+                if (multi_session_watch_size(conn) != 0) {
                     read_local_fallback_reason = ReadLocalFallbackReason::Watch;
                     read_local_eligible = false;
                 } else if (c->blocked() || c->subscriber_mode()) {
@@ -218,6 +172,14 @@ if constexpr (Fused) {
                 } else if (op->has_scatter_state() ||
                            (spec->flags & (CmdFlags::ScriptRoute | CmdFlags::AllShards)) ||
                            (!mget && (spec->flags & CmdFlags::MultiShard))) {
+                    read_local_fallback_reason = ReadLocalFallbackReason::ContextRoute;
+                    read_local_eligible = false;
+                } else if (mget && op->argc() - 1 > srv_->nthreads() * kReadLocalDrainChunkOps) {
+                    // One local MGET is one attempt in one reader window: nothing else runs on this
+                    // worker and no owner gets its memory back until the last key is copied. What it
+                    // saves is a message to each owner. Once there is a whole batch of keys for
+                    // every worker, that message is nothing beside the keys, and the owners share
+                    // the work.
                     read_local_fallback_reason = ReadLocalFallbackReason::ContextRoute;
                     read_local_eligible = false;
                 } else if (write_conflict) {
@@ -248,24 +210,10 @@ if constexpr (Fused) {
                     } else if (seq_churn) {
                         read_local_fallback_reason = ReadLocalFallbackReason::SeqChurn;
                         read_local_eligible = false;
-                    } else if (rob.pending_read_local_count() >= read_local_quota) {
-                        // Fair-share admission: defer when this connection already holds its quota under
-                        // lane pressure. Quota deferrals must not rearm the pressure window: feeding the
-                        // actuator's own deferrals back into its signal would sustain pressure indefinitely.
-                        // Only an actual full-lane refusal rearms it; pressure must be observed again within
-                        // kReadLocalLanePressureRotations rotations.
-                        self_->read_local_stats().defer_quota++;
-                        break;
                     } else if (!fused_executor_->local_read_lane_has_room(read_local_lane_demand)) {
-                        // A full local lane defers this frame without demoting it. Its ROB slot is acquired
-                        // but unpublished; no lane entry, pending bit, or owner task exists yet. Leave bytes at
-                        // rpos and return Progress so active_ retries after a local-lane drain in either O1 mode.
-                        // Demoting on capacity pressure can create a feedback loop: remote owner tasks delay
-                        // the receiving thread's lane drain, leaving less room and causing more demotions.
-                        // The deferral instead arms the pressure window so the next rotation shares capacity
-                        // among connections rather than repeatedly refusing the last ones parsed.
+                        // Retry the same generation after the lane makes room.
                         self_->read_local_stats().defer_lane_full++;
-                        fused_executor_->note_local_read_lane_full();
+                        capacity_wait_join(c, true);
                         break;
                     }
                 }
@@ -273,16 +221,14 @@ if constexpr (Fused) {
             read_local_eligible_decided = true;
             if (!read_local_eligible) {
                 if (read_local_fallback_reason == ReadLocalFallbackReason::None) std::abort();
+                // An owner read needs its cut after the queued MGETs. An
+                // owner MGET likewise waits for any older local point.
+                if (behind_local_mget() || (mget && rob.has_pending_read_local())) break;
+                start_plan();
                 // Keep the owner-routed read visible only to younger overlapping keys.
                 // Disjoint reads may execute locally; ROB retirement orders replies.
                 rob.extend_current_read_local_owner();
                 if (mget) {
-                    // The MGET admission fence above reparses instead of reaching here
-                    // with any older pending local read, so the intersect set is empty.
-                    if (!read_local_demotion->prepare(*this, c, 0, false, -1,
-                                                     ReadLocalFallbackReason::ContextOwnerKey,
-                                                     false, nullptr, nullptr, 0, op, true))
-                        break;
                     read_local_commit_before_lowering = true;
                 } else {
                     const bool reserve_owner_fenced_current =
@@ -290,13 +236,15 @@ if constexpr (Fused) {
                         (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
                     // Move older overlapping lane reads before this owner-routed read.
                     if (!read_local_demotion->prepare(*this, c, op->hash, true, op->shard,
-                                                     ReadLocalFallbackReason::ContextOwnerKey,
-                                                     reserve_owner_fenced_current))
+                                                      ReadLocalFallbackReason::ContextOwnerKey,
+                                                      reserve_owner_fenced_current))
                         break;
                     read_local_commit_at_ordinary = true;
                 }
             }
         } else if (!(spec->flags & CmdFlags::ConnLocal)) {
+            if (behind_local_mget()) break;  // a hash read without a local view
+            start_plan();
             read_local_owner_conflict_reason =
                 point_route ? owner_conflict_for_hash(op->hash)
                             : classify_owner_conflict([](const Op&) { return true; });
@@ -313,10 +261,10 @@ if constexpr (Fused) {
                 (climon_armed_cached_ & kReplaySensitiveClimon) != 0;
             // Point reads move only overlapping predecessors; broad routes move all.
             if (!read_local_demotion->prepare(*this, c, point_route ? op->hash : 0, point_route,
-                                             point_route ? op->shard : -1,
-                                             point_route ? ReadLocalFallbackReason::ContextOwnerKey
-                                                         : ReadLocalFallbackReason::ContextRoute,
-                                             reserve_owner_fenced_current))
+                                              point_route ? op->shard : -1,
+                                              point_route ? ReadLocalFallbackReason::ContextOwnerKey
+                                                          : ReadLocalFallbackReason::ContextRoute,
+                                              reserve_owner_fenced_current))
                 break;
             if (point_route)
                 read_local_commit_at_ordinary = true;

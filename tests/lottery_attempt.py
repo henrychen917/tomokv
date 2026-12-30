@@ -40,9 +40,6 @@ def attempt(row, args):
         raise ValueError('RETIRED W6 atomic-on: transaction write claims exclude the '
                          'foreign push between source gather and atomic apply; '
                          'the probe/push/live-claim window belongs to atomic 0')
-    if family == 'flip saturated' and os.environ.get('GATE_PROOF_NO_RATES') == '1':
-        raise ValueError('NOT RUN: saturated FLIP uses memtier; '
-                         'correctness-only authorization excludes load generators')
     os.sched_setaffinity(0, cpus(args.client_cpus))
     directory = args.output.resolve()
     mask = sum(1 << int(p[1:]) for p in set(row['primitives']))
@@ -51,17 +48,14 @@ def attempt(row, args):
                GATE_LOAD_CORES=args.client_cpus, GATE_CANDIDATE_BINARY=str(args.binary),
                GATE_SPARE_PORT=str(args.port + 2), PYTHONUNBUFFERED='1',
                TMPDIR=str(directory))
-    mode = 'fused' if job.startswith(('fused-', 'feature-armed-')) else 'split'
+    mode = "fused"
     atomic = int(job.rsplit('-', 1)[-1]) if job[-1:] in ('0', '1') else 0
     if family in ('atomic_torn', 'atomic_hazards'):
         atomic = 1
     shape = ['--shards', '16', '--atomic', str(atomic)]
-    if mode == 'fused':
-        shape += ['--thread-mode', 'fused', '--read-local', str(int(job.startswith('feature-armed-')))]
-    else:
-        shape += ['--ratio', '6:2']
+    shape += ["--thread-mode", "fused", "--read-local", str(int(job.startswith("feature-armed-")))]
     if job.startswith('debug-'):
-        shape += ['--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
+        shape += ['--key-lb', '0', '--client-lb', '0']
     if job == 'notify':
         shape += ['--notify-keyspace-events', 'KEAmn']
     if job == 'auth':
@@ -137,14 +131,14 @@ def attempt(row, args):
         seeds.write_text(''.join(f'{seed}\n' for seed in [*fixed, fresh]))
         load = cpus(args.client_cpus)
         env.update(LOTTERY_AUTO_TRACE=str(directory / 'traces'),
-                   GATE_DIFFER_GEOMETRY='armed-fused' if row['id'] == '516' else 'split',
+                   GATE_DIFFER_GEOMETRY='armed-fused' if row['id'] == '516' else "owner",
                    GATE_DIFFER_ORACLE_CORES=str(load[0]),
                    GATE_LOAD_CORES=f'{load[1]}-{load[-1]}',
                    GATE_DIFFER_OUT=str(directory / 'matrix'),
                    GATE_DIFFER_PROOF_SUITES=str(suites), GATE_DIFFER_PROOF_SEEDS=str(seeds),
                    GATE_DIFFER_HISTORY=str(directory / 'history'),
                    GATE_DIFFER_DRIVER=str(driver),
-                   REDIS74_ROOT=os.environ.get('REDIS74_ROOT', '/home/user/Projects/redis74'))
+                   REDIS74_ROOT=os.environ.get('REDIS74_ROOT', '/opt/redis74'))
         passed, log = run(['bash', str(ROOT / 'tests/differ_gate.sh'), str(binary), str(args.port),
                            str(args.port + 1), args.server_cpus, '6:2'], directory, 'matrix', env)
         counters = {k: 0 for k in row['requires']}
@@ -206,16 +200,6 @@ def attempt(row, args):
         elif family == 'TLS partial handshake/teardown':
             passed, log = battery('tls.py', ['127.0.0.1', args.port + 1, certs, 'no',
                 '--plain-port', args.port, '--full', '--expect-ktls', 'no'], 'row')
-        elif family == 'flip saturated':
-            # Copy the gate's row body, with its exact producer geometry and
-            # assertions, but run inside this attempt's owned process group.
-            gate = (ROOT / 'tests/gate.sh').read_text()
-            start = gate.index('  taskset -c "$LOAD_CORES" memtier_benchmark', gate.index('job_flip_saturated(){'))
-            end = gate.index('\n) && ok "FLIP applies under saturated load"', start)
-            script = directory / 'flip.sh'
-            script.write_text('set -u\n' + gate[start:end] + '\n')
-            env.update(LOAD_CORES=args.client_cpus, PORT=str(args.port))
-            passed, log = run(['bash', str(script)], directory, 'row', env)
         else:
             arguments = ['127.0.0.1', args.port]
             if family in ('atomic_torn', 'xmove') and row['id'] != '503' and env.get('GATE_PROOF_NO_RATES') != '1':

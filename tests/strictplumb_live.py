@@ -4,6 +4,7 @@ Every boot uses LC_ALL=C, caller-supplied cores/port and PID-owned cleanup.
 """
 import argparse
 import json
+import select
 from pathlib import Path
 import time
 import _lib
@@ -75,11 +76,16 @@ def exercise(port):
     victim.raw(_lib.encode('SET', b, 'kill'))
     await_count(ctl, 2)
     c.close()
-    assert ctl.must('CLIENT', 'KILL', 'ID', vid) == 1
+    # KILL answers once the victim's writes are over, so nothing of it can follow the answer.
+    killer = _lib.Conn('127.0.0.1', port, timeout=20)
+    killer.raw(_lib.encode('CLIENT', 'KILL', 'ID', vid))
+    assert not select.select([killer.sock], [], [], .1)[0], 'KILL answered before the held write'
     victim.close()
     ctl.must('DEBUG', 'STRICT-HOLD', client, sa, 'off')
     await_count(ctl, 1)
     ctl.must('DEBUG', 'STRICT-HOLD', vid, sb, 'off')
+    assert killer.read() == 1
+    killer.close()
     await_count(ctl, 0)
     assert ctl.must('GET', a) == b'disconnect' and ctl.must('GET', b) == b'kill'
     rows.append(dict(command='multiple holds/disconnect/KILL', status='PASS', armed=True))

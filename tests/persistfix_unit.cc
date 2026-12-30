@@ -35,6 +35,10 @@ struct PersistFixTest {
         aof.auto_rewrite_percentage_.store(0);
         spec.flags = CmdFlags::Write;
     }
+    void posts(uint32_t owner, uint64_t sequence) {
+        aof.posted_sequence_.store(sequence);
+        aof.chunk_in_[owner].cover.store(sequence);
+    }
     void complete(Op& op) {
         op.spec = &spec;
         op.state.store(OpState::Free);
@@ -51,13 +55,11 @@ struct PersistFixTest {
     void ack_window() {
         Op op;
         complete(op);
-        // An IO episode which latched zero can already serve. Done itself must
-        // remain unavailable, both before post and after post but before fsync.
-        require(aof.reply_gate_ready(0), "stale IO target window entered");
+        // Done must remain unavailable, both before post and after post but before fsync.
         pass(false);
         require(op.state.load() != OpState::Done && notifications == 0,
                 "acknowledgement cannot precede post");
-        aof.posted_sequence_.store(1);
+        posts(0, 1);
         aof.written_sequence_.store(1);
         pass(true);
         require(op.state.load() != OpState::Done && aof.send_gate_waits() > 0,
@@ -66,7 +68,7 @@ struct PersistFixTest {
         pass(true);
         require(op.state.load() == OpState::Done && notifications == 1,
                 "durable batch releases exactly one completion");
-        std::puts("PASS persistfix ack-window: stale target, unposted, posted, durable");
+        std::puts("PASS persistfix ack-window: unposted, posted, durable");
     }
     void remote_window() {
         Op op;
@@ -77,7 +79,7 @@ struct PersistFixTest {
         require(op.state.load() != OpState::Done,
                 "remote fragment must post before final completion");
         aof.chunk_in_[1].published.store(7);
-        aof.posted_sequence_.store(2);
+        posts(1, 2);
         aof.written_sequence_.store(2);
         pass(true);
         require(op.state.load() != OpState::Done, "remote fragment must become durable");
@@ -101,7 +103,8 @@ struct PersistFixTest {
         require(aof.chunk_in_[0].pending.size() + aof.chunk_in_[1].pending.size() == 1,
                 "exactly one receipt across competing owners");
         aof.chunk_in_[1].buffered.store(1);
-        aof.posted_sequence_.store(1);
+        posts(0, 1);
+        posts(1, 1);
         auto both = [&] {
             for (uint32_t tid : {0u, 1u})
                 aof.finish_completions(tid, false, this, [](void* p, Client*) {
@@ -124,7 +127,8 @@ struct PersistFixTest {
         require(notifications == 1 && !aof.completions_pending(0) && !aof.completions_pending(1),
                 "no duplicate or stranded receipt");
         op.detach_blocking_state();
-        std::puts("PASS aofblock: Free claim, competing owners, delayed fsync, duplicate completion");
+        std::puts(
+            "PASS aofblock: Free claim, competing owners, delayed fsync, duplicate completion");
     }
     void shutdown_window() {
         char path[] = "build/persistfix/shutdown-XXXXXX";
@@ -218,78 +222,101 @@ struct PersistFixTest {
         std::puts(
             "PASS frame-state: unarmed/armed/released pause, exact counters, atomic rename, failed publication");
     }
-    void frame_order(bool drain_all, uint32_t committer, bool break_guard) {
-        // Drive the actual production writer without a listener, worker, or initialized Ring.
-        // Producer 0's fragment, producer 1's fragment/large record, GCMT on either producer.
+    // Drive the actual production writer without a listener, worker, or initialized Ring: a group with a part from each
+    // producer, its GCMT on either one, and a record of more frames than any write takes. Such a record goes to the
+    // writer whole, its first frame owns the others (this unit used to post them one by one, which nobody does any
+    // more). In a shard of its own, 2, it can open while a GCMT is ready: when a pass has room for one frame, markers
+    // and data take turns. In a shard of the group, 1, it stands on the group and waits for the GCMT.
+    void frame_order(bool drain_all, uint32_t committer, uint32_t shard, bool break_guard) {
         char path[] = "build/persistfix/frameorder-XXXXXX";
         aof.fd_ = ::mkstemp(path);
         require(aof.fd_ >= 0, "create disposable frame-order file");
         ::unlink(path);
-        aof.nshards_ = 2;
-        aof.next_sequence_.assign(2, 0);
+        aof.nshards_ = 3;
+        aof.next_sequence_.assign(3, 0);
         aof.fsync_policy_.store(AppendFsyncPolicy::No);
         ThreadCtx writer;
         Ring ring;
         LoopSignals signals;
+        require(aof.provision_storage(), "room for the log");
+        aof.chunk_in_[0].limits.frames = 1;
         auto group = aof_create_group(aof, {0, 1});
         require(bool(group), "create real group decision");
         group->ticket.store(1);
-        auto post = [&](uint32_t producer, uint32_t sequence, uint32_t flags,
-                        bool fragment = false) {
+        const auto frame = [](uint32_t sid, uint32_t sequence, uint32_t flags) {
             auto chunk = std::make_unique<AofChunk>();
-            chunk->sid = static_cast<int32_t>(producer);
+            chunk->sid = static_cast<int32_t>(sid);
             chunk->sequence = sequence;
             chunk->flags = flags;
             chunk->bytes.assign(8, 'L');  // physical-framing unit; no logical replay claim
-            if (fragment) {
-                chunk->group = group;
-                chunk->group_fragment_last = true;
-            }
-            require(aof.post_chunk(producer, chunk, ring, signals), "post scheduled frame");
+            return chunk;
         };
-        post(0, 0, 0, true);
-        post(1, 0, 0, true);
+        for (uint32_t producer : {0u, 1u}) {
+            auto part = frame(producer, 0, 0);
+            part->group = group;
+            part->group_fragment_last = true;
+            require(aof.post_chunk(producer, part, ring, signals), "post a part of the group");
+        }
         AofOwnerContext context{committer, &ring, &signals};
         require(aof_commit_group(aof, group, 1, context), "post GCMT after both fragments");
-        require(aof.pending_chunks() == 3, "complete group is queued before LargeBegin");
-        post(1, 1, AofFrameLargeBegin);
-        require(aof.pending_chunks() == 4, "LargeBegin is queued before writer release");
-        aof.writer_pass(writer, ring, drain_all);
-        require(aof.stream_owner_.large_token() && aof.pending_commits_.size() == 1 &&
-                    aof.group_dependencies_ready(*group),
-                "ready GCMT and OPEN large record coexist");
-        if (break_guard) {
-            // Throwaway negative control: bypass writer_pass's large-token guard using an
-            // unrelated open token. The exact next assertion must reject the premature GCMT.
-            AofStreamOwner unrelated;
-            uint32_t budget = 1;
-            io_uring_sqe* last_write = nullptr;
-            aof.drain_pending_commits(*unrelated.open_token(), budget, ring, last_write);
+        require(aof.pending_chunks() == 3, "complete group is queued before the record");
+        constexpr uint32_t frames = 272;
+        const bool behind = shard == 1;
+        auto record = frame(shard, behind, AofFrameLargeBegin);
+        AofChunk* last = record.get();
+        for (uint32_t i = 1; i < frames; ++i) {
+            last->next =
+                frame(shard, behind + i, i + 1 == frames ? uint32_t{AofFrameLargeEnd} : 0u);
+            last = last->next.get();
         }
-        require(aof.control_defers() > 0 && aof.groups_committed() == 0,
-                "ready GCMT MUST stay outside the open large record");
-        // More frames than either writer budget. Feed a bounded producer channel in batches,
-        // preserving the live test's source order even across partial/idle drain passes.
-        for (uint32_t sequence = 2; sequence <= 273; ++sequence) {
-            post(1, sequence, sequence == 273 ? uint32_t{AofFrameLargeEnd} : 0u);
-            if (sequence % 32 == 0 || sequence == 273) {
-                while (aof.chunk_in_[1].depth()) aof.writer_pass(writer, ring, drain_all);
-                if (sequence < 273)
-                    require(aof.groups_committed() == 0,
-                            "no GCMT in any large-record continuation");
+        require(aof.post_chunk(1, record, ring, signals) && aof.pending_chunks() == 3 + frames,
+                "the record is queued before writer release");
+        for (int i = 0; i < 9 && aof.pending_commits_.empty(); ++i)
+            aof.writer_pass(writer, ring, drain_all);
+        require(aof.pending_commits_.size() == 1 && aof.group_dependencies_ready(*group) &&
+                    aof.groups_committed() == 0 && aof.stream_owner_.open_token(),
+                "the writer has a ready GCMT and no more room in this pass");
+        aof.chunk_in_[0].data_first = true;  // as after a pass that began with a marker
+        aof.writer_pass(writer, ring, drain_all);
+        if (behind) {
+            require(aof.groups_committed() == 1 && aof.stream_owner_.open_token(),
+                    "a record that stands on the group lets its GCMT go first");
+        } else {
+            require(aof.stream_owner_.large_token() && aof.pending_commits_.size() == 1 &&
+                        aof.group_dependencies_ready(*group),
+                    "ready GCMT and OPEN large record coexist");
+            if (break_guard) {
+                // Throwaway negative control: bypass writer_pass's large-token guard using an
+                // unrelated open token. The passes below must reject the premature GCMT.
+                AofStreamOwner unrelated;
+                uint32_t budget = 1;
+                io_uring_sqe* last_write = nullptr;
+                aof.chunk_in_[0].control_visits = 1;
+                require(aof.drain_pending_commits(*unrelated.open_token(), budget, ring,
+                                                  last_write) == 1,
+                        "the control has put a GCMT into the record");
             }
+            require(aof.control_defers() > 0 && aof.groups_committed() == 0,
+                    "ready GCMT MUST stay outside the open large record");
         }
-        aof.writer_pass(writer, ring, drain_all);
+        for (uint32_t pass = 0; pass < 2 * frames && aof.pending_chunks() && !aof.failed();
+             ++pass) {
+            aof.writer_pass(writer, ring, drain_all);
+            if (aof.stream_owner_.large_token())
+                require(aof.groups_committed() == behind,
+                        "no GCMT in any large-record continuation");
+        }
         require(!aof.failed() && aof.pending_chunks() == 0 && aof.groups_committed() == 1 &&
                     aof.stream_owner_.open_token(),
                 "GCMT commits only after LargeEnd");
-        std::printf("PASS frame-order: drain_all=%u committer=%u deferrals=%llu\n", drain_all,
-                    committer, static_cast<unsigned long long>(aof.control_defers()));
+        std::printf("PASS frame-order: drain_all=%u committer=%u record %s deferrals=%llu\n",
+                    drain_all, committer, behind ? "behind the group" : "in a shard of its own",
+                    static_cast<unsigned long long>(aof.control_defers()));
     }
 };
 }
 
-static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(ThreadCtx) == 1408);
 static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
 static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
 
@@ -302,11 +329,12 @@ int main(int argc, char** argv) {
             PersistFixTest test;
             test.frame_state();
         }
-        for (bool drain_all : {false, true})
-            for (uint32_t committer : {0u, 1u}) {
-                PersistFixTest test;
-                test.frame_order(drain_all, committer, mode == "frameorder-no-guard");
-            }
+        for (uint32_t shard : {2u, 1u})
+            for (bool drain_all : {false, true})
+                for (uint32_t committer : {0u, 1u}) {
+                    PersistFixTest test;
+                    test.frame_order(drain_all, committer, shard, mode == "frameorder-no-guard");
+                }
         return 0;
     }
     PersistFixTest test;

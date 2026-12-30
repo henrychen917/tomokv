@@ -8,7 +8,7 @@ keys its own reachability comparison after 20,000 RANDOMKEY draws. Its unexpecte
 controls must both remain zero. A5 walks every TomoKV shard cursor rather than assuming one SCAN
 call covers the database. A6 checks the pre-save boot-time seed. A7 covers the repaired negative
 numreplicas validation and retains the AOF-off [0,0] control; the per-connection local-fsync count
-is deliberately outside this lane's gate, as documented in NOTES-S6FIX.md and NOTES-SERVERTAIL.md.
+is deliberately outside this change's gate.
 """
 
 import collections

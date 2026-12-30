@@ -373,7 +373,7 @@ void latency_tracking_discard_pending() {
 
 void latency_tracking_script_begin(uint32_t executor, const Op& parent) {
     if (auto* server = command_server(); !server || !server->latency_tracking()) return;
-    // OCC certification can replay even disjoint scripts. Only the last
+    // A script can run a second time, with claims. Only the last
     // activation's nested calls belong to the externally visible execution;
     // the parent's active slices still include all retry work.
     for (auto& slot : stores) {
@@ -512,17 +512,14 @@ uint64_t latency_tracking_allocated_histograms() {
 
 // Instantiate tracked executor bodies only here. Keeping them out of the normal
 // executor translation units preserves their off-path inlining decisions.
-template <bool Fused>
-template <bool IofusedPrivateQueue, bool ReadLocalNoEvict>
-bool ExLoopT<Fused>::execute_latency(const Task& t) {
+template <bool IofusedPrivateQueue>
+bool ExLoop::execute_latency(const Task& t, Parts* others) {
     constexpr bool Timed = true;
     constexpr bool LatencyTracking = true;
     constexpr bool Yielding = false;
 #include "../core/ex_execute.inc"
 }
-template <bool Fused>
-template <bool IofusedPrivateQueue>
-void ExLoopT<Fused>::exec_batch_latency(ExLoopT* loop, const Task* batch, uint32_t n) {
+void ExLoop::exec_batch_latency(ExLoop* loop, const Task* batch, uint32_t n) {
     Server::ClientWorkScope client_work(*loop->srv_, loop->self_->id());
     const SlowlogArm arm = loop->slowlog_arm_;
     slowlog_note_batch_timed(loop->self_->id());
@@ -561,7 +558,7 @@ void ExLoopT<Fused>::exec_batch_latency(ExLoopT* loop, const Task* batch, uint32
             capture.current = &client->rob().at(batch[i].op_id);
             SlowlogTiming timing(capture.current, client->id(), loop->self_->id(), now_ns(),
                                  loop->cached_now_ms_, arm);
-            if (loop->template execute_latency<IofusedPrivateQueue>(batch[i])) continue;
+            if (loop->template execute_latency<false>(batch[i])) continue;
             loop->xshard_retries_.push_back(batch[i]);
             for (uint32_t j = i + 1; j < n; ++j) loop->ordered_deferred_.push_back(batch[j]);
             return;
@@ -573,7 +570,7 @@ void ExLoopT<Fused>::exec_batch_latency(ExLoopT* loop, const Task* batch, uint32
         SlowlogTiming timing(client ? &client->rob().at(batch[i].op_id) : nullptr,
                              client ? client->id() : 0, loop->self_->id(), now_ns(),
                              loop->cached_now_ms_, arm);
-        const bool okay = loop->template execute_latency<IofusedPrivateQueue>(batch[i]);
+        const bool okay = loop->template execute_latency<false>(batch[i]);
         loop->flush_xshard_commits_timed();
         if (okay) continue;
         loop->xshard_retries_.push_back(batch[i]);
@@ -581,31 +578,13 @@ void ExLoopT<Fused>::exec_batch_latency(ExLoopT* loop, const Task* batch, uint32
         return;
     }
 }
-template <bool Fused>
-template <bool IofusedPrivateQueue>
-bool ExLoopT<Fused>::execute_resumed_latency(const Task& task) {
+bool ExLoop::execute_resumed_latency(const Task& task) {
     Client* client = task.client;
     SlowlogTiming timing(client ? &client->rob().at(task.op_id) : nullptr,
                          client ? client->id() : 0, self_->id(), now_ns(), cached_now_ms_,
                          slowlog_arm_);
-    const bool result = execute_latency<IofusedPrivateQueue>(task);
+    const bool result = execute_latency<false>(task);
     flush_xshard_commits_timed();
     return result;
 }
-// splitout residue: the split executor (ExLoopT<false>) instance stays in the default objects
-// (and strict-configured unit fixtures) because unit programs use ExLoop as their harness; no
-// tomokv path reaches it. The strict engine linked into tomokv carries none of it.
-#if TOMO_SPLIT_BUILD || !TOMO_STRICT_BUILD || defined(TOMO_MDBQSBR_TEST)
-template void ExLoopT<false>::exec_batch_latency<false>(ExLoopT*, const Task*, uint32_t);
-#endif
-template void ExLoopT<true>::exec_batch_latency<false>(ExLoopT*, const Task*, uint32_t);
-template void ExLoopT<true>::exec_batch_latency<true>(ExLoopT*, const Task*, uint32_t);
-// splitout residue: the split executor (ExLoopT<false>) instance stays in the default objects
-// (and strict-configured unit fixtures) because unit programs use ExLoop as their harness; no
-// tomokv path reaches it. The strict engine linked into tomokv carries none of it.
-#if TOMO_SPLIT_BUILD || !TOMO_STRICT_BUILD || defined(TOMO_MDBQSBR_TEST)
-template bool ExLoopT<false>::execute_resumed_latency<false>(const Task&);
-#endif
-template bool ExLoopT<true>::execute_resumed_latency<false>(const Task&);
-template bool ExLoopT<true>::execute_resumed_latency<true>(const Task&);
 }  // namespace tomo

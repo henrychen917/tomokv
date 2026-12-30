@@ -13,7 +13,7 @@ class ExecabortRow(unittest.TestCase):
     def run_row(self, failure=''):
         source = (ROOT / 'tests/gate.sh').read_text()
         start = source.index('row_begin "EXECABORT releases WATCH reservation"')
-        end = source.index("# SURVIVING.md's atomic lane", start)
+        end = source.index("# Atomic command regressions", start)
         script = r'''
 CORES=112-119
 row_begin(){ :; }
@@ -42,7 +42,7 @@ taskset(){
         result, calls = self.run_row()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['ok'])
-        self.assertEqual(len(calls), 14)
+        self.assertEqual(len(calls), 10)
         self.assertEqual(sum(call.endswith('no-arm') for call in calls), 2)
 
     def test_build_or_witness_failure_is_red(self):

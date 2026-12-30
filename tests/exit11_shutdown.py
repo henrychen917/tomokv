@@ -8,15 +8,17 @@ of that IO thread stores through it (multi_enqueue_node: an EXEC's PUBLISH phase
 without first waiting for all of them to stop, so a worker still running a long command at the
 stop finished EXECs alone after the others had been joined; once glibc unmapped a joined stack
 (its cache keeps 40 MiB: from the sixth joined 8 MiB stack on) the store killed the server by
-SIGSEGV (lane exit11; first seen by lane onewave11, tests/shutdown_retry_lane.py).
+SIGSEGV (regression; first seen by regression, tests/shutdown_retry_lane.py).
 
 Each cycle boots BINARY on CPUS (one worker per CPU in 1s), keeps EXECs that carry a PUBLISH
 (MULTI INCR a INCR b PUBLISH EXEC; key a on the last owner) running from connections on one IO
-thread, queues two long SORTs on the last owner from that IO thread and stops the server 30 ms
+thread, starts a transaction of two long SORTs on the last owner from that IO thread (alone a long
+SORT makes room for others since 989476d026; inside EXEC a command is one step, and a script would
+end with the stop) and stops the server 30 ms
 later (SIGTERM, or SHUTDOWN with --stop shutdown) while the load keeps arriving.
 
 A cycle passes when the server exits with status 0. Its window opened when EXEC replies were
-arriving before the stop, the SORT had not answered at the stop (its owner was busy) and the
+arriving before the stop, the EXEC had not answered at the stop (its owner was busy) and the
 process outlived the stop by at least 0.2 s (that owner kept running after the stop). The test
 passes only if every cycle passed and every window opened. Exit 0 pass, 1 fail.
 
@@ -114,9 +116,7 @@ def boot(args, data):
     argv = [args.binary, '--port', str(args.port), '--bind', '127.0.0.1', '--dir', str(data),
             '--save', '', '--appendonly', 'no', '--databases', str(args.databases),
             '--thread-mode', args.mode, '--atomic', str(args.atomic), '--key-lb', '0',
-            '--client-lb', '0', '--flip-auto', '0', '--enable-debug-command', 'yes']
-    if args.mode == '2s' and args.ratio:
-        argv += ['--ratio', args.ratio]
+            '--client-lb', '0', '--enable-debug-command', 'yes']
     argv = ['taskset', '-c', args.cpus] + shlex.split(args.prefix) + argv
     stack = args.stack_kb * 1024
 
@@ -136,7 +136,7 @@ def cycle(args, index, root):
     data = Path(tempfile.mkdtemp(prefix='cycle%d-' % index, dir=root))
     proc, log_path = boot(args, data)
     stop, loaders, conns = threading.Event(), [], []
-    witness = {'exec_replies': 0, 'sort_pending_at_stop': False, 'stop_seconds': 0.0}
+    witness = {'exec_replies': 0, 'exec_pending_at_stop': False, 'stop_seconds': 0.0}
     try:
         ctl = _lib.wait_ready('127.0.0.1', args.port, timeout=120, process=proc)
         pid = int(_lib.info(ctl, 'server')['process_id'])
@@ -150,10 +150,7 @@ def cycle(args, index, root):
         owner = {k: o for k, (s, o) in zip(names, rows)}
         owners = sorted(set(owner.values()))
         last = owners[-1]
-        if args.mode == '1s':
-            io_tid = owners[0]
-        else:
-            io_tid = min(t for t, r in topo.roles.items() if r == 'io')
+        io_tid = owners[0]
         mine = [k for k in names if owner[k] == last]
         busy_key, a_keys = mine[0], mine[1:9]
         b_keys = [k for k in names if owner[k] not in (last, owners[0])][:16] or \
@@ -165,17 +162,19 @@ def cycle(args, index, root):
         busy = conns.pop()
         for j, c in enumerate(conns):
             loaders.append(Loader(c, a_keys, b_keys, index * 100 + j, stop))
+        for command in (['MULTI'], *[['SORT', busy_key, 'LIMIT', '0', '1']] * 2):
+            busy.cmd(*command)
         for ld in loaders:
             ld.start()
         time.sleep(args.seconds)
-        busy.sock.sendall(encode('SORT', busy_key, 'LIMIT', '0', '1') * 2)
+        busy.sock.sendall(encode('EXEC'))
         time.sleep(0.03)
         witness['exec_replies'] = sum(ld.exec_replies for ld in loaders)
         busy.sock.setblocking(False)
         try:
-            witness['sort_pending_at_stop'] = not busy.sock.recv(1, socket.MSG_PEEK)
+            witness['exec_pending_at_stop'] = not busy.sock.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
-            witness['sort_pending_at_stop'] = True
+            witness['exec_pending_at_stop'] = True
         stopped = time.monotonic()
         if args.stop == 'term':
             os.kill(pid, signal.SIGTERM)      # the load keeps arriving through the shutdown
@@ -205,7 +204,7 @@ def cycle(args, index, root):
             proc.wait()
     clean = rc == 0
     how = ('killed by %s' % signal.Signals(-rc).name) if rc < 0 else 'exit %d' % rc
-    window = (witness['exec_replies'] >= MIN_EXEC_REPLIES and witness['sort_pending_at_stop'] and
+    window = (witness['exec_replies'] >= MIN_EXEC_REPLIES and witness['exec_pending_at_stop'] and
               witness['stop_seconds'] >= MIN_STOP_SECONDS)
     return clean, window, how, data, witness
 
@@ -215,11 +214,10 @@ def main():
     ap.add_argument('binary')
     ap.add_argument('--cpus', required=True, help='CPU list for the server')
     ap.add_argument('--port', type=int, required=True)
-    ap.add_argument('--mode', choices=['1s', '2s'], default='1s')
+    ap.add_argument('--mode', choices=['1s'], default='1s')
     ap.add_argument('--databases', type=int, default=1)
     ap.add_argument('--cycles', type=int, default=4)
     ap.add_argument('--stop', choices=['term', 'shutdown'], default='term')
-    ap.add_argument('--ratio', default='', help='split ratio passed in 2s mode')
     ap.add_argument('--atomic', type=int, default=1)
     ap.add_argument('--conns', type=int, default=8)
     ap.add_argument('--seconds', type=float, default=1.5)
@@ -235,9 +233,9 @@ def main():
         clean, window, how, data, witness = cycle(args, index, root)
         failures += not clean
         windows += window
-        print('cycle %d: %s window=%s exec_replies=%d sort_pending_at_stop=%s stop_s=%.3f%s' % (
+        print('cycle %d: %s window=%s exec_replies=%d exec_pending_at_stop=%s stop_s=%.3f%s' % (
             index, how, 'opened' if window else 'NOT OPENED', witness['exec_replies'],
-            witness['sort_pending_at_stop'], witness['stop_seconds'],
+            witness['exec_pending_at_stop'], witness['stop_seconds'],
             '' if clean else '  <- defect'), flush=True)
         if clean and window and not args.keep:
             shutil.rmtree(data, ignore_errors=True)

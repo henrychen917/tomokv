@@ -169,7 +169,7 @@
   "group": "A"
  },
  "A-LUA-HELPER-LIBS": {
-  "title": "cjson, cmsgpack, bit, struct and redis.sha1hex are absent (implemented on unmerged cx-lualibs)",
+  "title": "cjson, cmsgpack, bit, struct and redis.sha1hex are absent",
   "steps": [
    {
     "c": "a",

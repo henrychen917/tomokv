@@ -1,0 +1,8 @@
+# A client waits at two keys. An LMOVE fills the first one, and when that is answered a push fills the second one.
+# modes: default strict readlocal reorder one-db epoll
+# tries: 1500
+place 0:0 1:0 2:0
+start RPUSH k2 11
+c1 +0 BLPOP k0 k1 0
+c2 +40/3 LMOVE k2 k0 LEFT RIGHT
+c2 +0 RPUSH k1 13

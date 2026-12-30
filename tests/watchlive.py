@@ -24,7 +24,7 @@ WHY THIS BATTERY IS NOT VACUOUS
 - PROBABILISTIC, SO IT REPORTS A RATE.  The wedge is a race.  A single clean run proves nothing,
   so every arm runs REPS repetitions against a FRESH keyspace and reports wedged/REPS.  The gate
   asserts a rate over repetitions, never a single run.
-- THE DETECTOR CAN REPORT NON-ZERO.  It did: see NOTES-WATCHLIVE.md for the pre-fix rates
+- THE DETECTOR CAN REPORT NON-ZERO.  The observed rates before the fix were
   (2/6 at 4 conns, 4/6 at 8, 5/6 at 16).  A detector that has never fired proves nothing.
 - THE DETECTOR CAN REPORT ZERO.  The --no-watch control runs the identical shape with the WATCH
   frames removed and must report 0 wedges.  If the control ever wedges, the harness is at fault

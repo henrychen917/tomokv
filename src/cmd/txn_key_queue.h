@@ -4,8 +4,10 @@
 #include "txn_key_name.h"
 #include <atomic>
 #include "../base/tomo_assert.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <vector>
 namespace tomo {
 class Client;
@@ -68,8 +70,60 @@ struct TxnHeld : TxnReservation {
     TxnWaiter* handle = nullptr;
     TxnHeld(const TxnReservation& r, TxnWaiter* node = nullptr) : TxnReservation(r), handle(node) {}
 };
+
+// The first holder is the uncontested case. Keep it in the slot itself.
+// Only coexisting reservations (including shared reads) need a list.
+class TxnHolders {
+    std::optional<TxnHeld> one_;
+    std::vector<TxnHeld> many_;
+
+public:
+    bool empty() const { return !one_ && many_.empty(); }
+    size_t size() const { return one_ ? 1 : many_.size(); }
+    const TxnHeld* begin() const { return one_ ? &*one_ : many_.data(); }
+    const TxnHeld* end() const { return begin() + size(); }
+    TxnHeld* begin() { return one_ ? &*one_ : many_.data(); }
+    TxnHeld* end() { return begin() + size(); }
+    TxnHeld& operator[](size_t i) { return begin()[i]; }
+    const TxnHeld& front() const { return *begin(); }
+    TxnHeld& back() { return end()[-1]; }
+    void emplace_back(const TxnReservation& r, TxnWaiter* node) {
+        if (empty()) {
+            one_.emplace(r, node);
+            return;
+        }
+        if (one_) {
+            // Leave the first pin intact on allocation failure.
+            many_.reserve(2);
+            many_.push_back(*one_);
+            one_.reset();
+        }
+        many_.emplace_back(r, node);
+    }
+    void erase(size_t i) {
+        if (one_)
+            one_.reset();
+        else
+            many_.erase(many_.begin() + i);
+    }
+    void keep(size_t n) {
+        if (one_) {
+            if (!n) one_.reset();
+        } else {
+            many_.erase(many_.begin() + n, many_.end());
+        }
+    }
+    template <class Predicate>
+    void erase_if(Predicate drop) {
+        if (one_) {
+            if (drop(*one_)) one_.reset();
+        } else {
+            std::erase_if(many_, drop);
+        }
+    }
+};
 struct TxnKeyQueue {
-    std::vector<TxnHeld> held;
+    TxnHolders held;
     TxnWaiter *head = nullptr, *tail = nullptr;
     TxnWaiter *whead = nullptr, *wtail = nullptr;
     TxnWaiter *ehead = nullptr, *etail = nullptr;

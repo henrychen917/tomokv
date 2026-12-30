@@ -1,0 +1,11 @@
+# Two keys lie on one shard, and a pop waits for both. After SWAPDB they lie on two. In strict order both owners took the other one for
+# responsible: the pop never got a reply, whatever came to its second key.
+# modes: strict default strict-epoll
+# tries: 300
+place 0:0 0:0 0:0 0:0
+databases 2
+start RPUSH k3 21 22 23 24
+c1 +0 BLPOP k0 k1 0
+c2 +0 BLMPOP 0 2 k0 k1 LEFT
+c3 +200 SWAPDB 2
+end

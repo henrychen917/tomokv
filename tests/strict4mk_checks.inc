@@ -10,7 +10,7 @@ struct Collect {
 // collection scope: declared reads, every find observed).
 static void collect(Server& server, Shard& shard, order::ReadCollect& read,
                     const std::vector<std::string>& keys, bool broad = false) {
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     read.broad = broad;
     strict_collect_enter(read, shard, server.atomic_snapshot(), shard.now_ms(), false);
     order::ReadCollectScope scope(&read);
@@ -70,7 +70,7 @@ static void no_false_invalidation(Server& server) {
     require(server.atomic_snapshot() > m_before, "unrelated commit advanced M ARMED");
     std::puts("ARMED strict4mk-false unrelated-commits");
     // Polls and maintenance passes.
-    for (int i = 0; i < 8; ++i) shard.set_cached_now_ms(now_realtime_ms(), 0);
+    for (int i = 0; i < 8; ++i) shard.set_cached_now_ms(now_realtime_ms());
     (void)xshard_cleanup_shard(server, shard, 256);
     (void)shard.store().active_expire(64);
     std::puts("ARMED strict4mk-false polls-maintenance");
@@ -82,7 +82,7 @@ static void no_false_invalidation(Server& server) {
     std::puts("ARMED strict4mk-false other-readers");
     // A TTL key elsewhere crosses its deadline (and is reaped) inside the window.
     while (now_realtime_ms() <= ttl_at + 2) __builtin_ia32_pause();
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     (void)shard.store().active_expire(64);
     require(shard.store().expire_count() == 0, "foreign TTL key reaped in the window ARMED");
     std::puts("ARMED strict4mk-false ttl-elsewhere");
@@ -173,7 +173,7 @@ static void true_invalidation(Server& server, const std::string& only) {
             },
             [&](order::ReadCollect& read) {
                 while (now_realtime_ms() <= at + 2) __builtin_ia32_pause();
-                shard.set_cached_now_ms(now_realtime_ms(), 0);
+                shard.set_cached_now_ms(now_realtime_ms());
                 const auto size = store.size();
                 const auto hash = FlatStore::hash_key(slice(key));
                 if (std::string(path) == "expiry-lazy") require(local(server, {"GET", key}) == "$-1\r\n", "lazy reap");
@@ -250,7 +250,7 @@ static void f5_broad(Server& server) {
     collect(server, shard, broad, {}, true);
     require(broad.ttl_count == 1 && store.size() == 1, "broad census counted the live TTL key ARMED");
     while (now_realtime_ms() <= at + 2) __builtin_ia32_pause();
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     // Blocking-probe primitive: a find outside any owner task reaps the key.
     (void)store.find(FlatStore::hash_key(slice(key)), slice(key));
     require(store.size() == 0 && store.expire_count() == 0, "reap outside an owner task emptied the TTL index ARMED");
@@ -302,7 +302,7 @@ struct Reader {
         carrier->attach_multi_state(state);
     }
     MultiTaskResult run(unsigned sid) {
-        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms(), 0);
+        auto& shard = server.shard(sid); shard.set_cached_now_ms(now_realtime_ms());
         return multi_execute_task(server, multi_make_task(&client, 0, sid, state), shard,
                                   server.worker_of_shard(sid), 0, nullptr);
     }
@@ -333,6 +333,7 @@ static void ticket_and_join(Server& server, bool fallback) {
     require(server.worker_of_shard(0) != server.worker_of_shard(1), "two owners ARMED");
     require(local(server, {"SET", a, "0"}) == "+OK\r\n" && local(server, {"SET", b, "0"}) == "+OK\r\n", "seed");
     Reader reader(server, {"MGET", a, b});
+    reader.state->strict_claim_first = false;  // the schedule of a whole-shard reader
     if (fallback) reader.state->attempt = order::kReadCollectAttempts;
     require(bool(reader.state->strict_reads) == true && strict_read_fallback(*reader.state) == fallback,
             "strict reader mode");
@@ -381,6 +382,7 @@ static void swapdb_map(Server& server, bool fallback) {
     require(local(server, {"SET", a, "0"}) == "+OK\r\n" && local(server, {"SET", b, "0"}) == "+OK\r\n", "seed");
     server.atomic_commit_publish(server.atomic_commit_reserve());
     Reader reader(server, {"MGET", a, b});
+    reader.state->strict_claim_first = false;  // the schedule of a whole-shard reader
     if (fallback) reader.state->attempt = order::kReadCollectAttempts;
     const auto routed = reader.state->strict_map_epoch;
     require(server.databases().swap(1, 2), "unrelated SWAPDB published after routing");
@@ -406,10 +408,14 @@ static void f4_pins(Server& server) {
     const auto ha = FlatStore::hash_key(slice(a));
     require(store.strict_expiry_pin_key(ha), "key pin placed");
     while (now_realtime_ms() <= at + 2) __builtin_ia32_pause();
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     (void)store.active_expire(64);
     require(store.size() == 1 && store.find_resident(ha, slice(a)), "pinned key retained, other key reaped ARMED");
     store.strict_expiry_unpin_key(ha);
+    // The calendar looks at a held key again a millisecond later.
+    const auto held = now_realtime_ms();
+    while (now_realtime_ms() <= held + 1) __builtin_ia32_pause();
+    shard.set_cached_now_ms(now_realtime_ms());
     (void)store.active_expire(64);
     require(store.size() == 0, "released key reaped");
     std::puts("ARMED strict4mk-f4 PASS");

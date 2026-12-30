@@ -37,6 +37,29 @@ class DeadlineReplies(unittest.TestCase):
                 if stopped.code != 0:
                     raise
 
+    def test_xread_odd_tail_is_versioned_per_endpoint(self):
+        d = self.differ
+        self.assertEqual(d.XREAD_74, b"-ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.\r\n")
+        self.assertEqual(d.XREAD_88, b"-ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified.\r\n")
+        for version, expected in [(b"7.4.10", d.XREAD_74), (b"8.8.1", d.XREAD_88)]:
+            error = d.xread_error_for_server(b"redis_version:"+version+b"\r\n")
+            self.assertEqual(error, expected)
+            with patch.object(d, "xread_oracle_error", error):
+                args = ["XREAD", "STREAMS", "x", "y", "0"]
+                self.assertTrue(d.replies_equal(args, d.XREAD_88, expected))
+                self.assertFalse(d.replies_equal(args, d.XREAD_74, expected))
+                self.assertFalse(d.replies_equal(args, b"-ERR wrong\r\n", b"-ERR wrong\r\n"))
+                other = d.XREAD_74 if expected == d.XREAD_88 else d.XREAD_88
+                self.assertFalse(d.replies_equal(args, d.XREAD_88, other))
+                # Three arguments are too few for the command. Both servers say so in the same words.
+                few = b"-ERR wrong number of arguments for 'xread' command\r\n"
+                self.assertTrue(d.replies_equal(["XREAD", "STREAMS", "x"], few, few))
+                self.assertFalse(d.replies_equal(["XREAD", "STREAMS", "x"], d.XREAD_88, few))
+                for args in (["XREAD", "STREAMS", "x"], ["XREADGROUP", "STREAMS", "x"], ["XREAD", "STREAMS", "x", "0"]):
+                    self.assertFalse(d.replies_equal(args, d.XREAD_88, d.XREAD_74))
+        with self.assertRaises(ValueError):
+            d.xread_error_for_server(b"missing")
+
     def setUp(self):
         self.enterContext(patch.object(self.differ, 'deadline_bounded_ttl_checks', 0))
         self.enterContext(patch.object(self.differ.coverage, 'path', None))

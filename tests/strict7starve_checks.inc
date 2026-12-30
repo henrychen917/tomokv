@@ -1,33 +1,3 @@
-// STRICT7STARVE: forced schedules of the prototype A atomic-window starvation (pipelined MGET:MSET,
-// depth 32, 1:1; docs/mkopt/starve). Real production owners (Strict3: 8 fused loops, 16 shards);
-// every frame goes through the production parser and atomic admission (xshard_prepare), every
-// group through the owners, the write gate and production retirement (xshard_retire returns the
-// window credit), and a refused frame is re-tried exactly as an IO visit does: script_window_resume
-// and, unless its connection is still backpressured, the parser again.
-//
-// The mechanism. A frame refused by a full atomic window waits under atomic backpressure; only the
-// IO's visit of active connections re-tries it, after that pass's receive completions parsed the
-// fresh frames of flowing connections. Those frames take every credit that the previous pass's
-// retirements freed, so a refused connection waits until a credit happens to survive a pass.
-//
-// strict7starve-admission (window shrunk to 4 credits): connections y1, y2 hold all four credits
-// (two MSETs each); x's MSET is refused (x holds no group). Then ROUNDS times: every owner runs (all
-// four groups complete), y1 and y2 retire (four credits free), y1 and y2 receive two fresh MSETs
-// each (they take the four credits), and x is visited. Fixed: x has no admitted group, so its next
-// visit admits it above the full window (round 1). Negative-control TOMO_STRICT7STARVE_NC_UNFAIR
-// (the unfixed admission): x is refused in every round and must fail
-// "a refused atomic group of a connection with no admitted group MUST be admitted at its next visit".
-//
-// strict7starve-parked: x sends MGET ka kb (lean reader R) and SET ka (held by R's key hold: order-
-// parked); y1, y2 fill the window with groups that never run. R runs and retires. Fixed: x's next
-// visit re-parses SET ka (it needs no credit). Negative-control: SET ka stays parked behind the full
-// window and must fail "a frame parked by its own connection's order MUST be re-parsed at its next
-// visit once the op it waits for is Done, whatever the atomic window".
-//
-// strict7starve-cap: y sends three MSETs; the third waits unconsumed while two are in flight, and is
-// admitted at the visit after they retire. Negative-control: the third is admitted at once and must
-// fail "a connection MUST keep at most kLeanGroupsPerConnection atomic groups in flight".
-#if TOMO_STRICT_BUILD
 static std::string strict7starve_key(Server& server, int32_t shard, const std::string& prefix) {
     for (uint32_t i = 0; i < 1000000; i++) {
         std::string name = prefix + std::to_string(i);
@@ -36,19 +6,18 @@ static std::string strict7starve_key(Server& server, int32_t shard, const std::s
     require(false, "strict7starve could not synthesize a shard key");
     return {};
 }
-// One IO visit of a backpressured connection (io_loop.h visit_active: script_window_resume, then the
-// re-parse of the buffered remainder unless the connection is still backpressured).
+// Only non-members (e.g. a key hold) can retry here. An enrolled frame
+// must survive this active visit unchanged, even after the hint clears.
 static void strict7starve_visit(Strict3& s, Client& c) {
     if (c.atomic_backpressure())
         script_window_resume(s.f.server, s.f.io.scatter_pool_, s.f.io_id, c);
-    if (!c.parse_backpressure() && c.rpos() < c.rlen()) s.parse_pending(c);
+    if (!c.parse_backpressure() && c.has_frame()) s.parse_pending(c);
 }
 static bool strict7starve_last_done(Client& c) {
     auto& rob = c.rob();
     return rob.dispatch_id() > 0 && rob.at(rob.dispatch_id() - 1).state.load() == OpState::Done;
 }
-// Strict3::retire without its trailing script_window_resume: production retires in the serve
-// phase and re-tries a refused frame only at the connection's next visit (strict7starve_visit).
+// Separate retirement from the active walk so a competing IO can run in between.
 static unsigned strict7starve_retire(Strict3& s, Client& c) {
     const auto saved = rob_drain_cut;
     rob_drain_cut = {&c.rob(), s.limit(c)};
@@ -59,90 +28,138 @@ static unsigned strict7starve_retire(Strict3& s, Client& c) {
         if (op.has_multi_state()) multi_retire_entry(s.f.io, c, op);
     });
     rob_drain_cut = saved;
+#if TOMO_STRICT_BUILD
     if (count) order::wake_retired(s.f.server.strict_iop(), c, s.f.io_id);
+#endif
     if (c.rob().quiesced()) c.barrier_release_quiesced();
     return count;
 }
-static void strict7starve_admission() {
+static void strict7starve_admission(bool ceiling) {
     Strict3 s;
     auto& server = s.f.server;
-    constexpr unsigned ROUNDS = 8;
-    server.atomic_credits_.init(4);  // exclusive: nothing is admitted yet
-    const int32_t A = server.thread(1).shards().front()->id();
-    const int32_t B = server.thread(2).shards().front()->id();
-    auto key = [&](int32_t shard, const std::string& p) { return strict7starve_key(server, shard, p); };
+    auto& io = s.f.io;
+    auto& local = server.thread(s.f.io_id).atomic_admission_state();
+    fixed_window(server, 8);
+    const auto A = server.thread(1).shards().front()->id();
+    const auto B = server.thread(2).shards().front()->id();
+    auto a = [&](const char* who) { return strict7starve_key(server, A, who); };
+    auto b = [&](const char* who) { return strict7starve_key(server, B, who); };
     auto& x = s.client();
     auto& y1 = s.client();
     auto& y2 = s.client();
-    unsigned seq = 0;
-    auto mset = [&](const char* who) {
-        const std::string n = std::to_string(seq++);
-        return std::make_pair(key(A, std::string("s7a-") + who + n + "-"), key(B, std::string("s7b-") + who + n + "-"));
-    };
-    auto fresh = [&](Client& c, const char* who, unsigned count) {
-        const auto [a1, b1] = mset(who);
-        const auto [a2, b2] = mset(who);
-        if (count == 1) s.parse(c, {{"MSET", a1, who, b1, who}});
-        else s.parse(c, {{"MSET", a1, who, b1, who}, {"MSET", a2, who, b2, who}});
-    };
-    // X1 (x's first group), then y1 (two) and y2 (one) fill the window.
-    fresh(x, "x", 1);
-    fresh(y1, "y1", 2);
-    fresh(y2, "y2", 1);
-    require(server.atomic_inflight() == 4 && x.rob().dispatch_id() == 1 && y1.rob().dispatch_id() == 2 &&
-                y2.rob().dispatch_id() == 1,
-            "X1, y1's two MSETs and y2's MSET hold the four window credits");
-    const auto [xa, xb] = mset("x2");
-    s.parse(x, {{"MSET", xa, "x2", xb, "x2"}});
-    require(x.atomic_backpressure() && x.rob().dispatch_id() == 1 && x.has_atomic_group_io(),
-            "x's second MSET X2 is refused by the full window while X1 is in flight");
-    std::puts("ARMED witness window full (4 of 4 credits); X2 refused while x holds X1");
-    unsigned round = 0;
-    for (; round < ROUNDS && x.rob().dispatch_id() == 1; ++round) {
-        for (unsigned r = 0; r < 64 && !(strict7starve_last_done(y1) && strict7starve_last_done(y2) &&
-                                         x.rob().at(x.rob().flush_id()).state.load() == OpState::Done);
-             ++r)
-            s.pump(1);
-        // Serve phase: every Done group retires (x now holds no admitted group).
-        strict7starve_retire(s, y1);
-        strict7starve_retire(s, y2);
-        strict7starve_retire(s, x);
-        require(y1.rob().quiesced() && y2.rob().quiesced() && x.rob().flush_id() == 1,
-                "y1, y2 and X1 retired");
-        require(!x.has_atomic_group_io() && server.atomic_inflight() == 0,
-                "every group retired: x holds no admitted group and the window is empty");
-        // Next pass: receive completions of flowing connections are parsed before the visit of
-        // refused ones; y1 and y2's fresh MSETs take the four freed credits.
-        fresh(y1, "y1", 2);
-        fresh(y2, "y2", 2);
-        require(server.atomic_inflight() == 4, "fresh frames of y1 and y2 refill the window");
-        strict7starve_visit(s, x);
+    auto& older = s.client();
+    s.parse(x, {{"MSET", a("X1"), "1", b("X1"), "1"}});
+    s.parse(y1, {{"MSET", a("Y1"), "1", b("Y1"), "1"}, {"MSET", a("Y2"), "2", b("Y2"), "2"}});
+    s.parse(y2, {{"MSET", a("Y3"), "3", b("Y3"), "3"}});
+    require(server.atomic_inflight() == 4 && x.rob().dispatch_id() == 1 &&
+            y1.rob().dispatch_id() == 2 && y2.rob().dispatch_id() == 1, "four real groups admitted");
+
+    require(local.keys == 8, "four two-key groups fill this window");
+    if (ceiling) {
+        s.parse(older, {{"MSET", a("A1"), "1", b("A1"), "1"},
+                        {"MSET", a("A2"), "2", b("A2"), "2"}});
+        require(older.has_frame() && !older.rob().dispatch_id() && older.capacity_wait(), "two-frame prefix already ahead of X2");
     }
-    std::printf("ARMED witness %u round(s) of retirement + fresh frames; X2 dispatched=%d inflight=%u\n",
-                round, int(x.rob().dispatch_id() == 2), unsigned(server.atomic_inflight()));
-    std::fflush(stdout);
-    require(x.rob().dispatch_id() == 2,
-            "a refused atomic group of a connection with no admitted group MUST be admitted at its "
-            "next visit");
-    require(round == 1 && server.atomic_inflight() == 5, "X2 is admitted above the full window at x's first visit");
-    for (unsigned r = 0; r < 64 && !(strict7starve_last_done(x) && strict7starve_last_done(y1) &&
-                                     strict7starve_last_done(y2)); ++r)
-        s.pump(1);
-    require(strict7starve_last_done(x), "X2 completes");
+    const auto xa = a("X2"), xb = b("X2");
+    s.parse(x, {{"MSET", xa, "x2", xb, "x2"}});
+    const auto unread = x.rpos();
+    require(x.capacity_wait() && x.atomic_backpressure() && x.rob().dispatch_id() == 1 &&
+                x.has_atomic_group_io() && x.has_parked_head(), "X2 enrolled with X1 in flight");
+    for (unsigned i = 0; i < 64 && !strict7starve_last_done(x); ++i) s.pump(1);
+    require(strict7starve_retire(s, x) == 1 && !x.has_atomic_group_io(), "only X1 retired");
+    uint64_t token;
+    const auto peer = (s.f.io_id + 1) % server.nthreads();
+    require(server.atomic_try_admit(peer, token, 4096), "independent peer fills its own window");
+    strict7starve_visit(s, x);
+    require(x.capacity_wait() && (x.rpos() == unread || x.has_frame()) && x.rob().dispatch_id() == 1,
+            "active parser cannot bypass the ordered line");
+    PassRequests pass;
+    pass.allowance = task_pass_allowance(server.nthreads());
+    auto* saved = std::exchange(pass_requests_local, &pass);
+    auto retry = [&](bool spent = false) {
+        PassRequestWindow window;
+        if (spent) pass.used = pass.allowance;
+        return io.capacity_wait_retry([&](Client* c) { s.parse_pending(*c); });
+    };
+    if (ceiling) {
+        require(!retry(true) && pass.skipped && io.capacity_waiters_.front().owed,
+                "pass exhausted with room for the oldest waiter");
+        uint64_t fresh;
+        require(!server.atomic_try_admit(s.f.io_id, fresh, 1), "no local bypass");
+        retry();
+        std::printf("ARMED witness older=%llu X2 unread=%d\n",
+                    (unsigned long long)older.rob().dispatch_id(), int((x.rpos() == unread || x.has_frame())));
+        require(older.rob().dispatch_id() == 2 && local.keys == 10 && (x.rpos() == unread || x.has_frame()) &&
+                x.rob().dispatch_id() == 1, "older visit admits the entire batch first");
+        for (unsigned j = 0; j < 64 && !strict7starve_last_done(older); ++j) s.pump(1);
+        require(strict7starve_retire(s, older) == 2 && local.keys == 6, "older receipts");
+    }
+    retry();
+    if (!ceiling) std::printf("ARMED witness first ordered visit X2 dispatched=%d\n",
+                              int(x.rob().dispatch_id() == 2));
+    require(x.rob().dispatch_id() == 2 && pass.wait_visits == 1 && local.keys == 8,
+            "X2 must take its first eligible ordered visit");
+    pass_requests_local = saved;
+    require(!x.capacity_wait() && !x.has_frame() && io.capacity_waiters_.empty(),
+            "X2 consumed once and unlinked");
+    for (unsigned i = 0; i < 64 && !strict7starve_last_done(x); ++i) s.pump(1);
     require(s.retire(x) == 1, "X2 retires");
     auto& reader = s.client();
-    const std::string got_a = command(s.f, reader, {Slice("GET"), slice(xa)});
-    const std::string got_b = command(s.f, reader, {Slice("GET"), slice(xb)});
-    if (got_a != "$2\r\nx2\r\n" || got_b != "$2\r\nx2\r\n")
-        std::fprintf(stderr, "strict7starve: GET xa=%s GET xb=%s\n", got_a.c_str(), got_b.c_str());
-    require(got_a == "$2\r\nx2\r\n" && got_b == "$2\r\nx2\r\n", "X2 wrote both keys");
+    for (const auto& key : {xa, xb})
+        require(command(s.f, reader, {Slice("GET"), slice(key)}) == "$2\r\nx2\r\n",
+                "X2 wrote both keys");
+    server.atomic_retire_group(peer, token);
+    require(s.retire(y1) == 2 && s.retire(y2) == 1 && !server.atomic_inflight(), "all credits returned");
+}
+// A blocked owner must pass an unused turn to a disjoint local waiter.
+static void strict7starve_handoff() {
+    Strict3 s;
+    auto& server = s.f.server;
+    auto& io = s.f.io;
+    auto& a = s.client();
+    auto& b = s.client();
+    auto key = [&](unsigned owner) {
+        return strict7starve_key(server, server.thread(owner).shards().front()->id(), "handoff-");
+    };
+    auto& local = server.thread(s.f.io_id).atomic_admission_state();
+    fixed_window(server, 8);
+    uint64_t token;
+    require(server.atomic_try_admit(s.f.io_id, token, 8), "handoff fill");
+    s.parse(a, {{"MSET", key(3), "a", key(4), "a"}});
+    s.parse(b, {{"MSET", key(1), "b", key(2), "b"}});
+    require(a.capacity_wait() && b.capacity_wait() && local.queued,
+            "the first issuer is enrolled once for both clients");
+    auto& blocked = server.thread(3);
+    unsigned fills = 0;
+    while (blocked.post_task_quiet(s.f.io_id, Task{}, io.self_->sig())) ++fills;
+    require(fills && !blocked.task_free_slots(s.f.io_id), "older lane filled after enrollment");
+    server.atomic_retire_group(s.f.io_id, token);
+    auto retry = [&] { return io.capacity_wait_retry([&](Client* c) { s.parse_pending(*c); }); };
+    require(retry() == 1 && a.has_parked_head() && a.capacity_wait() && !a.has_atomic_group_io() &&
+                b.rob().dispatch_id() == 1 && !b.capacity_wait() && local.keys == 2 &&
+                server.atomic_inflight() == 1, "an unused local turn passes to the disjoint waiter");
+    unsigned removed = 0;
+    blocked.drain_tasks_unmasked([&](const Task&) { ++removed; });
+    require(removed == fills, "no partial publication on the missing lane");
+    s.pump();
+    require(s.retire(b) == 1, "disjoint member returns one credit");
+    require(retry() == 1 && !a.capacity_wait(), "older member resumes when its lane opens");
+    s.pump();
+    require(s.retire(a) == 1 && !server.atomic_inflight() && !local.keys, "older member retires once");
+}
+static void strict7starve_admission() {
+    strict7starve_admission(false);
+    strict7starve_admission(true);
+    strict7starve_handoff();
     std::puts("ARMED strict7starve-admission PASS");
 }
+#if TOMO_STRICT_BUILD
 static void strict7starve_parked() {
     Strict3 s;
     auto& server = s.f.server;
     constexpr unsigned VISITS = 8;
-    server.atomic_credits_.init(4);
+    auto& local = server.thread(s.f.io_id).atomic_admission_state();
+    fixed_window(server, 8);
     const int32_t A = server.thread(1).shards().front()->id();
     const int32_t B = server.thread(2).shards().front()->id();
     const int32_t C = server.thread(3).shards().front()->id();
@@ -173,7 +190,7 @@ static void strict7starve_parked() {
     strict14_round2_here(s);  // STRICT14 R2IO: round 2 on the coordinator IO
     require(strict7starve_last_done(x), "R completed (round 2 accepted)");
     require(strict7starve_retire(s, x) == 1, "R retires");
-    std::puts("ARMED witness window full (4 of 4 credits, groups never run); R done and retired, SET ka parked");
+    std::puts("ARMED witness window full (8 of 8 keys, groups never run); R done and retired, SET ka parked");
     unsigned visits = 0;
     for (; visits < VISITS && x.rob().dispatch_id() == 1; ++visits) strict7starve_visit(s, x);
     std::printf("ARMED witness %u visit(s); SET ka dispatched=%d\n", visits, int(x.rob().dispatch_id() == 2));

@@ -382,6 +382,19 @@ def ttl_within_deadline(name, value, deadline, window):
     return cut_low <= window.end and cut_high >= window.start
 
 
+XREAD_74 = b"-ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.\r\n"
+XREAD_88 = XREAD_74.replace(b"ID or", b"ID, '+', or")
+xread_oracle_error = XREAD_74
+
+
+def xread_error_for_server(info):
+    if b"redis_version:7.4.10\r\n" in info:
+        return XREAD_74
+    if b"redis_version:8.8.1\r\n" in info:
+        return XREAD_88
+    raise ValueError("unrecognized XREAD oracle version")
+
+
 def replies_equal(argv, target, oracle, deadlines=None, windows=None):
     """Non-TTL replies stay exact; relative TTLs validate each server independently.
 
@@ -392,6 +405,13 @@ def replies_equal(argv, target, oracle, deadlines=None, windows=None):
     """
     global deadline_bounded_ttl_checks
     name = command_bytes(argv)[0].decode('ascii').upper()
+    # Wire E.B03 follows the newer odd-tail grammar. Check each endpoint
+    # against its own exact bytes, including when the two errors agree.
+    if name == "XREAD":
+        args = command_bytes(argv)
+        # XREAD STREAMS key has too few arguments for either server; both name the command.
+        if len(args) > 3 and args[1].upper() == b"STREAMS" and len(args) % 2:
+            return target == XREAD_88 and oracle == xread_oracle_error
     array = name in TTL_ARRAY_REPLIES
     if not (array or name in TTL_SCALAR_REPLIES):
         return target == oracle
@@ -459,7 +479,7 @@ def gen_string(rng):
         elif c == 17: ops.append(["TTL", K()])
         elif c == 18: ops.append(["PERSIST", K()])
         elif c == 19: ops.append(["GETDEL", K()])
-    # directed adversarial tail (from NOTES-STRING.md)
+    # directed adversarial tail
     ops += [
         ["SET", "adv", "42"], ["APPEND", "adv", ""], ["OBJECT", "ENCODING", "adv"],
         ["APPEND", "adv", "9"], ["GET", "adv"],
@@ -1062,7 +1082,7 @@ def gen_doubles(rng):
     # a ZRANGESTORE can answer :1 while a ZRANGE of the destination two ops later still answers an
     # empty array, and the effect turns up against an EARLIER read instead. It reproduces on some
     # boots and not others (routing is seeded per boot), so it belongs to the scatter engine, not
-    # to this lane -- NOTES-DOUBLES2.md carries the reproducer. The parse evidence this suite needs
+    # to this change. The parse evidence this suite needs
     # is the store's own reply (a count, or the exact error), which is compared as usual.
     destination = [0]
 
@@ -1153,7 +1173,7 @@ def gen_doubles(rng):
             #   * SORT ... ALPHA orders with strcoll under the process locale (redis calls
             #     setlocale(LC_COLLATE,"")), so under en_US.UTF-8 it puts "1" before "-3". This
             #     tree orders by bytes. That is a collation difference, not a float difference,
-            #     and it predates this lane.
+            #     and it predates this change.
             #
             # The slot still fires: it drives the same list through a lexical path both servers
             # agree on, so the arm is not silently dead.
@@ -1378,11 +1398,10 @@ def gen_edgetime(rng):
     * DEADLINES ARE ABSOLUTE. `future_ms` is a month out and `past_ms` is 1, so "elapsed" and
       "live" are properties of the deadline rather than of when a server got round to the op.
 
-    Deliberately not in the stream: DBSIZE and INFO (batch-published on TomoKV by design,
-    NOTES-COMPAT.md), SCAN (COUNT is a slot-work hint here, so the two servers reap different
+    Deliberately not in the stream: DBSIZE and INFO (batch-published on TomoKV by design), SCAN (COUNT is a slot-work hint here, so the two servers reap different
     entries per call and the states drift apart), OBJECT ENCODING (comparable only with the
     encoding-default parity the servertail suite checks), and RANDOMKEY (its shard-choice
-    divergence is a separate shelved finding, written up in NOTES-EDGETIME.md).
+    divergence is a separate shelved finding).
     """
     stamp = int(time.time() * 1000)
     future_ms = stamp + 30 * 24 * 60 * 60 * 1000
@@ -1924,8 +1943,8 @@ def gen_multi(rng):
     # RUNS AT BOTH --atomic 0 AND --atomic 1.  It used to be atomic-0 only, and it used to skip
     # three whole families, because of one defect in the MVCC resolver: a transaction's own
     # still-private candidate carries epoch 0 and the winner comparison ranked by epoch, so that
-    # candidate lost to any older COMMITTED version of the same key.  Lane t-execfix fixed that
-    # (NOTES-EXECFIX.md), so the three families it forced out are generated again and are what the
+    # candidate lost to any older COMMITTED version of the same key.  The fix restored those cases,
+    # so the three families it forced out are generated again and are what the
     # suite now covers most densely:
     #   lists       RPUSH/LRANGE/LLEN/LPOP -- the read-modify-write whose lost element was silent
     #   string RMW  INCRBY/APPEND -- cloned from a stale base
@@ -2099,7 +2118,7 @@ def gen_xmove(rng):
 
 
 def gen_edgeenc(rng):
-    """ENCODING and SIZE boundaries (lane t-edgeenc).
+    """ENCODING and SIZE boundaries (regression).
 
     Value lengths are drawn from a boundary-heavy LADDER rather than uniformly, because the
     interesting lengths in this tree are not spread out -- they are the compact/expanded promotion
@@ -2122,8 +2141,7 @@ def gen_edgeenc(rng):
         The blockfix gate compares real index topology with matched node limits and inputs;
         this random encoding ladder cannot assume identical macro-node boundaries.
       * A key touched twice inside one MULTI, and any list op inside MULTI. Both re-open the
-        pre-existing epoch-0 MVCC resolver defect written up in NOTES-EXECISO.md section 10 (a)
-        and (c); NOTES-EDGEENC.md carries the size-independent reproducer for it. Generating them
+        pre-existing epoch-0 MVCC resolver defect. Generating them
         here would make this suite permanently red for a defect it does not exist to cover.
     """
     # 192 = kEmbedThreshold; 64 = the aligned per-value compact limit; 128 = the varint step.
@@ -2470,7 +2488,7 @@ def gen_servertail(rng):
 
 
 def gen_arity(rng):
-    """Container-subcommand arity/name rows observed byte-different before lane t-arity.
+    """Container-subcommand arity/name rows observed byte-different before regression.
 
     Successful control forms live in tests/arity.py. This differ generator intentionally contains
     only reproduced differences, then varies subcommand case and harmless filler arguments over a
@@ -3436,7 +3454,7 @@ def gen_edgeproto(rng):
       * random-member replies (SPOP/SRANDMEMBER/ZRANDMEMBER/HRANDFIELD with a count, SCAN listing
         order, RANDOMKEY) -- unordered by contract;
       * wall-clock replies (auto stream IDs, TTL seconds, TIME, OBJECT IDLETIME);
-      * the divergences NOTES-EDGEPROTO.md records as deliberate or shelved (SCAN's lax cursor,
+      * deliberately excluded differences (SCAN's lax cursor,
         redis's bare-strtod score ranges, SORT BY/GET, the
         grisu2-vs-shortest last digit). A suite that carried those could never reach zero.
     The tail is a random resample of the ERROR-only cases, which are idempotent, so a longer run
@@ -3659,7 +3677,7 @@ def gen_edgeproto(rng):
 
     # 7. Doubles whose text the two servers agree on: the integral fast path, the fixed/scientific
     #    boundary, and the signed zero. (The last-digit cases where redis's grisu2 and a shortest
-    #    round-trip disagree are recorded in NOTES-EDGEPROTO.md, not tested here.)
+    #    round-trip disagree are outside this test.)
     doubles = []
     for value in ("0", "-0", "1.5", "0.1", "3", "1e15", "1e16", "1e17", "1e18", "4e18",
                   "4611686018427387904", "5e18", "9.5e18", "1e19", "1e20", "1e22",
@@ -3682,7 +3700,7 @@ def gen_edgeproto(rng):
 def gen_sort(rng):
     """SORT with BY / GET dereference patterns.
 
-    The full differential gate runs the target at --shards 16 --ratio 6:2. Before sending the
+    The full differential gate runs the target at --shards 16 --thread-mode fused. Before sending the
     generated stream, the runner below walks DEBUG SHARD candidates and fails unless concrete BY
     and GET keys from generated commands live on an executor other than their source's.
 
@@ -3792,7 +3810,7 @@ def gen_sort(rng):
             ops.append(["LRANGE", cmd[-1], "0", "-1"])
             ops.append(["TYPE", cmd[-1]])
 
-    # Directed tail: every rule this lane implements, pinned in one place.
+    # Directed tail: every rule this change implements, pinned in one place.
     ops += [
         ["DEL", "so:t"], ["RPUSH", "so:t", "3", "1", "2"],
         ["MSET", "so:tw_1", "10", "so:tw_2", "5", "so:tw_3", "1"],
@@ -5187,11 +5205,10 @@ if SUITE == "climon":
     sys.exit(1 if run_climon_suite(rng) else 0)
 
 
-# ---- Lane t-compatintro: routing/introspection/ACL/notification differential -----------------
+# ---- regression: routing/introspection/ACL/notification differential -----------------
 # Identity-bearing CLIENT rows and asynchronous notification frames make this a custom driver.
 # Deterministic replies are byte-compared; COMMAND inventory/metadata and CLIENT counters are
-# compared at their documented semantic boundary, with the raw known differences recorded in
-# NOTES-COMPATINTRO.md.
+# compared at their documented semantic boundary.
 def run_compatintro_suite(rng):
     import select as _select
 
@@ -5562,7 +5579,7 @@ if SUITE == "compatintro":
     sys.exit(1 if run_compatintro_suite(rng) else 0)
 
 
-# ---- Lane t-aclsel: ACL selector grammar/reporting/enforcement differential -------------------
+# ---- regression: ACL selector grammar/reporting/enforcement differential -------------------
 def run_cmdmeta_suite(rng):
     """Cold metadata: 4,200 byte comparisons plus the complete implemented Redis surface."""
     from cmdmeta_coverage import registered_commands
@@ -5571,7 +5588,7 @@ def run_cmdmeta_suite(rng):
     registry = {name.lower().encode() for name in registered_commands()}
     # Explicit compatibility boundaries, never inferred by subtracting a faulty target reply.
     absent_top = {b"cluster", b"migrate", b"module", b"psync", b"replconf", b"sync"}
-    local_only = {b"flip"}  # Mainline 3ca2c450e; named in every relevant receipt below.
+    local_only = set()
     local_categories = {b"write", b"admin", b"slow", b"dangerous"}
     subcommands = """
 acl|cat acl|deluser acl|dryrun acl|genpass acl|getuser acl|help acl|list acl|load acl|log
@@ -5694,7 +5711,6 @@ xgroup|destroy xgroup|help xgroup|setid xinfo|consumers xinfo|groups xinfo|help 
     same_set("129 oracle pipe-qualified LIST rows", {n for n in oracle_names if b"|" in n}, expected_pipes | removed)
     fired["pipes"] = len(target_names & expected_pipes)
     print("  EXPECTED Redis-only names:", ", ".join(n.decode() for n in sorted(oracle_names - implemented)))
-    print("  EXPLICIT existing TomoKV-only exception: flip (not claimed as Redis parity)")
 
     categories = names(os_, of, ["ACL", "CAT"])
     same_set("ACL CAT category names", names(ts, tf, ["ACL", "CAT"]), categories)
@@ -6340,12 +6356,12 @@ if SUITE == "psfix":
 INFOFIELDS_REQUIRED = {
     b"Server": {b"redis_version", b"redis_mode", b"arch_bits", b"multiplexing_api",
                 b"process_id", b"run_id", b"tcp_port", b"uptime_in_seconds",
-                b"uptime_in_days", b"executable", b"config_file", b"io_threads_active"},
+                b"uptime_in_days", b"executable", b"config_file"},
     b"Replication": {b"role"},
     b"Cluster": {b"cluster_enabled"},
     b"Persistence": {b"loading", b"rdb_last_bgsave_status"},
     b"Stats": {b"instantaneous_ops_per_sec", b"instantaneous_input_kbps",
-               b"instantaneous_output_kbps", b"latest_fork_usec"},
+               b"instantaneous_output_kbps"},
     b"Memory": {b"used_memory_peak", b"maxmemory", b"maxmemory_policy",
                 b"mem_fragmentation_ratio", b"number_of_cached_scripts",
                 b"number_of_functions", b"number_of_libraries"},
@@ -6391,7 +6407,18 @@ def infofields_txn_stats(target):
         assert not any(name in values for section, values in target.items() if section != b"Stats"), name
 
 
+# These Redis statistics were fixed placeholders on a standalone TomoKV.
+INFOFIELDS_REMOVED = {
+    b"io_threads_active", b"latest_fork_usec", b"script_onewave_arrival_parks",
+    b"connected_slaves", b"master_failover_state", b"master_replid2", b"master_repl_offset",
+    b"second_repl_offset", b"repl_backlog_active", b"repl_backlog_size",
+    b"repl_backlog_first_byte_offset", b"repl_backlog_histlen",
+}
+
+
 def infofields_names(target, oracle):
+    for section, fields in target.items():
+        assert not INFOFIELDS_REMOVED.intersection(fields), ("retired diagnostics", section)
     for section, required in INFOFIELDS_REQUIRED.items():
         assert required <= target.get(section, {}).keys(), ("missing target", section, required)
         assert required <= oracle.get(section, {}).keys(), ("missing oracle", section, required)
@@ -6421,7 +6448,7 @@ def infofields_server_versions(target, oracle):
     required = INFOFIELDS_REQUIRED[b"Server"]
     assert required <= target.keys() and required <= oracle.keys(), "INFO Server field names"
     assert list(target)[:3] == [b"redis_version", b"tomokv_version", b"redis_mode"], "INFO version field order"
-    assert target[b"tomokv_version"] == b"1.2.1-cpp", target[b"tomokv_version"]
+    assert target[b"tomokv_version"] == b"1.3-cpp", target[b"tomokv_version"]
     assert target[b"redis_version"] == b"7.4.10", target[b"redis_version"]
     assert infofields_version(target[b"redis_version"]) == (7, 4, 10)
     assert infofields_version(oracle[b"redis_version"])[:2] == (7, 4), "requires Redis 7.4 oracle"
@@ -6466,7 +6493,7 @@ def run_infofields_properties(peers):
             assert selected[b"Server"][b"redis_version"] == version, side
             print("  versionstr %s HELLO %d / INFO redis_version=%s" % (side, protocol, version.decode()))
             art = parse_reply(issue(peer, ["LOLWUT"]))
-            footer = (b"TomoKV ver. 1.2.1-cpp\n" if side == "target"
+            footer = (b"TomoKV ver. 1.3-cpp\n" if side == "target"
                       else b"Redis ver. " + version + b"\n")
             assert isinstance(art, bytes) and art.endswith(footer), (side, "LOLWUT footer", art)
             print("  versionstr %s RESP%d LOLWUT footer=%s" % (side, protocol, footer.decode().strip()))
@@ -6483,7 +6510,9 @@ def run_infofields_properties(peers):
         assert rows[b"Cluster"][b"cluster_enabled"] == b"0", side
         assert rows[b"Persistence"][b"loading"] == b"0", side
         assert rows[b"Persistence"][b"rdb_last_bgsave_status"] in (b"ok", b"err"), side
-        assert rows[b"Stats"][b"latest_fork_usec"] == b"0" or side == "oracle", side
+        if side == "oracle":
+            assert rows[b"Stats"][b"latest_fork_usec"].isdigit()
+            assert server[b"io_threads_active"] in (b"0", b"1")
         assert re.fullmatch(br"[0-9]+\.[0-9]{2}", rows[b"Memory"][b"mem_fragmentation_ratio"]), side
         for name in (b"instantaneous_input_kbps", b"instantaneous_output_kbps"):
             assert re.fullmatch(br"[0-9]+\.[0-9]{2}", rows[b"Stats"][name]), (side, name)
@@ -6496,7 +6525,6 @@ def run_infofields_properties(peers):
         assert positions == sorted(positions), (side, "Memory script field order", positions)
         assert issue(peer, ["CONFIG", "RESETSTAT"]) == b"+OK\r\n"
         assert info(peer, "server")[b"Server"][b"run_id"] == server[b"run_id"], side
-    assert all_fields[0][b"Server"][b"io_threads_active"] == b"1"
 
     # Observe the high-water mark only AFTER the value is deleted. During its
     # lifetime the only INFO requests are STATS; lazy Memory rendering cannot pass.
@@ -6512,7 +6540,9 @@ def run_infofields_properties(peers):
         assert issue(peer, ["DEL", "ifxd:cron-peak"]) == b":1\r\n"
         time.sleep(.2)
         after = info(peer, "memory")[b"Memory"]
-        assert int(after[b"used_memory_peak"]) >= int(base[b"used_memory"]) + len(value), (side, base, after)
+        # What FLUSHALL freed may still leave after `base` was read. The emptier of both keyspaces counts.
+        empty = min(int(base[b"used_memory"]), int(after[b"used_memory"]))
+        assert int(after[b"used_memory_peak"]) >= empty + len(value), (side, base, after)
         assert int(after[b"used_memory"]) < int(after[b"used_memory_peak"]), (side, after)
 
     # The harness itself offers 2000 commands/s to BOTH peers. Two isolated polls
@@ -6731,7 +6761,21 @@ if SUITE == "script":
 
 ts, tf = conn(TH, TP)
 os_, of = conn(OH, OP)
+if SUITE == "edgeproto":
+    os_.sendall(enc(["INFO", "SERVER"]))
+    xread_oracle_error = xread_error_for_server(read_reply(of))
 secondary = (conn(TH, TP), conn(OH, OP)) if SUITE == "script" else None
+def actual_homes(*keys):
+    ts.sendall(enc(["DEBUG", "SHARDS", *keys]))
+    rows = parse_reply(read_reply(tf))
+    if (not isinstance(rows, list) or len(rows) != len(keys) or
+            any(not isinstance(r, list) or len(r) != 2 or
+                any(not isinstance(v, bytes) or v[:1] != b":" or not v[1:].isdigit()
+                    for v in r) for r in rows)):
+        raise RuntimeError("expected DEBUG SHARDS [shard, owner] per key, got %r" % (rows,))
+    return [(int(sid[1:]), int(owner[1:])) for sid, owner in rows]
+
+
 script_cross_generated = 0
 if SUITE == "script":
     # Resolve geometry from the target on every boot: its hash seed is randomized. DEBUG is never
@@ -6749,13 +6793,7 @@ if SUITE == "script":
         activations.append(declared)
         for key in declared:
             if key in routed: continue
-            ts.sendall(enc(["DEBUG", "SHARD", key]))
-            geometry_reply = read_reply(tf)
-            if not geometry_reply.startswith(b":"):
-                raise RuntimeError("script differ requires target DEBUG SHARD, got %r" %
-                                   (geometry_reply,))
-            owner = int(geometry_reply[1:-2])
-            routed[key] = owner
+            routed[key] = actual_homes(key)[0][1]
     script_cross_generated = sum(
         len({routed[key] for key in declared}) >= 2 for declared in activations)
     # A single-owner boot is the CONTROL leg, not a failure: the identical stream must still be
@@ -6766,20 +6804,18 @@ if SUITE == "script":
     if script_cross_generated == 0 and not script_single_owner:
         raise RuntimeError("script generator emitted zero proven cross-owner activations")
 if SUITE == "sort":
-    # Exact lane geometry, checked on the target only. DEBUG SHARD reports shard IDs; the gate uses
-    # the default shard-home map, whose two executor slots own sid % 2. Do not let a same-owner or
-    # one-executor boot turn this semantic differ into a vacuous cross-owner check.
+    # Require the intended boot, then compare the two owners in the same routing sample.
     ts.sendall(enc(["INFO", "LB"]))
     placement_reply = parse_reply(read_reply(tf))
     if not isinstance(placement_reply, bytes):
         raise RuntimeError("sort differ requires target INFO LB")
     placement = {}
     for line in placement_reply.split(b"\r\n"):
-        if line.startswith((b"lb_io_threads:", b"lb_ex_threads:")):
+        if line.startswith(b"lb_fused_threads:"):
             name, value = line.split(b":", 1)
             placement[name] = int(value)
-    if placement.get(b"lb_io_threads") != 6 or placement.get(b"lb_ex_threads") != 2:
-        raise RuntimeError("sort differ requires --shards 16 --ratio 6:2, got %r" % placement)
+    if placement.get(b"lb_fused_threads") != 8:
+        raise RuntimeError("sort differ requires --shards 16 --thread-mode fused, got %r" % placement)
 
     routed = {}
     def sort_shard(key):
@@ -6872,9 +6908,8 @@ if SUITE == "sort":
 
     def cross_owner(candidates):
         for source, derived, element, pattern in candidates:
-            source_shard = sort_shard(source)
-            derived_shard = sort_shard(derived)
-            if source_shard % 2 != derived_shard % 2:
+            (source_shard, left), (derived_shard, right) = actual_homes(source, derived)
+            if source_shard != derived_shard and left != right:
                 return source, derived, element, pattern, source_shard, derived_shard
         return None
 
@@ -6973,7 +7008,7 @@ for i in range(0, len(ops), BATCH):
             elif a != b:
                 dbsize_known_lag += 1
                 if dbsize_known_lag <= 4:
-                    print("  KNOWN DIFFERENCE DBSIZE-PUBLICATION-LAG (owner decision 12): "
+                    print("  KNOWN DIFFERENCE DBSIZE-PUBLICATION-LAG: "
                           "op %d target=%r Redis=%r; excluded from parity" % (i + j, a, b))
             continue
         if SUITE == "multidb" and o == ["DBSIZE", "NOW"]:
@@ -7231,7 +7266,7 @@ if SUITE == "infofix":
         if required not in stats: property_fail("required metric", required + " absent")
 
     # Both implementations must retain a peak after current memory falls. TomoKV additionally
-    # follows this lane's explicit RESETSTAT re-base requirement.
+    # follows this change's explicit RESETSTAT re-base requirement.
     memory_points = {}
     for side, (sock, file) in (("target", (ts, tf)), ("oracle", (os_, of))):
         issue(sock, file, ["FLUSHALL"])
@@ -7304,11 +7339,13 @@ if secondary:
 if SUITE == "script":
     after = target_stats()
     required = ("script_stage_owner_tasks", "script_run_attempts",
-                "script_validate_owner_tasks", "script_apply_owner_tasks",
-                "script_crossshard_activations", "script_group_commits",
-                "script_staged_bytes_total", "script_keys_armed")
+                "script_apply_owner_tasks", "script_crossshard_activations",
+                "script_group_commits", "script_staged_bytes_total", "script_keys_armed")
     deltas = {name: after.get(name, 0) - script_stats_before.get(name, 0)
               for name in required}
+    # Only the strict engine validates what a script has read. This matrix boots the default one.
+    validated = after.get("script_validate_owner_tasks", 0) - \
+        script_stats_before.get("script_validate_owner_tasks", 0)
     released = after.get("script_keys_released", 0) - \
         script_stats_before.get("script_keys_released", 0)
     live = after.get("script_intents_live", -1)
@@ -7321,10 +7358,10 @@ if SUITE == "script":
                   (deltas,))
         else:
             print("  script mechanism SINGLE-OWNER CONTROL: cross engine idle, deltas all zero")
-    elif any(value <= 0 for value in deltas.values()):
+    elif any(value <= 0 for value in deltas.values()) or validated:
         diffs += 1
-        print("  MECHANISM FAIL generated_cross=%d deltas=%r" %
-              (script_cross_generated, deltas))
+        print("  MECHANISM FAIL generated_cross=%d deltas=%r validated=%d" %
+              (script_cross_generated, deltas, validated))
     elif deltas["script_keys_armed"] != released or live != 0:
         # Reservations must balance: an armed key that was never released would arm every later
         # write to it for the life of the process.

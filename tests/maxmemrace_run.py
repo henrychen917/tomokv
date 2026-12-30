@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lane maxmemrace: run the CONFIG SET maxmemory toggle stress over a leg matrix.
+"""regression: run the CONFIG SET maxmemory toggle stress over a leg matrix.
 
 Each leg boots one fresh server (TomoKV in a named geometry, or the Redis 7.4
 oracle), runs tests/maxmemrace_stress.cc against it and records the driver's JSON.
@@ -86,7 +86,7 @@ def argv_for(args, leg, directory):
             '--net-io', leg['engine'], '--atomic', leg['atomic'], '--read-local', leg['read_local']]
     if leg['reorder'] != '0':
         argv += ['--reorder', leg['reorder']]
-    argv += ['--ratio', args.ratio] if leg['mode'] == '2s' else ['--thread-mode', '1s']
+    argv += [] if leg['mode'] == '2s' else ['--thread-mode', '1s']
     return argv
 
 
@@ -98,9 +98,8 @@ def main():
     p.add_argument('--port', type=int, default=20301)
     p.add_argument('--server-cores', default='32-39')
     p.add_argument('--load-cores', default='40-47')
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--toggles', type=int, default=100000)
-    p.add_argument('--modes', nargs='+', default=['2s', '1s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', default=['0', '1'])
     p.add_argument('--read-locals', nargs='+', default=['0'])

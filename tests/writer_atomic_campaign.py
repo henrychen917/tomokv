@@ -137,7 +137,7 @@ class ServerProcess:
         if self.arm.kind == "tomokv":
             binary = Path(self.args.tomokv_binary).resolve()
             return prefix + [str(binary), "--bind", "127.0.0.1", "--port", str(self.arm.port),
-                             "--databases", "1", "--ratio", "8:8", "--shards", "64", "--atomic",
+                             "--databases", "1", "--shards", "64", "--atomic",
                              str(self.arm.atomic), "--dir", str(self.data_dir),
                              "--dbfilename", "writer-atomic.rdb"]
         if self.arm.kind == "dragonfly":
@@ -292,10 +292,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tomokv-binary", default=str(ROOT / "build/tomokv"))
     parser.add_argument(
         "--dragonfly-binary",
-        default=("/tmp/claude-1000/-home-user-Projects/"
-                 "ee6eb242-5302-49cf-b767-1a2d8d8f0f61/scratchpad/dragonfly-x86_64"))
+        default="dragonfly")
     parser.add_argument("--redis-binary",
-                        default="/tmp/claude-1000/redis74/src/redis-server")
+                        default="/opt/redis74/src/redis-server")
     args = parser.parse_args()
     if not args.validation and args.seconds < 60:
         parser.error("production cells require --seconds >=60")

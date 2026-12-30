@@ -43,19 +43,16 @@ class LiveHarnessTests(unittest.TestCase):
         self.assertNotIn('--flip-auto', command)
 
     def test_mode_matrix_preserves_split_and_other_flags(self):
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             for read_local in (0, 1):
                 for atomic in (0, 1):
                     with self.subTest(mode=mode, read_local=read_local, atomic=atomic):
                         args = arguments(mode, read_local, atomic)
                         command = live.build_command(Path('/unused/tomokv'), args)
                         expected = pre_fix_command(Path('/unused/tomokv'), args)
-                        if mode == '1s':
-                            self.assert_fused_argv(command)
-                            ratio = expected.index('--ratio')
-                            del expected[ratio:ratio + 2]
-                        else:
-                            self.assertEqual(command[command.index('--ratio') + 1], '6:2')
+                        self.assert_fused_argv(command)
+                        ratio = expected.index('--ratio')
+                        del expected[ratio:ratio + 2]
                         self.assertEqual(command, expected)
 
     def test_pre_fix_fused_builder_fails_same_assertion(self):
@@ -70,7 +67,7 @@ class LiveHarnessTests(unittest.TestCase):
 
     def test_boot_launches_and_records_the_builder_argv(self):
         self.popen.side_effect = None
-        for mode in ('1s', '2s'):
+        for mode in ('1s',):
             with self.subTest(mode=mode), (self.output / 'server.log').open('wb') as log:
                 args = arguments(mode)
                 binary = Path('/unused/tomokv')

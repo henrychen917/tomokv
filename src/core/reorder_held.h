@@ -7,10 +7,12 @@
 #include <array>
 #include <atomic>
 #include <string>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <new>
 #include "thread.h"
+#include "../net/rob.h"
 #if TOMO_HELD_INFO
 #include "held_info.h"
 #endif
@@ -20,42 +22,52 @@
 #define TOMO_R7_SCAN_CONSTRUCT() ((void)0)
 #endif
 namespace tomo::r7 {
-inline constexpr uint64_t kHeldDeepStepNs = 100000000;
-// Below 32 held, rule C guarantees min(S,Q), opportunistically max(S,Q).
-// From 32 held, rule A guarantees multiplier*Q per rotation, where
-// multiplier = min(held/32, 4, level). A quiet IO pass may continue after
-// either budget, checking readiness before every additional unit and
-// returning for the millisecond beat. Visible short work waits at most
-// multiplier*Q + Lmax per rotation (below 32: min(S,Q)+Lmax), except forced
-// connection admissions, barriers and counted allocation/capacity last resorts.
-// The level rises per 100 ms under pressure, at most 1 + accumulated deep
-// time / 100 ms, and decays per 100 ms below threshold. Short dips carry upward
-// progress; deep re-entry restarts downward progress; a down step clears up progress.
+// WHEN A HELD READ BEGINS. Never inside a sweep of short work, always in the turn of long work behind it.
+// Held reads and paused commands are long work. An owner takes turns between long work and everything else
+// that it does (LongYieldAccount): however long a pass is and however many reads are held, long work gets
+// half of the time while something else waits, or less where the others gain more by it than long work
+// loses (time_share.h), and all of it while nothing else waits. In its turn,
+// beginning held reads and going on with paused commands get equal time again (HeldSides). Held reads begin
+// in the order they came. docs/design/long-reads.md has the proof, and
+// what the numbers covered up that used to be here (50 us per pass, another rule from 32 held on, with
+// four levels of it by 100 ms, 10 ms of protection).
 // Each held task occupies one of its connection's 64 ROB slots; full ROBs stop
-// parsing. Backlog is bounded by 64 times participating connections, then by
-// kHeldMax. At maximum, entry + membership storage uses 6,815,744 bytes per owner
-// (56-byte linked entries, 24-byte membership slots), plus initial embedded storage.
-// Long service retains its budget each rotation as backpressure reaches sockets.
-inline constexpr uint64_t kHeldProtectNs = 10000000; // bridge brief arrival gaps
-inline constexpr unsigned kHeldCap = 256;
-inline constexpr unsigned kHeldMax = 65536;
-inline constexpr unsigned kHeldDeep = 32;
+// parsing. Every held task owns its live ROB position until execution.
+// Reserve both links and membership before accepting the hold.
+struct HeldSides {
+    int64_t ahead = 0;  // time that beginning had more than going on, since both have work
+    void turn(bool both) { if (!both) ahead = 0; }
+    // Whoever cannot in this turn, although it has work, is not forgotten: the next turn begins with it.
+    bool begins(bool can_begin, bool can_go_on) const { return can_begin && (!can_go_on || ahead <= 0); }
+    void took(bool begun, uint64_t ns) {
+        const auto time = int64_t(std::min<uint64_t>(ns, INT64_MAX / 4));
+        ahead += begun ? time : -time;
+    }
+};
+// Embed one window. Further capacity is funded only by live commands.
+inline constexpr unsigned kHeldCap = kRobWindow;
+// `turns` were served with `turn_units` units, `turns_carried` were too short to serve one.
 inline constexpr const char* held_fields[] = {
-    "held_now", "held_peak", "held_admissions", "follower_holds", "forced_admissions",
-    "barrier_admissions", "held_full", "prepare_admissions", "short_pass_held",
-    "unit_max_ns", "held_wait_max_ns", "deep_services", "deep_units", "unprotected_runs",
-    "held_capacity", "held_grows", "held_shrinks", "held_grow_failures", "uniform_batches",
-    "follower_batches", "follower_batch_tasks", "deep_multiplier_1", "deep_multiplier_2",
-    "deep_multiplier_3", "deep_multiplier_4", "deep_episodes", "deep_episode_max_ns", "deep_time_limited_peak", "deep_steps_up", "deep_steps_down",
-    "deep_level_1_ns", "deep_level_2_ns", "deep_level_3_ns", "deep_level_4_ns",
-    "barrier_all_admissions", "barrier_connection_admissions", "barrier_empty_specials", "admission_touches", "ordered_admissions", "unsampled_batches", "progress_passes"};
-enum HeldCounter { HeldNow, HeldPeak, HeldAdmissions, FollowerHolds, ForcedAdmissions,
-    BarrierAdmissions, HeldFull, PrepareAdmissions, ShortPassHeld, UnitMaxNs, HeldWaitMaxNs, DeepServices, DeepUnits, UnprotectedRuns, HeldCapacity, HeldGrows, HeldShrinks, HeldGrowFailures, UniformBatches, FollowerBatches, FollowerBatchTasks, DeepMultiplier1, DeepMultiplier2, DeepMultiplier3, DeepMultiplier4, DeepEpisodes, DeepEpisodeMaxNs, DeepTimeLimitedPeak, DeepStepsUp, DeepStepsDown, DeepLevel1Ns, DeepLevel2Ns, DeepLevel3Ns, DeepLevel4Ns, BarrierAllAdmissions, BarrierConnectionAdmissions, BarrierEmptySpecials, AdmissionTouches, OrderedAdmissions, UnsampledBatches, ProgressPasses, HeldCounters };
+    "held_now", "held_peak", "held_admissions",
+    "follower_holds", "forced_admissions", "barrier_admissions", "held_full", "prepare_admissions",
+    "short_pass_held", "unit_max_ns", "held_wait_max_ns", "turns", "turns_carried", "turn_units",
+    "begun_ns", "went_on_ns", "held_capacity", "held_grows", "held_shrinks",
+    "held_grow_failures", "uniform_batches", "follower_batches", "follower_batch_tasks",
+    "barrier_all_admissions", "barrier_connection_admissions", "barrier_empty_specials",
+    "admission_touches", "ordered_admissions", "unsampled_batches", "progress_passes"};
+enum HeldCounter { HeldNow, HeldPeak, HeldAdmissions, FollowerHolds, ForcedAdmissions, BarrierAdmissions,
+    HeldFull, PrepareAdmissions, ShortPassHeld, UnitMaxNs, HeldWaitMaxNs, Turns, TurnsCarried, TurnUnits,
+    BegunNs, WentOnNs, HeldCapacity, HeldGrows, HeldShrinks, HeldGrowFailures,
+    UniformBatches, FollowerBatches, FollowerBatchTasks, BarrierAllAdmissions, BarrierConnectionAdmissions,
+    BarrierEmptySpecials, AdmissionTouches, OrderedAdmissions, UnsampledBatches, ProgressPasses,
+    HeldCounters };
+static_assert(std::size(held_fields) == HeldCounters);
 inline constexpr unsigned kHeldNil = UINT32_MAX;
 struct HeldEntry {
     Task task{}; uint64_t since = 0;
     unsigned prev = kHeldNil, next = kHeldNil;
     unsigned client_prev = kHeldNil, client_next = kHeldNil;
+    uint64_t sequence = 0;
 };
 // Accumulate the rank and connection evidence as each task is gathered. No Op,
 // membership lookup, allocation or clock is involved. Final admission is O(1).
@@ -98,8 +110,9 @@ struct alignas(64) HeldOwner {
     std::span<Connection> connections{initial_connections};
     // Allocate both replacements before changing any live state.
     bool make_room() {
-        if (size < capacity) return true;
-        if (capacity == kHeldMax) { ++counts[HeldFull]; return false; }
+        if (sequence == UINT64_MAX && !size && !servicing) sequence = 0;
+        if (size < capacity && sequence != UINT64_MAX) return true;
+        if (capacity > UINT32_MAX / 4 || sequence == UINT64_MAX) { ++counts[HeldFull]; return false; }
 #ifdef TOMO_HELD_UNIT
         if (growth_control == 14) return false;
         if (fail_growth) { ++counts[HeldGrowFailures]; return false; }
@@ -155,19 +168,34 @@ struct alignas(64) HeldOwner {
         return queue[index];
     }
     unsigned first(const Client* client) const { return connections[slot(client)].first; }
-    uint64_t service_end = 0, rotation_ns = 0, last_short_ns = 0;
-    bool protected_now() const {
-        return last_short_ns && rotation_ns - last_short_ns <= kHeldProtectNs;
+    uint64_t service_end = 0;
+    bool was_frozen = false, servicing = false;
+    HeldSides sides;
+    // A command of the whole server runs behind the reads that were held when it came, not behind those
+    // that come later. While one waits at the head of a lane nothing more is held, so the queue runs empty.
+    // The last sweep that saw one; 0: none.
+    uint64_t barrier_sweep = 0;
+    bool closed(uint64_t sweep) const { return barrier_sweep && sweep - barrier_sweep <= 1; }
+    uint64_t sequence = 0;
+    // The handoff supplies the current seal on the giver and clears it on either exit.
+    // Only the giver reads or writes this preference. It grants no permission.
+    int32_t preferred_shard = -1;
+    void held_first(int32_t shard) { preferred_shard = shard; }
+    unsigned preferred(uint64_t through) const {
+        if (preferred_shard >= 0) {
+            for (unsigned at = head; at != kHeldNil && queue[at].sequence <= through;
+                 at = queue[at].next) {
+                const auto& task = queue[at].task;
+                if (task.shard == preferred_shard) return first(task.client);
+            }
+        }
+        return kHeldNil;
     }
-    bool was_frozen = false, continuation_turn = false;
+    bool captured(uint64_t through) const {
+        return size && queue[head].sequence <= through;
+    }
     std::array<uint64_t, HeldCounters> counts{};
     std::array<std::atomic<uint64_t>, HeldCounters> snapshot{};
-    // Only the owning service mutates episode state.
-    uint64_t deep_since = 0;
-    bool deep_active = false;
-    uint64_t deep_last = 0, deep_up_ns = 0, deep_down_ns = 0;
-    unsigned deep_level = 1;
-    bool deep_observed = false;
     // Keep test controls in trailing padding: external command TUs use the
     // production sidecar offsets and array stride even in serverless fixtures.
 #ifdef TOMO_HELD_UNIT
@@ -177,75 +205,7 @@ struct alignas(64) HeldOwner {
 #if TOMO_HELD_INFO
     HeldInfo info;
 #endif
-    // Attribute intervals to the previously observed regime. Upward residue
-    // survives short dips; downward residue restarts on deep re-entry. A down
-    // step clears upward residue, so a quiet 3T fully restores burst behavior.
-    void advance_deep(uint64_t now, bool deep) {
-        constexpr uint64_t step = kHeldDeepStepNs;
-        if (deep_observed) {
-            uint64_t elapsed = now - deep_last;
-            auto& residue = deep_active ? deep_up_ns : deep_down_ns;
-            // At most three boundaries; avoid elapsed+residue overflow.
-            while (elapsed) {
-                // Relief must erase partial pressure even if already at level 1.
-                if (!deep_active && deep_level == 1) {
-                    const uint64_t remaining = step - std::min(deep_down_ns, step);
-                    if (elapsed >= remaining) { deep_up_ns = 0; deep_down_ns = step; }
-                    else deep_down_ns += elapsed;
-                    counts[DeepLevel1Ns] += elapsed; break;
-                }
-                const bool can_step = deep_active ? deep_level < 4 :
-#ifdef TOMO_HELD_NO_DECAY
-                    false;
-#else
-                    deep_level > 1;
-#endif
-                if (!can_step) {
-                    counts[DeepLevel1Ns + deep_level - 1] += elapsed;
-                    residue = 0; break;
-                }
-                residue = std::min(residue, step - 1);
-                const uint64_t part = std::min(elapsed, step - residue);
-                counts[DeepLevel1Ns + deep_level - 1] += part;
-                residue += part; elapsed -= part;
-                if (residue == step) {
-                    residue = 0;
-                    if (deep_active) { ++deep_level; ++counts[DeepStepsUp]; }
-                    else {
-                        --deep_level; ++counts[DeepStepsDown]; deep_up_ns = 0;
-                    }
-                }
-            }
-        }
-        deep_last = now; deep_observed = true;
-        if (deep_active) {
-            counts[DeepEpisodeMaxNs] = std::max(counts[DeepEpisodeMaxNs], now - deep_since);
-        }
-        if (deep != deep_active) {
-            if (deep) { deep_since = now; ++counts[DeepEpisodes]; deep_down_ns = 0; }
-#ifdef TOMO_HELD_RESET_DIP
-            else { deep_level = 1; deep_up_ns = 0; }
-#endif
-            deep_active = deep;
-        }
-    }
-    void end_deep(uint64_t now) {
-        advance_deep(now, false);
-    }
-    unsigned deep_multiplier(uint64_t now) {
-        advance_deep(now, size >= kHeldDeep);
-        if (size < kHeldDeep) return 1;
-        const unsigned depth = std::min(size / kHeldDeep, 4u);
-        const unsigned multiplier =
-#ifdef TOMO_HELD_IGNORE_TIME
-            depth;
-#else
-            std::min(depth, deep_level);
-#endif
-        ++counts[DeepMultiplier1 + multiplier - 1];
-        if (deep_level < depth) counts[DeepTimeLimitedPeak] = std::max<uint64_t>(counts[DeepTimeLimitedPeak], size);
-        return multiplier;
-    }
+    bool unused() const { return !size && capacity <= kHeldCap; }
     bool contains(const Client* client) const {
         return size && connections[slot(client)].count;
     }
@@ -254,7 +214,7 @@ struct alignas(64) HeldOwner {
         auto& connection = connections[slot(task.client)];
         const unsigned index = free_head;
         free_head = queue[index].next;
-        queue[index] = {task, now, tail, kHeldNil, connection.last, kHeldNil};
+        queue[index] = {task, now, tail, kHeldNil, connection.last, kHeldNil, ++sequence};
         if (tail != kHeldNil) queue[tail].next = index;
         else head = index;
         if (connection.last != kHeldNil) queue[connection.last].client_next = index;

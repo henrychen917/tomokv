@@ -19,7 +19,7 @@ from strict_order_probe import CELLS
 
 ROOT=Path(__file__).resolve().parents[1]
 CONFIGS=[f'{mode}-rl{rl}-ro{ro}-at{at}-{net}'
-         for mode in ('1s','2s') for rl in (0,1) for ro in (0,1)
+         for mode in ('1s',) for rl in (0,1) for ro in (0,1)
          for at in (0,1) for net in ('uring','epoll')
          if mode=='1s' or (rl==0 and ro==0)]
 
@@ -147,16 +147,6 @@ def strict(a,name):
 
 def strict_reserved(a,name,reserved):
     out=Path(a.output)/name;out.mkdir(parents=True,exist_ok=True);cfg=config(name);rows=[]
-    if cfg['mode'] == '2s':
-        # splitout: tomokv has no split mode (tomokv-split has no strict engine): any strict
-        # boot with --thread-mode 2s is refused while parsing, before the atomic check.
-        from strict_boot import refuse
-        result=refuse(a.binary,['--strict-order','1','--atomic',str(cfg['atomic']),'--thread-mode','2s'],
-                      a.cores,out,'--thread-mode 2s is unavailable: tomokv is fused (1s) only')
-        result.update(configuration=name,strict_order=1,boot_refusal=True)
-        (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
-        print(json.dumps(result),flush=True)
-        return result
     if not cfg['atomic']:
         from strict_boot import refuse
         result=refuse(a.binary,['--strict-order','1','--atomic','0','--thread-mode',cfg['mode'],
@@ -165,12 +155,6 @@ def strict_reserved(a,name,reserved):
         result.update(configuration=name,strict_order=1,boot_refusal=True)
         (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result),flush=True)
-        return result
-    if cfg['mode'] == '2s':
-        from strict_boot import refuse
-        result=refuse(a.binary,['--strict-order','1','--atomic','1','--thread-mode','2s'],
-                      a.cores,out,'--thread-mode 2s is unsupported')
-        (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
         return result
     with boot(a.binary,a.port,a.cores,out,**cfg,extra=('--strict-order','1','--databases','1')):
         for cell in CELLS:
@@ -184,7 +168,7 @@ def strict_reserved(a,name,reserved):
         if not a.probes_only: rows+=batteries(a,out,cfg,reserved)
     # Exercise the generic database namespace and the TLS NoBorrow parser in
     # both thread modes. The twenty paper configurations use databases=1.
-    if name in ('1s-rl1-ro1-at1-epoll','2s-rl0-ro0-at1-epoll'):
+    if name in ('1s-rl1-ro1-at1-epoll',):
         extra_out=out/'tls-multidb';extra_out.mkdir(exist_ok=True)
         cert=extra_out/'server.crt';key=extra_out/'server.key'
         with (extra_out/'certificate.log').open('w') as log:
@@ -219,7 +203,7 @@ def control(a,name):
         if not seen('notify-publish'): cells += ['notify-publish']
         if cfg['atomic'] and not seen('watermark'): cells += ['watermark']
         with boot(a.binary,a.port,a.cores,trial,**cfg,extra=('--strict-order','0','--databases','1')):
-            rows += [probe(a,trial,cell,max(a.seconds,6) if cfg['mode']=='2s' else a.seconds,
+            rows += [probe(a,trial,cell,a.seconds,
                            max(1,a.skew),False,place_connections=bool(attempt % 2)) for cell in cells]
         sensitive=(any(seen(c) for c in keyed) and seen('notify-publish') and
                    (not cfg['atomic'] or seen('watermark')))

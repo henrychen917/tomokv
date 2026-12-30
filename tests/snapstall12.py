@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""snapstall12 (int4v open item O8, chaos11): a background save must not wait for an admitted EXEC
-that has not been published yet.
+"""snapstall12 (int4v open item O8, chaos11): a background save must not wait for an
+unpublished EXEC.
 
 An EXEC is admitted on its IO thread, then publication refuses it because this IO's read-cut window
 is full (eight cross-owner reads in flight) or an owner inbox is full. It waits unpublished, its
@@ -13,17 +13,18 @@ the save never returns and every new atomic command on every IO waits behind it.
 
 Each leg boots a fresh server and, through DEBUG IO-THREAD, places a reader R and the EXEC client E
 on one IO thread (the saver S anywhere). DEBUG SHARDS picks two keys on two owners.
-  1. DEBUG ATOMIC-FANOUT-DEFER parks eight pipelined cross-owner MGETs on R: they hold all eight
-     read cuts of that IO thread (the hook is cleared again right after they are dispatched).
-  2. E sends MULTI; GET k1; GET k2; EXEC. The EXEC is admitted and refused at publication.
+  1. DEBUG ATOMIC-FANOUT-DEFER parks eight pipelined cross-owner MGETs on R.
+  2. E sends MULTI; GET k1; GET k2; EXEC. In default order the MGET batch fills the
+     worker window. Require the EXEC to join the line and stay unpublished.
   3. S sends the save command.
 A leg PASSES iff all hold:
-  * non-vacuous: INFO atomic_cut_window_refusals grew and atomic_inflight is 1 before the save (the
-    EXEC is admitted and waiting), and its reply has not arrived;
   * the save replies its success text within --max-seconds and then completes with status ok;
   * the server log has no "could not drain";
   * every MGET and the EXEC answer the seeded values, and the server exits 0 on SIGTERM.
 No leg is retried: each one is a verdict.
+
+Strict readers keep their separate cut slots and can finish optimistically.
+The serverless schedule forces a cut refusal independently of the live placement.
 """
 import argparse
 import json
@@ -44,10 +45,10 @@ SAVES = {
     'BGREWRITEAOF': (b'Background append only file rewriting started', 'aof_rewrite_in_progress',
                      'aof_last_bgrewrite_status'),
 }
-READS = 8  # ScatterArenaPool::can_register_snapshot's default window
+READS = 8  # one pipeline, also the number of cut slots in strict order
 
 
-def boot(a, label, atomic, databases):
+def boot(a, label, atomic, databases, strict):
     out = a.output
     out.mkdir(parents=True, exist_ok=True)
     listening = subprocess.check_output(['ss', '-H', '-ltn', f'sport = :{a.port}'], text=True).strip()
@@ -58,9 +59,7 @@ def boot(a, label, atomic, databases):
     argv = ['taskset', '-c', a.cores, str(a.binary.resolve()), '--bind', '127.0.0.1',
             '--port', str(a.port), '--save', '', '--appendonly', 'no', '--dir', str(data.resolve()),
             '--databases', str(databases), '--enable-debug-command', 'yes',
-            '--thread-mode', a.mode, '--atomic', str(atomic), '--shards', '16']
-    if a.mode == '2s':
-        argv += ['--ratio', a.ratio]
+            '--thread-mode', a.mode, '--atomic', str(atomic), '--shards', '16', *(['--strict-order', '1'] if strict else [])]
     (out / f'{label}-argv.json').write_text(json.dumps(argv) + '\n')
     log_path = out / f'{label}-server.log'
     log = log_path.open('w')
@@ -86,12 +85,12 @@ def two_owner_keys(admin, prefix):
     raise AssertionError(f'{prefix}: no two keys on two owners')
 
 
-def leg(a, atomic, databases, save):
-    label = f'{a.mode}-a{atomic}-db{databases}-{save.lower()}'
+def leg(a, atomic, databases, save, strict):
+    label = f'{a.mode}-a{atomic}-db{databases}-{save.lower()}' + ('-strict' if strict else '')
     result = dict(label=label, mode=a.mode, atomic=atomic, databases=databases, save=save,
                   passed=False, reasons=[])
     want_reply, progress_field, status_field = SAVES[save]
-    process, log, log_path = boot(a, label, atomic, databases)
+    process, log, log_path = boot(a, label, atomic, databases, strict)
     conns = []
     try:
         admin = wait_ready('127.0.0.1', a.port, process=process, timeout=60)
@@ -101,7 +100,7 @@ def leg(a, atomic, databases, save):
             raise AssertionError(f"INFO server thread_mode={server.get('thread_mode')!r} "
                                  f"atomic={server.get('atomic')!r}")
         roles = topology(admin).roles
-        ios = sorted(t for t, role in roles.items() if role == ('fused' if a.mode == '1s' else 'io'))
+        ios = sorted(t for t, role in roles.items() if role == ('fused'))
         by_thread, pair = {}, None
         for _ in range(64 * max(1, len(ios))):
             conn = Conn('127.0.0.1', a.port, timeout=60)
@@ -119,15 +118,21 @@ def leg(a, atomic, databases, save):
         admin.must('SET', k1, 'v1')
         admin.must('SET', k2, 'v2')
         result.update(io_thread=io, saver_io_thread=io_thread(saver), keys=[k1, k2])
+        if not strict:
+            # Without a first round trip, patience grants the EXEC room immediately.
+            # Time a shorter read on this worker before holding the pipeline.
+            admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', str(int(a.defer * 1e6 / 4)))
+            assert reader.must('MGET', k1, k2) == [b'v1', b'v2']
+            admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', '0')
         before = info(admin, 'everything')
         if 'atomic_cut_window_refusals' not in before:
             raise AssertionError('INFO has no atomic_cut_window_refusals')
-        # 1. Eight cross-owner reads hold this IO thread's eight read cuts.
+        # 1. Hold the reads across the save.
         admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', str(int(a.defer * 1e6)))
         reader.raw(b''.join(encode('MGET', k1, k2) for _ in range(READS)))
         time.sleep(.2)
         admin.must('DEBUG', 'ATOMIC-FANOUT-DEFER', '0')
-        # 2. The read-only cross-owner EXEC is admitted and refused at publication.
+        # 2. Try to place the read-only cross-owner EXEC beside the held batch.
         client.raw(encode('MULTI') + encode('GET', k1) + encode('GET', k2) + encode('EXEC'))
         heads = [client.read() for _ in range(3)]
         if heads != [b'OK', b'QUEUED', b'QUEUED']:
@@ -140,14 +145,18 @@ def leg(a, atomic, databases, save):
         try:
             early = client.sock.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
-            early = b''
+            early = None
         client.sock.settimeout(60)
         result.update(cut_window_refusals=refusals, atomic_inflight_before_save=inflight,
                       exec_replied_before_save=bool(early))
-        if refusals < 1 or inflight != 1 or early:
-            result['reasons'].append(
-                f'vacuous: the EXEC was not admitted-and-refused before the save (refusals '
-                f'{refusals}, atomic_inflight {inflight}, early reply {bool(early)})')
+        if not strict:
+            held = dict(pair.split('=') for pair in mid[f'multikey_window_thread_{io}'].split(','))
+            stalls = int(mid['atomic_window_stalls']) - int(before['atomic_window_stalls'])
+            joins = int(mid['io_capacity_waits']) - int(before['io_capacity_waits'])
+            result.update(open_reads=int(held['open_reads']), window_stalls=stalls, joins=joins)
+            if (int(held['open_reads']) != READS or not (stalls and joins) or
+                    refusals or inflight or early is not None):
+                raise AssertionError(f'EXEC did not wait solely for the MGET batch: {result!r}')
         # 3. The save.
         saver.sock.settimeout(a.timeout)
         started = time.monotonic()
@@ -206,8 +215,7 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--cores', required=True, help='server CPUs')
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--defer', type=float, default=1.5, help='seconds the eight reads hold their cuts')
     p.add_argument('--max-seconds', type=float, default=3.0)
     p.add_argument('--timeout', type=float, default=15.0, help='save reply deadline')
@@ -215,16 +223,17 @@ def main():
     a = p.parse_args()
     a.output.mkdir(parents=True, exist_ok=True)
     os.environ['LC_ALL'] = 'C'
-    plan = [(0, 1, 'BGSAVE'), (1, 16, 'BGREWRITEAOF'), (1, 1, 'SAVE'), (0, 16, 'BGSAVE')]
+    plan = [(0, 1, 'BGSAVE', False), (1, 16, 'BGREWRITEAOF', False), (1, 1, 'SAVE', True), (1, 16, 'BGSAVE', True), (1, 16, 'BGREWRITEAOF', True)]
     legs = []
-    for atomic, databases, save in plan:
-        row = leg(a, atomic, databases, save)
+    for atomic, databases, save, strict in plan:
+        row = leg(a, atomic, databases, save, strict)
         legs.append(row)
         print(json.dumps({k: row.get(k) for k in (
-            'label', 'passed', 'cut_window_refusals', 'atomic_inflight_before_save', 'save_reply',
+            'label', 'passed', 'cut_window_refusals', 'open_reads', 'window_stalls', 'joins',
+            'atomic_inflight_before_save', 'save_reply',
             'save_seconds', 'status', 'exec_reply', 'reasons')}), flush=True)
     passed = bool(legs) and all(row['passed'] for row in legs)
-    document = dict(mode=a.mode, binary=str(a.binary), ratio=a.ratio, defer=a.defer,
+    document = dict(mode=a.mode, binary=str(a.binary), defer=a.defer,
                     max_seconds=a.max_seconds, passed=passed, legs=legs)
     (a.output / 'result.json').write_text(json.dumps(document, indent=2) + '\n')
     print(json.dumps(dict(mode=a.mode, passed=passed,

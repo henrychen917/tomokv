@@ -65,10 +65,9 @@ with tempfile.TemporaryDirectory(prefix="tomokv-wordpub-negative-") as directory
     assert old in code, "negative-control source anchor changed"
     header.write_text(code.replace(old, new, 1))
     binary = "wordpub-store-tsan-unit" if kind == "atomic" else "wordpub-store-unit"
-    subprocess.run(["/home/henry/Projects/lab/scripts/lk-build", "make", "-j8",
+    subprocess.run(["make", "-j8",
                     "build/" + binary], cwd=work, check=True)
-    result = subprocess.run(["/home/henry/Projects/lab/scripts/lk-build",
-                             "./build/" + binary, cases[kind]], cwd=work,
+    result = subprocess.run(["./build/" + binary, cases[kind]], cwd=work,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(result.stdout, end="")
     witnesses = {

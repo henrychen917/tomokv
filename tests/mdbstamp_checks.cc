@@ -317,9 +317,8 @@ void mdbstamp_checks(const char* selection) {
     Config cfg;
     cfg.databases = 16;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     check(server.prepare_boot(cfg) && server.init(cfg), "fixture config: 16 shards / 6:2");
     DatabaseMap::Map map;
     for (unsigned i = 0; i < map.size(); ++i) map[i] = i;

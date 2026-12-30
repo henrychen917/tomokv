@@ -3,7 +3,7 @@
 // Handlers execute only on the shard owner and emit RESP through Op::Sink. Connection-local server
 // commands live in t_server.cc.
 #include "command.h"
-#include "long_yield.h"
+#include "long_reply.h"
 #include "hll.h"
 #include "xshard.h"
 #include "notify.h"
@@ -12,6 +12,7 @@
 #include "lookup_notouch.h"
 #include "string_mutation.h"
 #include "string_append.h"
+#include "../base/bitcount.h"
 #include "../core/shard.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
@@ -332,12 +333,10 @@ XshardStringStoreResult xshard_store_string_notify(Shard& shard, Slice key, uint
 
 #ifndef TOMO_STRING_NOTIFY_TU
 KvObj* xshard_make_string(Slice key, Slice value, int64_t expire_at_ms, bool integer_encode,
-                          bool reserve_ttl_slot, FlatStore* store, bool free_only) {
+                          bool reserve_ttl_slot, FlatStore* store) {
     int64_t integer = 0;
     if (integer_encode && parse_i64(value, integer))
         return kvobj_new_int(key, integer, expire_at_ms, reserve_ttl_slot);
-    if (store && free_only)
-        return store->make_fit_string(key, value, expire_at_ms, reserve_ttl_slot, false, true);
     return store ? store->make_set_string(key, value, expire_at_ms, reserve_ttl_slot)
                  : kvobj_new_string(key, value, expire_at_ms, reserve_ttl_slot);
 }
@@ -352,12 +351,7 @@ KvObj* xshard_make_atomic_string(Shard& shard, Slice key, Slice value, int64_t e
         void* memory = shard.store().atomic_acquire_value_block(allocation);
         return kvobj_init_int(memory, key, integer, expire_at_ms, reserve_ttl_slot);
     }
-    if (value.n > kEmbedThreshold)
-        return shard.store().make_fit_string(key, value, expire_at_ms, reserve_ttl_slot, true);
-    const size_t allocation =
-        good_size(kvobj_alloc_size(key.identity(), value.n, has_ttl_slot, Enc::Raw));
-    void* memory = shard.store().atomic_acquire_value_block(allocation);
-    return kvobj_init_raw_string(memory, key, value, expire_at_ms, reserve_ttl_slot);
+    return shard.store().make_set_string(key, value, expire_at_ms, reserve_ttl_slot, true);
 }
 
 // tomo:: linkage: every type family replies this exact text on admission failure.
@@ -388,9 +382,7 @@ void reply_string_bulk(Op& op, const KvObj* o) {
 // borrow protocol to mutation replies would turn a string-only fast path into collection policy.
 template <bool kNotify, bool kAllowBorrow = true>
 void cmd_get(Shard& sh, Op& op) {
-    // Keep this small accessor at the call site: the larger armed string unit
-    // otherwise outlines Op::key here. This is its exact argc/argv expression.
-    KvObj* o = sh.store_find_read<kNotify>(op.hash, op.argc() > 1 ? op.arg(1) : Slice{});
+    KvObj* o = sh.store_find_read<kNotify>(op.hash, op.key());
     if (!o) {
         reply_null(op.sink(), op.resp3());
         return;
@@ -543,7 +535,6 @@ void cmd_set(Shard& sh, Op& op) {
         notify_record(sh, op, NOTIFY_STRING, NotifyEventId::Set, op.key());
         if (options.expire_kind != ExpireKind::None)
             notify_record(sh, op, NOTIFY_GENERIC, NotifyEventId::Expire, op.key());
-        if (expire >= 0 && expire < sh.now_ms()) notify_elapsed_set(sh, op, op.key());
     }
     if (!options.get) reply_ok(op.sink());
 }
@@ -804,7 +795,24 @@ void cmd_getrange(Shard& sh, Op& op) {
         reply_emptystr(op.sink());
         return;
     }
-    reply_bulk(op.sink(), Slice(value.p + start, static_cast<uint32_t>(end - start + 1)));
+    const auto n = static_cast<uint32_t>(end - start + 1);
+    const auto kind = slices::sized(slices::ReplyRow, slices::kLine, 1);
+    if (!o->is_int() && collection_yielding(op, kind, slices::lines(n)))
+        if (auto bytes = pin_bytes(sh, value)) {
+            reply_bulk_header(op.sink(), n);
+            return yield_work(op, kind, reply_long_bytes(op, std::move(bytes), start, n));
+        }
+    reply_bulk(op.sink(), Slice(value.p + start, n));
+}
+
+// The caller already checked the write end. Between the old end and the change come zeros.
+template <bool kNotify>
+StoreResult replace_range(Shard& sh, Op& op, KvObj* o, Slice old, uint32_t length, uint32_t offset,
+                          Slice bytes) {
+    const int64_t expire = o ? sh.store().deadline(op.hash, o) : -1;
+    const bool ttl = o && o->has_ttl_slot();
+    return static_cast<StoreResult>(store_mutable_string(sh, op.key(), op.hash, old, length, expire,
+                                                         ttl, kNotify, offset, bytes));
 }
 
 template <bool kNotify>
@@ -858,19 +866,8 @@ void cmd_setrange(Shard& sh, Op& op) {
             return;
         }
     }
-    char* changed = static_cast<char*>(std::malloc(new_length));
-    if (!changed) {
-        reply_err(op.sink(), "ERR out of memory");
-        return;
-    }
-    std::memcpy(changed, old.p, old.n);
-    if (new_length > old.n) std::memset(changed + old.n, 0, new_length - old.n);
-    std::memcpy(changed + offset, op.arg(3).p, op.arg(3).n);
-    const int64_t expire = o ? sh.store().deadline(op.hash, o) : -1;
-    const StoreResult result = static_cast<StoreResult>(
-        store_mutable_string(sh, op.key(), op.hash, Slice(changed, new_length), expire,
-                             o && o->has_ttl_slot(), kNotify));
-    std::free(changed);
+    const StoreResult result = replace_range<kNotify>(sh, op, o, old, new_length,
+                                                      static_cast<uint32_t>(offset), op.arg(3));
     if (result != StoreResult::Stored) {
         reply_store_error(op, result);
         return;
@@ -920,21 +917,25 @@ void cmd_setbit(Shard& sh, Op& op) {
         return;
     }
 
-    char* changed = static_cast<char*>(std::malloc(new_length));
-    if (!changed) {
-        reply_err(op.sink(), "ERR out of memory");
-        return;
+    const auto current = byte < old.n ? static_cast<uint8_t>(old.p[byte]) : 0;
+    const char updated = static_cast<char>(bit_value ? current | mask : current & ~mask);
+    if (o && o->encoding() == Enc::Extern && sh.store().find_resident(op.hash, op.key()) == o) {
+        const auto status = sh.store().try_external_patch(op.hash, op.key(), Slice(&updated, 1),
+                                                          byte, new_length, true);
+        if (status == FlatStore::OverwriteResult::Updated) {
+            if constexpr (kNotify)
+                notify_record(sh, op, NOTIFY_STRING, NotifyEventId::Setbit, op.key());
+            reply_int(op.sink(), old_bit);
+            return;
+        }
+        if (status == FlatStore::OverwriteResult::MaxmemoryOom) {
+            reply_maxmemory_oom(op);
+            return;
+        }
     }
-    if (old.n) std::memcpy(changed, old.p, old.n);
-    if (new_length > old.n) std::memset(changed + old.n, 0, new_length - old.n);
-    uint8_t& selected = reinterpret_cast<uint8_t*>(changed)[byte];
-    selected =
-        bit_value ? static_cast<uint8_t>(selected | mask) : static_cast<uint8_t>(selected & ~mask);
-    const int64_t expire = o ? sh.store().deadline(op.hash, o) : -1;
-    const StoreResult result = static_cast<StoreResult>(
-        store_mutable_string(sh, op.key(), op.hash, Slice(changed, new_length), expire,
-                             o && o->has_ttl_slot(), kNotify));
-    std::free(changed);
+
+    const StoreResult result =
+        replace_range<kNotify>(sh, op, o, old, new_length, byte, Slice(&updated, 1));
     if (result != StoreResult::Stored) {
         reply_store_error(op, result);
         return;
@@ -967,19 +968,6 @@ void cmd_getbit(Shard& sh, Op& op) {
     reply_int(op.sink(), set ? 1 : 0);
 }
 
-uint64_t bitmap_popcount(const uint8_t* bytes, size_t length) {
-    uint64_t count = 0;
-    while (length >= sizeof(uint64_t)) {
-        uint64_t word;
-        std::memcpy(&word, bytes, sizeof(word));
-        count += static_cast<uint64_t>(__builtin_popcountll(word));
-        bytes += sizeof(word);
-        length -= sizeof(word);
-    }
-    while (length--) count += static_cast<uint64_t>(__builtin_popcount(*bytes++));
-    return count;
-}
-
 bool parse_bitmap_unit(Op& op, Slice unit, bool& bits) {
     if (eq_icase(unit, "bit"))
         bits = true;
@@ -993,10 +981,10 @@ bool parse_bitmap_unit(Op& op, Slice unit, bool& bits) {
 }
 
 [[gnu::cold]] [[gnu::noinline]] void start_bitcount_yield(Shard& sh, Op& op, Slice value, KvObj* o,
-                          bool ranged, int64_t start, int64_t end, bool bit_unit) {
-    long_yield_hook.start(long_yield_hook.context, sh, op, value.p, value.n,
-                          ranged ? start : 0, ranged ? end : int64_t(value.n) - 1,
-                          bit_unit, o->is_int());
+                                                          bool ranged, int64_t start, int64_t end,
+                                                          bool bit_unit) {
+    long_yield_hook.start(long_yield_hook.context, sh, op, value.p, value.n, ranged ? start : 0,
+                          ranged ? end : int64_t(value.n) - 1, bit_unit, o->is_int());
 }
 
 template <bool kNotify>
@@ -1032,8 +1020,8 @@ void cmd_bitcount(Shard& sh, Op& op) {
         return;
     }
     if (!ranged) {
-        reply_int(op.sink(), static_cast<long long>(bitmap_popcount(
-                                 reinterpret_cast<const uint8_t*>(value.p), value.n)));
+        reply_int(op.sink(), static_cast<long long>(
+                                 count_bits(reinterpret_cast<const uint8_t*>(value.p), value.n)));
         return;
     }
 
@@ -1054,8 +1042,8 @@ void cmd_bitcount(Shard& sh, Op& op) {
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(value.p);
     if (!bit_unit) {
-        reply_int(op.sink(), static_cast<long long>(bitmap_popcount(
-                                 bytes + start, static_cast<size_t>(end - start + 1))));
+        reply_int(op.sink(), static_cast<long long>(
+                                 count_bits(bytes + start, static_cast<size_t>(end - start + 1))));
         return;
     }
 
@@ -1071,33 +1059,54 @@ void cmd_bitcount(Shard& sh, Op& op) {
         count += static_cast<uint64_t>(
             __builtin_popcount(static_cast<unsigned>(bytes[first_byte] & first_mask)));
         if (last_byte > first_byte + 1)
-            count += bitmap_popcount(bytes + first_byte + 1,
-                                     static_cast<size_t>(last_byte - first_byte - 1));
+            count +=
+                count_bits(bytes + first_byte + 1, static_cast<size_t>(last_byte - first_byte - 1));
         count += static_cast<uint64_t>(
             __builtin_popcount(static_cast<unsigned>(bytes[last_byte] & last_mask)));
     }
     reply_int(op.sink(), static_cast<long long>(count));
 }
 
-int64_t bitmap_find_bit(const uint8_t* bytes, uint64_t start, uint64_t end, bool wanted) {
-    uint64_t pos = start;
-    while (pos <= end && (pos & 7)) {
-        if (((bytes[pos >> 3] >> (7 - (pos & 7))) & 1u) == wanted) return static_cast<int64_t>(pos);
-        pos++;
-    }
-    while (pos + 7 <= end) {
-        const uint8_t byte = bytes[pos >> 3];
-        if ((wanted && byte != 0) || (!wanted && byte != 0xff)) {
-            for (uint32_t bit = 0; bit < 8; bit++)
-                if (((byte >> (7 - bit)) & 1u) == wanted) return static_cast<int64_t>(pos + bit);
-        }
-        pos += 8;
-    }
+// The first bit with this value from `pos` to `end`, eight bytes at a time and at most `words` of them.
+// True: `pos` is it. False: `pos` is where to go on, behind `end` when there is none.
+bool bitmap_find_some(const uint8_t* bytes, uint64_t& pos, uint64_t end, bool wanted,
+                      uint64_t words) {
+    const uint64_t skip = wanted ? 0 : ~uint64_t{0};
     while (pos <= end) {
-        if (((bytes[pos >> 3] >> (7 - (pos & 7))) & 1u) == wanted) return static_cast<int64_t>(pos);
-        pos++;
+        if (pos % 8 == 0 && pos + 63 <= end) {
+            for (; words && pos + 63 <= end; --words, pos += 64) {
+                uint64_t word;
+                std::memcpy(&word, bytes + pos / 8, sizeof(word));
+                if (word == skip) continue;
+                pos += std::countl_zero(
+                    __builtin_bswap64(word ^ skip));  // bit 0 is the top one of byte 0
+                return true;
+            }
+            if (!words) return false;
+            continue;
+        }
+        if (((bytes[pos >> 3] >> (7 - (pos & 7))) & 1u) == wanted) return true;
+        ++pos;
     }
-    return -1;
+    return false;
+}
+
+LongWork long_bitpos(Op& op, PinnedBytesPtr bytes, uint64_t pos, uint64_t end, bool wanted,
+                     int64_t none) {
+    uint64_t left = co_await slices::BitSearch;  // lines of 64 bytes
+    bool found = false;
+    while (!found && pos <= end) {
+        const uint64_t words =
+            std::min<uint64_t>(left, UINT32_MAX) * (slices::kLine / sizeof(uint64_t));
+        const uint64_t at = pos / 8;  // the first byte of this run; `here` counts bits from there
+        const auto run = bytes->run(at, std::min(words * sizeof(uint64_t), end / 8 + 1 - at));
+        uint64_t here = pos % 8;
+        found = bitmap_find_some(reinterpret_cast<const uint8_t*>(run.p), here,
+                                 std::min(end - at * 8, run.n * 8 - 1), wanted, words);
+        pos = at * 8 + here;
+        left = co_await Units{slices::lines(here / 8 + 1)};
+    }
+    reply_int(op.sink(), found ? static_cast<int64_t>(pos) : none);
 }
 
 template <bool kNotify>
@@ -1109,6 +1118,10 @@ void cmd_bitpos(Shard& sh, Op& op) {
     }
     if (bit != 0 && bit != 1) {
         reply_err(op.sink(), "ERR The bit argument must be 1 or 0.");
+        return;
+    }
+    if (op.argc() > 6) {
+        reply_syntax(op.sink());
         return;
     }
 
@@ -1163,10 +1176,17 @@ void cmd_bitpos(Shard& sh, Op& op) {
         bit_unit ? static_cast<uint64_t>(start) : static_cast<uint64_t>(start) * 8;
     const uint64_t last_bit =
         bit_unit ? static_cast<uint64_t>(end) : static_cast<uint64_t>(end) * 8 + 7;
-    int64_t position =
-        bitmap_find_bit(reinterpret_cast<const uint8_t*>(value.p), first_bit, last_bit, bit != 0);
-    if (position == -1 && bit == 0 && !end_given) position = static_cast<int64_t>(value.n) * 8;
-    reply_int(op.sink(), position);
+    const int64_t none = bit == 0 && !end_given ? static_cast<int64_t>(value.n) * 8 : -1;
+    if (!o->is_int() &&
+        collection_yielding(op, slices::BitSearch, slices::lines((last_bit - first_bit) / 8 + 1)))
+        if (auto bytes = pin_bytes(sh, value))
+            return yield_work(
+                op, slices::BitSearch,
+                long_bitpos(op, std::move(bytes), first_bit, last_bit, bit != 0, none));
+    uint64_t pos = first_bit;
+    const bool found = bitmap_find_some(reinterpret_cast<const uint8_t*>(value.p), pos, last_bit,
+                                        bit != 0, UINT64_MAX);
+    reply_int(op.sink(), found ? static_cast<int64_t>(pos) : none);
 }
 
 template <bool kNotify>
@@ -1251,15 +1271,14 @@ void incr_decr(Shard& sh, Op& op, int64_t increment) {
         return;
     }
     FlatStore::OverwriteResult published = FlatStore::OverwriteResult::NotPossible;
-    if (o && (!sh.store().read_local_enabled() || o->int_word_aligned()) &&
-        !sh.word_publish_has_claims())
+    if (o && !sh.store().read_local_enabled() && !sh.word_publish_has_claims())
         published = sh.store().try_publish_int(op.hash, o, value);
     const StoreResult result = published == FlatStore::OverwriteResult::Updated
                                    ? StoreResult::Stored
                                : published == FlatStore::OverwriteResult::MaxmemoryOom
                                    ? StoreResult::MaxmemoryOom
-                                   : store_integer_for<kNotify>(sh, op.key(), op.hash, value, expire,
-                                                               o && o->has_ttl_slot());
+                                   : store_integer_for<kNotify>(sh, op.key(), op.hash, value,
+                                                                expire, o && o->has_ttl_slot());
     if (result != StoreResult::Stored) {
         reply_store_error(op, result);
         return;
@@ -1420,6 +1439,41 @@ void cmd_pfadd(Shard& sh, Op& op) {
     reply_int(op.sink(), 1);
 }
 
+// Keep the count in the value, as Redis does; a watcher of the key sees that as a change.
+// It is optional: never evict a key for it, and never write through a historical cut, a foreign
+// proposal or a speculative read, nor past a save that has not copied the key yet. The save is asked
+// here, for every way that leads to this write: in strict order PFCOUNT inside EXEC is a read, and
+// nobody asked for it. The key was then missing in the file.
+void pfcount_refresh(Shard& sh, uint64_t hash, Slice key, const KvObj* object,
+                     uint64_t cardinality) {
+    auto& store = sh.store();
+    if (store.find_resident(hash, key) != object ||
+        !store.atomic_read_owns_value(hash, key, object) ||
+        store.snapshot_prepare_write(hash, key) != FlatStore::SnapshotWriteResult::Ready)
+        return;
+    KvObjRawReadBuffer raw;
+    const Slice current = kvobj_string_value(object, raw);
+    std::string image;
+    try {
+        image.assign(current.p, current.n);
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    hll::set_cached_count(image, cardinality);
+    auto* replacement = store.make_set_string(key, Slice(image), store.deadline(hash, object),
+                                              object->has_ttl_slot());
+    if (!replacement) return;
+    replacement->set_eviction_meta(object->eviction_meta());
+    const auto policy = store.script_suspend_eviction();
+    const auto result = store.insert(hash, replacement);
+    store.script_restore_eviction(policy);
+    if (result != FlatStore::InsertResult::Inserted) {
+        store.discard_set_value(replacement);
+        return;
+    }
+    watch_record_modified(sh, key);
+}
+
 template <bool kNotify>
 void cmd_pfcount(Shard& sh, Op& op) {
     // Multi-key PFCOUNT is intercepted by SCATTER-V2 before dispatch. Keeping this handler strictly
@@ -1448,30 +1502,14 @@ void cmd_pfcount(Shard& sh, Op& op) {
         return;
     }
 #if TOMO_STRICT_BUILD
-    // A cut can resolve an older committed HLL while a newer version awaits M.
-    // Cache publication would replace that newer value with the old image.
-    // PFCOUNT is not an NB writer; leave versioned images immutable instead.
-    {
-        reply_int(op.sink(), static_cast<long long>(cardinality));
-        return;
-    }
+    // A read that can still be refused must change nothing. It leaves a note, and the owner writes
+    // the count back when the read is accepted (pfcount_refresh_accepted).
+    if (order::read_collect && order::read_collect->recording) {
+        order::read_collect->note_cardinality(op.hash, op.key(), object, cardinality,
+                                              sh.store().strict_key_mark(op.hash));
+    } else
 #endif
-    std::string image;
-    try {
-        image.assign(current.p, current.n);
-    } catch (const std::bad_alloc&) {
-        reply_err(op.sink(), "ERR out of memory");
-        return;
-    }
-    hll::set_cached_count(image, cardinality);
-    const StoreResult stored = store_string_for<kNotify>(
-        sh, op.key(), op.hash, Slice(image.data(), static_cast<uint32_t>(image.size())),
-        sh.store().deadline(op.hash, object), false, object->has_ttl_slot());
-    if (stored != StoreResult::Stored) {
-        reply_store_error(op, stored);
-        return;
-    }
-    watch_record_modified(sh, op.key());
+        pfcount_refresh(sh, op.hash, op.key(), object, cardinality);
     reply_int(op.sink(), static_cast<long long>(cardinality));
 }
 
@@ -1685,8 +1723,10 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"SET", 3, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_set, 1, 1, 1)},
     {"APPEND", 3, 3, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_append, 1, 1, 1)},
     {"STRLEN", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_strlen, 1, 1, 1)},
-    {"GETRANGE", 4, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_getrange, 1, 1, 1)},
-    {"SUBSTR", 4, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_getrange, 1, 1, 1)},
+    {"GETRANGE", 4, 4, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_getrange, 1, 1, 1)},
+    {"SUBSTR", 4, 4, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_getrange, 1, 1, 1)},
     {"SETRANGE", 4, 4, CmdFlags::Write | CmdFlags::DenyOom,
      TOMO_HANDLER_PAIR(cmd_setrange, 1, 1, 1)},
     {"SETBIT", 4, 4, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_setbit, 1, 1, 1)},
@@ -1694,8 +1734,10 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"BITFIELD", 2, -1, CmdFlags::Write | CmdFlags::DenyOom, cmd_bitfield, 1, 1, 1,
      cmd_bitfield_notify},
     {"BITFIELD_RO", 2, -1, CmdFlags::Readonly, cmd_bitfield_ro, 1, 1, 1, cmd_bitfield_ro_notify},
-    {"BITCOUNT", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible, TOMO_HANDLER_PAIR(cmd_bitcount, 1, 1, 1)},
-    {"BITPOS", 3, 6, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_bitpos, 1, 1, 1)},
+    {"BITCOUNT", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible,
+     TOMO_HANDLER_PAIR(cmd_bitcount, 1, 1, 1)},
+    {"BITPOS", 3, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_bitpos, 1, 1, 1)},
     {"BITOP", 4, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard, cmd_xshard_only, 2,
      -1, 1},
     {"GETSET", 3, 3, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_getset, 1, 1, 1)},
@@ -1739,7 +1781,7 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"EXPIRETIME", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_expiretime, 1, 1, 1)},
     {"PEXPIRETIME", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_pexpiretime, 1, 1, 1)},
     {"TYPE", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_type, 1, 1, 1)},
-    {"DUMP", 2, 2, CmdFlags::Readonly, cmd_dump, 1, 1, 1, cmd_dump_notify},
+    {"DUMP", 2, 2, CmdFlags::Readonly | CmdFlags::Pausable, cmd_dump, 1, 1, 1, cmd_dump_notify},
     {"RESTORE", 4, -1, CmdFlags::Write | CmdFlags::DenyOom, cmd_restore, 1, 1, 1,
      cmd_restore_notify},
 };
@@ -1748,6 +1790,21 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
 #endif
 
 }  // namespace
+
+#if TOMO_STRICT_BUILD && !defined(TOMO_STRING_NOTIFY_TU) && !defined(TOMO_L4_PREBUILD_TU)
+// Runs on the owner after the read was accepted. A key that changed since is left alone: that
+// change already reached its watchers.
+void pfcount_refresh_accepted(Shard& shard, const order::ReadCollect& read) {
+    auto& store = shard.store();
+    if (read.store != &store) return;
+    for (const auto& seen : read.cardinalities) {
+        const Slice key(seen.key.data(), seen.key.size(), seen.ns);
+        const auto* object = static_cast<const KvObj*>(seen.value);
+        if (store.strict_key_mark(seen.hash) == seen.mark)
+            pfcount_refresh(shard, seen.hash, key, object, seen.count);
+    }
+}
+#endif
 
 #ifndef TOMO_L4_PREBUILD_TU
 #ifdef TOMO_STRING_NOTIFY_TU
@@ -1794,7 +1851,8 @@ SnapshotHookStatus string_snapshot_read(SnapshotSaveCursor& cursor, uint8_t* des
 }
 
 SnapshotHookStatus string_snapshot_load(Slice key, uint8_t encoding, int64_t expire_at_ms,
-                                        Slice payload, const TypeLimits&, KvObj*& result) {
+                                        Slice payload, const TypeLimits&, int64_t,
+                                        KvObj*& result) {
     result = nullptr;
     const Enc enc = static_cast<Enc>(encoding);
     if (enc == Enc::Int) {

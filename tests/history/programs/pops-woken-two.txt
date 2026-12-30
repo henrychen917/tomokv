@@ -1,0 +1,8 @@
+# Two clients wait at two keys, the other way round, while a transaction, a COPY and single pushes fill them.
+# modes: default strict readlocal reorder one-db epoll
+# tries: 1500
+place 0:0 1:0 2:0
+start RPUSH k2 11 12
+c1 +0 BLPOP k0 k1 0 ; BLPOP k0 k1 0
+c3 +0 BLPOP k1 k0 0 ; BLPOP k1 k0 0
+c2 +40/3 MULTI ; RPUSH k1 14 ; COPY k2 k0 ; EXEC ; RPUSH k1 15

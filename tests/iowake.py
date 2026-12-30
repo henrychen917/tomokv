@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""iowake directed witnesses for the round-5 bounded-queue wake audit (2026-11-04).
+"""iowake directed witnesses for the bounded-queue wake tests.
 
 Each leg boots its own server on --cores/--port, asserts exact replies and bounds the latency of
 the operation that the missing wake delays well below the 50 ms idle-park rescue, so a lost wake
@@ -51,10 +51,8 @@ class Boot:
         self.directory = directory
         flags = ['--bind', '127.0.0.1', '--port', str(self.port), '--dir', str(directory.resolve()),
                  '--save', '', '--enable-debug-command', 'yes', '--shards', '16',
-                 '--net-io', engine, '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
-        if mode == '2s':
-            flags += ['--thread-mode', '2s', '--ratio', '6:2']
-        elif mode == '1s':
+                 '--net-io', engine, '--key-lb', '0', '--client-lb', '0']
+        if mode == '1s':
             flags += ['--thread-mode', 'fused', '--read-local', '1']
         elif mode == '1s-r7':
             flags += ['--thread-mode', 'fused', '--read-local', '0', '--reorder', '1']
@@ -371,14 +369,20 @@ def gated_write(c, pusher, probe, command, expected, bound_ms, label):
         assert time.monotonic() - began < 30, f'{label}: the write never replied'
     reply = pusher.read()
     elapsed = (time.monotonic() - began) * 1000
-    after = info_fields(c, 'persistence')
     assert reply == expected, (label, 'reply', reply, expected)
-    grew = int(after['aof_current_size']) - int(before['aof_current_size'])
+    # The reply does not wait for the file. The record does get there.
+    while True:
+        after = info_fields(c, 'persistence')
+        grew = int(after['aof_current_size']) - int(before['aof_current_size'])
+        if grew >= MiB or time.monotonic() - began > 30:
+            break
+        time.sleep(.005)
     waits = int(after['aof_send_gate_waits']) - int(before['aof_send_gate_waits'])
-    # Anti-vacuity: a multi-frame record, an open window and a gate that held the probe.
+    # Anti-vacuity: a multi-frame record and an open window. Under everysec the default engine
+    # holds no reply for the log. (The probe used to be held by a gate over the whole IO.)
     assert grew >= MiB, (label, 'record was not larger than one frame', grew)
     assert pings >= 10, (label, 'the write window closed before the probe ran', pings)
-    assert waits >= 1, (label, 'no reply waited on the AOF gate', waits)
+    assert waits == 0, (label, 'a reply waited on the AOF gate under everysec', waits)
     return dict(write_ms=round(elapsed, 2), pings=pings, worst_ping_ms=round(worst, 2),
                 aof_bytes=grew, gate_waits=waits)
 
@@ -588,7 +592,7 @@ def main():
     a.output.mkdir(parents=True, exist_ok=False)
     if a.case == 'tls':
         tlslib.generate(str(a.output / 'certs'))
-    modes = a.modes or (['2s', '1s', '1s-r7'] if a.case == 'tls' else ['2s', '1s'])
+    modes = a.modes or (['1s', '1s-r7'] if a.case == 'tls' else ['1s'])
     rows = []
     for mode in modes:
         for engine in a.engines:

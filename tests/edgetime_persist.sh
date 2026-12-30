@@ -9,7 +9,7 @@ BIN="${1:-./build/tomokv}"
 PORT="${2:-7412}"
 CPUS="${3:-32-37}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CLI="${CLI:-/tmp/claude-1000/redis74/src/redis-cli}"
+CLI="${CLI:-/opt/redis74/src/redis-cli}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/edgetime-persist.XXXXXX")"
 PID=""
 FAILED=0
@@ -25,7 +25,7 @@ boot() {
     echo "GUARD: port $PORT already has a listener"
     exit 1
   fi
-  taskset -c "$CPUS" "$BIN" --databases 1 --port "$PORT" --bind 127.0.0.1 --shards 16 --ratio 2:4 \
+  taskset -c "$CPUS" "$BIN" --databases 1 --port "$PORT" --bind 127.0.0.1 --shards 16 --thread-mode fused \
     --atomic 1 --enable-debug-command yes --protected-mode no "$@" \
     >>"$WORK/server.log" 2>&1 &
   for _ in $(seq 1 100); do

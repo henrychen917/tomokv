@@ -20,6 +20,12 @@ FIXOBJ := $(MDBQSBR_SRC:%.cc=$(FIXROOT)/%.o) $(LUA_HELPER_SRC:%.c=$(FIXROOT)/%.o
 .PHONY: strictplumb-fixture
 strictplumb-fixture: $(FIXROOT)/unit
 strictplumb-atomic: $(FIXROOT)/atomic-unit
+# Run the owner schedules independently of the other core concurrency fixtures.
+.PHONY: strictplumb-poll
+strictplumb-poll: $(FIXROOT)/strict5poll-unit
+	$< strict5poll
+$(FIXROOT)/strict5poll-unit: tests/core_concurrency_unit.cc tests/strict3gate_checks.inc tests/strict5poll_checks.inc $(FIXOBJ)
+	$(CXX) $(FIXFLAGS) -DTOMO_STRICT5POLL_ONLY $< $(FIXOBJ) -o $@ $(LDLIBS) -lm
 $(FIXROOT)/tests/core_concurrency_unit.o: $(wildcard tests/*checks.inc)
 $(FIXROOT)/tests/atomic_survivors_unit.o: $(wildcard tests/*checks.inc) src/cmd/xshard.cc
 $(FIXROOT)/src/cmd/scripting.o: $(wildcard third_party/lua/*)

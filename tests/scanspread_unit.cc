@@ -1,6 +1,7 @@
 #include "src/core/server.h"
 #include "src/core/scan_spread.h"
 #include "src/cmd/long_yield.h"
+#include <algorithm>
 #include <set>
 #include <string>
 #include <cstdio>
@@ -27,14 +28,12 @@ static Result step(Server& server, uint64_t cursor, unsigned count, uint8_t db =
     }
 #endif
 #ifdef SCANSPREAD_SPLIT_NEGATIVE
-    if (!cursor && server.thread_mode() == ThreadMode::Split) {
+    if (!cursor && server.thread_mode() == ThreadMode::Fused) {
         const auto start = uint32_t(connection ? (connection - 1) % server.nshards()
                                               : server.scan_spread_stats(worker).sequence++ % server.nshards());
         op.hash = ScanCursor{start, start, 0, true}.encode(); op.shard = start;
     }
 #endif
-    if (!cursor && server.thread_mode() == ThreadMode::Split)
-        require(op.hash == 0 && op.shard == 0, "split starts remain untagged shard zero");
     const auto shard = uint32_t(op.shard);
     unsigned slices = 0;
     long_yield_hook.scan_op = scan_test_limit ? &op : nullptr;
@@ -56,8 +55,9 @@ static Result step(Server& server, uint64_t cursor, unsigned count, uint8_t db =
     };
     op.spec->handler(server.shard(shard), op);
     long_yield_hook = {};
+    // A shard that holds nothing of the database is passed before any slice.
     if (scan_test_limit && count > scan_test_limit)
-        require(slices > 0, "sliced mechanism fired");
+        require(slices > 0 || !server.shard(shard).store().owner_database_keys(db), "sliced mechanism fired");
     std::string reply(op.reply.data(), op.reply.size());
     size_t p = 0;
     auto line = [&]() { auto e = reply.find("\r\n", p); require(e != std::string::npos, "RESP line");
@@ -100,11 +100,11 @@ static std::set<std::string> walk(Server& s, unsigned count, bool churn, uint8_t
 }
 int main() {
     require(command_registry_init(false), "registry");
-    for (auto mode : {ThreadMode::Fused, ThreadMode::Split})
+    for (auto mode : {ThreadMode::Fused})
     for (unsigned shards : {1u, 2u, 16u, 32u}) {
         Config cfg; cfg.thread_mode = mode; cfg.shards = shards; cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 2;
-        cfg.even_ifid = cfg.even_ex = mode == ThreadMode::Split ? 2 : 0;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.enable_debug_command = DebugCommandMode::Yes;
         cfg.save.clear(); cfg.slowlog_log_slower_than = -1;
         Server server; require(server.prepare_boot(cfg) && server.init(cfg), "serverless init");
@@ -122,7 +122,8 @@ int main() {
                                  "SCRIPT-WAVE", "EXEC-WAVE", "SCAN-SPREAD"})
             for (const char* value : {"0", "1", "5", "8", "64"})
                 require(render({"DEBUG", word, value}) ==
-                    "-ERR unknown subcommand or wrong number of arguments for 'debug' command\r\n",
+                    std::string("-ERR unknown subcommand or wrong number of arguments for '") + word +
+                        "'. Try DEBUG HELP.\r\n",
                     "removed controls use ordinary unknown-subcommand error");
 
         const bool fused = mode == ThreadMode::Fused;
@@ -146,9 +147,21 @@ int main() {
                     } while (cursor);
                     return result;
                 };
-                auto expected_replies = replies(0);
-                for (unsigned quantum : {1u,3u,8u})
-                    require(replies(quantum) == expected_replies, "sliced and unsliced tagged/legacy replies");
+                // COUNT is a number of keys. A call in slices walks until it has examined them
+                // or its shard ends; a call in one step also stops after ten homes per key asked
+                // for. The size of a slice never shows: every quantum gives the same pages. Where
+                // ten homes per key cover a shard's whole table (COUNT 1000 here), one step
+                // gives those pages too; with a smaller COUNT it gives more and shorter ones.
+                const auto unsliced = replies(0), sliced = replies(1);
+                for (unsigned quantum : {3u,8u})
+                    require(replies(quantum) == (count > quantum ? sliced : unsliced),
+                            "pages do not depend on the quantum");
+                if (count == 1000) require(sliced == unsliced, "sliced and unsliced tagged/legacy replies");
+                require(sliced.size() <= unsliced.size(), "one step never walks further than slices");
+                std::vector<std::string> one, all;
+                for (const auto& page : unsliced) one.insert(one.end(), page.second.begin(), page.second.end());
+                for (const auto& page : sliced) all.insert(all.end(), page.second.begin(), page.second.end());
+                require(one == all, "the same keys in the same order, paged differently");
             }
         // Re-run the spread lane's coverage and distribution with slicing armed.
         scan_test_limit = 1;
@@ -221,16 +234,24 @@ int main() {
             for (bool tagged : {false,true}) for (unsigned count : {3u,7u,31u}) {
                 uint64_t cursor = ScanCursor{0,0,0,tagged}.encode();
                 do {
-                    scan_test_limit = 0;
+                    // From the same cursor: slices of one home and of two give the same page, and
+                    // one step gives its beginning (all of it while ten homes per key suffice).
+                    scan_test_limit = 1;
                     server.scan_spread_stats(0).sequence = 0;
                     auto expected_step = step(server,cursor,count);
-                    for (unsigned quantum : {1u,2u}) {
-                        scan_test_limit = quantum;
-                        server.scan_spread_stats(0).sequence = 0;
-                        auto actual = step(server,cursor,count);
-                        require(actual.cursor == expected_step.cursor && actual.keys == expected_step.keys,
-                                "dense/rehash exact step budgets");
-                    }
+                    scan_test_limit = 2;
+                    server.scan_spread_stats(0).sequence = 0;
+                    auto actual = step(server,cursor,count);
+                    require(actual.cursor == expected_step.cursor && actual.keys == expected_step.keys,
+                            "dense/rehash exact step budgets");
+                    scan_test_limit = 0;
+                    server.scan_spread_stats(0).sequence = 0;
+                    auto one = step(server,cursor,count);
+                    require(one.keys.size() <= expected_step.keys.size() &&
+                            std::equal(one.keys.begin(),one.keys.end(),expected_step.keys.begin()),
+                            "one step is the beginning of the sliced page");
+                    require(one.keys.size() < expected_step.keys.size() || one.cursor == expected_step.cursor ||
+                            one.keys.size() < count, "one step ends early only by its homes");
                     cursor = expected_step.cursor;
                 } while (cursor && ScanCursor::decode(cursor).shard == 0);
             }

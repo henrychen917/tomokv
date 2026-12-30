@@ -153,19 +153,36 @@ def memory_peak(c):
     print("monotonic object-memory high-water mark")
     c.cmd("FLUSHALL")
     c.cmd("CONFIG", "RESETSTAT")
-    base = info(c, "memory")
-    c.cmd("SET", "ifx:peak", "x" * 512000)
-    high = info(c, "memory")
-    c.cmd("DEL", "ifx:peak")
-    low = info(c, "memory")
+    # The upkeep gives back tables and calendars of earlier keys step by step. Start after that.
+    base, same = info(c, "memory"), 0
+    for _ in range(100):
+        time.sleep(0.02)
+        last, base = base, info(c, "memory")
+        same = same + 1 if base["used_memory"] == last["used_memory"] else 0
+        if same == 5:
+            break
+    # A step of it can still come between two looks. It ends by itself, a wrong charge does not.
+    for _ in range(10):
+        c.cmd("SET", "ifx:peak", "x" * 512000)
+        high = info(c, "memory")
+        c.cmd("DEL", "ifx:peak")
+        low = info(c, "memory")
+        overhead = [as_int(m, "used_memory") - as_int(m, "used_memory_dataset") for m in (base, high)]
+        if overhead[1] - overhead[0] == 12:
+            break
+        c.cmd("CONFIG", "RESETSTAT")
+        time.sleep(0.2)
+        base = info(c, "memory")
     base_used = as_int(base, "used_memory")
     high_used = as_int(high, "used_memory")
     high_dataset = as_int(high, "used_memory_dataset")
+    # Tables and deadline calendars that earlier keys left behind are overhead as well.
+    base_overhead = base_used - as_int(base, "used_memory_dataset")
     low_used = as_int(low, "used_memory")
     high_peak = as_int(high, "used_memory_peak")
     low_peak = as_int(low, "used_memory_peak")
     check("allocation changed measured memory", high_used, lambda value: value > base_used)
-    check("used memory includes slot overhead", high_used - high_dataset, 12)
+    check("used memory includes slot overhead", high_used - high_dataset - base_overhead, 12)
     check("delete lowered current memory", low_used, lambda value: value < high_used)
     check("peak observed allocation", high_peak, lambda value: value >= high_used)
     check("peak did not fall after delete", low_peak, lambda value: value >= high_peak)

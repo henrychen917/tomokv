@@ -10,12 +10,11 @@
 //     published algorithm; compatibility observations and provenance are in the decision log.
 //
 //   * PARSE. Redis does not have one float grammar, and which one applies depends on the argument:
-//       parse_double_strict()      getDoubleFromObject -- ZADD/ZINCRBY scores, WEIGHTS, GEO
+//       parse_double_strict()      getDoubleFromObject -- scores, WEIGHTS, GEO, numeric SORT
 //       parse_double_lenient()     zslParseRange's bare strtod -- every score RANGE bound
-//       parse_double_sortable()    that same strtod plus sortCommand's ERANGE test -- numeric SORT
 //       parse_long_double_strict() string2ld -- INCRBYFLOAT, HINCRBYFLOAT, blocking timeouts
 //     They differ on inputs clients really send: "" is an error to the first and 0.0 to the second,
-//     and a subnormal is a fine score but not a sortable element. All of them accept the
+//     and a nonzero subnormal is a valid score or SORT weight. All of them accept the
 //     hexadecimal spellings strtod accepts, because strtod is what redis calls.
 //
 // Definitions are header-only, with no fixed translation-unit include point. Nothing here is on
@@ -409,6 +408,39 @@ private:
     const char* text_;
 };
 
+// Canonical decimal, as Redis's string2ll: the only accepted spelling of a number is the one that
+// formatting it produces again. No leading '+', no leading zeroes, no negative zero.
+inline bool parse_canonical_i64(Slice s, int64_t& out) {
+    if (!s.n) return false;
+    uint32_t pos = 0;
+    bool negative = false;
+    if (s.p[pos] == '-') {
+        negative = true;
+        if (++pos == s.n) return false;
+    }
+    // Without this "LPOP key 05" popped five elements where redis rejects the argument outright.
+    if (s.p[pos] == '0') {
+        if (negative || pos + 1 != s.n) return false;
+        out = 0;
+        return true;
+    }
+    if (s.p[pos] < '1' || s.p[pos] > '9') return false;
+    uint64_t value = 0;
+    const uint64_t limit =
+        negative ? (uint64_t{1} << 63) : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    for (; pos < s.n; pos++) {
+        const char ch = s.p[pos];
+        if (ch < '0' || ch > '9') return false;
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (value > (limit - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    out = negative ? (value == (uint64_t{1} << 63) ? std::numeric_limits<int64_t>::min()
+                                                   : -static_cast<int64_t>(value))
+                   : static_cast<int64_t>(value);
+    return true;
+}
+
 // The redis getDoubleFromObject grammar (string2d), used wherever a double is a VALUE: ZADD and
 // ZINCRBY scores, ZUNIONSTORE weights, GEO coordinates, radii and box sides. Redis calls strtod
 // and then refuses the empty string, a leading space, trailing text, NaN, and ERANGE that produces
@@ -452,22 +484,6 @@ inline bool parse_double_lenient(Slice s, double& out) {
     char* end = nullptr;
     const double value = std::strtod(text, &end);
     if (*end != '\0' || std::isnan(value)) return false;
-    out = value;
-    return true;
-}
-
-// Numeric SORT: the same bare strtod, plus the ERANGE test sortCommand adds. That test is what
-// makes SORT refuse a subnormal -- "5e-324" is a perfectly good score but not a sortable element,
-// because glibc raises ERANGE for gradual underflow and redis does not distinguish that from an
-// overflow. Redis does not clear errno first, so a stale ERANGE can leak in from earlier work;
-// that part is not reproduced, because a leak is not a behaviour a client can rely on.
-inline bool parse_double_sortable(Slice s, double& out) {
-    const Terminated arg(s);
-    const char* text = arg.get();
-    errno = 0;
-    char* end = nullptr;
-    const double value = std::strtod(text, &end);
-    if (*end != '\0' || errno == ERANGE || std::isnan(value)) return false;
     out = value;
     return true;
 }

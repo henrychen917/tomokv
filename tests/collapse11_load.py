@@ -3,7 +3,7 @@
 keys from several connections. Every MSET writes ONE token to all of its keys; every MGET must
 return equal values (or all nils): a torn MGET is a violation. Every reply is type-checked.
 
-Recipes (TomoKV 1.1 stabilization, `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-collapse11.md`):
+Recipes (TomoKV 1.1 stabilization):
   * MVCC cleanup race after a shard move (thread-sanitizer server, --atomic 1, key-lb on):
       collapse11_load.py --port P --seconds 240 --conns 8 --keys 8 --pipeline 16 \
           --mget-frac 0.5 --del-frac 0.05 --exec-frac 0 --rotate 3

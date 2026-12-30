@@ -43,26 +43,45 @@ class AssertionChecks(unittest.TestCase):
 
     def test_hash_and_function(self):
         sites = amap.scan(ROOT)
-        self.assertEqual(len(sites), 33)
+        # Representation moved make_word to a hard abort (0x8b36eb41).
+        # E8 removed the percentage setter (0xe918e724). The deadline calendar and the flush
+        # index each check a link before they use it. The index of the keys of a database checks its
+        # size against the exact count wherever it changes or is used.
+        # The source inventory also sees the regression-only live count check at install_copy.
+        # EXEC packs its writes into units: a group that deletes has a slot for each unit, a slot that
+        # waits is never an absent one, a unit without a hold on its key carries no write, and only a
+        # whole group finds its intent placed. The row of a key leaves the table empty, and a walk of
+        # an index lists as many keys as it counted. An EXEC joins a line for a step only if it stands
+        # in none, and the line it joins belongs to its own shard.
+        self.assertEqual(len(sites), 51)
         self.assertEqual({s.id for s in sites}, {
-            0x8eaaa9d1, 0x9248e48d, 0xe22cc6bf, 0xbb239bd2, 0x824e77ca,
+            0x892c774f, 0xf3de7f9c, 0x84b38a73, 0x9248e48d, 0xe22cc6bf, 0xbb239bd2, 0x824e77ca,
             0xc19c4e83, 0xfb1fd85f, 0xa7817021, 0xa76723f6, 0xb91ad684,
             0x9f7faaf1, 0xedcd9184, 0xef3dd6f2, 0x919d052f, 0x8235cb69,
-            0xe918e724, 0x8b36eb41, 0x9c7472e5, 0xd58617aa, 0xb125b2cb,
+            0x9c7472e5, 0xd58617aa, 0xb125b2cb,
             0xe3abdf66, 0x93bbfc19, 0x838fb830, 0xd501e359,
-            0xc5fb3ada, 0xb3dbb727, 0x84f90dcf, 0x9fe534b3, 0xf57d1ae7, 0xccc0a600, 0xcd25a2b6, 0xa5040be3, 0x88c4814c})
+            0xc5fb3ada, 0xb3dbb727, 0x84f90dcf, 0x9fe534b3, 0xf57d1ae7, 0xccc0a600, 0xcd25a2b6, 0xa5040be3, 0x88c4814c,
+            0x9ccd9671, 0xea98e9fd,             0xb1ed74bb, 0x87245669,
+            0x848b181e, 0xedbf0fe3, 0xc0c400d2,
+            0xed48538c, 0xb8d4d9f7, 0x8a2f0491,
+            0xf3464b5f, 0xbafa239b, 0xadd3c917, 0xcaf34f6e, 0xd6dce548, 0xcdaf96fd,
+            0xbcc4145d, 0xdb8fc262})
         self.assertEqual({cpp.canonical_symbol(s.function) for s in sites}, {
             'tomo::FlatStore::storesize_replace', 'tomo::FlatStore::storesize_deadline',
-            'tomo::FlatStore::make_word', 'tomo::Shard::init',
-            'tomo::FlatStore::set_embed_budget', 'tomo::Shard::watch_finalize_queue',
-            'tomo::TxnWaiter::operator=', 'tomo::TxnWaiter::TxnWaiter',
+            'FlatStore::install_copy',
+            'tomo::FlatStore::index_key',             'tomo::FlatStore::index_moved', 'tomo::FlatStore::index_source_gone', 'tomo::FlatStore::see_slots',
+            'FlatStore::next_detached', 'tomo::FlatStore::flushed_key_gone', 'tomo::FlushMaps::next_detached',
+            'tomo::Shard::init',
+            'ExpireIndex::detach', 'ExpireIndex::erase', 'FlatStore::begin_flush', 'FlatStore::preserve_post',             'tomo::TxnWaiter::operator=', 'tomo::TxnWaiter::TxnWaiter',
             'tomo::TxnWaiter::~TxnWaiter', 'tomo::MultiOwnerRetryNode::~MultiOwnerRetryNode',
-            'tomo::TxnRetryQueues::link', 'tomo::TxnRetryQueues::unlink',
+            'tomo::TxnRetryQueues::link', 'tomo::TxnRetryQueues::unlink', 'tomo::TxnRetryQueues::stand',
             '(anonymous)::txn_unlink_waiter', '(anonymous)::txn_link_waiter',
             'tomo::Shard::watch_append_reservation', 'set_number_format',
             'json_next_string_token', 'mp_encode_double', 'mp_decode_to_lua_array',
             'mp_decode_to_lua_hash', 'mp_decode_to_lua_type',
-            'IoLoop::r7_parse_and_dispatch', 'tomo::IoLoop::parse_and_dispatch', 'tomo::IoLoop::r7_parse_and_dispatch', 'tomo::order::Iop::configure', 'tomo::order::Prefix::Prefix', 'tomo::order::assert_gate', 'tomo::order::assert_read_context', 'tomo::order::assert_retired'})
+            'IoLoop::r7_parse_and_dispatch', 'tomo::IoLoop::parse_and_dispatch', 'tomo::IoLoop::r7_parse_and_dispatch', 'tomo::order::Iop::configure', 'tomo::order::Prefix::Prefix', 'tomo::order::assert_gate', 'tomo::order::assert_read_context', 'tomo::order::assert_retired',
+            'tomo::(anonymous)::txn_group_pack', 'tomo::(anonymous)::txn_group_place', 'Shard::watch_place_unit',
+            'tomo::TxnKeyTable::erase', 'atomic_unit_pin', 'list_index_keys'})
         amap.verify(sites, ROOT, 'g++')
         self.assertEqual(amap.fnv(' a\t +\n b '), amap.fnv('a+b'))
         self.assertNotEqual(amap.fnv('a', 0), amap.fnv('a', 1))

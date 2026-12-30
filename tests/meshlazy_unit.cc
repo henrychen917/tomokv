@@ -44,7 +44,7 @@ int main() {
     std::vector<std::unique_ptr<ThreadCtx>> mesh;
     for (uint32_t i = 0; i < threads; ++i) {
         auto ctx = std::make_unique<ThreadCtx>();
-        ctx->init(i, Role::Ifid, threads, 0, 0);
+        ctx->init(i, Role::Ifid, threads, 0);
         require(ctx->init_task_inbox_local_fused(), "fused init");
         mesh.push_back(std::move(ctx));
     }

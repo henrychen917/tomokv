@@ -1,0 +1,7 @@
+# BLMPOP over keys of two workers looks at them at two moments.
+# modes: default strict
+# tries: 1500
+place 0:0 1:0
+start RPUSH k1 11
+c1 +0 BLMPOP 0 2 k0 k1 LEFT
+c2 +0 COPY k1 k0

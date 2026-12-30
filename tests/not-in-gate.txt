@@ -1,0 +1,294 @@
+# Tests that tests/gate.sh does not run, each with its reason (tests/inventory.py reads this list).
+# "PATTERN: reason", PATTERN a shell pattern on the names of `python3 tests/inventory.py --all`. A pattern that
+# fits no test, or only tests that the gate runs, is an error: take the line out when a test goes into the gate.
+# "By name" means: `make PROGRAM` or the script's own usage line.
+
+# ---- the same program again, built another way ----------------------------------------------------
+*-asan*: address sanitizer build of a program listed or run without it; by name after a change of its subject
+*-tsan*: thread sanitizer build of a program listed or run without it; by name after a change of its subject
+*-db0*: build with one database of a program that runs with several; by name
+v13-*-strict: strict engine build of a program that runs in the default engine; by name
+rl*-debug-unit: build with the debug checks of a program listed below
+
+# ---- programs that must fail or that hold the old code --------------------------------------------
+*negative*: a control: the unit with its rule taken out, which has to fail; run by its unit's make target
+*-control*: a control with the rule taken out, run by the make target of its unit
+*-pre-unit: the code before the change, kept to show that the unit notices it
+*-old-unit: the code before the change, kept to show that the unit notices it
+*-base: the code before the change, kept to show that the unit notices it
+*-no-fold: a control with the rule taken out, run by the make target of its unit
+v13-c1p-pre: the handoff before the change, kept to show that the unit notices it
+v13-d8*-starve: a control with the rule taken out, run by v13-d8-units
+atomhot-*-unit: controls of atomhot-unit with the rule taken out or forced
+execwait-*: the lost wake of 1.2 and its three controls; its target passes, by name
+ex-weave-*: controls of ex-weave-unit
+scriptbusy-*: the busy script of 1.2 and its controls; its target passes, by name
+scriptlimit-*: the script limit of 1.2 and its controls; its target passes, by name
+scanspread-*: the spread SCAN of 1.2 and its controls; its target passes, by name
+sendearly-*: the early send of 1.2, its first revision and its controls; its target passes, by name
+unitweave-*: the woven unit and its controls; its target passes, by name
+embedbudget-*: the embedding budget and its controls; its target passes, 77 s, by name
+embedfit-*: the fit of embedded values and its controls; its target passes, by name
+tornreg-*: the torn registration and its control; its target passes, by name
+rlfix5-scopes: compiles the scopes of the read-local rule; its target passes, by name
+
+# ---- programs that need an argument or a tool -------------------------------------------------------
+multidb-cost-unit: measures the instructions of one namespace case per run; needs the case as argument
+rlalloc-instruction-unit: needs valgrind's headers; rlalloc-unit covers the rule without them
+shutsave-unit: needs a case name; join, rewrite and retire pass; hang and hung-worker abort, as they should
+signalacct-core-unit: core_concurrency_unit with counters, needs a case name; the gate runs the cases as core_units
+wordpub-store-unit: needs a case name; tests/wordpub_negative.py builds its controls
+broaden-bench: a measurement, no check
+layout-placement: writes the layout report, no check
+meshlazy-inventory: writes the inventory of the mesh allocations, no check
+blockrace-uaf-unit: shows a use after free under the address sanitizer only; tools/blockrace.mk
+scriptkill-root-unit: a control: the rule for the root state of a script as it was; run by scriptkill-units
+v13-boot-config11: the configuration reader against 1.1, driven by tests/v13_boot_matrix.py
+v13-c3-native: built and measured by tests/v13_c3_native.py
+v13-c2-native: moves over real queues; by name; v13-c2-unit is in the gate
+v13-s1-native: the fair rounds over real queues; by name; v13-s2-units and v13-s3-units are in the gate
+v13-d-w5-native: the grace scan and IO publication of the log; by name
+v13-f1-climon: driven by tests/v13_f1_climon.py, one section per run
+v13-s3-trace: built by tests/v13_s3_trace.py from a private copy of the source
+v13-b5-live: CONFIG and MGET over the real owners without a listener; by name; v13-b5-policy is in the gate
+v13-const-debt: counts constants without a reason; make -f Makefile -f tests/v13_const.mk v13-debt-units
+handoffread-unit: driven by tests/handoffread_unit.py, one schedule per run
+
+# ---- programs that fail for a known reason (open) -----------------------------------------------------
+aclkeys-unit: open: 27 commands have key range -1 in the server and 0,0,0 in the table; its permission part passes
+uringfallback-unit: open: expects the ring floor of 1.2 (64 entries); docs/design/network-io.md line 117 says what it needs
+mset-batch-unit: open: its embedded pair expects another prefix of admitted MSETs than --reorder 1 gives now
+mset-batch-embed-unit: open: expects another prefix of admitted MSETs than --reorder 1 gives now
+v13-f2-hang: open: refuses the lane MGET at a full cut window; the gate runs the same schedules as hang12_units
+
+# ---- programs that pass and stay out: what they check has a row already, or the time was not there ----------
+atomhot-unit: 1.2 unit of the owner phases of atomic groups; by name
+claimfirst-unit: 1.2 unit of the claim before the read; by name
+closefence-unit: 1.2 unit of the close fence, 52 s; by name; v13-close-unit is in the gate
+busyrecv-unit: 1.2 unit of the busy receive; by name
+cmdtax-unit: core_concurrency_unit with the arrays of the command table in view; by name
+config-parser-test: passes; the gate's config rows read the same parser
+consumer-pending-unit: the gate's row consumer_pending covers it live; by name
+exec*-unit: 1.2 units of EXEC (waves, retained cuts, polling, setup); by name; the gate runs EXEC in its strict rows
+fixpack-unit: 1.2 unit of cold paths; by name
+frontlua-unit: 1.2 unit of the script's phases and retry inbox; by name
+gatefix-payload-unit: 1.2 unit: an opaque payload is not read on the hint paths; by name
+held-info-unit: 1.2 unit of the INFO fields of held reads; by name
+l4prebuild-unit: needs exactly eight CPUs for itself: one of two runs saw no window of the allocation audit; by name
+owner-arena-unit: needs exactly eight CPUs for itself; passes there, over 100 s; by name
+owner-prefetch-unit: needs eight CPUs; passes since its batches are at most 32; by name
+lightload-unit: 1.2 unit of lanes and wakes under light load; by name
+longyield-*unit: 1.2 unit of the long command's yield; by name
+meshlazy-unit: 1.2 unit of the lazy mesh; by name
+mset-mk6-unit: replays the MSET schedules of 1.2; passes; make -f tests/mset_batch.mk mset-mk6-units
+order-epoch-test: the epochs of the order rule alone; by name
+perpass-unit: 1.2 unit of the empty guards of the cold channels; by name
+pointer-map-unit: passes; the pointer map alone, by name
+r7shadow-unit: 1.2 shadow order; by name; the reorder rows of the gate run the order live
+reorder-unit: by name; the reorder rows of the gate run the order live
+reorder-held-unit: by name; the reorder rows of the gate run the order live
+reorderlearn-unit: by name; the reorder rows of the gate run the order live
+rlalloc-unit: 1.2 unit of the read-local allocation; by name; the gate's rl12 rows cover the reads
+rlmix-unit: 1.2 unit of mixed local reads; by name; the gate's rl12 rows cover the reads
+rlwrite-unit: 1.2 unit of local reads behind writes; by name; the gate's rl12 rows cover the reads
+s1b-tls-eof-unit: 1.2 unit of the end of a TLS stream; by name; the gate's tls rows close such streams
+s2*-unit: 1.2 units of the configuration and the script cache; by name
+script*-unit: 1.2 units of scripts (cost, kill, waves, commit); by name; v13-scripts-unit is in the gate
+slow-wait-unit: make -f Makefile -f tests/slow_wait.mk slow-wait-units; passes
+stream-cut-unit: what a trim of a stream reads; by name
+tailgen-unit: the load generator, not the server; by name
+tlsclose2-unit: 126 s; by name; the gate's tls rows close such streams
+valcost-unit: 1.2 unit that counts allocations of a value; by name
+wb-bytes-*unit: 1.2 unit of the bytes in the write buffer; by name; v13-writer-units is in the gate
+v13-b3*: the recall of held batches; v13-b3 and v13-b3-room are in the gate, the others by name
+v13-b5-*: the pull request between workers; v13-b5-policy is in the gate, the others by name
+v13-b6-*: IO tickets of network and storage; by name; v13-storageio-units is in the gate
+v13-boot-*: the boot's parts; by name; tests/v13_boot_live.py boots them in the gate
+v13-buffers-*: the lent buffers; by name; v13-pressure-units is in the gate
+v13-c3-zipf-check: checks the generator of the traces, not the server
+v13-c4-*: parts of v13-c4-unit, which is in the gate; by name
+v13-children-*: the children of an EXEC; by name; the gate's exec_children rows cover them live
+v13-collections-pfcount: 21 s; by name; v13-collections-unit is in the gate
+v13-commands-*: the command order, 200 s; by name; the reorder and strict rows cover it live
+v13-commit-unit: the commit of one operation; by name; the gate's v13lin and claim units run it
+v13-d-w1-*: the tracking clock, 160 s; by name; the gate's tracking row covers it live
+v13-d-w2-*: the database index; by name; v13-representation-units is in the gate
+v13-d-w3*: strict reads; by name; the gate's strict rows cover them live
+v13-d-w5b*: the log's order and ownership, 31 s; by name; the gate's AOF rows cover it live
+v13-d8: parts of the index of claims, 81 s; by name; v13-d8-index and v13-d8-probe are in the gate
+v13-e7-*: parts of the encodings' classes, 50-76 s each; by name; v13-e7-unit and v13-e7-views are in the gate
+v13-e8-*: encoding thresholds, 34 s; by name; tests/v13_e3_live.py and the gate's dump rows cover the encodings
+v13-execcut-unit: the cut of an EXEC; by name; the gate's EXEC rows cover it live
+v13-execlin-unit: the order of EXEC; make -f Makefile -f tests/v13_execlin.mk v13-execlin-unit
+v13-expirycut-unit: the cut of an expiry; by name; tests/v13_expirycut_live.py is in the gate
+v13-f1-*: the client budget; by name; tests/v13_clientbudget_live.py is in the gate
+v13-f2-*: the room of a reply; by name; v13-writer-units is in the gate
+v13-f3-unit: routes and replies of split commands; by name
+v13-grouplog: 72 s; by name; the gate's AOF rows cover the log's groups
+v13-image-unit: 87 s; by name; the gate's DUMP and SAVE rows cover the image
+v13-local-*: parts of v13-local-unit, which is in the gate; by name
+v13-s1*: the fair rounds, 104 s; by name; v13-s2-units and v13-s3-units are in the gate
+v13-s2-c2: a move between two slices; by name; v13-s2-units is in the gate
+v13-scripts-race: 60 s; by name; v13-scripts-unit is in the gate
+v13-strictread-unit: strict reads at their owner; by name; the gate's strict rows cover them live
+v13-transport*: the transport's parts; by name; v13-writer-units and v13-wire-unit are in the gate
+v13-z0-*: the reply over lent memory; by name; tests/v13_z0_live.py is in the gate
+v13collfix-unit: collection fixes; by name; v13-collections-unit is in the gate
+
+# ==== Python tests ====================================================================================
+# ---- identity checks and builds of the tools: they compare two images, not a server with its rules --------
+*_identity.py: compares the code of two images when a change must not touch a function; needs the image before it
+*_pad.py: builds a padded image for a measurement, so that addresses do not decide it; no check of the server
+*_forced.py: builds an image with one compiler choice forced, for a measurement; no check of the server
+splitout_layout.py: compares the layout of two images; needs the image before the change
+strict_engine_unused.py: compares the memory of two images; needs the image before the change
+v13_r0*: the checks of the refactoring R0: image against image of 1.2, or a build of its own
+v13_[bdfs][0-9]_*source.py: reads the sources of one card and rejects a stale copy
+v13_d_w3_source.py: reads the sources of one card and rejects a stale copy
+v13_d_w5b_sites.py: reports the sites of the log in a private copy of the source
+v13_k0_*.py: K0's inventory of an image, and controls of its generator
+v13_representation_image.py: inventory of an image's functions; needs its debug data
+v13_s1_image.py: inventory of an image's functions; needs its debug data
+v13_f1_offsets.py: reports layouts that differ between two builds
+v13_t0_compare.py: compares the functions of two release links
+v13_s4_audit.py: reads the sources of 1.2's order rules O05 and O14
+rl12_route_objdump.py: inventory of instructions in an image
+bitcount_layout.py: reads the machine code of BITCOUNT; depends on the compiler's choice
+reorder_noop.py: inventory of instructions in an image
+v13_b4_census.py: joins two captures of a boot; tests/v13_b4_census_test.py is in the gate
+v13_c2_watch.py: joins captures of a run; tests/v13_c2_watch_test.py is in the gate
+aof_frames.py: a reader of AOF files for people
+strict3live_table.py: prints a table of a campaign's rows
+source_excerpts.py: passes; the gate's row source_tokens and its units read the same excerpts
+
+# ---- controls: each removes one rule from a private copy and shows that the test notices ------------------
+*_control*.py: builds private copies with one rule taken out; by name after a change of that rule or its test
+*_fault*.py: builds private copies with one rule taken out; by name after a change of that rule or its test
+*_negative*.py: builds private copies with one rule taken out; by name after a change of that rule or its test
+mutants.py: runs whole gate rows on broken servers; hours; tests/mutants.sh
+strict_order_nc.py: the controls of the strict order; by name after a change of it
+strict_order_build.py: builds the images of strict_order_nc.py
+strict_order_cleanup_test.py: needs two old images and the port of its campaign
+v13_c2_sync.py: builds C2 in a private copy with an adapter missing
+v13_f3_probes.py: builds a counting copy of the prepare path
+v13_strsave_probe.py: builds a counting copy of SAVE
+v13_datawork_probe.py: builds a counting copy of the units
+v13_d8_base.py: builds a counting copy of the owner loops before D8
+v13_c1w_replay.py: builds a private copy of the C1p replay
+reorder_scope.py: builds a measuring copy; tests/reorder_scope_test.py is in the gate
+fused_local_live.py: builds a counting copy
+rlhash_*.py: the read-local hash campaign on images of its own; the gate's rl12 and rlhash rows cover the server
+held_sendearly_check.py: builds a private copy of the drain
+tlsclose2_*.py: drives tlsclose2-unit and a server with client certificates; the gate's tls rows close such streams
+cd13b_checks.py: builds a wire fixture of its own; by name with an action
+cdfix_checks.py: builds a witness of its own; by name with an action
+db_index_rules.py: takes each rule out of db-index-unit; that unit is in the gate
+handoffread_unit.py: compiles copies of the handoff's tails; needs the generator's action
+perfex_checks.py: names functions of 1.1 that are gone; its clock part, perfex_clock_unit.py, is in the gate
+scriptbusy_units.py: builds the busy script's controls; the target scriptbusy-units passes, by name
+scriptonewave_units.py: builds the script's wave controls; the units pass, by name
+v13_c3_native.py: builds and measures the controller's native bench
+v13_boot_matrix.py: needs images of 1.1 and 1.2 beside the server
+v13_b6_check.py: needs the close witness as built by its card
+v13_transport_check.py: needs the transport's fault images as built by its card
+
+# ---- measurements ------------------------------------------------------------------------------------------
+abba_*.py: a part or a tool of the gate's measurement, tests/abbagate.py
+perf_gate.py: measures rates against a pin; docs/gates.md
+benchfeat.py: measures rates
+load_calibration.py: calibrates the load generator
+lottery_calibration.py: makes the table of the measurement from its results
+clientfix_widths.py: measures latencies
+rl12_ack_latency.py: measures latencies between two images
+aclkeys_wake.py: measures wakes between two images
+strictfix8_microbench.py: measures SCAN and MEMORY USAGE
+strictorder_ubench_smoke.py: smoke run of a bench; wants the CPUs 0-111
+v13_debt_live.py: compares two images on a quiet machine
+aof13_track_extra.py: counts invalidations between two images
+snapfix2_rss.py: measures memory over minutes
+
+# ---- campaigns too long for a row, and their parts -----------------------------------------------------------
+*chaos11*.py: the chaos campaign, hours; its serverless tests are in the gate
+_nullrefresh_test.py: 37 s of controls of the measurement's null; by name after a change of tests/abbagate.py
+nullpublish4_test.py: over 40 s of controls of the measurement's null; by name after a change of it
+cmdmeta_test.py: over 40 s of controls of cmdmeta.py, which is in the gate
+differ_fanout_test.py: 28 s of controls of the gate's differ row; by name after a change of it
+spinprobe_selftest.py: uses a fixed port
+claimlive_*.py: the models of claims; more than 40 s each; by name after a change of a claim's rule
+aof13_compat.py: needs an image of 1.1 beside the server
+aof13_crash.py: kill campaign of the strict log, minutes; the gate's rows aoforder and aof_frame hold the order and the frames
+aof13_order.py: crash images of the strict log; the gate's aof rows hold the order of the log
+bugs15_ackwindow.py: needs an image with a delay in the log's writer
+maxmemrace_run.py: a matrix of long runs; the gate's row maxmemrace is its short form
+strict3fix_live.py: the campaigns of strict3, each longer than a row; the gate runs their short forms
+strict7gate_live.py: shows a counterexample to a rule that was not taken
+writer_atomic.py: detector for people, 60 s per cell; the gate's atomic rows cover the server
+writer_atomic_campaign.py: over 400 s
+v13_c1p_suites.py: over 400 s; tests/v13_c1p_live.py is in the gate
+v13_transport_suites.py: drives one suite of the gate against a server of its own
+v13_storageio_suites.py: drives two suites of the gate against a server of its own
+v13_b2_wire.py: drives suites of the gate, one receive way per run, with a build of its own
+v13_b6_tcl.py: drives Redis's Tcl suites
+v13_d_w1_live.py: drives the notification suites, which are in the gate
+v13_image_live.py: passes, 73 s; the gate's rows iowake-loadaof and persistfmt load files; by name
+v13_manifest_live.py: passes, 118 s; the manifest units are in the gate; by name
+shutdown_retry_lane.py: passes, 102 s; by name after a change of the shutdown
+v13_writer_live.py: the writer's exit status and log; v13-writer-units is in the gate; by name
+v13_wire_live.py: exact frames of one arm per run; v13-wire-unit is in the gate; by name
+v13_e4_live.py: INFO after each write; by name
+v13_d9_live.py: passes, 8 s; needs a directory and case names; by name
+v13_commands_live.py: receipts of the commands card; the gate's compat rows cover the commands; by name
+v13_commands_aof.py: STORE and EXEC over a restart; the gate's AOF rows cover it; by name
+v13_children_recovery.py: stream groups over a restart; the gate's exec_children rows cover the children; by name
+v13_strsave_live.py: needs the counting image of v13_strsave_probe.py
+v13_d_w1_connect.py: a wrapper that places the connections of the REDIRECT test on their CPUs
+v13_d_w1_expiry.py: lazy expiry with tracking; the gate's tracking row covers the server; by name
+v13_d_w1_reap.py: one event per expired key; the gate's expiry rows cover it; by name
+v13_listeners_rebind.py: needs the netfix suite's child; v13-listeners-units is in the gate
+v13_listeners_tls.py: needs a Redis built with TLS
+v13_pressure_info.py: INFO of one large hash; v13-pressure-units is in the gate; by name
+v13_f1_climon.py: needs v13-f1-climon and a section
+v13_f1_freeze.py: a model of the client count; by name after a change of its rule
+v13_t0_live.py: boots of the T0 card; tests/v13_boot_live.py is in the gate
+v13_s1_replay.py: decides from a recorded trace
+v13_s4_replay.py: decides from a recorded trace
+v13lin_complex.py: a proof with exact numbers; needs three recorded images
+boot_failures.py: needs its instrumented build; its self-test passes; tests/v13_boot_live.py is in the gate
+strictfix8_scan_compat.py: SCAN against Redis; the gate's scan rows cover it; by name
+collapse11_load.py: load for a campaign; no check of its own
+
+# ---- they need a server started by hand in their own geometry, or a fixed port ---------------------------------
+at15.py: needs a target and an oracle server; tests/at15_gate_test.py is in the gate
+barrier.py: open: 2 of its cases hold a barrier with a woken BLMOVE in a geometry that the server no longer has
+fix3a_slowlog.py: open: a known limit, docs/RELEASE-1.1.md line 79
+climon_128.py: needs more than 64 workers
+rl12_*.py: cases of the read-local campaign; the gate's rl12_broad and rl12_partial rows run the subject
+hash_aba.py: one shape per run (--shape); the gate's rlhash rows cover the server
+hash_order.py: order between two hashes with a reader; the gate's rlhash rows cover the server
+mode_lane.py: wants a server started with --key-lb 0; the gate boots every cell of the modes itself
+orthog.py: wants a server started with --key-lb 0; the gate boots every cell of the modes itself
+busyrecv.py: needs the binary in the worktree; the gate's busy script rows cover the server
+resizefix.py: fixed ports; its default rows pass, one is of the split mode that is gone
+publishfix_e2e.py: fixed ports; the gate's publish rows cover the server
+rel11_encoding.py: fixed ports; compares with the table of 1.1
+redisgap.py: fixed ports; tests/cmdgap2.py and tests/replyschema.py are in the gate
+redisgap_atomic.py: manual FIXREDIS.md reproduction with fixed ownership and a delayed atomic commit
+psfix.py: Pub/Sub against Redis; the gate's pubsub rows cover it; tests/psfix_test.py is in the gate
+respresume_*.py: the gate's differ row with a fragmented stream, and the limits of the query buffer; by name after a change of the parser
+reordertrim.py: one action per run (build, check, boot)
+dumpttl.py: DUMP of fields with a TTL; the gate's dump rows cover it; by name with a target and an oracle
+encodingfix.py: replays a stream of its unit; the gate's encoding rows cover it
+flatstore_alloc_fail.py: needs an empty server with one shard; the gate's store units cover the refusal
+flush_capture.py: writes a capture for people
+flushfix2_siblings.py: FLUSH beside other commands against Redis; the gate's flush rows cover it; by name
+snapfix2_flush.py: FLUSHALL seen by one reader; the gate's flush rows cover it; by name
+snapfix_neighbours.py: the ways next to two fixed defects; by name after a change of SAVE or SHUTDOWN
+sortstore.py: SORT against a chosen database; the gate's sort rows cover it; by name
+storeorder.py: a STORE seen by the next command of its connection; by name; the gate's ryow rows cover it
+scriptfix2.py: scripts against Redis; the gate's script rows cover it; by name
+bugs9_shutbusy.py: SHUTDOWN during a busy script; by name after a change of the shutdown
+blockfix2_repro.py: wants the CPUs 112-127; the gate's blockfix rows hold the repaired cases
+connreset_repro.py: wants the CPUs 112-127; the gate's connection rows hold the repaired cases
+push_tear_repro.py: shows a defect of 1.1 that is repaired; needs its old image to fail
+ryow_sort_repro.py: shows a defect of 1.1 that is repaired; needs its old image to fail
+gate_ledger_fixture.py: the maintainer's check of a full gate's ledger

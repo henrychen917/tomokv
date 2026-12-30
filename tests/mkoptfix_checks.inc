@@ -3,7 +3,7 @@
 // every frame is dispatched by the production parser and every task runs through
 // ExLoopT::execute, the write gate and the deferred poll, in an order this schedule chooses.
 //
-// The cycle (docs/mkopt/fix): a lean reader R = MGET ka kd (ka on shard A, kd on shard D, one
+// The cycle: a lean reader R = MGET ka kd (ka on shard A, kd on shard D, one
 // owner O) fails its two optimistic attempts (another connection writes ka between the waves'
 // fragments) and is handed to its claim fallback E, a synthetic read-only EXEC that carries R's
 // op id but is dispatched AFTER the younger frames V = MSET vd vg and W = MSET wa wd wf of R's
@@ -19,7 +19,7 @@
 //   V decided, E_A re-parks behind W, and W_D (a follower) is never polled. W never decides, E
 //   never completes, R never retires: the IOP stall of the quickab runs.
 // The fixed build skips that park for the claim fallback only (TOMO_STRICT_LEAN_OWN_PARK): every
-// unit completes, R reads one instant (ka = q2, kd absent) and W's and V's values are installed.
+// unit completes, R reads one instant (q's last ka, kd absent) and W's and V's values are installed.
 // The negative-control TOMO_MKOPTFIX_NC_OWN_PARK (the unfixed park) must fail
 // "the claim fallback and a younger MSET of its connection MUST NOT wait for each other".
 #if TOMO_STRICT_BUILD
@@ -136,11 +136,12 @@ static void mkoptfix_fallback_order() {
     require(!e_d_parked && parked_e == 0 && parked_w == 0,
             "the claim fallback MUST NOT park behind a younger unit's undecided record");
     std::puts("ARMED mkoptfix the claim fallback ran past its connection's younger undecided MSETs");
-    // One instant: E read both keys under its read claims after q's second write.
+    // One instant: E read both keys under its read claims after q's last write.
     Op& reader = p.rob().at(R);
     strict3mget_reply(s, p, reader);
     const std::string reply(reader.reply.data(), reader.reply.size());
-    require(reply == "*2\r\n$2\r\nq2\r\n$-1\r\n", "R reads ka = q2 and kd absent (one instant)");
+    require(reply == "*2\r\n$2\r\n" + values[(waves - 1) % 2] + "\r\n$-1\r\n",
+            "R reads q's last value of ka and kd absent (one instant)");
     require(s.retire(p) == 3, "R, V and W retire in program order");
     auto& check = s.client();
     for (const auto& [key, value] : std::initializer_list<std::pair<std::string, const char*>>{

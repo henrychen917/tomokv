@@ -76,7 +76,13 @@ std::string run(Server& server, unsigned db, std::initializer_list<std::string> 
             const unsigned count = state.nsub;
             std::vector<bool> completed(count, false);
             bool advanced = false;
-            for (unsigned retry = 0; !final && !advanced && retry < 1000; ++retry) {
+            // Without a worker's clock a walk advances one slot per turn.
+            for (unsigned retry = 0; !final && !advanced && retry < 1000000; ++retry) {
+                // A flush waits for the tables it detached, which the workers' upkeep releases.
+                for (unsigned sid = 0; sid < server.nshards(); ++sid) {
+                    auto& store = server.shard(sid).store();
+                    if (store.reclaim_due()) store.reclaim_step();
+                }
                 bool parked[kMaxThreads]{};
                 for (unsigned i = 0; i < count && !final && !advanced; ++i) {
                     if (completed[i]) continue;
@@ -110,6 +116,9 @@ std::string run(Server& server, unsigned db, std::initializer_list<std::string> 
                 xshard_cleanup_shard(server, shard, 256);
             require(!shard.store().atomic_pending_entries(), "scatter cleanup reached quiescence");
         }
+        // As its last owner and then the IO's pass do. Expiry waits for open units.
+        expiry_instant_close(state);
+        ExpiryCuts::settle(0);
         xshard_destroy(&state, pool, 0);
         pool.reap_deferred();
     } else {
@@ -316,8 +325,9 @@ void witness(Server& server, bool legacy, unsigned n) {
                       {"DBSIZE", "NOW"}}) {
         storesize_walk_slots = storesize_walk_objects = 0;
         (void)run(server, 0, args, false);
-        const bool walk = (legacy && (args.size() == 1 || *(args.begin() + 1) == "KEYSPACE")) ||
-                          (args.size() == 2 && *(args.begin() + 1) == "NOW");
+        // The exact count of a database is kept, so DBSIZE NOW walks nothing either.
+        const bool walk = legacy && *args.begin() == "INFO" &&
+                          (args.size() == 1 || *(args.begin() + 1) == "KEYSPACE");
         require(storesize_walk_slots == (walk ? capacity : 0), "exact visited-slot count");
         require(storesize_walk_objects == (walk ? n : 0), "exact visited-object count");
         std::printf(
@@ -330,9 +340,9 @@ void witness(Server& server, bool legacy, unsigned n) {
     }
     census(server, 0, n);
 }
-void checks(bool legacy, bool fused = false, bool armed = false) {
+void checks(bool legacy, bool armed = false) {
     legacy_mode = legacy;
-    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(ThreadCtx) == 1408);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(ThreadCtx) == 1408);
     static_assert(sizeof(Shard) == 1440 && sizeof(FlatStore) == 944 && sizeof(Rob<64>) == 192);
     static_assert(sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     struct Cache {
@@ -342,11 +352,10 @@ void checks(bool legacy, bool fused = false, bool armed = false) {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.read_local = armed;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = cfg.protected_mode = 0;
+    cfg.key_lb = cfg.client_lb = cfg.protected_mode = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "16 shards / 6 IO / 2 EX fixture");
     command_bind_server(&server);
@@ -393,16 +402,14 @@ void checks(bool legacy, bool fused = false, bool armed = false) {
     if constexpr (has_subexpiry<FlatStore>) field_counts(server);
     command_bind_server(nullptr);
     std::printf("PASS storesize image=%s arm=%s mode=%s read-local=%u\n",
-                kSingleDatabase ? "db0" : "multi", legacy ? "PRE" : "POST", fused ? "1s" : "2s",
-                armed);
+                kSingleDatabase ? "db0" : "multi", legacy ? "PRE" : "POST", "1s", armed);
 }
 }  // namespace
 
 #if TOMO_SINGLE_DATABASE
 void storesize_db0_checks(bool legacy) {
     require(command_registry_init(false), "db0 command registry");
-    for (bool fused : {false, true})
-        for (bool armed : {false, true}) checks(legacy, fused, armed);
+    for (bool armed : {false, true}) checks(legacy, armed);
 }
 #else
 extern void storesize_db0_checks(bool);
@@ -413,7 +420,6 @@ int main(int argc, char** argv) {
     require(command_registry_init(false), "multi command registry");
     storesize_db0_checks(legacy);
     if (argc != 2 || std::string(argv[1]) != "--db0-only")
-        for (bool fused : {false, true})
-            for (bool armed : {false, true}) checks(legacy, fused, armed);
+        for (bool armed : {false, true}) checks(legacy, armed);
 }
 #endif

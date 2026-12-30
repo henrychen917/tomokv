@@ -170,11 +170,14 @@ def quiesce_connections(conn, process, timeout=8):
 
 
 @contextlib.contextmanager
-def server(binary, server_cpus, port, directory, args, *, databases=1):
+def server(binary, server_cpus, port, directory, args, *, databases=1, config=None, seed=None):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     data = directory / 'data'
     data.mkdir()
+    if seed is not None:
+        import shutil
+        shutil.copytree(seed, data, dirs_exist_ok=True)
     # Successive cells reuse the gate's allocated port, including immediately after TLS and
     # io_uring teardown. A bind-only probe mistakes retained TCP state for a live server.
     # Reject every live listener (even one that cannot answer PING), then require INFO below
@@ -186,7 +189,8 @@ def server(binary, server_cpus, port, directory, args, *, databases=1):
     args = list(map(str, args))
     if databases is not None and not any(arg == '--databases' or arg.startswith('--databases=') for arg in args):
         args = ['--databases', str(databases), *args]
-    argv = ['taskset', '-c', server_cpus, str(Path(binary).resolve()), '--port', str(port),
+    argv = ['taskset', '-c', server_cpus, str(Path(binary).resolve()),
+            *([str(Path(config).resolve())] if config else []), '--port', str(port),
             '--bind', '127.0.0.1', '--dir', str(data), '--save', '', '--appendonly', 'no',
             '--enable-debug-command', 'yes', *map(str, args)]
     (directory / 'argv.json').write_text(json.dumps(argv, indent=2) + '\n')

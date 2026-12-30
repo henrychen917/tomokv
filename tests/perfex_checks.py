@@ -48,7 +48,7 @@ def instructions(binary, symbol):
 
 
 def batch_check(binary):
-    pattern = (r"unsigned int tomo(?:_db0)?::ExLoopT<(?:true|false)>::"
+    pattern = (r"unsigned int tomo(?:_db0)?::ExLoop::"
                r"(?:r7_)?(?:drain_tasks<[^>]+>\(bool\)|"
                r"drain_tasks_read_local_interleaved<[^>]+>\(bool, bool&\))")
     rows = symbols(binary, pattern)
@@ -56,8 +56,8 @@ def batch_check(binary):
     for ns in ("tomo", "tomo_db0"):
         for prefix in ("", "r7_"):
             for fused in ("true",):
-                expected.add(f"unsigned int {ns}::ExLoopT<{fused}>::{prefix}drain_tasks<32u, false>(bool)")
-            expected.add(f"unsigned int {ns}::ExLoopT<true>::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)")
+                expected.add(f"unsigned int {ns}::ExLoop::{prefix}drain_tasks<32u, false>(bool)")
+            expected.add(f"unsigned int {ns}::ExLoop::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)")
     actual = [row[2] for row in rows]
     require(len(actual) == len(set(actual)) and set(actual) == expected,
             f"drain inventory changed: missing={sorted(expected - set(actual))}, "
@@ -75,19 +75,17 @@ def batch_check(binary):
 
 
 def clock_inventory(binary):
-    # Split mode links only ExLoopT<false>::run. Fused execution lives in the
-    # ordinary and priority IO loops, with every listener/backend specialization.
     # Enumerate names, rather than counts, so additions and removals fail closed.
-    pattern = (r"(?:void )?tomo(?:_db0)?::(?:ExLoopT<(?:true|false)>::run"
+    pattern = (r"(?:void )?tomo(?:_strict)?(?:_db0)?::(?:ExLoop::run"
                r"|IoLoop::(?:r7_)?run_loop<[^>]+, true>)\(\)")
     rows = symbols(binary, pattern)
     expected = set()
-    for ns in ("tomo", "tomo_db0"):
+    # run_fused always enables accept handoffs (HasUnix), even without a Unix listener.
+    for ns in ("tomo", "tomo_db0", "tomo_strict", "tomo_strict_db0"):
         for method in ("run_loop", "r7_run_loop"):
-            for unix in ("false", "true"):
-                for tls in ("false", "true"):
-                    for epoll in ("false", "true"):
-                        expected.add(f"void {ns}::IoLoop::{method}<{unix}, {tls}, {epoll}, true>()")
+            for tls in ("false", "true"):
+                for epoll in ("false", "true"):
+                    expected.add(f"void {ns}::IoLoop::{method}<true, {tls}, {epoll}, true>()")
     actual = [row[2] for row in rows]
     require(len(actual) == len(set(actual)) and set(actual) == expected,
             f"executor run inventory changed: missing={sorted(expected - set(actual))}, "
@@ -105,7 +103,7 @@ def cpu_clock_sites(code, helpers):
     for i, (_, op, args) in enumerate(code):
         if not op.startswith("call"):
             continue
-        helper = re.fullmatch(r"([0-9a-f]+) <(tomo(?:_db0)?::thread_cpu_ns\(\))>", args)
+        helper = re.fullmatch(r"([0-9a-f]+) <(tomo(?:_strict)?(?:_db0)?::thread_cpu_ns\(\))>", args)
         if helper:
             address = int(helper[1], 16)
             require(address in helpers, f"missing CPU-clock helper body: {args}")
@@ -132,7 +130,7 @@ def clock_check(binary):
     """
     rows = clock_inventory(binary)
     helpers = {row[0]: instructions(binary, row) for row in
-               symbols(binary, r"tomo(?:_db0)?::thread_cpu_ns\(\)")}
+               symbols(binary, r"tomo(?:_strict)?(?:_db0)?::thread_cpu_ns\(\)")}
     failed = []
     control_checked = False
     for row in rows:
@@ -390,7 +388,7 @@ def sampler_check(host, port, clock_file):
 
 
 @contextmanager
-def server(binary, port, cores, mode="2s", read_local=0, clock_file=None, balancing=False):
+def server(binary, port, cores, mode="1s", read_local=0, clock_file=None, balancing=False):
     """Only the explicit --binary live invocation starts this isolated child."""
     from gate_quiet import occupied_ports
     require(not occupied_ports((port,)), f"port {port} is already listening")
@@ -401,10 +399,8 @@ def server(binary, port, cores, mode="2s", read_local=0, clock_file=None, balanc
         argv = ["taskset", "-c", cores, str(Path(binary).resolve()), "--port", str(port),
                 "--bind", "127.0.0.1", "--thread-mode", mode,
                 "--shards", "16", "--read-local", str(read_local), "--databases", "1",
-                "--key-lb", str(int(balancing)), "--client-lb", str(int(balancing)), "--flip-auto", "0",
+                "--key-lb", str(int(balancing)), "--client-lb", str(int(balancing)),
                 "--enable-debug-command", "yes", "--save", "", "--appendonly", "no"]
-        if mode == "2s":
-            argv += ["--ratio", "6:2"]
         with log.open("w") as stream:
             env = dict(os.environ)
             if clock_file:
@@ -435,7 +431,7 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=25100)
     p.add_argument("--cores", default="112-119")
-    p.add_argument("--mode", choices=("1s", "2s"), default="2s")
+    p.add_argument("--mode", choices=("1s",), default="1s")
     p.add_argument("--read-local", type=int, choices=(0, 1), default=0)
     a = p.parse_args()
     if a.check == "prepare":

@@ -12,7 +12,6 @@ def main(probe):
     parser.add_argument('--oracle', required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     args.output = args.output.resolve()

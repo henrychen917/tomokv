@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round-5 S1 witnesses, promoted from round5-read/tests/{net,ex-path,io-loop}.
+"""Round-5 S1 witnesses.ex-path,io-loop}.
 
 Transcripts: T20/T20b/T20d/T2, T17, T12/T12b/T12c, T01/T21, T02/T02b/T03/T08.
 Only finite correctness traffic; no throughput measurement. Each failure is fatal
@@ -26,12 +26,11 @@ import _netfix as n
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument('--case', choices=('tls-watch', 'exclusive', 'fds', 'tls-idle', 'boot', 'tcl-fds'), required=True)
-    p.add_argument('--mode', choices=('1s', '2s'))
+    p.add_argument('--mode', choices=('1s',))
     p.add_argument('--reorder', type=int, choices=(0, 1), default=0)
     p.add_argument('--binary', required=True)
     p.add_argument('--oracle', required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
@@ -84,20 +83,16 @@ def argv(a, directory, mode, engine, db, extra, oracle=False):
     if not oracle:
         cmd += ['--thread-mode', mode, '--net-io', engine, '--shards', '16',
                 '--databases', str(db), '--client-lb', '0', '--reorder', str(a.reorder)]
-        if mode == '2s':
-            cmd += ['--ratio', a.ratio]
     return cmd + list(extra)
 
 
 @contextmanager
-def process(a, label, mode='2s', engine='uring', db=16, extra=(), limit=None, oracle=False, pass_fds=(), preload=None):
+def process(a, label, mode='1s', engine='uring', db=16, extra=(), limit=None, oracle=False, pass_fds=(), preload=None):
     directory = a.output / label
     directory.mkdir(parents=True, exist_ok=True)
     cmd = argv(a, directory, mode, engine, db, extra, oracle)
     if limit:
         cmd = ['prlimit', f'--nofile={limit}:{limit}'] + cmd
-    from splitroute import route
-    cmd = route(cmd)
     (directory / 'command.json').write_text(json.dumps(cmd))
     with (directory / 'server.log').open('w') as log:
         env = dict(os.environ, LC_ALL='C')
@@ -425,7 +420,7 @@ def main():
     results = {}
     failed = []
     test = globals()[a.case.replace('-', '_')]
-    for mode in (a.mode,) if a.mode else ('2s', '1s'):
+    for mode in (a.mode,) if a.mode else ('1s',):
         for engine in ('uring', 'epoll'):
             for db in (1, 16):
                 label = f'{a.case}-{mode}-{engine}-db{db}'

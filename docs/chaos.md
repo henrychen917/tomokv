@@ -112,10 +112,8 @@ increment budget. This is a randomized falsifier, not a proof that a server
 is correct. The Redis oracle and deterministic injections prove the tested
 checker cases, not every possible Python execution.
 
-Protocol and transaction definitions: [RESP2 specification](https://redis.io/docs/latest/develop/reference/protocol-spec/)
-and [Redis transactions](https://redis.io/docs/latest/develop/using-commands/transactions/).
-The fixed Redis 7.4.10 executable, rather than the changing online docs, is the
-behavioral oracle used by this tool.
+See [Redis compatibility](redis-compatibility.md) for the protocol and transaction
+contract. The tool uses Redis 7.4.10 as its behavioral oracle.
 
 ## Move and expiry (stage 2)
 
@@ -187,18 +185,18 @@ checks the port is free. All server/tool processes are taskset-pinned.
 
 ## Mode expectations
 
-All rows below apply to split, fused and fused/read-local, with either one or
-16 configured databases. Read-local itself is refused in split mode.
+All rows below apply to fused execution with and without local reads, with either one or
+16 configured databases.
 
 | Check | Redis | TomoKV atomic 1 | TomoKV atomic 0 | Contract reference |
 |---|---|---|---|---|
 | Bank sum, EXEC audit | Yes | Yes | Yes | [configuration contract](configuration.md#threads-placement-and-execution) |
 | Bank sum, declared-key script audit | Yes | Yes | Yes | [configuration contract](configuration.md#threads-placement-and-execution) |
 | Bank sum, plain MGET audit | Yes | Yes | Not an acceptance claim | [configuration contract](configuration.md#threads-placement-and-execution) |
-| Counter replies and final bounds | Yes | Yes | Yes | [data plane](architecture/data-plane.md#three-completion-boundaries) |
-| Private string reply/model order | Yes | Yes | Yes; no concurrent multi-key visibility assertion | [data plane](architecture/data-plane.md#three-completion-boundaries) |
+| Counter replies and final bounds | Yes | Yes | Yes | [data plane](ARCHITECTURE.md#ordering-and-atomicity) |
+| Private string reply/model order | Yes | Yes | Yes; no concurrent multi-key visibility assertion | [data plane](ARCHITECTURE.md#ordering-and-atomicity) |
 | Move multiset, EXEC-wrapped movers | Yes | Yes | Yes | [configuration contract](configuration.md#threads-placement-and-execution) |
-| Private TTL intervals | Yes | Yes | Yes | Local GET scope in [data plane](architecture/data-plane.md) |
+| Private TTL intervals | Yes | Yes | Yes | Local GET scope in [data plane](ARCHITECTURE.md) |
 
 These are acceptance expectations, not a statement that every observed binary
 passes. The docs separately describe resource/conflict failures for cross-shard
@@ -288,9 +286,9 @@ budget always fail. `blocking-dup` creates a second copy and `blocking-loss`
 removes an acknowledged token without an uncertain consumer; each must
 report `blocking-token`.
 
-Both checks are expected in split/fused/read-local and either atomic setting
+Both checks are expected with or without local reads and either atomic setting
 (the blocking check is a final conservation check, not a concurrent atomic
-snapshot of a bare BLMOVE at atomic 0). The [data plane](architecture/data-plane.md)
+snapshot of a bare BLMOVE at atomic 0). The [data plane](ARCHITECTURE.md)
 describes blocking and pub/sub ownership, including close-time cancellation
 of blocking state. There is no stronger reconnect/durability claim here.
 
@@ -330,7 +328,7 @@ sys.path.insert(0, 'tests')
 from _chaos11_runner import RUNS, V11, Server, cpu_list, run_tool
 cpus = cpu_list('80-95')
 root = RUNS / 'release-long-220011-owned'
-flags = ['--ratio', '6:2', '--shards', '16', '--atomic', '1',
+flags = ['--thread-mode', 'fused', '--shards', '16', '--atomic', '1',
          '--databases', '16', '--enable-debug-command', 'yes']
 with Server(V11, 22000, root / 'server', cpus, flags):
     command, result = run_tool(22000, root / 'client', cpus, [
@@ -349,6 +347,5 @@ PYTHON
 replace V11 with the maintainer's sanitizer executable path, use two workers
 and two connections, reply timeout 180, and a new root/seed. Use 3,600 seconds
 for ASan or 5,400 for TSan and set the wrapper timeout to at least duration +
-960 seconds. For fused mode replace `--ratio 6:2` with `--thread-mode fused`;
-add `--read-local 1` for the local lane. Match client --databases to the boot
+960 seconds. Add `--read-local 1` for the local lane. Match client --databases to the boot
 and change atomic explicitly for each full-matrix cell.

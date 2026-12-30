@@ -258,8 +258,6 @@ def server(args, binary, mode, folder, databases=16):
     if mode != "redis":
         argv += ["--thread-mode", mode, "--shards", "16", "--databases", str(databases),
                  "--net-io", args.engine]
-        if mode == "2s":
-            argv += ["--ratio", args.ratio]
     clients = {}
     def conn(name):
         if name not in clients:
@@ -324,10 +322,9 @@ def main():
     p.add_argument("--binary", type=Path)
     p.add_argument("--case", choices=FIXED)
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--oracle", type=Path, default=Path("/home/user/Projects/redis74/src/redis-server"))
+    p.add_argument("--oracle", type=Path, default=Path("/opt/redis74/src/redis-server"))
     p.add_argument("--cores", default="16-23")
     p.add_argument("--port", type=int, default=20200)
-    p.add_argument("--ratio", default="6:2")
     p.add_argument("--engine", choices=("uring", "epoll"), default="uring")
     p.add_argument("--output", type=Path)
     p.add_argument("--root", action="append", choices=ROOTS)
@@ -344,7 +341,7 @@ def main():
     results = {}
     for root in args.root or ROOTS:
         results[root] = {}
-        for mode in ("redis", "2s", "1s"):
+        for mode in ("redis", "1s"):
             result = repro(args, args.oracle if mode == "redis" else args.binary, mode, root, source[root])
             results[root][mode] = result
             if mode != "redis":

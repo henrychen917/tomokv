@@ -37,7 +37,7 @@ int main() {
     cfg.shards = 16;
     cfg.databases = 16;
     cfg.thread_mode = ThreadMode::Fused;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.enable_debug_command = DebugCommandMode::Yes;
     Server server;

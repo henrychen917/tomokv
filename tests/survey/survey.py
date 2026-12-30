@@ -291,7 +291,7 @@ def parser(description, all_variants=False):
     p.add_argument('--selftest', action='store_true')
     p.add_argument('--smoke', action='store_true')
     p.add_argument('--candidate', type=Path, default=ROOT / 'build/tomokv')
-    p.add_argument('--redis', type=Path, default=Path('/home/user/Projects/redis74/src/redis-server'))
+    p.add_argument('--redis', type=Path, default=Path('/opt/redis74/src/redis-server'))
     p.add_argument('--client', type=Path, default=ROOT / 'build/survey-client')
     p.add_argument('--memtier', type=Path, default=Path(shutil.which('memtier_benchmark') or '/usr/bin/memtier_benchmark'))
     p.add_argument('--output', type=Path)
@@ -343,7 +343,7 @@ def configure(args):
     os.sched_setaffinity(0, load)
     for attr in ('candidate', 'redis', 'client', 'memtier'):
         path = getattr(args, attr).resolve()
-        require(path.is_file() and os.access(path, os.X_OK), f'missing executable {path}; see survey-plan.md')
+        require(path.is_file() and os.access(path, os.X_OK), f'missing executable {path}')
         setattr(args, attr, path)
     version = subprocess.check_output([str(args.redis), '--version'], text=True, timeout=args.timeout).strip()
     require('v=7.4.' in version, 'reference is not Redis 7.4')

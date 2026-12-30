@@ -3,6 +3,7 @@
 All servers are LC_ALL=C, CPU-pinned and terminated by their owned PID.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,26 @@ import time
 import _lib
 from strict_boot import launch
 from strictplumb_live import counters, await_count
+
+
+def task_ticks(pid):
+    # Diagnostic snapshots bracket the process sample. A short-lived task can
+    # exit between listing its directory and reading stat.
+    result = {}
+    for path in Path(f'/proc/{pid}/task').glob('*/stat'):
+        try:
+            fields = path.read_text().rsplit(')', 1)[1].split()
+        except FileNotFoundError:
+            continue
+        # utime, stime and last processor (stat fields 14, 15 and 39).
+        result[int(path.parent.name)] = (int(fields[11]) + int(fields[12]), int(fields[36]))
+    return result
+
+
+def task_deltas(pid, before):
+    return {'ticks_by_tid_cpu': [(tid, cpu, ticks - before[tid][0])
+                                 for tid, (ticks, cpu) in task_ticks(pid).items()
+                                 if tid in before and ticks > before[tid][0]]}
 
 
 class Witnesses:
@@ -75,8 +96,9 @@ class Witnesses:
             if verb == 'MSET': successor = (verb, k[1], 1, k[2], 1)
             if verb in ('DEL', 'UNLINK'): successor = (verb, k[1], k[2])
             self.send(p, ('SET', k[0], 1), successor, ('GET', k[1]))
-            # One held first write, one/two gated fragments, same-key follower.
-            await_count(self.ctl, 3 if verb in ('SET', 'INCR') else 4)
+            # One held first write, one/two gated fragments, same-key follower. A delete over two
+            # shards takes claims, so it waits in the parser behind the held write instead.
+            await_count(self.ctl, dict(SET=3, INCR=3, MSET=4).get(verb, 1))
             assert self.ctl.must('GET', k[0]) == b'0'
             assert self.ctl.must('GET', k[1]) == b'0'
             self.hold(p, sh[0], False)
@@ -224,49 +246,56 @@ class Witnesses:
         assert r.must('GET',k[0])==t.must('GET',k[1])==b'1'
         assert r.must('GET',k[1])==t.must('GET',k[0])==b'1';self.row('IRIW-waits',target=0)
 
+    @contextmanager
+    def m_held(self):
+        # A failed idle check must not leave later probes on this boot parked.
+        self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'on')
+        try:
+            yield
+        finally:
+            self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'off')
+
     def m_and_idle(self):
         k, _ = self.keys(); p = self.conn()
         for key in k: self.ctl.must('SET', key, 0)
-        self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'on')
-        before = counters(self.ctl)
-        self.send(p, ('MSET', k[0], 1, k[1], 1), ('SET', k[2], 1), ('GET', k[2]))
-        self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before['strict_order_m_drawn'], 'MSET precise X')
-        await_count(self.ctl, 2)
-        assert self.ctl.must('GET', k[0]) == self.ctl.must('GET', k[2]) == b'0'
-        self.quiet(p)
-        def ticks():
-            values = Path(f'/proc/{self.pid}/stat').read_text().split()
-            return int(values[13]) + int(values[14])
-        start = ticks(); begin = time.monotonic(); time.sleep(1.0)
-        elapsed = time.monotonic()-begin; cpu = (ticks()-start)/os.sysconf('SC_CLK_TCK')
-        assert cpu < .25, ('owner/IO spun during M hold', cpu, elapsed)
-        self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'off')
+        with self.m_held():
+            before = counters(self.ctl)
+            self.send(p, ('MSET', k[0], 1, k[1], 1), ('SET', k[2], 1), ('GET', k[2]))
+            self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before['strict_order_m_drawn'], 'MSET precise X')
+            await_count(self.ctl, 2)
+            assert self.ctl.must('GET', k[0]) == self.ctl.must('GET', k[2]) == b'0'
+            self.quiet(p)
+            def ticks():
+                values = Path(f'/proc/{self.pid}/stat').read_text().rsplit(')', 1)[1].split()
+                return int(values[11]) + int(values[12])
+            tasks = task_ticks(self.pid)
+            start = ticks(); begin = time.monotonic(); time.sleep(1.0)
+            elapsed = time.monotonic()-begin; cpu = (ticks()-start)/os.sysconf('SC_CLK_TCK')
+            assert cpu < .25, ('owner/IO spun during M hold', cpu, elapsed, task_deltas(self.pid, tasks))
         assert p.read() == p.read() == b'OK'; assert p.read() == b'1'
         await_count(self.ctl, 0)
         self.row('M-gate/R/MSET/R6/idle', target=0, seconds=elapsed, process_cpu_seconds=cpu)
         # A plain overwrite on retained records must also hold its own reply.
-        self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'on')
-        before = counters(self.ctl)['strict_order_m_drawn']
-        self.send(p, ('MSET', k[0], 2, k[1], 2))
-        self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before, 'retained record write')
-        q=self.conn(); q.raw(_lib.encode('SET', k[0], 3))
-        self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before+1, 'plain SET precise X')
-        self.quiet(q)
-        assert self.ctl.must('GET', k[0]) == b'1'
-        self.ctl.must('DEBUG', 'STRICT-M-HOLD', 'off')
+        with self.m_held():
+            before = counters(self.ctl)['strict_order_m_drawn']
+            self.send(p, ('MSET', k[0], 2, k[1], 2))
+            self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before, 'retained record write')
+            q=self.conn(); q.raw(_lib.encode('SET', k[0], 3))
+            self.until(lambda: counters(self.ctl)['strict_order_m_drawn'] > before+1, 'plain SET precise X')
+            self.quiet(q)
+            assert self.ctl.must('GET', k[0]) == b'1'
         assert p.read() == q.read() == b'OK'
         assert self.ctl.must('GET', k[0]) == b'3'
         self.row('R/plain-SET/MVCC/out-of-band', target=0)
         k,_=self.keys();p,q,r=self.conn(),self.conn(),self.conn()
         for key in k:self.ctl.must('SET',key,0)
-        self.ctl.must('DEBUG','STRICT-M-HOLD','on')
-        before=counters(self.ctl)['strict_order_m_drawn']
-        self.send(p,('MSET',k[0],1,k[2],1))
-        self.until(lambda:counters(self.ctl)['strict_order_m_drawn']>before,'WRC versioned x')
-        self.send(q,('INCR',k[0]))
-        self.until(lambda:counters(self.ctl)['strict_order_m_drawn']>before+1,'WRC RMW precise X')
-        self.quiet(q);assert r.must('GET',k[0])==b'0'
-        self.ctl.must('DEBUG','STRICT-M-HOLD','off')
+        with self.m_held():
+            before=counters(self.ctl)['strict_order_m_drawn']
+            self.send(p,('MSET',k[0],1,k[2],1))
+            self.until(lambda:counters(self.ctl)['strict_order_m_drawn']>before,'WRC versioned x')
+            self.send(q,('INCR',k[0]))
+            self.until(lambda:counters(self.ctl)['strict_order_m_drawn']>before+1,'WRC RMW precise X')
+            self.quiet(q);assert r.must('GET',k[0])==b'0'
         assert p.read()==b'OK' and q.read()==2
         q.must('SET',k[1],1)
         assert r.must('GET',k[1])==b'1' and r.must('GET',k[0])==b'2'

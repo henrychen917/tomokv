@@ -58,8 +58,6 @@ class Boot:
                     '--dir', str(self.directory), '--thread-mode', a.mode, '--shards', '16',
                     '--net-io', a.engine, '--enable-debug-command', 'yes', '--hz', '1',
                     '--dynamic-hz', 'no', '--key-lb', '0', '--client-lb', '0']
-            if a.mode == '2s':
-                argv += ['--ratio', a.ratio, '--flip-auto', '0']
             if a.strict_order:  # INT10A: the strict engine (lean on in an integrated image)
                 argv += ['--strict-order', '1']
         argv += list(extra)
@@ -381,15 +379,6 @@ def case_cancel(a):
 # F6b: a still-registering front waiter must not strand the parked waiters behind it
 # ------------------------------------------------------------------------------------------------
 
-def preload(conn, key, count):
-    batch = 8192
-    for start in range(0, count, batch):
-        n = min(batch, count - start)
-        conn.raw(encode('RPUSH', key, *[str((start + i) * 7919 % 1000003) for i in range(n)]))
-        if not isinstance(conn.read(), int):
-            raise AssertionError(f'RPUSH {key} failed')
-
-
 def conns_off(boot, avoid, count):
     """`count` connections whose IO thread is not in `avoid` (an owner busy in a long command
     cannot parse for its own connections in 1s)."""
@@ -421,138 +410,103 @@ def read_by(conn, deadline):
         return 'timeout', None
 
 
-def timed_sort(conn, key):
-    """Milliseconds one SORT ... LIMIT 0 1 of `key` keeps its owner busy (calibration only)."""
-    started = time.monotonic()
-    if not isinstance(conn.must('SORT', key, 'LIMIT', '0', '1'), list):
-        raise AssertionError(f'SORT {key} failed')
-    return (time.monotonic() - started) * 1000
+def strand_trial(ctl, pair, conns, trial):
+    # A multi-key pop can register on both owners together and SORT now yields. Hold one add directly.
+    probes, (w1, w2, w3) = conns[:2], conns[2:]
+    record = dict(trial=trial, keys=pair)
 
+    def counts():
+        fields = info(ctl, 'clients', 'stats')
+        return int(fields['blocked_clients']), int(fields['blocking_waiters'])
 
-def strand_trial(ctl, k, m, big_a, big_b, conns, trial):
-    # `ctl` polls INFO, pushes and reads LLEN. It is served by neither owner: in 1s every IO thread
-    # is a fused owner, and a controller on B's thread would wait out B's SORT before it could see
-    # the followers park or push, so the window could never open (a placement lottery).
-    pa, pb, w1, w2, w3 = conns
-    for c in conns:
-        c.sock.settimeout(10)
-    record = dict(trial=trial)
-    pa.send('SORT', big_a, 'LIMIT', '0', '1')        # A busy: W1's probe of k waits
-    time.sleep(0.005)
-    w1.send('BLPOP', k, m, '0')                      # B probes m at once
-    time.sleep(0.005)
-    t_b0 = time.monotonic()
-    pb.send('SORT', big_b, 'LIMIT', '0', '1')        # B busy: W1's registration of m waits
-    if not isinstance(pa.read(), list):
-        raise AssertionError('SORT on A failed')
-    time.sleep(0.020)                                # A probes k, then registers W1 on k
-    for c, want in ((w2, 1), (w3, 2)):
-        c.send('BLPOP', k, '0')
+    def wait_for(predicate, why):
         deadline = time.monotonic() + 2
-        while stat(ctl, 'blocked_clients', 'clients') < want:
-            if time.monotonic() > deadline:
-                raise AssertionError(f'follower {want} never parked')
+        while not predicate(*counts()):
+            if time.monotonic() >= deadline:
+                raise AssertionError(why)
             time.sleep(0.0005)
-    blocked = stat(ctl, 'blocked_clients', 'clients')
-    waiters = stat(ctl, 'blocking_waiters')
-    b_done = bool(select.select([pb.sock], [], [], 0)[0])
-    record['setup_ms'] = round((time.monotonic() - t_b0) * 1000, 1)   # B's start to the push
-    pushed = ctl.must('RPUSH', k, 'a', 'b', 'c')
-    # The window: W1 has its k alias on A but is not parked (still registering on B, whose SORT
-    # has not answered), and W2/W3 are parked behind it when the push lands.
-    record.update(blocked_at_push=blocked, waiters_at_push=waiters, pushed=pushed,
-                  b_done_before_push=b_done)
-    if not isinstance(pb.read(), list):
-        raise AssertionError('SORT on B failed')
-    t_b1 = time.monotonic()
-    record['b_busy_ms'] = round((t_b1 - t_b0) * 1000, 1)
-    record['window_open'] = blocked == 2 and waiters == 3 and not b_done
-    replies = {}
-    for name, c in (('w1', w1), ('w2', w2), ('w3', w3)):
-        kind, value = read_by(c, t_b1 + 0.5)
-        replies[name] = dict(kind=kind, value=repr(value),
-                             ms_after_b=round((time.monotonic() - t_b1) * 1000, 1))
-    record['replies'] = replies
-    record['llen'] = ctl.must('LLEN', k)
-    stranded = [n for n, r in replies.items() if r['kind'] == 'timeout']
-    record['stranded'] = stranded
-    return record, stranded
+
+    wait_for(lambda blocked, waiters: not blocked and not waiters, 'previous waiters still present')
+    # The one-shot delay runs after the empty probe, before inserting the alias. No other waiter
+    # starts until the other owner has inserted its alias. Either owner can take the delay.
+    ctl.must('DEBUG', 'BLOCKING-REGISTER-DEFER', 500000)
+    try:
+        w1.send('BLPOP', *pair, '0')
+        wait_for(lambda blocked, waiters: waiters > 0, 'front waiter never registered')
+        for probe, key in zip(probes, pair):
+            probe.send('LLEN', key)
+        ready, _, _ = select.select([p.sock for p in probes], [], [], 2)
+        if not ready:
+            raise AssertionError('neither owner answered the probe')
+        first = 0 if probes[0].sock in ready else 1
+        k = pair[first]
+        if probes[first].read() != 0:
+            raise AssertionError('front key was not empty')
+        record['front'] = counts()
+    finally:
+        ctl.must('DEBUG', 'BLOCKING-REGISTER-DEFER', 0)
+
+    for want, follower in enumerate((w2, w3), 1):
+        follower.send('BLPOP', k, '0')
+        wait_for(lambda blocked, waiters: blocked >= want, f'follower {want} never parked')
+    record['before'] = counts()
+    record['pushed'] = ctl.must('RPUSH', k, 'a', 'b', 'c')
+    record['at_push'] = ctl.must('LLEN', k)
+    record['after'] = counts()
+    # Show the registering alias precedes both parked followers and survives the push itself.
+    record['window_open'] = (record['front'] == (0, 1) and
+                             record['before'] == record['after'] == (2, 3) and
+                             record['at_push'] == 3)
+    if probes[1 - first].read() != 0:
+        raise AssertionError('second key was not empty')
+    deadline = time.monotonic() + 0.5
+    replies = [read_by(c, deadline) for c in (w1, w2, w3)]
+    record.update(key=k, replies=repr(replies), llen=ctl.must('LLEN', k))
+    expected = [('reply', [k.encode(), value]) for value in (b'a', b'b', b'c')]
+    record['served'] = replies == expected and record['llen'] == 0
+    return record
 
 
 def case_strand(a):
     reasons, trials = [], []
     with Boot(a, f'strand-{a.mode}-{a.engine}') as boot:
         admin = boot.admin
-        topo = topology(admin)
-        owners = topo.owners
+        owners = topology(admin).owners
         if len(owners) < 2:
             raise AssertionError(f'need two owners, have {owners}')
         own_a, own_b = owners[0], owners[1]
         budget = a.repeats + a.strand_rerolls
-        k_pool = keys_on(admin, 'bw:k', budget + 1, owner=own_a)
-        m = keys_on(admin, 'bw:m', 1, owner=own_b)[0]
-        big_a = keys_on(admin, 'bw:bigA', 1, owner=own_a)[0]
-        big_b = keys_on(admin, 'bw:bigB', 1, owner=own_b)[0]
-        preload(admin, big_a, a.big_a)
-        preload(admin, big_b, a.big_b)
+        pairs = zip(keys_on(admin, 'bw:k', budget, owner=own_a),
+                    keys_on(admin, 'bw:m', budget, owner=own_b))
+        # No control or probe connection may have to parse on the stalled owner.
         ctl, = conns_off(boot, {own_a, own_b}, 1)
-        # Calibration, not a constant: B's SORT must outlast A's plus the follower setup. Measured
-        # on this boot and this load, B's list doubles (bounded) until it does, and again whenever
-        # a trial shows B answering before the push.
-        b_len, b_cap = a.big_b, a.big_b * a.big_b_growth
-        calibration = dict(ctl_thread=io_thread(ctl), admin_thread=io_thread(admin),
-                           a_ms=round(timed_sort(ctl, big_a), 1), b_ms=round(timed_sort(ctl, big_b), 1))
-        while calibration['b_ms'] < 3 * calibration['a_ms'] + 100 and b_len < b_cap:
-            preload(admin, big_b, b_len)
-            b_len *= 2
-            calibration['b_ms'] = round(timed_sort(ctl, big_b), 1)
-        calibration['b_len'] = b_len
-        print(json.dumps(dict(calibration=calibration)), flush=True)
-        opened = attempts = 0
-        # A window that did not open is re-rolled on a fresh key (bounded); every attempt is
-        # still judged for correctness, and too few opened windows is a vacuous FAIL.
-        while opened < a.repeats and attempts < budget:
-            attempts += 1
+        opened = 0
+        for attempt, pair in enumerate(pairs, 1):
             conns = conns_off(boot, {own_a, own_b}, 5)
             try:
-                record, stranded = strand_trial(ctl, k_pool[attempts], m, big_a, big_b,
-                                                conns, attempts)
-                record.update(owner_a=own_a, owner_b=own_b, b_len=b_len)
+                record = strand_trial(ctl, pair, conns, attempt)
                 opened += record['window_open']
                 trials.append(record)
                 print(json.dumps(record), flush=True)
-                if stranded:
-                    reasons.append(f"trial {record['trial']}: {stranded} never served while "
-                                   f"LLEN={record['llen']} (the key holds data)")
-                elif record['llen'] != 0:
-                    reasons.append(f"trial {record['trial']}: LLEN {record['llen']} after serving")
-                elif "b'a'" not in record['replies']['w1']['value']:
-                    reasons.append(f"trial {record['trial']}: W1 got "
-                                   f"{record['replies']['w1']['value']}, wanted the first element")
+                if not record['served']:
+                    reasons.append(f"trial {attempt}: expected three FIFO replies, got "
+                                   f"{record['replies']} with LLEN={record['llen']}")
+                if opened >= a.repeats or reasons:
+                    break
             finally:
                 for c in conns:
                     c.close()
-                # Release whatever a PRE hang left blocked before the next attempt.
-                listing = admin.must('CLIENT', 'LIST', 'TYPE', 'normal').decode()
-                for row in listing.splitlines():
-                    fields = dict(p.split('=', 1) for p in row.split() if '=' in p)
-                    if 'b' in fields.get('flags', ''):
-                        admin.must('CLIENT', 'UNBLOCK', fields['id'])
-                admin.must('DEL', k_pool[attempts])
-            if not record['window_open'] and record['b_done_before_push'] and b_len < b_cap:
-                preload(admin, big_b, b_len)    # B answered first under this load: lengthen it
-                b_len *= 2
+                admin.must('DEL', *pair)
         ctl.close()
     if opened < a.repeats:
-        reasons.append(f'vacuous: the registering window opened in {opened} of {attempts} attempts')
+        reasons.append(f'vacuous: the registering window opened in {opened} of {len(trials)} attempts')
     if not boot.clean_exit():
         reasons.append(f'server exit {boot.exit}')
-    return dict(case='strand', calibration=calibration, trials=trials, reasons=reasons,
-                server_exit=boot.exit)
+    return dict(case='strand', trials=trials, reasons=reasons, opened=opened)
 
 
 # ------------------------------------------------------------------------------------------------
-# F8: a resumed BLMOVE refused by the saturated atomic window must be rung by the credit doorbell
+# F8: a resumed BLMOVE refused by the saturated atomic window must resume on local retirement
 # ------------------------------------------------------------------------------------------------
 
 def case_f8(a):
@@ -562,11 +516,11 @@ def case_f8(a):
         admin = boot.admin
         topo = topology(admin)
         io_threads = sorted(t for t, role in topo.roles.items()
-                            if role == ('fused' if a.mode == '1s' else 'io'))
+                            if role == ('fused'))
         if len(io_threads) < 2:
             raise AssertionError(f'need two IO threads: {topo.roles}')
-        # One probe connection alone on an IO thread; MSET8 hogs on every other IO thread keep the
-        # 256-credit window saturated so the woken BLMOVE's resume is refused (Backpressure).
+        # Compete for the probe worker's own share. Balanced placement
+        # distributes the hog connections across the same IO set.
         probe_io = io_threads[0]
         probe = None
         # Hold misses open until a hit: balanced accept (1.1.1 default) places each new connection on a least-loaded IO, which an immediately closed miss leaves unchanged. Misses are closed before the hogs connect.
@@ -587,7 +541,7 @@ def case_f8(a):
         dst = keys_on(admin, 'bw:dst', 1, owner=topo.owners[1])[0]
         # eight distinct-shard keys per hog group -> every MSET8 is an admitted cross-shard group.
         hog_sets = []
-        for g in range(a.hogs * (len(io_threads) - 1)):
+        for g in range(a.hogs * len(io_threads)):
             ks, shards, i = [], set(), 0
             while len(ks) < 8:
                 name = f'bw:hog:{g}:{i}'; i += 1
@@ -601,8 +555,8 @@ def case_f8(a):
         hogs = Hogs(a.port, [], depth=a.hog_depth, mset8=hog_sets)
         try:
             time.sleep(0.3)
-            witness_fields = ('atomic_window_over', 'strict_lean_window_over')
-            # INFO server (strict counters) and stats (atomic_window_over): never INFO all under load
+            witness_fields = ('atomic_window_stalls', 'io_capacity_waits')
+            # INFO server (strict counters) and stats (capacity waits): never INFO all under load
             witness_info = lambda: {**info(admin, 'server'), **info(admin, 'stats')}
             witness0 = {k: v for k, v in witness_info().items() if k in witness_fields}
             before = stat(admin, 'atomic_window_stalls')
@@ -638,8 +592,6 @@ def case_f8(a):
             stalls = after - before
             if stalls <= 0:
                 reasons.append('vacuous: atomic_window_stalls did not grow (window never refused)')
-            # INT10A witnesses (reported): waiver admissions above the limit (all engines; images
-            # with bugs9) and the lean strict engine's own waiver count.
             witness1 = {k: v for k, v in witness_info().items() if k in witness_fields}
             witness = {k: int(witness1[k]) - int(witness0.get(k, 0)) for k in witness1}
         finally:
@@ -746,19 +698,14 @@ def main():
     p.add_argument('--oracle', type=Path, help='Redis 7.4 redis-server (cancel compares with it)')
     p.add_argument('--cores', required=True, help="server CPUs (the slot's eight)")
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--engine', choices=('uring', 'epoll'), required=True)
     p.add_argument('--trials', type=int, default=204)
     p.add_argument('--repeats', type=int, default=3)
-    p.add_argument('--big-a', type=int, default=150000, help='list length whose SORT stalls A')
-    p.add_argument('--big-b', type=int, default=1000000, help='list length whose SORT stalls B')
-    p.add_argument('--big-b-growth', type=int, default=8,
-                   help='strand: cap of the calibrated B list, as a multiple of --big-b')
     p.add_argument('--strand-rerolls', type=int, default=12,
                    help='strand: fresh-key attempts allowed beyond --repeats for unopened windows')
     p.add_argument('--rounds', type=int, default=120, help='f8 BLMOVE wake rounds')
-    p.add_argument('--hogs', type=int, default=4, help='f8 MSET8 hogs per non-probe IO thread')
+    p.add_argument('--hogs', type=int, default=4, help='f8 MSET8 hogs per IO thread')
     p.add_argument('--hog-conns', type=int, default=1,
                    help='f8: hog connections per hog process (INT10A strict leg: the lean engine admits '
                         'at most two groups per connection, so saturating its window takes more connections)')

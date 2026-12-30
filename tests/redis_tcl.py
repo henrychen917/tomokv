@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Redis's unchanged Tcl tests in a private external-server checkout."""
+"""Run Redis's Tcl tests in a private external-server checkout."""
 import argparse, base64, copy, hashlib, json, os, shutil, signal, socket, subprocess, sys, time
 from collections import Counter
 from pathlib import Path
@@ -25,19 +25,25 @@ if {[info exists ::env(TOMO_TCL_ACL_FIRST_BLOCK)] && $::env(TOMO_TCL_ACL_FIRST_B
         return [uplevel 1 [list cmdfix2_start_server $options $code]]
     }
 }
-# Upstream's empty-channel helper sends PUNSUBSCRIBE but consumes zero replies.
-# This one assertion then publishes from another connection. Require all three
-# actual removal acknowledgments before its unchanged zero-recipient checks.
+# Upstream's empty-channel helpers send the unsubscribe but consume zero replies.
+# These assertions then publish from another connection. Require all three
+# actual removal acknowledgments before their unchanged zero-recipient checks.
 if {[info exists ::env(TOMO_TCL_PUBSUB_FENCES)] && $::env(TOMO_TCL_PUBSUB_FENCES) eq "1"} {
-    rename punsubscribe cmdfix2_punsubscribe
-    proc punsubscribe {client {channels {}}} {
-        set result [uplevel 1 [list cmdfix2_punsubscribe $client $channels]]
-        if {$channels eq {} && $::cur_test eq "PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl"} {
-            set counts [consume_subscribe_messages $client punsubscribe {chan1.* chan2.* chan3.*}]
-            assert_equal 0 [lindex $counts end]
-            puts "CMDFIX2-PUBSUB-FENCE acknowledged=3 remaining=0"
-        }
-        return $result
+    foreach {helper test channels} {
+        unsubscribe "PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsub.tcl" {chan1 chan2 chan3}
+        punsubscribe "PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl" {chan1.* chan2.* chan3.*}
+        sunsubscribe "SPUBLISH/SSUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsubshard.tcl" {chan1 chan2 chan3}
+    } {
+        rename $helper cmdfix2_$helper
+        proc $helper {client {channels {}}} [string map [list @HELPER $helper @TEST [list $test] @CHANNELS [list $channels]] {
+            set result [uplevel 1 [list cmdfix2_@HELPER $client $channels]]
+            if {$channels eq {} && $::cur_test eq @TEST} {
+                set counts [consume_subscribe_messages $client @HELPER @CHANNELS]
+                assert_equal 0 [lindex $counts end]
+                puts "CMDFIX2-PUBSUB-FENCE acknowledged=3 remaining=0"
+            }
+            return $result
+        }]
     }
 }
 # Receipt observer only: forwards every original packet unchanged.
@@ -115,7 +121,7 @@ def stop(process):
 
 def slot_port_probe(source):
     # Upstream also reserves port+10000 for a cluster bus. External single-node
-    # tests have no cluster bus; probing it escapes the gate's three-port slot
+    # tests have no cluster bus; probing it leaves the ports of the slot
     # and collides with unrelated ephemeral connections in the 24000 range.
     paired = ('[catch {set fd1 [socket -server dummy_accept -myaddr 127.0.0.1 $port]}] ||\n'
               '            [catch {set fd2 [socket -server dummy_accept -myaddr 127.0.0.1 [expr $port+10000]]}]')
@@ -140,13 +146,51 @@ def prepare(source, dest, *, controller_port=None):
     marker='if {$::client} {\n    if {[catch { test_client_main'
     assert marker in text
     if controller_port is not None:
-        # The gate owns a three-port slot. Do not scan into another job's slot.
+        # The gate gives a slot a few ports of its own. Do not scan into another job's slot.
         text = text.replace('find_available_port [expr {$::baseport - 32}] 32',
                             f'find_available_port {controller_port} 1', 1)
         util = dest/'tests/support/util.tcl'
         util.write_text(slot_port_probe(util.read_text()))
     helper.write_text(text.replace(marker,HOOK+'\n'+marker,1))
     (dest/'tests/tmp').mkdir(exist_ok=True)
+
+def stream_errors(source, modern):
+    # E.B03 changes only the error on an odd XREAD tail. Keep the neighboring
+    # XREADGROUP assertion and every test in the upstream file.
+    old = """assert_error "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified." {r XREAD COUNT 1 STREAMS mystream }"""
+    new = old.replace("ID or", "ID, '+', or")
+    if source.count(old) + source.count(new) != 1:
+        raise ValueError("expected one upstream XREAD odd-tail assertion")
+    return source.replace(old, new) if modern else source.replace(new, old)
+
+def info_replication_section(source):
+    # The single-node server dropped its constant replication offset. Use the
+    # live replication ID in both inclusion checks and the exclusion check.
+    match = '[string match "*master_repl_offset*" $info]'
+    if source.count('master_repl_offset') != 3 or source.count('assert { !'+match+' }') != 1 or \
+            source.count('assert { '+match+' }') != 2:
+        raise ValueError("expected the three upstream INFO replication section assertions")
+    return source.replace(match, '[string match "*master_replid:*" $info]')
+
+def tracking_default(source):
+    # tracking-table-max-keys is fixed at the start here. The common cleanup sets it to its
+    # default, which it still has: every test that sets another value is a named exclusion.
+    line = "            r config set tracking-table-max-keys 1000000\n"
+    if source.count(line) != 1: raise ValueError("expected one upstream reset of tracking-table-max-keys")
+    return source.replace(line, "")
+
+def admit_external(source, lines):
+    """Drop external:skip in the named lines: blocks that need no more than an empty server.
+
+    Upstream keeps them off external servers because they change its settings, and starts a
+    private one. Here every file has its own server. Test bodies stay as they are."""
+    text = source.split("\n")
+    for number in lines:
+        if not 0 < number <= len(text) or text[number - 1].count("external:skip") != 1:
+            raise ValueError(f"no external:skip in line {number}")
+        text[number - 1] = text[number - 1].replace("external:skip", "")
+    return "\n".join(text)
+
 
 def events(path):
     result=[]
@@ -189,7 +233,6 @@ def run_file(args, tree, unit, only=None, extra=(), server_args=()):
     if args.mode!='redis':
         command+=['--thread-mode',args.mode,'--shards','16','--databases','16']
         command+=['--net-io',os.environ.get('GATE_NET_IO', 'uring')]
-        if args.mode=='2s': command+=['--ratio', getattr(args, 'ratio', '6:2')]
     else: command+=['--enable-module-command','yes']
     command += list(server_args)
     client=['taskset','-c',args.cores,'./runtest','--host','127.0.0.1','--port',str(port),
@@ -236,7 +279,7 @@ def run_file(args, tree, unit, only=None, extra=(), server_args=()):
             # bind their decoding so the same assertion inventory survives it.
             test=subprocess.Popen(client,cwd=tree,env=dict(os.environ,HARNESS5_TCL_EVENTS=str(event_path),
                                   TOMO_TCL_ACL_FIRST_BLOCK='1' if unit == 'unit/acl' else '0',
-                                  TOMO_TCL_PUBSUB_FENCES='1' if unit == 'unit/pubsub' else '0',
+                                  TOMO_TCL_PUBSUB_FENCES='1' if unit in PUBSUB_FENCED else '0',
                                   LANG='C.UTF-8', LC_ALL='C.UTF-8'),
                                   stdout=tl,stderr=subprocess.STDOUT,start_new_session=True)
             try: rc=test.wait(timeout=args.file_timeout)
@@ -254,6 +297,14 @@ def run_file(args, tree, unit, only=None, extra=(), server_args=()):
              setup_stdout=(folder/"suite.log").read_text(errors="replace") if unit == "unit/printver" else "")
     (folder/'result.json').write_text(json.dumps(row,indent=2)+'\n')
     return row
+
+# The assertions that HOOK fences, per file.
+PUBSUB_FENCED = {
+    'unit/pubsub': (
+        'PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsub.tcl',
+        'PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl'),
+    'unit/pubsubshard': (
+        'SPUBLISH/SSUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsubshard.tcl',)}
 
 def setup_signature(data):
     """(command, reply) of an err raised by start_server-block code outside any test.
@@ -285,9 +336,9 @@ def validate_passing(row, expected, known_setup_errors=(), setup_only=False):
     # Exactly the named block-setup errors, no other failure of any kind. runtest
     # exits 1 whenever it recorded any failure, including a named setup error.
     expected_rc = 1 if observed else 0
-    fenced = 'PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl'
-    if row.get('file') == 'unit/pubsub' and fenced in expected and row.get('pubsub_fences') != 1:
-        raise ValueError('PUNSUBSCRIBE completion fence missing or duplicated')
+    fenced = sum(name in PUBSUB_FENCED.get(row.get('file'), ()) for name in expected)
+    if fenced and row.get('pubsub_fences') != fenced:
+        raise ValueError('unsubscribe completion fence missing or duplicated')
     if setup_only:
         # printver has no test{} block. Require its successful body output;
         # an empty or skipped file may never satisfy this explicit witness.
@@ -370,6 +421,9 @@ def load_manifest(path, redis_root, inventory):
         if server_args and (unit != 'unit/latency-monitor' or
                             server_args != ['--latency-tracking', 'yes']):
             raise ValueError(f'invalid server arguments: {unit}')
+        lines = spec.get('external_lines', [])
+        if any(type(n) is not int or n < 1 for n in lines) or lines != sorted(set(lines)):
+            raise ValueError(f'invalid admitted external lines: {unit}')
         # Only tag exclusions (file-level setup TomoKV cannot run); never a
         # second selection such as --only/--skipfile that could hide a test.
         extra = spec.get('extra_args', [])
@@ -382,20 +436,18 @@ def load_manifest(path, redis_root, inventory):
     return manifest
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--redis-root',type=Path,default=Path('/home/user/Projects/redis'))
-    p.add_argument('--binary',type=Path,required=True);p.add_argument('--mode',choices=['1s','2s','redis'],required=True)
+    p=argparse.ArgumentParser();p.add_argument('--redis-root',type=Path,default=Path('/opt/redis74'))
+    p.add_argument('--binary',type=Path,required=True);p.add_argument('--mode',choices=['1s', 'redis'],required=True)
     p.add_argument('--cores',required=True);p.add_argument('--port',type=int,required=True);p.add_argument('--baseport',type=int,required=True)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--only-files',default='')
     p.add_argument('--idle-timeout',type=int,default=60);p.add_argument('--file-timeout',type=int,default=240)
     p.add_argument('--resume',action='store_true');p.add_argument('--manifest',type=Path)
     p.add_argument('--controller-port', type=int)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--arm-smove', action='store_true')
     p.add_argument('--probe-tests', type=Path,
                    help='diagnostic named assertions, three fresh attempts each; never retries a verdict')
     args=p.parse_args();args.output=args.output.resolve();args.binary=args.binary.resolve();args.output.mkdir(parents=True,exist_ok=True)
-    from splitroute import route
-    args.binary = Path(route([str(args.binary), '--thread-mode', args.mode])[0]).resolve()
+    args.binary = Path(str(args.binary)).resolve()
     tree=args.output/'checkout';prepare(args.redis_root,tree,controller_port=args.controller_port)
     files=sorted([*args.redis_root.glob('tests/unit/**/*.tcl'),*args.redis_root.glob('tests/integration/**/*.tcl')])
     inventory={str(f.relative_to(args.redis_root/'tests')).removesuffix('.tcl'):sha(f) for f in files}
@@ -403,6 +455,25 @@ def main():
     if args.only_files: units=args.only_files.split(',')
     if args.manifest:
         manifest=load_manifest(args.manifest, args.redis_root, inventory); units=list(manifest['files'])
+    if 'unit/info-command' in units and args.mode != 'redis':
+        info = tree/'tests/unit/info-command.tcl'
+        info.write_text(info_replication_section(info.read_text()))
+    if 'unit/type/stream-cgroups' in units:
+        modern = args.mode != 'redis'
+        if not modern:
+            version = subprocess.check_output([args.binary, '--version'], text=True).split()
+            if not {'v=7.4.10','v=8.8.1'}.intersection(version):
+                raise ValueError('unrecognized Redis XREAD version')
+            modern = 'v=8.8.1' in version
+        stream = tree/'tests/unit/type/stream-cgroups.tcl'
+        stream.write_text(stream_errors(stream.read_text(), modern))
+    if 'unit/tracking' in units:
+        tracking = tree/'tests/unit/tracking.tcl'
+        tracking.write_text(tracking_default(tracking.read_text()))
+    if args.manifest:
+        for unit in units:
+            path = tree/'tests'/(unit+'.tcl')
+            path.write_text(admit_external(path.read_text(), manifest['files'][unit].get('external_lines', [])))
     report=dict(mode=args.mode,binary=str(args.binary),binary_sha256=sha(args.binary),redis_version=(args.redis_root/'src/version.h').read_text(),
                 inventory=inventory,rows=[])
     if args.probe_tests:

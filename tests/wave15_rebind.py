@@ -69,14 +69,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('binary', 'oracle', 'cores'):
         p.add_argument('--' + name, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     os.environ['LC_ALL'] = 'C'
     a.output.mkdir(parents=True, exist_ok=False)
     rows = [check(a, 'redis', 'oracle', 16)]
-    rows += [check(a, mode, engine, db) for mode in ('1s', '2s')
+    rows += [check(a, mode, engine, db) for mode in ('1s',)
              for engine in ('uring', 'epoll') for db in (1, 16)]
     (a.output / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
     return int(not all(r['passed'] for r in rows))

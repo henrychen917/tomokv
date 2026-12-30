@@ -385,12 +385,12 @@ try:
              [("srem", "cross:set:a"), ("del", "cross:set:a"),
               ("sadd", "cross:set:z")], "SMOVE")
     expect_e("lg", ("LMOVE", "cross:list:a", "cross:list:z", "LEFT", "RIGHT"),
-             [("lpop", "cross:list:a"), ("del", "cross:list:a"),
-              ("rpush", "cross:list:z")], "LMOVE")
+             [("rpush", "cross:list:z"), ("lpop", "cross:list:a"),
+              ("del", "cross:list:a")], "LMOVE")
     setup(("RPUSH", "cross:rpoplpush:a", "m"))
     expect_e("lg", ("RPOPLPUSH", "cross:rpoplpush:a", "cross:rpoplpush:z"),
-             [("rpop", "cross:rpoplpush:a"), ("del", "cross:rpoplpush:a"),
-              ("lpush", "cross:rpoplpush:z")], "RPOPLPUSH")
+             [("lpush", "cross:rpoplpush:z"), ("rpop", "cross:rpoplpush:a"),
+              ("del", "cross:rpoplpush:a")], "RPOPLPUSH")
     setup(("RPUSH", "cross:lmpop", "a", "b"))
     expect_e("lg", ("LMPOP", "1", "cross:lmpop", "LEFT", "COUNT", "2"),
              [("lpop", "cross:lmpop"), ("del", "cross:lmpop")], "LMPOP")
@@ -449,12 +449,12 @@ try:
              [("lpop", "blocking:lmpop"), ("del", "blocking:lmpop")], "BLMPOP")
     expect_e("lg", ("BLMOVE", "blocking:move", "blocking:move:dest",
                      "RIGHT", "LEFT", "1"),
-             [("rpop", "blocking:move"), ("del", "blocking:move"),
-              ("lpush", "blocking:move:dest")], "BLMOVE")
+             [("lpush", "blocking:move:dest"), ("rpop", "blocking:move"),
+              ("del", "blocking:move")], "BLMOVE")
     expect_e("lg", ("BRPOPLPUSH", "blocking:rpoplpush",
                      "blocking:rpoplpush:dest", "1"),
-             [("rpop", "blocking:rpoplpush"), ("del", "blocking:rpoplpush"),
-              ("lpush", "blocking:rpoplpush:dest")], "BRPOPLPUSH")
+             [("lpush", "blocking:rpoplpush:dest"), ("rpop", "blocking:rpoplpush"),
+              ("del", "blocking:rpoplpush")], "BRPOPLPUSH")
     expect_e("zg", ("BZPOPMAX", "blocking:zmax", "1"),
              [("zpopmax", "blocking:zmax"), ("del", "blocking:zmax")], "BZPOPMAX")
     expect_e("zg", ("BZMPOP", "1", "1", "blocking:zmpop", "MIN", "COUNT", "1"),
@@ -518,7 +518,8 @@ try:
         expect(driver.command("SET", f"evict:seed:{i}", payload), b"OK", "eviction seed")
     expect(driver.command("DBSIZE"), 160, "complete eviction cohort")
     expect(info_stats()["evicted_keys"], setup_evicted, "setup did not evict")
-    used = info_stats("MEMORY")["used_memory"]
+    # Without what the server keeps for reuse: it gives that back first.
+    used = info_stats("MEMORY")["used_memory_dataset"]
     if used <= len(payload):
         raise AssertionError("eviction cohort is absent from memory accounting")
     # Clock nodes are real, retained memory. Arm delivery before lowering a
@@ -573,7 +574,8 @@ try:
     listener.send("PSUBSCRIBE", "__keyspace@0__:*", "__keyevent@0__:*")
     listener.read(); listener.read()
 
-    # B1: the shared special-state batch is capped even for a many-key scatter command.
+    # B1: a many-key scatter command publishes every event. Only the byte limit of a pub/sub
+    # subscriber, 32 MB by default, bounds one command (tests/v13_d_w1_bounds.cc forces it).
     admin.command("CONFIG", "SET", "atomic", "0")
     setup()
     keys = [f"cap:{i}" for i in range(5000)]
@@ -585,12 +587,11 @@ try:
     drain()
     cap_before = info_stats()
     expect(driver.command("DEL", *keys), 5000, "bounded DEL count")
-    capped = drain(0.2, 2000)
+    capped = drain(0.2, 5001)
     cap_after = info_stats()
-    if not capped or len(capped) > 1024:
-        raise AssertionError(f"bounded batch delivered {len(capped)} events")
-    if cap_after["notify_events_dropped"] - cap_before["notify_events_dropped"] < 3976:
-        raise AssertionError("bounded batch did not expose overflow drops")
+    expect(len(capped), 5000, "bounded batch delivery")
+    expect(cap_after["notify_events_dropped"] - cap_before["notify_events_dropped"], 0,
+           "bounded batch drops")
     expect(cap_after["notify_events_fired"] - cap_before["notify_events_fired"],
            len(capped), "bounded batch fired matches delivery")
 

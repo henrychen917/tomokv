@@ -169,7 +169,6 @@ def main():
     p.add_argument('--oracle', required=True)
     p.add_argument('--port', required=True, type=int)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', required=True, type=Path)
     a = p.parse_args()
     a.output = a.output.resolve()

@@ -172,8 +172,7 @@ def process_trial(a, mode, engine, oracle):
             time.sleep(.01)
         assert pidfile.exists(), 'daemon never published its pid'
         assert int(pidfile.read_text()) == pid
-        from splitroute import route
-        expected = Path(route([str(a.binary), '--thread-mode', mode])[0] if not oracle else a.oracle).resolve()
+        expected = Path(str(a.binary) if not oracle else a.oracle).resolve()
         assert Path(f'/proc/{pid}/exe').resolve() == expected
         while True:
             try:
@@ -312,11 +311,8 @@ def test(a, port, certs, proc, oracle):
         command('CONFIG', 'GET', 'bind')
         with closing(n.connect(port)) as fresh:
             assert fresh.must('PING') == b'PONG'
-        if not oracle and proc.args[proc.args.index('--thread-mode') + 1] == '2s':
-            # Rebind listener homes transferred by FLIP, then transfer them
-            # again. Existing connections and fresh accepts must both survive.
-            for io_threads in (4, 6):
-                c.must('FLIP', str(io_threads), str(8 - io_threads))
+        if not oracle:
+            for _ in range(2):
                 c.must('CONFIG', 'SET', 'port', str(port + 1))
                 with closing(n.connect(port + 1)) as fresh:
                     assert fresh.must('PING') == b'PONG'
@@ -373,6 +369,18 @@ def test(a, port, certs, proc, oracle):
         command('CONFIG', 'GET', 'appendonly')
         c.must('SET', 'cfgfix:after-aof', 'written')
         rewritten(1)
+        if not oracle:
+            # Both in one packet, so OFF comes while the save runs. That is no fault, and the answer says so.
+            encode, busy = n._lib.encode, 'A save, a rewrite or another change of the server is under way. Try again.'
+            for _ in range(20):
+                c.sock.sendall(encode('BGSAVE') + encode('CONFIG', 'SET', 'appendonly', 'no'))
+                began, answer = c.read(), c.read()
+                n._lib.wait_until(lambda: persistence()['rdb_bgsave_in_progress'] == '0', 20)
+                if isinstance(answer, n._lib.RespError):
+                    break
+                c.must('CONFIG', 'SET', 'appendonly', 'yes')  # the save was over already
+                n._lib.wait_until(lambda: (lambda p: p['aof_rewrite_in_progress'] == p['aof_rewrite_scheduled'] == '0')(persistence()), 20)
+            assert not isinstance(began, n._lib.RespError) and str(answer).endswith(busy), (began, answer)
         command('CONFIG', 'SET', 'appendonly', 'no')
         command('CONFIG', 'GET', 'appendonly')
         c.must('SET', 'cfgfix:before-aof', 'changed-while-off')

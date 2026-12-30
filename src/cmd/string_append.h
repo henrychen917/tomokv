@@ -9,39 +9,21 @@ namespace tomo {
                                                                        const KvObj& previous,
                                                                        Slice old, Slice suffix,
                                                                        bool notify) {
-    const uint32_t length = old.n + suffix.n;  // command already checked the limit
+    uint32_t length;
+    if (__builtin_add_overflow(old.n, suffix.n, &length)) return XshardStringStoreResult::Oom;
     const auto inplace = shard.store().try_external_patch(hash, key, suffix, old.n, length, true);
     if (inplace == FlatStore::OverwriteResult::Updated) return XshardStringStoreResult::Stored;
     if (inplace == FlatStore::OverwriteResult::MaxmemoryOom)
         return XshardStringStoreResult::Maxmemory;
     const int64_t deadline = shard.store().deadline(hash, &previous);
-    KvObj* replacement = nullptr;
-    if (length <= kEmbedCap && shard.store().embed_budget_percent() != 25) {
-        // Bounded private bytes; the owner constructs using the same policy as SET.
-        char bytes[kEmbedCap];
-        if (old.n) std::memcpy(bytes, old.p, old.n);
-        if (suffix.n) std::memcpy(bytes + old.n, suffix.p, suffix.n);
-        replacement = shard.store().make_set_string(
-            key, Slice(bytes, length), deadline, previous.has_ttl_slot());
-        if (!replacement) return XshardStringStoreResult::Oom;
-    } else {
-        replacement =
-            kvobj_new_string(key, Slice("", 0), deadline, previous.has_ttl_slot(), true);
-        if (!replacement) return XshardStringStoreResult::Oom;
-        if (length) {
-            void* bytes = alloc_raw(good_size(length));
-            if (!bytes) {
-                kvobj_free(replacement);
-                return XshardStringStoreResult::Oom;
-            }
-            if (old.n) std::memcpy(bytes, old.p, old.n);
-            if (suffix.n) std::memcpy(static_cast<char*>(bytes) + old.n, suffix.p, suffix.n);
-            replacement->init_nonraw_length(length);
-            replacement->flags |= KvObjFlags::OwnsExtern;
-            std::memcpy(replacement->val_ptr(), &bytes, sizeof(bytes));
-        }
-    }
-    replacement->set_eviction_meta(previous.eviction_meta());
+    // Raw at any length, as Redis reports it, and the next APPEND can go on in the same block.
+    KvObj* replacement = kvobj_new_raw_string(key, length, deadline, previous.has_ttl_slot());
+    if (!replacement) return XshardStringStoreResult::Oom;
+    auto* bytes = static_cast<char*>(replacement->external_ptr());
+    if (old.n) std::memcpy(bytes, old.p, old.n);
+    if (suffix.n) std::memcpy(bytes + old.n, suffix.p, suffix.n);
+    shard.store().record_string_build(replacement);
+    replacement->set_eviction_meta(shard.store().eviction_score(&previous));
     const auto result = notify ? shard.store_insert<true>(hash, replacement)
                                : shard.store_insert<false>(hash, replacement);
     if (result == FlatStore::InsertResult::Inserted) return XshardStringStoreResult::Stored;

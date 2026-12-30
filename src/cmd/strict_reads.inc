@@ -1,4 +1,4 @@
-// STRICTORDER3 L2b, precise validation by STRICT4MK. Included in xshard.cc's
+// Optimistic reads in strict order and their precise validation. Included in xshard.cc's
 // command namespace after MultiExecState.
 //
 // A certificate accepts an optimistic collection when, on every participant
@@ -44,7 +44,7 @@ void strict_collect_enter(order::ReadCollect& read, Shard& shard, uint64_t cut,
     if (!store.strict_marks_usable()) read.failed = true;
     read.membership = store.strict_membership();
     read.epoch = store.strict_epoch();
-    // F5: the TTL population at FIRST entry, not at validation (a reap in the
+    // The TTL population at FIRST entry, not at validation (a reap in the
     // window can empty the shard's TTL index).
     read.ttl_count = store.expire_count();
     read.field_ttl_count = store.field_expire_count();
@@ -54,6 +54,30 @@ void strict_collect_enter(order::ReadCollect& read, Shard& shard, uint64_t cut,
     // advance just this participant's expiry instant.
     read.now = fallback ? now : std::max(now, store.strict_expired_through());
     read.recording = !fallback;
+}
+
+// A reader has all that it wants from this owner. A part of it may not be shown yet: what its own connection
+// has written or found, and with it whatever that stands on (order::resolved_above). M gets there before the
+// sample counts as complete. So every check that comes after all the samples looks from a point that covers them,
+// and finds a key on which the same commit was missing.
+void strict_collect_covered(order::ReadCollect& read, Server& server) {
+    if (__builtin_expect(read.above != 0, false)) server.atomic_commit_reach(read.above);
+}
+
+Slice txn_claim_slice(const TxnClaim&);
+// The same for a reader that has claims on its keys, before the last of its owners draws the one cut of
+// all of them. Nobody writes these keys now, and what its connection sent before has run.
+void strict_claims_covered(const std::vector<TxnClaim>& claims, Shard& shard, Server& server,
+                           uint64_t origin) {
+    FlatStore& store = shard.store();
+    if (!store.atomic_has_records()) return;
+    const uint64_t cut = server.atomic_snapshot();
+    uint64_t ticket = 0;
+    for (const auto& claim : claims)
+        if (!claim.key.empty())
+            ticket = std::max(ticket, store.atomic_newest_seen(claim.hash, txn_claim_slice(claim),
+                                                               origin, cut));
+    server.atomic_commit_reach(ticket);
 }
 
 bool strict_collect_validate(order::ReadCollect& read, Shard& shard, Server& server,
@@ -71,8 +95,9 @@ bool strict_collect_validate(order::ReadCollect& read, Shard& shard, Server& ser
         if (store.strict_key_mark(key.hash) != key.mark) return false;
     return true;
 #else
+    // The time first, then the cut (CommandClock).
+    const auto now = std::max(CommandClock::now(), store.strict_expired_through());
     const auto cut = server.atomic_snapshot();
-    const auto now = std::max(order::read_wall_ms(), store.strict_expired_through());
     // A clock step backwards cannot show that no deadline was crossed.
     if (now < read.now) return false;
     if (read.broad) {
@@ -138,11 +163,14 @@ bool strict_collect_validate(order::ReadCollect& read, Shard& shard, Server& ser
 #endif
 }
 
+// True when the unit reads under claims: one that names all its keys at once
+// (strict_claim_first), any other after its one optimistic attempt.
 bool strict_read_fallback(const MultiExecState& state) {
 #ifdef TOMO_STRICT3_READ_NO_FALLBACK
     return false; // negative-control: hot-writer retry cycle
 #else
-    return state.strict_reads && state.attempt >= order::kReadCollectAttempts;
+    return state.strict_reads &&
+           (state.strict_claim_first || state.attempt >= order::kReadCollectAttempts);
 #endif
 }
 bool multi_uses_claims(const MultiExecState& state) {
@@ -170,6 +198,7 @@ bool strict_multi_read_join(MultiExecState& state, Shard& shard) {
     auto& read = state.strict_reads[state.slot(shard.id())];
     if (!read.collected) {
         read.collected = true;
+        strict_collect_covered(read, *state.server);
         if (state.strict_collect_pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
             multi_ring_participants(state, state.server->worker_of_shard(shard.id()));
     }
@@ -183,10 +212,16 @@ bool strict_multi_read_join(MultiExecState& state, Shard& shard) {
         if (DatabaseMap::Read(state.server->databases()).epoch() != state.strict_map_epoch)
             state.strict_collect_failed.store(true, std::memory_order_release);
 #endif
+        // A watched key was alive when its owner looked at it, but has ended by the time of these reads. The next
+        // attempt finds it gone. That is its answer: nothing has been read, and it does not start over.
+        if (state.watch_until.load(std::memory_order_acquire) < read.now &&
+            !state.watch_failed.load(std::memory_order_acquire))
+            state.strict_collect_failed.store(true, std::memory_order_release);
         // A single participant that collected in one invocation, every read
         // under one MVCC cut, is one owner event: no other task interleaved
-        // with its reads and M did not move between them.
-        bool single = state.shards.size() == 1 && read.invocations == 1 && !read.failed;
+        // with its reads and M did not move between them. (Not if one of them lies above that cut.)
+        bool single = state.shards.size() == 1 && read.invocations == 1 && !read.failed &&
+                      !read.above;
 #ifndef TOMO_STRICT4MK_NC_ALWAYS_VALIDATE
         for (const auto& key : read.reads) single &= key.cut == read.reads.front().cut;
 #else

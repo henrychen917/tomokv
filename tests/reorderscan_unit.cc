@@ -3,9 +3,17 @@
 #include "src/core/reorder_held.h"
 #include "src/net/conn.h"
 #include <cstdio>
-namespace tomo { void multi_session_destroy(MultiSession* s) { if (s) std::abort(); } }
+#include "held_order_check.h"
+namespace tomo {
+void multi_session_destroy(MultiSession* s) {
+    if (s) std::abort();
+}
+}
 void require(bool yes, const char* what) {
-    if (!yes) { std::fprintf(stderr, "FAIL held bounds: %s\n", what); std::exit(1); }
+    if (!yes) {
+        std::fprintf(stderr, "FAIL held bounds: %s\n", what);
+        std::exit(1);
+    }
 }
 int main() {
     using namespace tomo;
@@ -25,14 +33,18 @@ int main() {
     require(fold.ranks == 1u && fold.multi, "uniform short evidence");
     // Cold owner construction uses embedded entries. Only the first full hold grows.
     auto held = std::make_unique<HeldOwner>();
-    for (unsigned i = 0; i < 256; ++i) {
+    for (unsigned i = 0; i < kHeldCap; ++i) {
         require(held->make_room(), "embedded capacity");
         held->push(Task{&clients[i % 8], i, -1, nullptr}, i);
     }
-    require(constructions == 0 && held->capacity == 256, "holds below capacity allocate nothing");
-    require(held->make_room() && constructions == 1 && held->capacity == 512, "only full hold grows");
-    held->push(Task{&clients[0], 256, -1, nullptr}, 256);
+    require(constructions == 0 && held->capacity == kHeldCap,
+            "holds below capacity allocate nothing");
+    require(held->make_room() && constructions == 1 && held->capacity == 2 * kHeldCap,
+            "only full hold grows");
+    check_held_order(*held, clients, 0, kHeldCap, 0, require);
+    held->push(Task{&clients[0], kHeldCap, -1, nullptr}, kHeldCap);
     while (held->size) (void)held->take(0);
     held->release_empty();
-    std::puts("PASS held bounds: 32 task words, no Op scans or uniform construction, growth on hold");
+    std::puts(
+        "PASS held bounds: 32 task words, no Op scans or uniform construction, growth on hold");
 }

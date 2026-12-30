@@ -14,13 +14,13 @@ using namespace tomo;
 #define NSM "4tomo"
 #endif
 extern "C" void production_split(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void production_fused(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" int production_local_parse(void*, Client*) asm(
     "_ZN" NSM "6IoLoop21r7_parse_and_dispatchILb0ELj32ELb0EEENS0_14DispatchResultEPNS_6ClientE");
 extern "C" unsigned production_local_drain(void*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE30drain_local_reads_bounded_implILb0EEEjj");
+    "_ZN" NSM "6ExLoop30drain_local_reads_bounded_implILb0EEEjj");
 #ifdef TOMO_LATENCY_SCAN_WITNESS
 bool wave8b_tracking = false;
 uint64_t wave8b_scans = 0;
@@ -66,14 +66,14 @@ struct CoreConcurrencyTest {
         if constexpr (Fused)
             need(server.placement_.build_fused(server.topo_, place.c_str()));
         else
-            need(server.placement_.build_even(server.topo_, 6, 2));
-        need(server.placement_.reserve_runtime_roles(8));
+            need(server.placement_.build_fused(server.topo_, nullptr));
+        need(server.placement_.total_threads() == 8);
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = 16;
         cfg.atomic = atomic;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.key_lb = cfg.client_lb = 0;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = (command == "READLOCAL-GET");
         cfg.latency_tracking = false;
         cfg.save.clear();
@@ -84,7 +84,7 @@ struct CoreConcurrencyTest {
 #endif
         need(server.init(cfg));
         command_bind_server(&server);
-        auto loops = std::make_unique<ExLoopT<Fused>[]>(8);
+        auto loops = std::make_unique<ExLoop[]>(8);
         for (unsigned tid = 0; tid < 8; tid++) {
             auto& thread = server.thread(tid);
             need(Fused ? thread.init_task_inbox_local_fused()

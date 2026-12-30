@@ -175,7 +175,7 @@ def main():
     p.add_argument('host'); p.add_argument('port', type=int)
     p.add_argument('--oracle', nargs=2, required=True)
     p.add_argument('--case', choices=('all',), required=True)
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--engine', choices=('epoll', 'uring'), required=True)
     p.add_argument('--atomic', type=int, required=True)
     p.add_argument('--read-local', type=int, required=True)
@@ -193,7 +193,7 @@ def main():
             assert observed[key] == want, (key, observed[key], want)
         topo = topology(target)
         assert len(topo.roles) == 8
-        assert len(topo.owners) == (8 if args.mode == '1s' else 2), topo
+        assert len(topo.owners) == (8), topo
         keys = owner_buckets(target, 'lualibs:owner:', len(topo.owners), topo=topo)
         assert set(keys) == set(topo.owners)
         key = keys[topo.owners[0]][0]

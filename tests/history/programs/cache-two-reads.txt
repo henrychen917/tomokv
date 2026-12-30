@@ -1,0 +1,10 @@
+# CLIENT TRACKING: two reads of k0 on one connection, a change between them whose event came after both replies. The entry of the second
+# read had taken the place of the first, the change was older than that, and the client was never told that GET k0 is out of date.
+# modes: strict default
+# tries: 3000
+# hunt: --cache
+place 0:0 1:0
+start SET k0 5
+c1 +0 GET k0 ; STRLEN k0 ; EXISTS k0 k1 ; GETRANGE k0 0 5 ; MGET k0 k1
+c2 +0 SET k0 11
+c3 +0 GET k0 ; STRLEN k0 ; EXISTS k0 k1 ; GETRANGE k0 0 5 ; MGET k0 k1

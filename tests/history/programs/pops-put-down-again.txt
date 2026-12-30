@@ -1,0 +1,9 @@
+# A pop finds something while it is being put down at its keys, and another command takes that away. Then it has to be put down anew, once its
+# old places are gone. One of them, behind a client that stayed, was never cleared: nobody served this client any more, whatever came.
+# modes: default strict epoll reorder
+# tries: 1000
+place 0:0 1:0 2:0
+start RPUSH k0 a
+c1 +0 BLPOP k1 0
+c2 +20 LMOVE k0 k2 LEFT LEFT
+c3 +20 BLPOP k0 k1 0

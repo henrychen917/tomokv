@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare CONFIGURATION.md's knob rows with the boot parser, without a server.
+"""Compare configuration.md's knob rows with the boot parser, without a server.
 
 Every documented spelling occupies its own row starting with | `name` |.
 The source set includes CLI directives and all EncodingConfig aliases. --help is
@@ -65,29 +65,6 @@ def documented_knobs(document):
     return set(names)
 
 
-def regenerate_writeback(source, document):
-    source = cpp.Source(source)
-    rule = cpp.read(ROOT / "src/core/wb_rule.h")
-    rows = []
-    entries = (
-        ("wb-small-pipe", "wb_small_pipe", "uint32_t", "Canonical decimal 0..64",
-         "0 = half rule; default completes the whole ROB window"),
-        ("wb-complete-wait-us", "wb_complete_wait_us", "int32_t", "Canonical decimal -1..2147483647",
-         "-1 = learned dispatch-to-Done latency, 1000..4000 us; 0 = unbounded; positive = incomplete-Op age in microseconds"),
-        ("wb-complete-visits", "wb_complete_visits", "uint32_t", "Canonical decimal 0..255",
-         "Superseded: 0 = unbounded, positive = auto; explicit complete-wait-us in the same or higher-priority source wins"))
-    for name, field, kind, grammar, meaning in entries:
-        default = cpp.search(kind + r' ' + field + r' = ([^;]+);', source)[1]
-        if default.startswith('wb_rule::'):
-            default = cpp.search(r'unsigned ' + default.split('::')[1] + r' = ([^;]+);', rule)[1]
-        if default == 'kRobWindow':
-            default = cpp.search(r'uint32_t kRobWindow = (\d+);', cpp.read(ROOT / 'src/net/rob.h'))[1]
-        line = source[:source.index(kind + ' ' + field)].count('\n') + 1
-        rows.append(f"| `{name}` | T | {grammar} | `{default}` | Boot/GET | `{field}` (Writeback) | {meaning}; `src/core/config.h:{line}`. |")
-        document = re.sub(r'^\| `' + name + r'` \|.*\n', '', document, flags=re.M)
-    return re.sub(r'(^\| `wb-policy` \|.*\n)', lambda m: m[1] + '\n'.join(rows) + '\n', document, flags=re.M)
-
-
 def regenerate_encodings(source, document):
     """Regenerate the encoding rows/defaults/anchors from EncodingConfig, not prose edits."""
     source = cpp.Source(source)
@@ -136,10 +113,11 @@ def regenerate_encodings(source, document):
         "hashtable according to the first member and size hint. An existing intset\n"
         "exceeding its integer ceiling goes directly to hashtable; a non-integer\n"
         "insertion can instead select listpack when both listpack limits fit. Removal\n"
-        "does not demote hashes, sets or sorted sets. Lists can return to listpack\n"
+        "does not demote hashes, sets or sorted sets: they stay `hashtable` or\n"
+        "`skiplist`, but their tables shrink with them. Lists can return to listpack\n"
         "after shrinking; see the measured cases below. All eight defaults match the\n"
         "pinned Redis 7.4.10 oracle; its hash entry default is **512**, not 128.\n") + document[last:]
-    return regenerate_string_contract(regenerate_writeback(source, document))
+    return regenerate_string_contract(document)
 
 
 def regenerate_string_contract(document):
@@ -176,7 +154,7 @@ def self_test(header, document):
     source, markdown = cpp.read(header), document.read_text()
     with tempfile.TemporaryDirectory(prefix="tomokv-docs-drift-") as directory:
         copy_header = Path(directory) / "config.h"
-        copy_document = Path(directory) / "CONFIGURATION.md"
+        copy_document = Path(directory) / "configuration.md"
         cases = [
             ("positive copy", source, markdown, None),
             ("fake documented knob", source,
@@ -202,9 +180,9 @@ def self_test(header, document):
             ("string encoding expectation drift", source,
              markdown.replace("raw / embstr / embstr", "raw / raw / raw", 1),
              "encoding rows/defaults drifted"),
-            ("writeback default drift", source,
-             re.sub(r'(^\| `wb-small-pipe` \|.*?)`64`', r'\g<1>`8`', markdown, flags=re.M),
-             "encoding rows/defaults drifted"),
+            ("retired writeback knob", source,
+             markdown + "\n| `wb-small-pipe` | T | retired | 64 | boot | — | obsolete |\n",
+             "documented but not parsed: wb-small-pipe"),
             ("empty document", source, "", "no documented knob rows"),
         ]
         for name, candidate, doc, failure in cases:
@@ -227,7 +205,7 @@ def main():
     parser.add_argument("--config-header", type=Path, default=ROOT / "src/core/config.h")
     parser.add_argument("--document", type=Path, default=ROOT / "docs/configuration.md")
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--write", action="store_true", help="regenerate encoding and writeback rows from source")
+    parser.add_argument("--write", action="store_true", help="regenerate encoding rows from source")
     args = parser.parse_args()
     try:
         if args.write:

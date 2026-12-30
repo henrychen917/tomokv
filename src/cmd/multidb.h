@@ -121,6 +121,8 @@ public:
     bool prepare_publish(const Map& map, std::unique_ptr<Map>& prepared);
     void publish_prepared(std::unique_ptr<Map> prepared);
     bool restore(const uint8_t* bytes);
+    // Whether restore can publish this mapping: a permutation, and the identity in the DB0 image.
+    static bool loadable(const uint8_t* bytes);
     Map capture() const;
     uint8_t logical(uint8_t physical) const;
     // Called once, before workers/recovery start. An unbound standalone map never
@@ -132,12 +134,11 @@ public:
     bool watch_wake(uint32_t tid, Ring& ring);
     void consume_wake(uint32_t tid, Ring& ring);
     void wake_workers();
-    uint64_t grace_bound_ms() const;
     void boundary_started();
     void boundary_finished();
-    // A draining IO still holds an unfinished op: the boundary is waiting for a command.
-    void note_drain_waiting();
     void monitor(Server& server);
+    // The main thread has something to look after: a swap under way, or an old map that somebody can read.
+    bool monitored() const;
     // Main owns this wait, never a reader. Stop abandons early reclamation;
     // exited workers need no ack, and destruction after joins owns final grace.
     void join_workers(Server& server, std::vector<std::thread>& workers);
@@ -163,7 +164,6 @@ public:
     // Only the named physical worker may acknowledge; deterministic offline
     // fixtures may impersonate it only after stopping/joining that worker.
     void quiescent(Server& server, uint32_t tid);
-    // Cold boundary state. The existing FLIP stage is the dispatch fence; these
     // fields are read only while that already-existing fence is taken.
     std::atomic<Client*> boundary_client{nullptr};
     std::atomic<uint64_t> boundary_op{0};
@@ -185,8 +185,7 @@ private:
     void worker_exited(uint32_t tid);
     void worker_entered(uint32_t tid);
     bool stopping(Server& server);
-    uint64_t drain_deadline_start(Server& server, uint64_t since, uint64_t now);
-    [[noreturn]] void overdue(Server& server, const char* kind, uint64_t elapsed_ms);
+    void describe(Server& server, const char* what, uint64_t elapsed_ms);
     std::atomic<const void*> swapping_{nullptr};
     mutable std::atomic<uint32_t> grace_work_{0};
     std::atomic<const Map*> current_{nullptr};
@@ -225,6 +224,8 @@ struct DatabaseKey {
 void multidb_stamp(Server& server, Op& op, uint8_t logical);
 void multidb_stamp(Server& server, Op& op, uint8_t logical, const DatabaseMap::Map& map);
 bool multidb_dispatch_allowed(Server& server, const Client& client);
+// No command of this connection (or of any connection of this IO) can still touch a database.
+bool multidb_client_drained(const Client& client);
 bool multidb_io_drained(ThreadCtx& thread);
 void multidb_select(Server* server, Client* client, Op& op);
 bool multidb_parse_index(Slice arg, uint32_t count, uint8_t& db);
@@ -236,7 +237,14 @@ Slice multidb_display_argument(const Op& op, uint32_t argument);
 bool multidb_validate_swap(Server& server, Op& op);
 bool multidb_commit_swap(Server& server, Shard& shard, Op& op, uint64_t client_id = 0);
 struct DatabaseStats {
-    uint64_t keys = 0, expires = 0, ttl = 0, subexpiry = 0;
+    uint64_t keys = 0, expires = 0, subexpiry = 0;
+    // Signed time left at the command's pinned instant, including elapsed
+    // residents. Even UINT32_MAX keys on every routing bucket fit here.
+    __int128 ttl = 0;
+
+    uint64_t average_ttl() const {
+        return expires && ttl > 0 ? static_cast<uint64_t>(ttl / expires) : 0;
+    }
 };
 using DatabaseStatsTable = std::array<DatabaseStats, 256>;
 void multidb_stats(Shard& shard, DatabaseStatsTable& stats);

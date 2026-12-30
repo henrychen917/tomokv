@@ -49,7 +49,7 @@ def main():
         for index in (-1, 16, 256):
             expect(admin.cmd("SELECT", index), RespError("ERR DB index is out of range"), "SELECT range")
         for index in ("no", "+1", "01", "-0", "9223372036854775808"):
-            expect(admin.cmd("SELECT", index), RespError("ERR invalid DB index"), "SELECT grammar")
+            expect(admin.cmd("SELECT", index), RespError("ERR value is not an integer or out of range"), "SELECT grammar")
         expect(admin.cmd("SWAPDB", "bad", 0), RespError("ERR invalid first DB index"), "SWAP first index")
         expect(admin.cmd("SWAPDB", 0, "bad"), RespError("ERR invalid second DB index"), "SWAP second index")
         expect(admin.cmd("FLUSHALL"), b"OK", "clean dataset")
@@ -175,6 +175,28 @@ def main():
         pipeline(c, [("MULTI",), ("GET", "md:missing"), ("EXEC",)],
                  [b"OK", b"QUEUED", None], "WATCH sees write after swap")
         expect(one.cmd("DEL", "md:missing"), 1, "WATCH alias cleanup")
+        # A swap in a transaction asks for the watched keys as it sees them itself: with the writes before it in the
+        # same transaction. The watcher is in database 0, the transaction in 1.
+        watcher, swap = connection(0), ("SWAPDB", 0, 1)
+        for before, body, runs in [
+                ([], [("SET", "md:w", 7), swap], False),
+                ([], [("MSET", "md:w", 7, "md:x", 7), swap], False),
+                ([], [("EVAL", "return redis.call('SET',KEYS[1],7)", 1, "md:w"), swap], False),
+                ([], [("SET", "md:w", 7), swap, swap], False),
+                ([("SET", "md:w", 1)], [swap], False),
+                ([("SET", "md:w", 1)], [("DEL", "md:w"), swap], True),
+                ([], [("SET", "md:x", 7), swap], True)]:
+            for command in before:
+                one.must(*command)
+            expect(watcher.cmd("WATCH", "md:w"), b"OK", "WATCH before a transaction with SWAPDB")
+            pipeline(one, [("MULTI",), *body], [b"OK"] + [b"QUEUED"] * len(body), "transaction with SWAPDB")
+            assert not any(isinstance(reply, RespError) for reply in one.cmd("EXEC")), body
+            pipeline(watcher, [("MULTI",), ("EXEC",)], [b"OK", [] if runs else None],
+                     f"WATCH after {before} {body}")
+            if body.count(swap) % 2:
+                expect(admin.cmd(*swap), b"OK", "swap back")
+            for conn in (watcher, one):
+                conn.must("DEL", "md:w", "md:x")
 
         # Two equal keys per DB make a cross-namespace/torn pair detectable under SWAPDB.
         # Prove owner fan-out in BOTH physical namespaces; two distinct shard IDs

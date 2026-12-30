@@ -1,0 +1,11 @@
+# Strict order: the server ended itself when an EXEC pushed to a list that a BLPOP waited for, beside pipelines of LLEN.
+# modes: strict strict-readlocal
+# tries: 1000
+place 0:0 1:0
+c1 +0 BLPOP k0 0
+c2 +60 MULTI ; RPUSH k0 1 ; RPUSH k1 2 ; EXEC
+c3 +60 LLEN k0
+c3 +0 LLEN k0
+c3 +0 LLEN k0
+c4 +70 LLEN k0
+c4 +0 LLEN k0

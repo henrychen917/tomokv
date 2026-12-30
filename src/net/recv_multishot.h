@@ -1,7 +1,6 @@
 // Provided-buffer ring, constants, per-thread counters and the boot probe for the io_uring
-// receive of plain TCP connections: one multishot recv per connection. uring-recv-ring 0 switches
-// large receives to single-shot; the default -1 resizes the ring (src/core/recv_multishot.inc,
-// IoLoop::on_recv_multishot in io_loop.h). The setting is boot-only; the epoll engine, TLS and
+// receive of plain TCP connections: one multishot recv per connection. The ring grows with demand.
+// The epoll engine, TLS and
 // AF_UNIX connections never use it.
 //
 // One RecvBufferRing per IoLoop ring, touched only by that ring's issuer. A multishot recv with
@@ -22,6 +21,7 @@
 // cancelled (shutdown_on_issuer) and the ring has been torn down (shutdown_clients_after_join),
 // or when no receive was ever submitted. Registration ends with the ring.
 #pragma once
+#include "../base/geometry.h"
 #include <liburing.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -36,45 +36,24 @@
 #include <cstring>
 #include <new>
 #include <vector>
-
-// Legacy buffers for uring-recv-ring 0: 512 x 4 KiB (2 MiB). Measured equal to 512 x 16 KiB on
-// pipeline-1 and pipeline-32 at a quarter of the memory. Test images override these legacy
-// constants (Makefile RECV_TEST_BUF_SIZE / RECV_TEST_BUF_COUNT); auto uses 64..128 x 4 KiB.
-#ifndef TOMO_RECV_BUF_SIZE
-#define TOMO_RECV_BUF_SIZE 4096
-#endif
-#ifndef TOMO_RECV_BUF_COUNT
-#define TOMO_RECV_BUF_COUNT 512
-#endif
+#include <utility>
 
 namespace tomo {
 
-inline constexpr uint32_t kRecvBufSize = TOMO_RECV_BUF_SIZE;    // bytes per provided buffer
-inline constexpr uint32_t kRecvBufCount = TOMO_RECV_BUF_COUNT;  // provided buffers per IO thread
-static_assert(kRecvBufSize >= 512 && kRecvBufSize <= (1u << 20) &&
-                  (kRecvBufSize & (kRecvBufSize - 1)) == 0,
-              "provided-buffer size: a power of two in 512 B..1 MiB");
-static_assert(kRecvBufCount >= 1 && kRecvBufCount <= 32768 &&
-                  (kRecvBufCount & (kRecvBufCount - 1)) == 0,
-              "provided-buffer count: a power of two in 1..32768 (16-bit buffer ids)");
-
-// Adaptive switching (recv_multishot.inc): a multishot completion of at least this many bytes
-// moves its connection to the plain single-shot recv; this many small single-shot receives in a
-// row move it back. Measured on 1.1.2 + multishot: always-multishot lost 11.7% on loopback SET
-// pipeline 32 (about 9.6 kB per receive, each byte copied once more out of a provided buffer);
-// with these values that loss is gone and network pipeline 1 keeps its +13..14%.
-inline constexpr uint32_t kRecvAdaptiveBytes = 2048;
-inline constexpr uint8_t kRecvAdaptiveStreak = 4;
-
 // ENOBUFS bridge (recv_multishot.inc, msr_bridge): a request that ended for lack of a provided
-// buffer, or an arm refused because parked bytes pin every buffer, is followed by ONE plain
-// single-shot recv into the connection's read buffer; the arm after its completion is multishot
-// again. The bridge reuses kMsrSingle with these two streak values (never reached by the adaptive
-// count, which stops at kRecvAdaptiveStreak) and leaves the adaptive counters alone.
+// buffer, or an arm refused because parked bytes pin every buffer, is followed by a direct
+// receive. Auto continues directly across full pages, returning to multishot on a short read.
 inline constexpr uint8_t kRecvBridgeArmed = 0xfe;  // the next receive is the bridge's recv
 inline constexpr uint8_t kRecvBridgeDone = 0xff;   // the bridge received; the next arm is multishot
-static_assert(kRecvAdaptiveStreak < kRecvBridgeArmed, "bridge marks lie outside the adaptive count");
-
+// The connection's input outruns its parser: it receives what its window allows, one plain
+// receive at a time, until its peer sends batches again that are less than a page.
+inline constexpr uint8_t kRecvStream = 0xfd;
+// Either single-shot state after a receive that filled its offer: the batch is still arriving.
+inline constexpr uint8_t kRecvBridgeMore = 0xfc;
+inline constexpr uint8_t kRecvStreamMore = 0xfb;
+constexpr bool recv_bridge(uint8_t streak) {
+    return streak == kRecvBridgeArmed || streak == kRecvBridgeMore;
+}
 // Contract: the indexed IO issuer is the only writer and updates with relaxed load/store (no
 // RMW). INFO samples live values; the shutdown report reads after join. Cache-line alignment
 // keeps adjacent issuers apart. Everything stays zero on threads whose ring has no buffers.
@@ -100,7 +79,7 @@ struct alignas(64) RecvMultishotCounters {
         counter.store(counter.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
     }
 };
-inline std::array<RecvMultishotCounters, 128> recv_multishot_counters{};
+inline std::array<RecvMultishotCounters, kMaxThreads> recv_multishot_counters{};
 
 // Plain copy for reports; read with relaxed loads (live) or after join (shutdown report).
 struct RecvMultishotSnapshot {
@@ -134,6 +113,9 @@ inline RecvMultishotSnapshot recv_multishot_snapshot(uint32_t tid) {
 // Issuer-owned provided-buffer ring. Not copyable; inactive until setup() succeeds.
 class RecvBufferRing {
 public:
+    // A 16-bit ring tail must distinguish full and empty. The kernel
+    // accepts power-of-two registrations up to half the counter range.
+    static constexpr uint32_t kMaxEntries = (UINT16_MAX + 1u) / 2;
     static constexpr uint32_t kNoSlice = 0xffffff;  // 24-bit FIFO link: no slice
     static constexpr uint16_t kDetached = 0xffff;  // slice owns a copy outside the pool
     static constexpr int kGroup = 0;  // buffer group id; each IoLoop ring has its own namespace
@@ -154,8 +136,9 @@ public:
     // Issuer only, on an enabled native ring (SINGLE_ISSUER registration). count is a power of
     // two <= 32768 and size a power of two. Returns 0, or a negative errno with nothing
     // registered or mapped.
-    int setup(io_uring* ring, uint32_t count, uint32_t size, uint16_t group = kGroup) {
-        if (br_ || !count || count > 32768 || (count & (count - 1)) || !size) return -EINVAL;
+    int setup(io_uring* ring, uint32_t count, uint32_t size, uint16_t group = kGroup,
+              uint32_t initial = 0) {
+        if (initial > count || br_ || !count || count > kMaxEntries || (count & (count - 1)) || !size) return -EINVAL;
         const size_t ring_bytes = size_t(count) * sizeof(io_uring_buf);
         const size_t pool_bytes = size_t(count) * size;
         void* descriptors = ::mmap(nullptr, ring_bytes, PROT_READ | PROT_WRITE,
@@ -168,14 +151,25 @@ public:
             ::munmap(descriptors, ring_bytes);
             return error;
         }
+        // Keep both reserves provisional. A failed setup leaves no vector
+        // capacity attached to this worker, even if the second reserve fails.
+        std::vector<Buffer> bufs;
+        std::vector<Slice> slices;
         try {
-            bufs_.assign(count, Buffer{});
-            slices_.clear();
-            slices_.reserve(count);
+            bufs.resize(count);
+            slices.reserve(count);
         } catch (const std::bad_alloc&) {
             ::munmap(pool, pool_bytes);
             ::munmap(descriptors, ring_bytes);
             return -ENOMEM;
+        }
+        // The descriptors bound the registration. In automatic mode only
+        // the initial pages are funded. No speculative page enters the ring.
+        if (initial && ::madvise(pool, size_t(initial) * size, MADV_POPULATE_WRITE)) {
+            const int error = -errno;
+            ::munmap(pool, pool_bytes);
+            ::munmap(descriptors, ring_bytes);
+            return error;
         }
         auto* br = static_cast<io_uring_buf_ring*>(descriptors);
         io_uring_buf_ring_init(br);
@@ -185,21 +179,20 @@ public:
         reg.bgid = group;
         const int rc = io_uring_register_buf_ring(ring, &reg, 0);
         if (rc < 0) {
-            bufs_.clear();
-            bufs_.shrink_to_fit();
             ::munmap(pool, pool_bytes);
             ::munmap(descriptors, ring_bytes);
             return rc;
         }
+        bufs_.swap(bufs);
+        slices_.swap(slices);
         br_ = br;
         pool_ = static_cast<char*>(pool);
         count_ = count;
         size_ = size;
         mask_ = io_uring_buf_ring_mask(count);
-        for (uint32_t bid = 0; bid < count; ++bid)
-            io_uring_buf_ring_add(br_, data(static_cast<uint16_t>(bid)), size_,
-                                  static_cast<uint16_t>(bid), mask_, static_cast<int>(bid));
-        io_uring_buf_ring_advance(br_, static_cast<int>(count));
+        if (!initial) initial = count;
+        for (uint32_t bid = 0; bid < initial; ++bid) provide(bid);
+        publish();
         return 0;
     }
 
@@ -210,6 +203,7 @@ public:
         if (br_) ::munmap(br_, size_t(count_) * sizeof(io_uring_buf));
         pool_ = nullptr;
         br_ = nullptr;
+        count_ = size_ = 0;
         pending_ = 0;
         pinned_ = 0;
         free_slice_ = kNoSlice;
@@ -223,20 +217,49 @@ public:
     char* data(uint16_t bid) const { return pool_ + size_t(bid) * size_; }
     uint32_t pinned() const { return pinned_; }  // buffers referenced by parked slices
 
+    // Keep a stable bid across a circulation. A hot page returned twice
+    // cannot stand in for a different page still pinned by an older FIFO.
+    bool returned_once(uint16_t bid, uint64_t turn) {
+        return std::exchange(bufs_[bid].turn, turn) != turn;
+    }
+    bool provided(uint16_t bid) const { return bufs_[bid].live; }
+    uint32_t grow(uint32_t extra) {
+        uint32_t added = 0;
+        for (uint32_t bid = 0; bid < count_ && added < extra;) {
+            if (bufs_[bid].live) { ++bid; continue; }
+            const auto start = bid;
+            while (bid < count_ && !bufs_[bid].live && bid - start < extra - added) ++bid;
+            // One syscall on the common contiguous growth path. Partial
+            // population on failure must not leave uncharged resident pages.
+            const size_t bytes = size_t(bid - start) * size_;
+            if (::madvise(data(start), bytes, MADV_POPULATE_WRITE)) {
+                (void)::madvise(data(start), bytes, MADV_DONTNEED);
+                break;
+            }
+            for (auto i = start; i < bid; ++i) provide(i);
+            added += bid - start;
+        }
+        publish();
+        return added;
+    }
     // One completion in buffer bid: the completion owns the whole buffer, so the kernel is done
     // with it. Returns the offset of its bytes.
     uint32_t take(uint16_t bid) {
+        if (!bufs_[bid].live || bufs_[bid].done) std::abort();
         bufs_[bid].done = true;
         return 0;
     }
 
     // Return bid to the ring once the kernel is done with it and no parked slice references it.
     // Written beyond the published tail, so the kernel cannot see it until publish().
-    bool release_if_idle(uint16_t bid) {
+    bool release_if_idle(uint16_t bid, bool retire = false) {
         Buffer& b = bufs_[bid];
         if (!b.done || b.refs) return false;
         b.done = false;
-        io_uring_buf_ring_add(br_, data(bid), size_, bid, mask_, pending_++);
+        if (retire && !::madvise(data(bid), size_, MADV_DONTNEED))
+            b.live = false;
+        else
+            provide(bid);
         return true;
     }
     // One release store makes every recycled buffer visible to the kernel.
@@ -254,8 +277,12 @@ public:
             index = free_slice_;
             free_slice_ = slices_[index].next;
         } else {
-            if (slices_.size() >= kNoSlice) std::abort();  // 16M parked slices: impossible
-            slices_.emplace_back();  // allocation failure terminates, like other IO containers
+            if (slices_.size() >= kNoSlice) return kNoSlice;
+            try {
+                slices_.emplace_back();
+            } catch (const std::bad_alloc&) {
+                return kNoSlice;
+            }
             index = static_cast<uint32_t>(slices_.size() - 1);
         }
         Slice& s = slices_[index];
@@ -286,8 +313,14 @@ public:
     }
 
 private:
+    void provide(uint16_t bid) {
+        bufs_[bid].live = true;
+        io_uring_buf_ring_add(br_, data(bid), size_, bid, mask_, pending_++);
+    }
     struct Buffer {
+        uint64_t turn = 0;
         uint32_t refs = 0;  // parked slices referencing this buffer
+        bool live = false;
         bool done = false;  // the kernel no longer uses it
     };
     io_uring_buf_ring* br_ = nullptr;

@@ -7,10 +7,9 @@ only (a write reply waits for W) and never uses W's connections or keys. SAVE fr
 on thread X != W loops X's snapshot progress hook until the rewrite completes. From a third
 thread R: GET of an X key (short), LRANGE 0 -1 of an X list and of an R list (long).
 
-Pass: all three replies arrive while the rewrite is still paused, and X's held counters prove the
-LRANGE was held and admitted by the hook (held_peak > 0, held_admissions rose, prepare
-admissions did not: Preparing starts only after the rewrite). Before the fix the X LRANGE is
-held and admitted only when SAVE's own snapshot prepares, after the pause is released.
+Pass: all three replies arrive while the rewrite is still paused. Before the fix the X LRANGE was
+held and admitted only when SAVE's own snapshot prepared, after the pause was released. (Until
+1.3 SAVE kept X in that hook for the whole wait, and its counters were the witness.)
 """
 import argparse
 import json
@@ -139,14 +138,12 @@ def leg(args, engine, out):
         assert save_reply == b'OK', save_reply
         assert sorted(replies) == ['GET X key', 'LRANGE R list', 'LRANGE X list'], replies
         assert replies['LRANGE X list'][1] == 3000 and replies['LRANGE R list'][1] == 3000, replies
-        # Mechanism witnesses: the hook drove X during the wait, and the X read was held.
-        assert mid['progress_passes'] > before['progress_passes'] + 100, 'progress hook not driven'
-        assert mid['held_peak'] >= 1, 'the X LRANGE was never held: the probe did not engage'
+        # SAVE once kept its worker in the progress hook for the whole wait. Now only its connection
+        # waits for the rewrite, and X serves in its ordinary loop: the replies are the witness, and
+        # the marker above proves that the rewrite was still paused when they came.
         assert 'GET X key' in during and 'LRANGE R list' in during, ('control reads stalled', during)
         assert 'LRANGE X list' in during, \
             'held LRANGE on the SAVE thread waited for the whole rewrite (D-S1-1): %r' % (replies,)
-        assert mid['held_admissions'] > before['held_admissions'], 'answered but not through held admission'
-        assert mid['prepare_admissions'] == before['prepare_admissions'], 'admitted by Preparing, not the hook'
         result['verdict'] = 'ok'
         return result
     except BaseException as error:

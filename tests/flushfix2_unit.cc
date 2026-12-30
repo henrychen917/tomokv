@@ -13,9 +13,8 @@ static void aof_groups() {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     need(server.prepare_boot(cfg) && server.init(cfg), "AOF fixture geometry");
     command_bind_server(&server);

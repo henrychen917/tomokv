@@ -1,38 +1,5 @@
 #!/usr/bin/env python3
-"""frontrun11: the split-mode "Lua RUN on the connection's IO thread" hand-off (1.1 frontlua).
-
-In split mode (--thread-mode 2s) a claim-first multi-shard script hands its Lua RUN to the IO
-thread that admitted it. Each case below boots its own servers on --cores/--port, requires a clean
-exit (rc 0, no forced kill) and fails on any unopened window. No rates are measured.
-
-f1   Every snapshot start (SAVE, BGSAVE, BGREWRITEAOF, the save schedule, DEBUG RELOAD and
-     SHUTDOWN SAVE) issued on the IO thread that owes a claim-first script its RUN must return.
-     Schedule: activation A (another IO thread) is held claimed and run but not applied
-     (DEBUG SCRIPT-APPLY-DEFER); activation B, admitted on the snapshot's IO thread X, waits on A's
-     claims (atomic_txn_place_waits) and has not run (script_run_attempts +1 = A only). The
-     trigger is then issued on X. BGREWRITEAOF runs without and with --appendonly yes. The save
-     schedule (--save "1 1") fires on the elected first IO thread, so B is placed there; its first
-     save is let through before A and B start, and one unrelated write then makes it due.
-     Required: the trigger answers within --stall, A answers [1,1], B [2,2], the data is [2,2]
-     (after DEBUG RELOAD and after a restart from the SHUTDOWN SAVE file too). Fused legs run the
-     same schedule (owner RUN; control). The Redis 7.4 oracle answers every trigger with the same
-     reply. A stuck leg is stopped with SIGTERM and its exit is recorded (F2 after F1).
-f2   SIGTERM while a front-RUN node is queued in an IO thread's retry inbox must exit cleanly.
-     Schedule (no save configured): A held at APPLY on IO Y; B admitted on IO X waits on A's
-     claims; a third claim-first script L on X, on disjoint keys, runs a long Lua body on X; A's
-     hold expires while L runs, so B's PLACE completes and hands B's RUN to X while X is still
-     inside L. SIGTERM then stops L (the stop flag kills a running body) and X leaves its loop with
-     B's node still queued. Required: rc 0 within --stall. A second part repeats a short
-     claim-first storm followed by SIGTERM (--storms times per leg) and requires rc 0 every time.
-a4   With --appendonly yes --appendfsync always, a claim-first script whose RUN ends without a
-     write (conditional write not taken; an error reply before any write) must still answer, and
-     a pipelined PING behind it too. A writing script is the control. Fused legs and an everysec
-     split leg are controls; the Redis 7.4 oracle gives the reply text.
-l3   Diagnostic only, not a gate row (passes unless a boot fails): reply latency of claim-first
-     scripts whose RUN is handed to an IO thread (idle, paced 2 ms, contended on one key pair from
-     two IO threads, twelve connections with random think time) and the number of replies at or
-     above 10 and 40 ms (a lost conditional wake sleeps out the 50 ms park timeout).
-"""
+"""Owner-side script controls for snapshot starts, shutdown and always-sync AOF."""
 import argparse
 import contextlib
 import json
@@ -96,7 +63,7 @@ class Boot:
     """One owned server lifetime. stop() requires a clean exit without a forced kill."""
 
     def __init__(self, args, directory, mode, engine, atomic, oracle, extra=(), name='server',
-                 binary=None, ratio=None, save=''):
+                 binary=None, save=''):
         self.oracle = oracle
         self.port = args.port + int(oracle)
         self.directory = directory
@@ -106,9 +73,7 @@ class Boot:
         if not oracle:
             flags += ['--shards', '16', '--thread-mode', mode, '--net-io', engine,
                       '--atomic', str(atomic), '--read-local', '0',
-                      '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
-            if mode == '2s':
-                flags += ['--ratio', ratio or '6:2']
+                      '--key-lb', '0', '--client-lb', '0']
         self.argv = ['taskset', '-c', args.cores, str(binary), *flags]
         directory.mkdir(parents=True, exist_ok=True)
         self.log = directory / f'{name}.log'
@@ -249,7 +214,6 @@ def snapshot_evidence(obs):
         p = persistence(obs)
         return dict(atomic_inflight=s.get('atomic_inflight'),
                     atomic_txn_intents_live=s.get('atomic_txn_intents_live'),
-                    script_front_runs=s.get('script_front_runs'),
                     rdb_bgsave_in_progress=p.get('rdb_bgsave_in_progress'),
                     aof_rewrite_in_progress=p.get('aof_rewrite_in_progress'))
     except Exception as error:  # noqa: BLE001
@@ -388,8 +352,7 @@ def f1_body(args, b, result, mode, engine, atomic, trigger, binary, reference, e
              "B never waited on A's claims")
         now = stats(obs)
         queued = {name: now[name] - before[name] for name in (
-            'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits',
-            'script_front_runs')}
+            'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits')}
         result['queued'] = queued
         assert queued['script_claim_first_starts'] == 2 and queued['script_run_attempts'] == 1 \
             and queued['script_claim_first_commits'] == 0, ('A held after RUN, B queued', queued)
@@ -491,18 +454,6 @@ def case_f1(args, out):
                 report['legs'][name] = dict(ok=False, error=traceback.format_exc()[-1500:],
                                             **getattr(e, 'result', {}))
             print(f'f1 {name}: {"ok" if name not in failures else "FAIL"}', flush=True)
-    if args.reference:
-        for trigger in triggers:
-            name = f'v10-2s-uring-a0-{trigger}'
-            try:
-                report['reference'][name] = f1_leg(args, out / name, '2s', 'uring', 0, trigger,
-                                                   binary=args.reference, reference=True)
-                report['reference'][name]['ok'] = True
-            except Exception as e:  # noqa: BLE001
-                failures.append(name)
-                report['reference'][name] = dict(ok=False, error=traceback.format_exc()[-1500:],
-                                                 **getattr(e, 'result', {}))
-            print(f'f1 {name}: {"ok" if name not in failures else "FAIL"}', flush=True)
     if args.oracle and not args.no_oracle:
         for trigger in triggers:
             try:
@@ -525,11 +476,9 @@ def f2_queued_body(args, b, result, mode):
     obs = connect(b.port, args.stall, avoid={x})
     y = io_thread(obs)
     keys = keys_for(obs, 'fr11:f2', False)
-    lkeys = keys_for(obs, 'fr11:f2long', False)
-    obs.must('MSET', keys[0], 0, keys[1], 0, lkeys[0], 0, lkeys[1], 0)
+    obs.must('MSET', keys[0], 0, keys[1], 0)
     first = connect(b.port, args.stall, io=y)
     second = connect(b.port, args.stall, io=x)
-    runner = connect(b.port, args.stall, io=x)
     result['io'] = dict(threads=ios, x=x, y=y)
     before = stats(obs)
     # 1.2 s hold and a 4 s body at the default --stall 10; both scale with it.
@@ -542,11 +491,6 @@ def f2_queued_body(args, b, result, mode):
     second.send('EVAL', WRITE, 2, *keys)
     wait(lambda: stats(obs)['atomic_txn_place_waits'] > before['atomic_txn_place_waits'],
          "B never waited on A's claims")
-    front = stats(obs)['script_front_runs']
-    if mode == '2s':
-        # L's body runs on X (front RUN) for 4 s; B's RUN is handed to X while it runs.
-        runner.send('EVAL', LONG, 2, *lkeys, int(args.stall * 400))
-        wait(lambda: stats(obs)['script_front_runs'] > front, 'L never started its front RUN')
     got = integers(read_within(first, args.stall, 'A'))
     assert got == [1, 1], ('A', got)
     # B's PLACE completes on its owners right after A's decision; give it that moment.
@@ -554,13 +498,12 @@ def f2_queued_body(args, b, result, mode):
     now = stats(obs)
     result['before_sigterm'] = {name: now[name] - before[name] for name in (
         'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits',
-        'script_front_runs', 'atomic_txn_place_waits')}
+        'atomic_txn_place_waits')}
     for conn in (obs, first):
         conn.close()
     b.proc.send_signal(signal.SIGTERM)
     result['exit'] = b.wait_exit(args.stall)
-    for conn in (second, runner):
-        conn.close()
+    second.close()
 
 
 def f2_queued(args, directory, mode, engine, atomic):
@@ -683,7 +626,7 @@ def a4_body(args, b, result, oracle):
     if not oracle:
         now = stats(c)
         result['counters'] = {k: now[k] - before[k] for k in (
-            'script_claim_first_starts', 'script_front_runs', 'script_run_attempts')}
+            'script_claim_first_starts', 'script_run_attempts')}
     assert result['nowrite']['reply'] == 1, result
     assert 'no' in str(result['errreply']['reply']), result
     assert result['write']['reply'] == [1, 1], result
@@ -706,7 +649,7 @@ def case_a4(args, out):
     report, failures = {}, []
     legs = [(mode, engine, atomic, 'always') for mode in args.modes for engine in args.engines
             for atomic in args.atomics]
-    legs.append(('2s', 'uring', 0, 'everysec'))
+    legs.append(('1s', 'uring', 0, 'everysec'))
     for mode, engine, atomic, fsync in legs:
         name = f'{mode}-{engine}-a{atomic}-{fsync}'
         try:
@@ -727,144 +670,26 @@ def case_a4(args, out):
     return report, failures
 
 
-# ---------------------------------------------------------------------------------------------
-# l3: reply latency of handed-off RUNs (diagnostic)
-# ---------------------------------------------------------------------------------------------
-
-def latencies(conn, script, keys, count):
-    out = []
-    for _ in range(count):
-        began = time.perf_counter()
-        reply = conn.cmd('EVAL', script, 2, *keys)
-        out.append(time.perf_counter() - began)
-        assert not isinstance(reply, RespError), reply
-    return out
-
-
-def summary(samples):
-    samples = sorted(samples)
-    n = len(samples)
-    return dict(n=n, p50_ms=round(samples[n // 2] * 1e3, 3),
-                p99_ms=round(samples[min(n - 1, int(n * .99))] * 1e3, 3),
-                max_ms=round(samples[-1] * 1e3, 3),
-                at_or_above_40ms=sum(s >= .040 for s in samples),
-                at_or_above_10ms=sum(s >= .010 for s in samples))
-
-
-def l3_leg(args, directory, mode, engine, atomic, binary=None):
-    b = Boot(args, directory, mode, engine, atomic, False, (), 'server', binary=binary)
-    result = {}
-    try:
-        keys = keys_for(b.c, 'fr11:l3', False)
-        b.c.must('MSET', keys[0], 0, keys[1], 0)
-        # idle: one client, sequential, the IO parks between calls.
-        x = Conn('127.0.0.1', b.port, timeout=args.stall)
-        result['idle'] = summary(latencies(x, WRITE, keys, args.samples))
-        # paced: the IO parks between calls for 2 ms each time.
-        paced = []
-        for _ in range(args.samples // 4):
-            time.sleep(.002)
-            paced += latencies(x, WRITE, keys, 1)
-        result['paced'] = summary(paced)
-        # contended: two clients on different IO threads alternate on the same keys, so one
-        # waits on the other's claims and its PLACE completes from the owner's deferred service.
-        y = connect(b.port, args.stall, avoid={io_thread(x)}) if mode == '2s' else \
-            Conn('127.0.0.1', b.port, timeout=args.stall)
-        stop = threading.Event()
-        other = []
-
-        def rival():
-            while not stop.is_set():
-                other.extend(latencies(y, WRITE, keys, 1))
-
-        t = threading.Thread(target=rival, daemon=True)
-        t.start()
-        mine = latencies(x, WRITE, keys, args.samples)
-        stop.set()
-        t.join(timeout=args.stall)
-        result['contended'] = summary(mine + other)
-        x.close()
-        y.close()
-        # spread: twelve connections over all IO threads, random 0-1 ms think time, so handed-off
-        # RUNs reach IO threads at every point of their park path.
-        import random
-        spread = []
-        lock = threading.Lock()
-        pairs = [keys_for(b.c, f'fr11:l3s{i}', False) for i in range(6)]
-        for pair in pairs:
-            b.c.must('MSET', pair[0], 0, pair[1], 0)
-
-        def worker(i):
-            rng = random.Random(i)
-            with contextlib.closing(Conn('127.0.0.1', b.port, timeout=args.stall)) as z:
-                mine_ = []
-                for _ in range(args.samples // 8):
-                    time.sleep(rng.random() / 1000)
-                    mine_ += latencies(z, WRITE, pairs[i % len(pairs)], 1)
-            with lock:
-                spread.extend(mine_)
-
-        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(12)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=120)
-        result['spread'] = summary(spread)
-        return result
-    finally:
-        exit_status = b.terminate(args.stall)
-        result['exit'] = exit_status
-        assert exit_status == dict(rc=0, forced=False), ('server exit', exit_status)
-
-
-def case_l3(args, out):
-    report, failures = {}, []
-    for mode in args.modes:
-        for engine in args.engines:
-            for atomic in args.atomics:
-                name = f'{mode}-{engine}-a{atomic}'
-                try:
-                    report[name] = l3_leg(args, out / name, mode, engine, atomic)
-                except Exception:  # noqa: BLE001
-                    failures.append(name)
-                    report[name] = dict(error=traceback.format_exc()[-1500:])
-                print(f'l3 {name}: {json.dumps(report[name])}', flush=True)
-    if args.reference:
-        name = 'v10-2s-uring-a0'
-        try:
-            report[name] = l3_leg(args, out / name, '2s', 'uring', 0, binary=args.reference)
-        except Exception:  # noqa: BLE001
-            failures.append(name)
-            report[name] = dict(error=traceback.format_exc()[-1500:])
-        print(f'l3 {name}: {json.dumps(report[name])}', flush=True)
-    return report, failures
-
-
-CASES = {'f1': case_f1, 'f2': case_f2, 'a4': case_a4, 'l3': case_l3}
+CASES = {'f1': case_f1, 'f2': case_f2, 'a4': case_a4}
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--case', choices=sorted(CASES), required=True)
     p.add_argument('--binary', required=True)
-    p.add_argument('--reference', default='', help='v1.0 control binary (f1, l3)')
     p.add_argument('--oracle', default='')
     p.add_argument('--no-oracle', action='store_true')
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', required=True)
     p.add_argument('--stall', type=float, default=10.0)
-    p.add_argument('--modes', nargs='+', default=None)
+    p.add_argument('--modes', nargs='+', choices=['1s'], default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     p.add_argument('--triggers', nargs='+', choices=TRIGGERS, default=None)
     p.add_argument('--parts', nargs='+', default=['queued', 'storm'])
     p.add_argument('--storms', type=int, default=6)
-    p.add_argument('--samples', type=int, default=2000)
     args = p.parse_args()
-    if args.modes is None:
-        # Fused legs are controls (owner RUN, no front-RUN node); l3 measures the split hand-off.
-        args.modes = ['2s'] if args.case == 'l3' else ['2s', '1s']
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     report, failures = CASES[args.case](args, out)

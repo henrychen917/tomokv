@@ -166,8 +166,10 @@ history_entries = history[0][1]
 note("history replay returns deleted PEL entries with nil fields",
      history_entries[0] == [b"2-0", None] and history_entries[1][0] == b"4-0")
 history_pending = admin.cmd("XPENDING", "sg", "g", "-", "+", "10", "c1")
-note("history replay increments delivery counters without dropping tombstones",
-     [row[3] for row in history_pending] == [2, 2])
+# Redis 7.4 does not count a delivery for an entry that is gone: it reports the ID alone and
+# leaves the pending row as it was (tests/stream_compat.py compares this with the oracle).
+note("history replay counts a delivery for the live entry only and drops no tombstone",
+     [row[3] for row in history_pending] == [1, 2])
 
 claimed = admin.cmd("XCLAIM", "sg", "g", "c2", "0", "4-0", "JUSTID")
 note("XCLAIM JUSTID transfers ownership without entry nesting", claimed == [b"4-0"])

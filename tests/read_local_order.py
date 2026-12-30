@@ -145,7 +145,7 @@ def ycsb_shape(a):
         # the hash fallback counters. The wire completions are the denominator.
         assert 0 <= hits <= checked and hits + fallbacks <= checked, ("overcounted HGETALL", result)
         assert share >= 0.20, ("VACUOUS: depth-16 hash views engaged below 20%", result)
-        assert counters["read_local_hash_fallback_order_fence"] == 0, result
+        assert "read_local_hash_fallback_order_fence" not in counters, result
         return 0
     finally:
         stop.set()

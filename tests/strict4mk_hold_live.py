@@ -76,7 +76,7 @@ def main():
     a = p.parse_args(); out = Path(a.output).resolve(); out.mkdir(parents=True, exist_ok=True)
     args = ['--port', a.port, '--shards', 16, '--thread-mode', '1s', '--strict-order', 1,
             '--atomic', 1, '--read-local', a.read_local, '--reorder', a.reorder,
-            '--net-io', 'epoll', '--net-incoming-cpu', 0, '--key-lb', 0, '--client-lb', 0, '--save', '',
+            '--net-io', 'epoll', '--key-lb', 0, '--client-lb', 0, '--save', '',
             '--enable-debug-command', 'yes']
     rows = []
     with launch(Path(a.binary).resolve(), args, a.cores, out, a.port):

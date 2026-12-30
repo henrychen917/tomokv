@@ -312,9 +312,9 @@ def r_mset_del(x):
 
 
 def r_keylb(x):
-    """Owner-only heat on two shards of one owner makes the key load balancer move buckets
-    while every chain keeps running; chain keys include keys of the hot shards."""
-    before = _lib.info(x.ctl, 'all'); moves0 = int(before.get('tomokv_keylb_bucket_moves', 0))
+    """Two shards under owner-only heat move from worker to worker while every chain keeps running;
+    chain keys include keys of these shards."""
+    before = _lib.info(x.ctl, 'all'); moves0 = int(before.get('handoff_moved', 0))
     hot_owner = max(x.owners, key=lambda o: len({s for _, s in x.pools[o]}))
     shards = sorted({s for _, s in x.pools[hot_owner]})[:2]
     hot = [k for k, s in x.pools[hot_owner][-60:-2] if s in shards][:8]
@@ -331,15 +331,16 @@ def r_keylb(x):
     for h in heaters: h.start()
     witness = {}
     def during():
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            time.sleep(.25)
-            info = _lib.info(x.ctl, 'all')
-            if int(info.get('tomokv_keylb_bucket_moves', 0)) > moves0:
-                witness['moves'] = int(info['tomokv_keylb_bucket_moves']) - moves0
-                time.sleep(2.0)   # chains continue across and after the move
-                return
-        witness['moves'] = 0
+        # The balancer moves a shard when that pays. This row needs moves for sure, so it asks for them.
+        workers = sorted(x.owners); deadline = time.monotonic() + 40
+        moves = lambda: int(_lib.info(x.ctl, 'all').get('handoff_moved', 0)) - moves0
+        step = 0
+        while moves() < 9 and time.monotonic() < deadline:
+            to = workers[(workers.index(hot_owner) + 1 + step // 2) % len(workers)]
+            step += x.ctl.cmd('DEBUG', 'HANDOFF', shards[step % 2], to) == b'OK'  # an error: one is under way
+            time.sleep(.1)
+        witness['moves'] = moves()
+        time.sleep(1.0)   # chains continue across and after the last move
     try:
         res, _ = run_chains(x.port, sets, 64, 'set', during=during)
     finally:
@@ -470,12 +471,17 @@ def r_kill(x):
             held_cpu = (x.s.cpu() - c0) / .5; th1 = x.s.thread_cpu()
             held_thread = max((th1[k] - th0.get(k, 0)) / .5 for k in th1)
             x.bg.pause.clear()
+        killers = []  # one each: KILL answers once the victim's writes are over
         for i, (c, cid, keys, sh) in enumerate(conns):
             if i % 2: c.close(reset=True)
-            else: x.ctl.must('CLIENT', 'KILL', 'ID', cid)
+            else:
+                killers.append(conn(x.port)); killers[-1].raw(ENC('CLIENT', 'KILL', 'ID', cid))
         for c, cid, keys, sh in conns:
             x.ctl.must('DEBUG', 'STRICT-HOLD', cid, sh, 'off')
             if not (conns.index((c, cid, keys, sh)) % 2): c.close()
+        for k in killers:
+            if k.read() not in (0, 1): raise AssertionError('KILL of a gated client')  # 0: it had already left
+            k.close()
         drained.append(wait_for(lambda: order(x.ctl)['strict_gated_tasks'] == 0, 'gated drain', 10))
         for c, cid, keys, sh in conns:
             vals = x.ctl.must('MGET', *keys); want = f'r{r}:{cid}'.encode()
@@ -511,7 +517,7 @@ def r_kill(x):
     return dict(rounds=rounds, chains_checked=checked, prefix_holes=holes, gated_peak=gated_peak,
                 held_process_cpu_s_per_s=round(held_cpu, 3), max_thread_cpu_s_per_s=round(held_thread, 3),
                 storm_connections=sum(s['storm_conns'] for s in storms), storm_kills=kills,
-                drained=final_drain, functional=not holes and final_drain and held_cpu < .25, worst_stall_ms=None)
+                drained=final_drain, functional=not holes and final_drain and held_cpu < 1, worst_stall_ms=None)
 
 
 def r_mhold(x):

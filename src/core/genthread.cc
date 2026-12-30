@@ -5,6 +5,7 @@
 // reorder.cc contains generated priority counterparts.
 #include "boot_support.h"
 #include "genthread.h"
+#include "../persist/boot_recovery.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -31,12 +32,9 @@ namespace tomo {
 namespace {
 
 /* TOMO_TOOL_FUNCTION pin_fused_thread */
-void /* TOMO_TOOL_BIND pin_fused_thread */ pin_fused_thread(int cpu) {
-    if (cpu < 0) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+void /* TOMO_TOOL_BIND pin_fused_thread */ pin_fused_thread(int cpu, int& error) {
+    hw::CpuMask allowed;
+    error = allowed.read() ? allowed.pin(cpu) : errno;
 }
 
 }  // namespace
@@ -48,34 +46,18 @@ void /* TOMO_TOOL_BIND pin_fused_thread */ pin_fused_thread(int cpu) {
 /* TOMO_TOOL_FUNCTION IoLoop::run_fused */
 void IoLoop::/* TOMO_TOOL_BIND run_fused */ run_fused() {
     if (!fused_executor_) std::abort();
-    const bool has_unix =
-        unix_listen_fd_ >= 0 || (srv_->cfg().unixsocket && *srv_->cfg().unixsocket) ||
-            srv_->cfg().accept_balance != 0;
+    // Every worker receives accept handoffs, even without a UNIX listener.
     auto run = [&] {
         if (epoll_) {
-            if (tls_context_) {
-                if (has_unix)
-                    run_loop<true, true, true, true>();
-                else
-                    run_loop<false, true, true, true>();
-            } else {
-                if (has_unix)
-                    run_loop<true, false, true, true>();
-                else
-                    run_loop<false, false, true, true>();
-            }
-            return;
-        }
-        if (tls_context_) {
-            if (has_unix)
+            if (tls_context_)
+                run_loop<true, true, true, true>();
+            else
+                run_loop<true, false, true, true>();
+        } else {
+            if (tls_context_)
                 run_loop<true, true, false, true>();
             else
-                run_loop<false, true, false, true>();
-        } else {
-            if (has_unix)
                 run_loop<true, false, false, true>();
-            else
-                run_loop<false, false, false, true>();
         }
     };
     // Fused owner-batch prefetch is independent of the ordinary IO loop.
@@ -84,7 +66,7 @@ void IoLoop::/* TOMO_TOOL_BIND run_fused */ run_fused() {
     run();
 }
 
-// Main-thread fused lifecycle; srv, recovery plans, TLS and report guard must
+// Main-thread fused lifecycle; srv, TLS and report guard must
 // outlive worker join. Owns worker/loop arrays and transfers the Unix fd only
 // after recovery. FusedBootGate's mutex publishes initialization and listener
 // readiness; workers release-publish their ready roles. Reported setup failures
@@ -94,26 +76,34 @@ void IoLoop::/* TOMO_TOOL_BIND run_fused */ run_fused() {
 // run, unwinding can destroy their live state and joinable threads terminate; exceptions
 // escaping a worker also terminate.
 /* TOMO_TOOL_FUNCTION run_fused_server */
-int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
-    Server& srv, const SnapshotLoadPlan* aof_base_plan,
-    const std::vector<std::unique_ptr<AofReplayPlan>>& aof_plans, const SnapshotLoadPlan* load_plan,
-    TlsContext* tls_context, LateUnixListener& unix_listener,
-    ShutdownReportFinalLine& final_report) {
+int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(Server& srv,
+                                                           std::unique_ptr<BootRecovery>& recovery,
+                                                           TlsContext* tls_context,
+                                                           LateUnixListener& unix_listener,
+                                                           ShutdownReportFinalLine& final_report) {
     // Phase 1: allocate loop lifetimes and the stop-aware boot rendezvous.
     const Config& cfg = srv.cfg();
     const uint32_t nthreads = srv.nthreads();
     print_boot_presentation(srv);
 
     std::vector<std::thread> pool;
+    if (g_ring_epoll_mode && !g_ring_boot_fallback) {
+        void ring_explicit_epoll(unsigned);
+        ring_explicit_epoll(nthreads);
+    }
     std::vector<IoLoop> ios(nthreads);
     std::vector<FusedExLoop> executors(nthreads);
+    // Goes before the rings: no sync may report to a mailbox that is no more.
+    struct SyncsEnd {
+        ~SyncsEnd() { storage::Syncer::stop(); }
+    } syncs_end;
     // Every parked worker reports either readiness or giving up. Waits and
     // phase advances observe stop, so shutdown during recovery cannot leave
     // main waiting for a readiness arrival from a worker that has exited.
     FusedBootGate boot(nthreads);
     // The Unix owner is placement().ifid_threads().front() with a configured unixsocket,
     // UINT32_MAX otherwise. Read Server's field so the listener attach point and the
-    // LB/FLIP exclusions on unix_owner_tid_ cannot drift.
+    // LB exclusions on unix_owner_tid_ cannot drift.
     const uint32_t unix_owner = srv.unix_owner_tid();
     auto report_graceful_shutdown = [&] {
         srv.snapshot().cancel_after_join(srv);
@@ -149,32 +139,50 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
             IoLoop::ShutdownOnIssuer shutdown_io{ios[tid]};
             SnapshotManager::WorkerLifetime snapshot_worker(srv.snapshot(), srv.thread(tid));
             AofManager::WorkerLifetime persistence_worker(srv.aof(), tid);
-            if (cfg.pin_threads) pin_fused_thread(srv.placement().cpu_of_thread(tid));
+            const int cpu = srv.placement().cpu_of_thread(tid);
+            if (cfg.pin_threads) {
+                int rc;
+                pin_fused_thread(cpu, rc);
+                if (rc) {
+                    boot.arrive_loaded(tid, false, boot_error("worker pin", tid, cpu, rc));
+                    return;
+                }
+            }
             ThreadCtx& self = srv.thread(tid);
             self.latch_placement(srv.topo());
             bind_thread_arena();
             multi_bind_retry_lane(srv, tid);
-            bool ok = self.init_task_inbox_local_fused();
-            if (ok) ok = executors[tid].init(&srv, &self, true);
+            // Bind each physical issuer before its ring is set up, including workers
+            // without shards. Neither affinity nor requested size names an owner.
+            executors[tid].ring().bind_entry_counters(tid, true);
+            ios[tid].ring().bind_entry_counters(tid, false);
             std::string local_error;
-            if (ok && aof_base_plan)
-                ok = snapshot_load_owned(*aof_base_plan, srv, self, local_error);
-            if (ok && !aof_plans.empty()) {
-                for (const auto& plan : aof_plans) {
+            errno = 0;
+            bool ok = self.init_task_inbox_local_fused(task_lane_slots(nthreads, srv.nshards()));
+            if (!ok) local_error = boot_error("task inbox", tid, cpu, errno);
+            if (ok) {
+                errno = 0;
+                ok = executors[tid].init(&srv, &self);
+                if (!ok) local_error = boot_error("owner ring/setup", tid, cpu, errno);
+            }
+            const bool loading = ok;
+            if (ok && recovery->snapshot)
+                ok = snapshot_load_owned(*recovery->snapshot, srv, self, local_error);
+            if (ok) {
+                for (const auto& plan : recovery->increments) {
                     if (!aof_load_owned(*plan, srv, self, local_error)) {
                         ok = false;
                         break;
                     }
                 }
-            } else if (ok && load_plan) {
-                ok = snapshot_load_owned(*load_plan, srv, self, local_error);
             }
-            if (ok) ok = ios[tid].init(&srv, &self, cfg.bind_addr, cfg.port, -1, tls_context, true);
-            if (ok)
-                self.bind_io_role_hooks(
-                    &ios[tid],
-                    [](void* p) { return static_cast<IoLoop*>(p)->prepare_activation(); },
-                    [](void* p) { static_cast<IoLoop*>(p)->cancel_prepared_activation(); });
+            if (loading && !ok) local_error = "persistence load failed: " + local_error;
+            if (ok) {
+                errno = 0;
+                ok = ios[tid].init(&srv, &self, cfg.bind_addr, cfg.port, -1, tls_context);
+                if (!ok) local_error = boot_error("IO ring/setup", tid, cpu, errno);
+            }
+            if (ok) self.bind_io_context(&ios[tid]);
             if (ok)
                 self.bind_client_registration_hooks(
                     [](void* p, Client* client) {
@@ -203,15 +211,19 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
                         });
                 self.bind_fused_executor_hooks(
                     &executors[tid],
-                    [](void* p) { return static_cast<FusedExLoop*>(p)->fused_baseline_pass(); },
+                    [](void* p) { return static_cast<FusedExLoop*>(p)->fused_progress_pass(); },
                     [](void* p, SnapshotManager* manager) {
                         static_cast<FusedExLoop*>(p)->fused_snapshot_start(manager);
                     });
             }
             if (!boot.arrive_loaded(tid, ok, local_error)) return;
             if (!boot.wait_until_ready(tid, self.stop_flag())) return;
+            errno = 0;
             if (!ios[tid].activate()) {
-                boot.give_up(tid, "unified listener activation failed");
+                const int code = errno;
+                boot.give_up(tid, boot_error("listener activation", tid, cpu, code) +
+                                      " port=" + std::to_string(cfg.port) +
+                                      " tls-port=" + std::to_string(cfg.tls_port));
                 return;
             }
             // A stop can race listener activation after wait_until_ready().
@@ -236,12 +248,11 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
     if (!boot.wait_loaded(srv.shutting_down())) {
         stop_workers();
         const std::string error = boot.error();
-        if (!error.empty()) std::fprintf(stderr, "persistence load failed: %s\n", error.c_str());
+        if (!error.empty()) std::fprintf(stderr, "startup failed: %s\n", error.c_str());
         const bool interrupted = srv.shutting_down().load(std::memory_order_relaxed);
         if (interrupted) report_graceful_shutdown();
         return interrupted ? 0 : 1;
     }
-    srv.set_loading(false);
     if (srv.shutting_down().load(std::memory_order_relaxed)) {
         stop_workers();
         report_graceful_shutdown();
@@ -253,7 +264,6 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
     const bool tls_port_ok =
         port_ok && probe_boot_listener(cfg, cfg.tls_port, true, make_exclusive_boot_listener);
     if (!port_ok || !tls_port_ok) {
-        std::perror(port_ok ? "bind tls-port" : "bind");
         stop_workers();
         return 1;
     }
@@ -271,6 +281,16 @@ int /* TOMO_TOOL_BIND run_fused_server */ run_fused_server(
         }
         (void)unix_listener.release_fd();
     }
+    // Every loader published its last use under the boot mutex. On any
+    // earlier failure the caller retains the generation until after join.
+    std::string recovery_error;
+    if (!recovery->finish(srv.aof(), cfg, recovery_error)) {
+        std::fprintf(stderr, "recovery activation failed: %s\n", recovery_error.c_str());
+        stop_workers();
+        return 1;
+    }
+    recovery.reset();
+    srv.set_loading(false);
     if (!boot.advance_ready(srv.shutting_down()) || !boot.wait_ready(srv.shutting_down()) ||
         !boot.advance_running(srv.shutting_down())) {
         stop_workers();
@@ -304,7 +324,6 @@ __attribute__((noinline, cold)) void append_read_local_thread_info(std::string& 
                                                                    const Server& srv) {
     uint32_t active_readers = 0;
     uint32_t shards_by_thread[kMaxThreads] = {};
-    // Read the published ownership directory, never a vector FLIP may be rewriting.
     for (uint32_t sid = 0; sid < srv.nshards(); sid++)
         shards_by_thread[srv.worker_of_shard(static_cast<int32_t>(sid))]++;
     char row_buffer[192];  // fixed grammar, including full-width uint32/uint64 counters
@@ -312,13 +331,8 @@ __attribute__((noinline, cold)) void append_read_local_thread_info(std::string& 
         const ThreadCtx& thread = srv.thread(tid);
         const bool active = thread.read_local_lane_active();
         active_readers += active;
-        const Role role = thread.role();
-        const char* role_name = role == Role::Idle                       ? "idle"
-                                : srv.thread_mode() == ThreadMode::Fused ? "unified"
-                                : role == Role::Ifid                     ? "ifid"
-                                                                         : "ex";
+        const char* role_name = "unified";
         const ReadLocalStats& stats = thread.read_local_stats();
-        // Lifetime counters survive FLIP and RESETSTAT; INFO stats uses
         // RESETSTAT-relative aggregate counters separately.
         const int row_length =
             std::snprintf(row_buffer, sizeof(row_buffer),
@@ -335,6 +349,5 @@ __attribute__((noinline, cold)) void append_read_local_thread_info(std::string& 
     if (row_length < 0 || static_cast<size_t>(row_length) >= sizeof(row_buffer)) std::abort();
     body.append(row_buffer, static_cast<size_t>(row_length));
 }
-
 
 }  // namespace tomo

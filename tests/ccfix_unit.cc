@@ -66,7 +66,7 @@ int main() {
     // EXPECTED-DEVIATION CC18: real producers leave failed_calls at zero.
     // Keep this separate from the round-1 counter-storage checks above.
     assert(command_registry_init(false));
-    thread.init_command_counts(command_registry_size());
+    thread.init_command_counts(command_ordinal_extent());
     Shard shard;
     auto run = [&](std::initializer_list<const char*> args, bool rejected = false) {
         Op op;

@@ -67,7 +67,6 @@ def generate(root, redis):
             name = name.lower()
             if (parent or name) in names:
                 rows[(parent + '|' if parent else '') + name] = docs(row)
-    rows['flip'] = dict(summary='Changes the TomoKV thread roles.', since='1.0', group='server')
     for name, row in list(rows.items()):
         if '|' in name:
             rows[name.split('|')[0]].setdefault('subcommands', {})[name] = row

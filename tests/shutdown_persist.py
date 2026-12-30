@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SV2 live proof for mainline: owned, fresh directories; restart checks and NOSAVE control."""
+"""SV2 live proof for maintainer: owned, fresh directories; restart checks and NOSAVE control."""
 import argparse
 import contextlib
 import hashlib
@@ -19,8 +19,6 @@ def boot_argv(args, directory, save=None):
             '--port', str(args.port), '--dir', str(directory), '--shards', '16',
             '--databases', '1', '--thread-mode', args.mode, '--net-io', args.net_io,
             '--appendonly', 'no']
-    if args.mode == '2s':
-        argv += ['--ratio', args.ratio]
     if save is not None:
         argv += ['--save', save]
     return argv
@@ -127,8 +125,7 @@ def main():
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--cores', default='0-7')
     parser.add_argument('--port', default=7899, type=int)
-    parser.add_argument('--ratio', default='6:2')
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
     parser.add_argument('--case', choices=('command', 'sigterm', 'sigint', 'all'), default='all')
     parser.add_argument('--output', type=Path, required=True)

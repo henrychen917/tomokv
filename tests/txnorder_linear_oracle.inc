@@ -5,6 +5,14 @@
 #endif
 namespace tomo {
 struct TxnLinearOracle : Shard {
+    // The registry this oracle was frozen with. The product's own is an index of shared records.
+    struct WatchEntry {
+        Client* client = nullptr;
+        uint64_t generation = 0;
+        uint8_t db = 0;
+        int64_t expire_at_ms = -1;
+    };
+    std::unordered_map<std::string, std::vector<WatchEntry>> watchers_;
     std::unordered_map<std::string, std::vector<WatchReservation>> watch_reservations_;
     bool has_watches() const { return !watchers_.empty() || !watch_reservations_.empty(); }
     void arm_watches() {}
@@ -348,7 +356,7 @@ void TxnLinearOracle::watch_prune_stale(const std::string& key) {
     if (found == watchers_.end()) return;
     auto& entries = found->second;
     size_t keep = 0;
-    for (const Shard::WatchEntry& entry : entries) {
+    for (const WatchEntry& entry : entries) {
         if (entry.client && entry.client->watch_generation() == entry.generation) {
             entries[keep++] = entry;
         } else if (entry.client) {

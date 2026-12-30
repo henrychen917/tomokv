@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command breadth, paired Redis/TomoKV ABBA. See survey-plan.md for workload semantics."""
+"""Command breadth, paired Redis/TomoKV ABBA. """
 import sys
 from types import SimpleNamespace
 

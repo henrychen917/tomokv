@@ -90,6 +90,17 @@ class Reads(Witnesses):
         assert isinstance(answer, list) and not any(isinstance(x, Exception) for x in answer), answer
 
     def cell(self, name, setup, read, valid, pipeline=False):
+        # As in versioned_allowed, retry only an unobserved window. Each
+        # attempt resets the pair atomically on fresh connections.
+        reads = 48
+        for attempt in range(1, 9):
+            completed = self._read_window(name, setup, read, valid, pipeline, reads)
+            if completed:
+                self.row(name, reads=reads, completed_atomic_writes=completed, attempts=attempt)
+                return
+        raise AssertionError((name, 'concurrent writer never ARMED', attempt, 'fresh attempts'))
+
+    def _read_window(self, name, setup, read, valid, pipeline, reads):
         writer, reader = self.conn(), self.conn()
         self.atomic(writer, setup(0))
         stop, start = threading.Event(), threading.Event()
@@ -108,18 +119,29 @@ class Reads(Witnesses):
                     count[0] += 1
             except BaseException as error:
                 failures.append(repr(error)); stop.set()
+        def check_read(i):
+            value = read(reader)
+            assert valid(value), (name, i, value)
+
         thread = threading.Thread(target=mutate)
         thread.start(); start.set()
         try:
-            for i in range(48):
-                value = read(reader)
-                assert valid(value), (name, i, value)
-            assert count[0] > 0, (name, 'concurrent writer never ARMED')
+            # Bracket progress with checked reads. Even a completion during
+            # final reply validation would be too late to arm this window.
+            check_read(0)
+            first = count[0]
+            for i in range(1, reads - 1):
+                check_read(i)
+            completed = count[0] - first
+            check_read(reads - 1)
         finally:
             stop.set(); thread.join(timeout=20)
             assert not thread.is_alive(), (name, 'writer did not finish')
-        assert not failures, failures
-        self.row(name, reads=48, completed_atomic_writes=count[0])
+        assert not failures, (name, failures)
+        if not completed:
+            writer.close()
+            reader.close()
+        return completed
 
     def run_reads(self):
         try:
@@ -286,7 +308,7 @@ def main():
     a = p.parse_args(); out = Path(a.output).resolve(); out.mkdir(parents=True, exist_ok=True)
     args = ['--port', a.port, '--shards', 16, '--thread-mode', '1s', '--strict-order', 1,
             '--atomic', 1, '--read-local', a.read_local, '--reorder', a.reorder,
-            '--net-io', 'epoll', '--net-incoming-cpu', 0, '--key-lb', 0, '--client-lb', 0, '--save', '',
+            '--net-io', 'epoll', '--key-lb', 0, '--client-lb', 0, '--save', '',
             '--enable-debug-command', 'yes']
     with launch(Path(a.binary).resolve(), args, a.cores, out, a.port) as process:
         witness = Reads(a.port, process.pid)

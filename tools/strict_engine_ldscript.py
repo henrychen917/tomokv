@@ -18,7 +18,7 @@ taken out of every default output section and placed after it:
     images; sanitizer metadata otherwise) and constructors stay with the default objects;
   - relocated read-only data after .got, padded so that it plus the GOT slots only the strict
     engine needs (SIZEOF(.got) - __tomokv_default_got_size, the default-only link's .got) is a
-    whole number of pages: the RELRO region grows by whole pages;
+    whole number of pages, including any alignment before the strict read-only data;
   - writable data after .data (whole pages) and .bss after .bss.
 
 Unwind tables stay in the one .eh_frame (strict FDEs follow the default ones) and exception
@@ -147,13 +147,15 @@ def patch(script):
   .tomokv_strict.data.rel.ro :
   {{
     __tomokv_strict_relro_start = .;
+    /* Include alignment gaps before and between the strict arrays and this section.
+       Summing their sizes alone can move the default GOT by a whole alignment unit. */
+    __tomokv_strict_relro_prefix = ABSOLUTE(.) - ADDR(.got) - SIZEOF(.got)
+                                   + __tomokv_strict_got_growth;
     {ENGINE}(.data.rel.ro.local* .gnu.linkonce.d.rel.ro.local.*)
     {ENGINE}(.data.rel.ro .data.rel.ro.* .gnu.linkonce.d.rel.ro.*)
     . = __tomokv_strict_relro_start
-        + ALIGN(. - __tomokv_strict_relro_start + SIZEOF(.tomokv_strict.init_array)
-                + SIZEOF(.tomokv_strict.fini_array) + __tomokv_strict_got_growth, 4096)
-        - SIZEOF(.tomokv_strict.init_array) - SIZEOF(.tomokv_strict.fini_array)
-        - __tomokv_strict_got_growth;
+        + ALIGN(. - __tomokv_strict_relro_start + __tomokv_strict_relro_prefix, 4096)
+        - __tomokv_strict_relro_prefix;
   }}
 '''
     out = replace_once(out, got, got + strict_relro, '.got')

@@ -1,4 +1,4 @@
-# Mainline only: unchanged 14 generic cells, 5 reorder-on, 2 at 4096 connections.
+# maintainer only: unchanged 14 generic cells, 5 reorder-on, 2 at 4096 connections.
 h05 | 1s | rl=0 | ov=0 | ro=0 | GET | p32 | 512 | - | - | 8 | atomic=1 | score=rate | mix=- | smoke=0
 h06 | 1s | rl=0 | ov=0 | ro=0 | SET | p32 | 512 | - | - | 8 | atomic=1 | score=rate | mix=- | smoke=0
 p8g | 1s | rl=0 | ov=0 | ro=0 | GET | p8 | 512 | - | - | 8 | atomic=1 | score=rate | mix=- | smoke=0

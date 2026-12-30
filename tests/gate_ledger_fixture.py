@@ -241,6 +241,24 @@ def evaluate(nodes, values, collect, label_functions=None):
     return labels
 
 
+def written_out(gate):
+    """Rows of one shape often share a helper that takes the label as an argument:
+    `job_x(){ same_row x "what the row says" group; }`. Each counts as if it were written out."""
+    helpers = {}
+    for match in re.finditer(r"^(\w+)\(\)\{[^\n]*\n(.*?)^\}\n", gate, re.M | re.S):
+        place = re.search(r'\blabel="\$([1-9])"', match[2])
+        if place and not match[1].startswith("job_") and match[2].count("row_begin") == 1:
+            require('row_begin "$label"' in match[2], f"unsupported row helper: {match[1]}")
+            helpers[match[1]] = int(place[1]), match[0]
+    for name, (place, text) in helpers.items():
+        def row(match):
+            words = shlex.split(match[2])
+            require(len(words) >= place, f"{match[1]} gives {name} no label")
+            return f"{match[1]}(){{\n  local label={shlex.quote(words[place - 1])}\n  row_begin \"$label\"\n}}"
+        gate = re.sub(rf"^(job_\w+)\(\)\{{ {name} ([^\n]*); \}}$", row, gate, flags=re.M).replace(text, "")
+    return gate
+
+
 def source_labels(gate, tier="full"):
     """Successful quick/full, non-NIC inventory, preserving repeated row occurrences.
 
@@ -249,12 +267,13 @@ def source_labels(gate, tier="full"):
     rows. The headline ABBA reporting section and optional NIC are outside it.
     """
     require(tier in ("quick", "full"), f"unsupported gate inventory tier: {tier}")
+    gate = written_out(gate)
     helpers = re.findall(r"^evictcap_label\(\)\{\n(.*?)^\}", gate, re.M | re.S)
     require(len(helpers) == 1, "evictcap finite label helper missing or ambiguous")
     label_functions = {"evictcap_label": helpers[0]}
     # Standalone case helpers delimit the preceding job too. In particular,
     # hang11_case is defined after job_scriptfix4 but only called by partial jobs.
-    starts = list(re.finditer(r"^(candidate_identity|job_\w+|feature_\w+_job|flipfix7_live|frontrun11_case|hang11_case)\(\)\{",
+    starts = list(re.finditer(r"^(candidate_identity|job_\w+|feature_\w+_job|frontrun11_case|hang11_case)\(\)\{",
                              gate, re.M))
     bodies = {match[1]: gate[match.end():starts[i + 1].start() if i + 1 < len(starts)
                             else gate.index("\n# ---- 0. preflight:", match.end())]
@@ -262,7 +281,7 @@ def source_labels(gate, tier="full"):
     batteries = re.search(r'^FEATURE_BATTERIES="([^"\n]*)"$', gate, re.M)
     require(batteries is not None, "gate FEATURE_BATTERIES declaration missing")
     global_values = {"FEATURE_BATTERIES": batteries[1]}
-    dispatch = re.findall(r'^    ([\w*-]+)\) (\w+) "([^"]*)";;$', bodies["job_body"], re.M)
+    dispatch = re.findall(r'^    ([\w*-]+)\) (\w+)(?: "([^"]*)")?;;$', bodies["job_body"], re.M)
 
     def public_label(name):
         for match in re.finditer(r"^    ([^\n]+?)\) (.*?);;", bodies["job_label"], re.M | re.S):
@@ -276,6 +295,9 @@ def source_labels(gate, tier="full"):
                 values.update(zip(split[1].split(), name.split("-")))
                 require('[ "$mode" != armed ] || mode=fused+armed' in body,
                         "eviction job_label conversion changed; review fixture inventory")
+                if values["mode"] == "owner":
+                    require("mode='fused owner'" in body, "missing owner label")
+                    values["mode"] = "fused owner"
                 if values["mode"] == "armed":
                     values["mode"] = "fused+armed"
             echoed = re.findall(r"\becho (\"[^\"]*\"|'[^']*')", body)
@@ -298,7 +320,7 @@ def source_labels(gate, tier="full"):
             require(group is not None, 'rootcompat finite worker declaration changed')
             return [label for case in shlex.split(group[1])
                     for label in collect('rootcompat-' + case)]
-        if name in ("differ-split", "differ-armed", "flipctl") or name.startswith("evict-"):
+        if name in ("differ-owner", "differ-armed") or name.startswith("evict-"):
             return [public_label(name)]
         function, argument = "job_" + name, name
         for pattern, target, expression in dispatch:
@@ -307,15 +329,20 @@ def source_labels(gate, tier="full"):
                 break
         require(function in bodies, f"unknown collected gate job: {name}")
         body = bodies[function]
-        if function in ("job_flipfix7_output", "job_flipfix7_blocked", "job_flipfix7_tls"):
-            # The live wrappers pass a literal case list and title to one shared
-            # worker. Interpret only that finite call, never execute shell code.
-            call = re.match(r'\s*flipfix7_live ([^;\n]+); \}', body)
-            require(call is not None, "FLIP live wrapper declaration changed")
-            arguments = shlex.split(call[1])
-            require(len(arguments) == 2, "FLIP live wrapper argument count changed")
-            return evaluate(declarations(bodies["flipfix7_live"]),
-                            dict(global_values, **{"1": arguments[0], "2": arguments[1]}), collect, label_functions)
+        if function == "job_feature_cell":
+            cell = argument.removeprefix("feature-cell-")
+            require('row_begin "$label"' in body and 'local label="feature $FEATURE_CELL"' in body,
+                    "feature declaration missing")
+            if cell == 'fused-home-max-nopin':
+                return ['feature ' + cell]
+            require(re.fullmatch(r'1s-[01]-[01]-[01]-[01]', cell), "unknown fused product")
+            require('IFS=- read -r m r c q action <<< "$FEATURE_CELL"' in body and
+                    """[ "$action" = 0 ] && action=boot || action='reject obsolete controller option'""" in body,
+                    "feature action declaration changed")
+            _, r, c, q, action = cell.split('-')
+            template, = re.findall(r'^[ ]*label="(feature fused [^"]+)"', body, re.M)
+            return [expand(template, dict(r=r, c=c, q=q, action=(
+                'boot' if action == '0' else 'reject obsolete controller option')))]
         if function.startswith("job_hang11_"):
             call = re.fullmatch(r"\s*hang11_case (\w+); \}\s*", body)
             require(call is not None, "hang11 finite worker declaration changed")
@@ -469,6 +496,16 @@ done
         with self.assertRaisesRegex(ValueError, 'unbound'):
             evaluate(declarations(source), {}, lambda name: [name])
 
+    def test_a_row_helper_that_takes_its_label_counts_once_per_job(self):
+        gate = ('same_row(){  # job, label, groups\n  local job="$1" label="$2"; shift 2\n  row_begin "$label"\n}\n'
+                'job_a(){ same_row a "one, two" x; }\njob_b(){ same_row b "it\'s" ; }\n')
+        text = written_out(gate)
+        self.assertNotIn("same_row", text)
+        self.assertEqual([shlex.split(x)[0] for x in re.findall(r"local label=(.*)", text)], ["one, two", "it's"])
+        self.assertEqual(text.count("row_begin"), 2)
+        with self.assertRaises(ValueError):
+            written_out(gate + "job_c(){ same_row c; }\n")
+
     def test_unknown_or_executable_label_helpers_fail_closed(self):
         valid = 'case "$1" in\n  known) echo "label $1";;\nesac'
         for helper in (valid.replace('echo "label $1"', 'echo "$(exit 77)"'),
@@ -498,10 +535,16 @@ class FixtureControls(unittest.TestCase):
         # The candidate guard closes each tier after its last correctness job.
         # Every preceding quick row remains the exact prefix of the full tier.
         self.assertEqual(full[:len(quick) - 1], quick[:-1])
-        self.assertEqual(quick[-2], "tailgen client-lb outstanding bound")
-        self.assertEqual(quick[-1], "candidate image unchanged during gate")
+        # The logs are searched when no server of these jobs runs any more.
+        self.assertEqual(quick[-3:], ["tailgen client-lb outstanding bound",
+                                      "no accounting error in the log of any server",
+                                      "candidate image unchanged during gate"])
         self.assertEqual(full[-1], quick[-1])
-        self.assertEqual(len(full) - len(quick), 17)
+        # After globcase the full tier also runs six unit groups and three live suites.
+        extra = full[len(quick) - 1:-1]
+        self.assertEqual(len(extra), 17 + 6 + 3)
+        self.assertEqual([row.split()[0] for row in extra[17:]],
+                         ["units:"] * 6 + ["balancer:", "connections", "keyspace"])
         mutated = re.sub(r"^EXPECT_QUICK=\d+", f"EXPECT_QUICK={len(quick) + 1}", self.gate, flags=re.M)
         with self.assertRaisesRegex(ValueError, "quick source declarations="):
             check(mutated, self.labels)
@@ -519,7 +562,9 @@ class FixtureControls(unittest.TestCase):
             actual = subprocess.run(['bash', '-ec', script], text=True, capture_output=True,
                                     check=True, env=dict(os.environ, TMPDIR=directory)).stdout.splitlines()
         labels = source_labels(self.gate)
-        self.assertEqual(len(actual), 20)
+        self.assertEqual(actual, [f'scriptfix4 {case} (1s, {engine})'
+                                  for case in ('cap', 'tracking', 'blocked', 'shutdown', 'dirty')
+                                  for engine in ('uring', 'epoll')])
         self.assertEqual([label for label in labels if label.startswith('scriptfix4 ')], actual)
         self.assertFalse(any(label.startswith('hang11 ') for label in labels))
         old = 'label="hang11 $case ($mode)"'
@@ -532,30 +577,26 @@ class FixtureControls(unittest.TestCase):
         for tier in ('quick', 'full'):
             expected = source_labels(self.gate, tier)
             actual = source_labels(changed, tier)
-            self.assertEqual(Counter(actual) - Counter(expected),
-                             Counter(['hang11 loadtimeout (1s)', 'hang11 loadtimeout (2s)']))
-            self.assertEqual(len(actual), len(expected) + 2)
+            self.assertEqual(Counter(actual), Counter(expected) + Counter(['hang11 loadtimeout (1s)']))
         with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'hang11 loadtimeout"):
             check(changed, self.labels)
 
-    def test_removed_guards_expose_37_missing_rows(self):
-        unguarded = '\n'.join(line for line in self.gate.splitlines()
-                              if '|| continue' not in line)
+    def test_wrong_strict_guard_loses_fused_rows_in_both_tiers(self):
+        # Removing the guard is inert on a fused-only grid. Invert its mode
+        # test in the collection loop so only RL=0, RO=0 survives.
+        prefix, boundary, collection = self.gate.partition('\nstart_workers\n')
+        guard = '[ "$SO_MODE" = 1s ] ||'
+        self.assertEqual(collection.count(guard), 1)
+        changed = prefix + boundary + collection.replace(guard, '[ "$SO_MODE" != 1s ] ||')
+        lost = Counter(f'strict session order 1s-rl{rl}-ro{ro}-at{at}-{net}: probes or required boot refusal'
+                       for rl, ro in ((0, 1), (1, 0), (1, 1))
+                       for at in (0, 1) for net in ('uring', 'epoll'))
         for tier in ('quick', 'full'):
             with self.subTest(tier=tier):
-                extra = Counter(source_labels(unguarded, tier)) - Counter(source_labels(self.gate, tier))
-                # The strict-order grid adds twelve forbidden split read-local /
-                # reorder combinations to the original 25 guarded declarations.
-                strict = Counter({label: count for label, count in extra.items()
-                                  if label.startswith('strict session order ')})
-                expected = Counter(f'strict session order 2s-rl{rl}-ro{ro}-at{at}-{net}: probes or required boot refusal'
-                                   for rl, ro in ((0, 1), (1, 0), (1, 1))
-                                   for at in (0, 1) for net in ('uring', 'epoll'))
-                self.assertEqual(strict, expected)
-                self.assertEqual(sum((extra - strict).values()), 25)
-                self.assertEqual(sum(extra.values()), 37)
-        with self.assertRaisesRegex(ValueError, 'Missing fixture labels: .+atomfix6 MSET'):
-            check(unguarded, self.labels)
+                self.assertEqual(Counter(source_labels(changed, tier)) + lost,
+                                 Counter(source_labels(self.gate, tier)))
+        with self.assertRaisesRegex(ValueError, "Extra fixture labels: 'strict session order 1s-rl0-ro1"):
+            check(changed, self.labels)
 
     def test_computed_helper_changes_cannot_hide_behind_the_fixture(self):
         old = "echo 'eviction capacity battery (fused, 64 shards)'"
@@ -600,8 +641,8 @@ class FixtureControls(unittest.TestCase):
         self.assertEqual(Counter(actual), Counter(expected))
         self.assertEqual(len(actual), 14)
 
-    def test_stale_wbland_fixture_names_both_missing_labels(self):
-        missing = [f"writeback policy {group} witnesses + negative controls" for group in ("clauses", "paths")]
+    def test_stale_fixture_names_both_missing_labels(self):
+        missing = [f"exbatch {group} unit + negative controls" for group in ("publication", "watch")]
         with self.assertRaises(ValueError) as error:
             check(self.gate, [label for label in self.labels if label not in missing])
         for label in missing:
@@ -609,18 +650,18 @@ class FixtureControls(unittest.TestCase):
         self.assertIn("Extra fixture labels: none", str(error.exception))
 
     def test_future_literal_row_names_missing_label(self):
-        gate = self.gate.replace('job_wbland_units(){', 'job_wbland_units(){\n  row_begin "new literal witness"')
+        gate = self.gate.replace('job_exbatch_units(){', 'job_exbatch_units(){\n  row_begin "new literal witness"')
         with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'new literal witness' "):
             check(gate, self.labels)
 
     def test_future_loop_row_names_missing_label(self):
-        gate = self.gate.replace("for group in clauses paths;", "for group in clauses paths new-group;")
-        with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'writeback policy new-group witnesses"):
+        gate = self.gate.replace("for group in publication watch metadata;", "for group in publication watch metadata new-group;")
+        with self.assertRaisesRegex(ValueError, "Missing fixture labels: 'exbatch new-group unit"):
             check(gate, self.labels)
 
     def test_retired_row_names_extra_label(self):
-        gate = self.gate.replace("for group in clauses paths;", "for group in clauses;")
-        with self.assertRaisesRegex(ValueError, "Extra fixture labels: 'writeback policy paths witnesses"):
+        gate = self.gate.replace("for group in publication watch metadata;", "for group in publication metadata;")
+        with self.assertRaisesRegex(ValueError, "Extra fixture labels: 'exbatch watch unit"):
             check(gate, self.labels)
 
     def test_same_count_substitution_and_duplicate_loss_are_rejected(self):
@@ -645,7 +686,7 @@ class FixtureControls(unittest.TestCase):
 
     def test_unsupported_label_expression_refuses_without_evaluation(self):
         for expression in ("$UNBOUND_LABEL", "$(exit 77)", "`exit 77`"):
-            gate = self.gate.replace('job_wbland_units(){', f'job_wbland_units(){{\n  row_begin "{expression}"')
+            gate = self.gate.replace('job_exbatch_units(){', f'job_exbatch_units(){{\n  row_begin "{expression}"')
             with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, "unsupported"):
                 check(gate, self.labels)
 

@@ -4,10 +4,13 @@
 // WHAT IS UNDER TEST. On a fused read-local connection the parser asks, for every read frame,
 // whether an older write frame on the SAME connection may still be in flight to the same key:
 //
-//     rob.read_local_write_conflicts(hash, touches)
+//     rob.read_local_write_conflicts(hash)
+//
+// The two-argument compatibility probe additionally sees the caller's open
+// attempt. Production consults only published, unretired ROB slots.
 //
 // True demotes the read to the owner queue behind that write; false lets it execute locally out of
-// order. The owner's ruling is that reordering a read across a write on one connection is
+// order. Reordering a read across a write on one connection is
 // forbidden ONLY on explicit key conflict, so both answers are load-bearing:
 //
 //   RYOW (must never weaken): a write that is PUBLISHED and NOT YET RETIRED must be reported.
@@ -21,18 +24,14 @@
 // argument, and case 3 below is its adversarial half: two different keys whose tags collide must
 // still resolve correctly through the exact walk.
 //
-// THE RING IS SIZED TO THE ROB WINDOW, so capacity overflow is unreachable: the live entries name
-// distinct ids inside a window at most kRobWindow wide, and both insert sites prune to that set
-// immediately before testing capacity. Case 10 is the assertion of that -- a reorder buffer
-// saturated with precise writes, every one of which must keep an exact ring slot. The conservative
-// generation that a full ring used to start is still ordinary traffic through the other door (a
-// write that never refines: a wide multi-key write, or a point write under an evicting maxmemory
-// policy), and cases 7, 8 and 11 drive it there, case 11 for four ring capacities in a row.
+// D-W2 assigns one descriptor per ROB slot. A write can name a point,
+// an indexed key set or all keys. Publication makes that slot visible.
+// Retirement clears just that slot, even when another names the same hash.
+// Cases 7, 8 and 11 publish deliberately unrefined all-key writes.
 //
+// Historical controls from the original ring design follow.
 // DELIBERATELY BROKEN VARIANTS MUST FAIL THIS TEST, AND THE UNMUTATED TREE MUST PASS IT. A table
-// where every mutation fails proves nothing unless the control passes. Historical driver:
-// `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:scratchpad/ringsize/mutate.sh`
-// It ran the unmutated tree first, then these six; each line below is what it printed:
+// where every mutation fails proves nothing unless the control passes. The original test ran the unmutated tree first, then these six; each line below is what it printed:
 //   M1  ring back to sixteen slots            -> refused at compile time, by BOTH the sidecar
 //                                                sizeof lock and the Rob's structural assert
 //   M1b same, sizeof lock removed             -> still refused, by the structural assert alone
@@ -40,7 +39,7 @@
 //   M2  sweep stops after the first live group-> cases 10, 12 and both precise soaks, the soaks
 //                                                reporting "missed live write"
 //   M2b group walk skips every other group    -> case 10 and both precise soaks
-//   M3  a conservative generation stops
+//   M3  an all-key slot stops
 //       forcing the exact walk                -> cases 7, 8, 11 and the conservative soak
 //   M4  tag store dropped on ring insert
 //       (the base lane's own mutation)        -> cases 1, 4, 5, 10, 12 and both precise soaks
@@ -73,7 +72,7 @@ bool touches(const Op& op, uint64_t hash) { return op.hash == hash; }
 // One connection's parser, driven frame by frame exactly as io_loop.h drives it.
 class Frames {
 public:
-    // ARM ON DEMAND (DESIGN-RINGDIET.md). A connection records its in-flight writes only after a
+    // ARM ON DEMAND. A connection records its in-flight writes only after a
     // LOCAL READ has armed it, and the production door to arming is the write-conflict probe
     // itself. A fresh connection has nothing in flight, so arming through that door costs no
     // transient and every case below drives the ring exactly as it did when the sidecar was built
@@ -90,8 +89,7 @@ public:
     uint32_t arm_state() const { return rob_.read_local_arm_state(); }
     const ReadLocalArmStats& stats() const { return stats_; }
 
-    // A write frame: acquire (which commits the PREVIOUS frame's staged candidate), stage, refine
-    // to a precise point hash, publish. Mirrors the ordinary-point-write arm of the parser.
+    // Stage and refine one point. publish() commits the descriptor.
     void write(uint64_t hash) {
         Op* op = rob_.acquire_read_local(0);
         if (!op) std::abort();
@@ -103,11 +101,7 @@ public:
         live_.push_back({id, hash});
     }
 
-    // A write frame that stages a hazard and never refines it: the parser's wide multi-key write,
-    // and its ordinary point write under an evicting maxmemory policy. It takes no ring slot and no
-    // tag can describe it, so it must become a conservative generation that fences every later read
-    // until it retires. Since the ring now covers the whole ROB window this is the ONLY door left
-    // to that machinery, which is exactly why the tests below drive it through here.
+    // Model the all-key fallback by deliberately omitting refinement.
     void write_conservative(uint64_t hash) {
         Op* op = rob_.acquire_read_local(0);
         if (!op) std::abort();
@@ -130,18 +124,21 @@ public:
         // no publish()
     }
 
+    bool published_conflict(uint64_t hash) { return rob_.read_local_write_conflicts(hash); }
+
     // A read frame. Returns the parser's verdict for this key.
     bool read(uint64_t hash) {
         Op* op = rob_.acquire_read_local(0);
         if (!op) std::abort();
         op->hash = hash;
         const bool conflict = rob_.read_local_write_conflicts(hash, touches);
+        // The owner's full set of published writers must agree with the local fast check.
+        if (conflict != (rob_.read_local_matching_writes(hash) != 0)) std::abort();
         rob_.publish();
         return conflict;
     }
 
-    // A probe with no acquire in front of it: the defensive contract stated in
-    // read_local_write_conflicts_pending, exercised so it cannot rot.
+    // Only the direct-call overload includes the staged descriptor.
     bool probe_without_acquire(uint64_t hash) {
         return rob_.read_local_write_conflicts(hash, touches);
     }
@@ -258,40 +255,37 @@ void test_retire_clears() {
 void test_abandoned_write() {
     Frames f;
     f.write_abandoned(kKeyA);
-    // The staged candidate is still parked here: conservative TRUE is the documented contract.
-    bool ok = f.probe_without_acquire(kKeyA);
-    // The next acquire is the commit point, and an unadvanced dispatch id means "never published".
+    // The direct caller sees the open attempt. The parser cannot see it.
+    bool ok = f.probe_without_acquire(kKeyA) && !f.published_conflict(kKeyA);
+    // The next acquire cancels the unpublished attempt.
     ok = ok && !f.read(kKeyA) && !f.read(kKeyB);
-    note("an abandoned write frame fences nothing after its commit point", ok);
+    note("an abandoned write frame fences nothing after cancellation", ok);
 }
 
-// ---- 7. overflow stays conservative, and recovers ---------------------------------------------
+// ---- 7. an all-key slot fences every read, and recovers ---------------------------------------------
 void test_overflow_conservative() {
     Frames f;
     f.write_conservative(0x9000'0000'0000'0000ull);
-    bool ok = f.read(kKeyB);  // conservative generation: every read is fenced, by design
+    bool ok = f.read(kKeyB);  // the published all-key slot fences every read
     f.retire_all();
-    ok = ok && !f.read(kKeyB);  // generation drained: precision comes back
-    note("a conservative generation fences every read and recovers on retirement", ok);
+    ok = ok && !f.read(kKeyB);  // slot retired: precision comes back
+    note("an all-key slot fences every read and recovers on retirement", ok);
 }
 
-// ---- 8. an abandoned write must not cancel a live conservative generation -------------------
-// The regression this pins: the staged candidate and the overflow generation share one "no tag can
-// describe this" bit, and an earlier draft cleared it when the candidate turned out never to have
-// published -- silently telling every later read that the overflow generation was gone.
+// ---- 8. Cancelling an open attempt preserves older published all-key slots.
 void test_overflow_survives_abandoned_write() {
     Frames f;
     f.write_conservative(0xA000'0000'0000'0000ull);  // a hazard no tag can describe
     f.write_abandoned(kKeyA);                        // staged, then never published
-    bool ok = f.read(kKeyB);                         // the generation is still live: still fenced
-    note("an abandoned write does not cancel a live conservative generation", ok);
+    bool ok = f.read(kKeyB);                         // the all-key slot is still live: still fenced
+    note("an abandoned write does not cancel a live all-key slot", ok);
 }
 
 // ---- 10. the ring covers the whole ROB window, so capacity overflow never happens -------------
 // THE CASE THIS LANE EXISTS FOR. Saturate the reorder buffer with precise point writes -- one per
 // window position but the one the probing read needs -- and require that EVERY one of them kept an
 // exact ring slot. refine_current_write_hash() refusing even once would show up here twice over: as
-// a false from all_precise(), and as the disjoint read being fenced by the conservative generation
+// a false from all_precise(), and as the disjoint read being fenced by the all-key slot
 // that refusal starts. Against a sixteen-slot ring this case fails on both counts.
 void test_ring_covers_the_rob_window() {
     Frames f;
@@ -311,19 +305,14 @@ void test_ring_covers_the_rob_window() {
     note("a ROB saturated with precise writes never overflows the ring", ok, extra);
 }
 
-// ---- 11. drive far past the ring capacity through the door that is still open ------------------
-// Capacity overflow is unreachable now, but the conservative generation it used to start is not
-// dead code: every write that cannot refine -- a wide multi-key write, or a point write under an
-// evicting maxmemory policy -- is one. Run four ring capacities of them, with precise writes and
-// retirements interleaved so the FIFO wraps repeatedly, and require the fence to hold throughout
-// and to lift once the last one drains.
+// ---- 11. Interleave all-key writes and retirements for four full wraps.
 void test_conservative_run_past_capacity() {
     Frames f;
     bool ok = true;
     for (uint32_t i = 0; i < 4 * ReadLocalRobState::kWriteRingCapacity && ok; i++) {
         f.write_conservative(0xB000'0000'0000'0000ull | (uint64_t{i} << 24) | i);
         if (i % 3 == 0) f.write(0xC000'0000'0000'0000ull | (uint64_t{i} << 24) | i);
-        if (!f.read(kKeyB)) ok = false;  // a generation is live: fenced
+        if (!f.read(kKeyB)) ok = false;  // an all-key slot is live: fenced
         if (f.in_flight() > kRobWindow - 8) f.retire(f.in_flight() / 2);
     }
     f.retire_all();
@@ -344,7 +333,7 @@ void test_tag_collision_deep_in_the_ring() {
 }
 
 // ==============================================================================================
-// ARM ON DEMAND (DESIGN-RINGDIET.md). The ring is sized to the ROB window and therefore records
+// ARM ON DEMAND. The ring is sized to the ROB window and therefore records
 // EVERY write -- including on a connection where no read will ever consult the record. Cases 13
 // to 17 are the directed test for the fix: a connection records nothing until a local read arms
 // it, the writes it published before that arming are fenced wholesale until they retire, and the
@@ -354,7 +343,7 @@ void test_tag_collision_deep_in_the_ring() {
 
 // ---- 13. an unarmed connection does ZERO ring bookkeeping -------------------------------------
 // The first proof obligation, stated as the counters INFO reports: a pure-write connection commits
-// no descriptor and never even allocates the 1216-byte sidecar the ring lives in.
+// no descriptor and never even allocates the descriptor sidecar the ring lives in.
 void test_unarmed_records_nothing() {
     Frames f(false);
     bool ok = true;
@@ -376,6 +365,15 @@ void test_unarmed_records_nothing() {
 // on its own key (RYOW, which may never bend) or on any other (the transient is conservative).
 void test_unarmed_write_demotes_the_arming_read() {
     bool ok = true;
+    // The first owner-side lookup shares the same fence. A pending read has no write bit.
+    for (bool write : {false, true}) {
+        Rob<kRobWindow> rob;
+        if (!rob.acquire_read_local(0)) std::abort();
+        if (write) rob.mark_current_write();
+        rob.publish();
+        rob.start_write_record();
+        if (rob.read_local_write_conflicts(kKeyA) != write) ok = false;
+    }
     {  // same key: the RYOW case
         Frames f(false);
         f.write(kKeyA);
@@ -415,7 +413,7 @@ void test_arm_transient_is_bounded() {
         }  // must not be served while they are live
     }
     if (demoted > kRobWindow - pre) ok = false;
-    f.retire_all();                 // the pre-arming generation drains
+    f.retire_all();                 // the pre-arming fence drains
     if (f.read(kKeyB)) ok = false;  // and precision comes back
     if (f.arm_state() != 0) ok = false;
     char extra[80];
@@ -424,11 +422,8 @@ void test_arm_transient_is_bounded() {
 }
 
 // ---- 16. THE CASE THIS LANE EXISTS FOR: the fence is never extended ---------------------------
-// The obvious implementation reuses the ring's conservative OVERFLOW generation for the transient.
-// That is wrong, and silently so: an overflow generation is extended by every write published
-// while it is live, so on a 1:1 connection -- which always has a write in flight -- it would never
-// end, and not one read would ever be served locally again. The transient's fence is fixed at
-// arming; writes that arrive after it take ordinary ring slots underneath it.
+// The pre-arming fence covers only those slots live at first arm. Later
+// writes publish individual descriptors even while the fence is active.
 void test_arm_fence_is_not_extended_by_later_writes() {
     Frames f(false);
     bool ok = true;
@@ -476,8 +471,8 @@ void test_sidecar_is_paid_only_by_read_write_connections() {
         (void)f.read(kKeyB);
         f.write(kKeyA);
         if (f.stats().sidecars != 1) ok = false;  // born at the first ARMED write
-        // The staged candidate commits at the NEXT armed acquire -- that is the ring's commit
-        // point, not the write frame itself -- so drive one more frame before counting records.
+        // The point is already visible before the next acquire.
+        if (f.stats().write_ring_records != 1 || !f.published_conflict(kKeyA)) ok = false;
         (void)f.read(kKeyC);
         if (f.stats().write_ring_records != 1) ok = false;
         if (!f.probe_without_acquire(kKeyA)) ok = false;  // and the descriptor is the real one
@@ -489,7 +484,7 @@ void test_sidecar_is_paid_only_by_read_write_connections() {
 // `depth_cap` sets how deep the ROB is allowed to run and `conservative_pct` how often a write
 // arrives through the door that takes no ring slot. With none of those every write keeps its own
 // precise entry and both verdicts must occur -- at any depth now, which is the point of running one
-// arm at the full window. With most of them the connection lives inside a conservative generation,
+// arm at the full window. With most of them the connection lives inside an all-key slot,
 // where the invariant still holds but nothing is expected to be hoisted.
 void test_soak(uint32_t depth_cap, uint32_t conservative_pct, bool expect_hoists, const char* label,
                bool armed = true) {
@@ -522,8 +517,8 @@ void test_soak(uint32_t depth_cap, uint32_t conservative_pct, bool expect_hoists
             fenced += conflict;
             hoisted += !conflict;
             // THE INVARIANT. A live write to this key must always fence. The converse is not
-            // asserted: a conservative extra fence is legal (overflow, tag-independent broad
-            // generations), it only costs throughput.
+            // asserted: a conservative extra fence is legal (an all-key
+            // slot), it only costs throughput.
             if (!conflict && f.live_write(h)) {
                 note("soak", false, "missed live write");
                 ok = false;
@@ -546,9 +541,47 @@ void test_soak(uint32_t depth_cap, uint32_t conservative_pct, bool expect_hoists
     if (ok) note(label, true, extra);
 }
 
+// Each pair contributes a different second key. A later MSET can hit any
+// of them, including after a prefix was handed to the owners.
+void test_pending_mgets() {
+    using Ring = Rob<kRobWindow>;
+    Ring rob;
+    rob.start_write_record();
+    const uint64_t last[] = {65, 130, 195};
+    for (const auto key : last) {
+        Op* op = rob.acquire_read_local();
+        if (!op) std::abort();
+        op->mark_read_local();
+        ReadLocalPendingFilter keys;
+        keys.add(1);
+        keys.add(key);
+        rob.mark_current_read_local(rob.dispatch_id(), keys);
+        rob.arm_current_local_mget_fence();
+        rob.publish();
+    }
+    bool ok = true;
+    for (unsigned i = 0; i < std::size(last); ++i) {
+        ok &= rob.local_mget_fence_pending() && rob.read_local_pending_may_touch(1);
+        for (unsigned j = i; j < std::size(last); ++j) {
+            if (!rob.acquire_read_local() || !rob.mark_current_write()) std::abort();
+            bool miss = true;
+            ok &= rob.refine_current_write_keyset(
+                2, [&](unsigned arg) { return arg ? last[j] : uint64_t{7}; }, miss);
+            ok &= !miss && rob.staged_keyset_touches(last[j]);
+            rob.cancel_current_write();
+        }
+        if (i == 0) rob.complete_pending_read_local_mask(Ring::read_local_slot_bit(i));
+        else rob.publish_pending_read_local_to_owner(i);
+    }
+    ok &= !rob.local_mget_fence_pending() && !rob.has_pending_read_local();
+    for (const auto key : last) ok &= !rob.read_local_pending_may_touch(key);
+    note("a write sees every pending MGET key through partial completion and handoff", ok);
+}
+
 }  // namespace
 
 int main() {
+    test_pending_mgets();
     test_ryow_same_key();
     test_hoist_different_key();
     test_tag_collision_rejects();

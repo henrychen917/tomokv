@@ -37,10 +37,19 @@ class Validate(gdb.Breakpoint):
     def stop(self):
         state = phases[current]
         frame = gdb.newest_frame()
-        owner = False
+        # Both the ordinary handler and the parkable scatter path now call
+        # config_step. Identify the two callers of validation itself.
         while frame:
-            owner |= '::cmd_config' in (frame.name() or '')
+            name = frame.name() or ''
+            if '::config_collect_owner' in name:
+                owner = True
+                break
+            if '::command_validate_config_set' in name:
+                owner = False
+                break
             frame = frame.older()
+        else:
+            raise AssertionError('unrecognized CONFIG validation path')
         if owner:
             assert state['io_checks'] == 1, phases
             state['owner_checks'] += 1

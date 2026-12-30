@@ -34,13 +34,13 @@ struct CoreConcurrencyTest {
             }
         need(count == 8 && server.topo_.declare(domain.c_str()));
         need(server.placement_.build_fused(server.topo_, place.c_str()));
-        need(server.placement_.reserve_runtime_roles(8));
+        need(server.placement_.total_threads() == 8);
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = 16;
         cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = 0;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         need(server.init(cfg));
         command_bind_server(&server);

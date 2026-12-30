@@ -118,7 +118,6 @@ def main():
     p.add_argument('--binary',required=True)
     p.add_argument('--oracle',required=True)
     p.add_argument('--cores',required=True)
-    p.add_argument('--ratio',default='6:2')
     p.add_argument('--port',type=int,required=True)
     p.add_argument('--output',type=Path,required=True)
     args=p.parse_args()
@@ -126,14 +125,13 @@ def main():
     failures=[]
     with boot(args.oracle,args.cores,args.port+1,args.output/'oracle',['--databases','16'],True) as admin:
         print(json.dumps(dict(oracle=oracle_case(admin,args.port+1))),flush=True)
-    for mode in ('1s','2s'):
+    for mode in ('1s',):
         for engine in ('uring','epoll'):
             for db in (1,16):
                 label=f'{mode}-{engine}-db{db}-atomic1'
                 flags=['--shards','16','--thread-mode',mode,'--atomic','1','--databases',str(db),
-                       '--read-local','1' if mode=='1s' else '0','--net-io',engine,
-                       '--key-lb','0','--client-lb','0','--flip-auto','0']
-                if mode=='2s':flags+=['--ratio',args.ratio]
+                       '--read-local','1','--net-io',engine,
+                       '--key-lb','0','--client-lb','0']
                 try:
                     with boot(args.binary,args.cores,args.port,args.output/label,flags):
                         for repeat in range(4):

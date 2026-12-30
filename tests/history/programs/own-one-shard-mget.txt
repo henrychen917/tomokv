@@ -1,0 +1,10 @@
+# A read behind an own write in one shard: the second form of the same defect, found by lane owncut while it repaired the first.
+# modes: default readlocal reorder
+# tries: 3000
+# open: what a connection is shown of a key never goes back
+place 0:0 1:0 0:0
+c1 +0 MSET k0 11 k1 11 k2 11 ; MSET k0 12 k1 12 k2 12 ; MSET k0 13 k1 13 k2 13
+c2 +0 MSET k1 21 k0 21 k2 21 ; MSET k1 22 k0 22 k2 22 ; MSET k1 23 k0 23 k2 23
+c3 +20 APPEND k0 1 ; MGET k0 k2 ; MGET k2 k1 ; GET k2 ; MGET k2 k1
+c4 +30 APPEND k0 1 ; MGET k0 k2 ; MGET k2 k1 ; GET k2 ; MGET k2 k1
+c5 +40 APPEND k0 1 ; MGET k0 k2 ; MGET k2 k1 ; GET k2 ; MGET k2 k1

@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "ef368a64f969aa5b44dead90743d70949dc6681f949c0171726d0f46d826dc52",
+  "binary_sha256": "3f5a1349e45be826e0b50e3b018c292f2e331c09b858fe5d461c84b4ffed6bb6",
   "files": {
     "integration/redis-cli": {
       "extra_args": [],
@@ -57,11 +57,11 @@
       },
       "sha256": "2f0bd535f64bd7b89df756e9a512f7687ff2fa1c41c3f312e65600c9b19aa17d",
       "skip_tests": {
-        "Connecting as a replica": "failed on TomoKV 2s in the survey",
-        "Dumping an RDB - functions only: no": "failed on TomoKV 2s in the survey",
-        "Dumping an RDB - functions only: yes": "failed on TomoKV 2s in the survey",
-        "Non-interactive non-TTY CLI: ASK redirect test": "failed on TomoKV 2s in the survey",
-        "Non-interactive non-TTY CLI: Test command-line hinting - latest server": "requires MIGRATE, which TomoKV does not implement (owner decision D17d); its COMMAND DOCS part was fixed by infofix (wave 10)"
+        "Connecting as a replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Dumping an RDB - functions only: no": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Dumping an RDB - functions only: yes": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Non-interactive non-TTY CLI: ASK redirect test": "missing: cluster mode (ASKING).",
+        "Non-interactive non-TTY CLI: Test command-line hinting - latest server": "missing: MIGRATE."
       }
     },
     "integration/replication-buffer": {
@@ -77,6 +77,180 @@
       },
       "sha256": "fc5dcd630f8a5fad8a6b3fe70971121d76183ea7bab013b09a2bbdd6c5b0536b",
       "skip_tests": {}
+    },
+    "unit/acl": {
+      "extra_args": [],
+      "known_setup_errors": [],
+      "passed_tests": [
+        "ACL #5998 regression: memory leaks adding / removing subcommands in tests/unit/acl.tcl",
+        "ACL CAT category - list all commands/subcommands that belong to category in tests/unit/acl.tcl",
+        "ACL CAT with illegal arguments in tests/unit/acl.tcl",
+        "ACL CAT without category - list all categories in tests/unit/acl.tcl",
+        "ACL GENPASS command failed test in tests/unit/acl.tcl",
+        "ACL GETUSER is able to translate back command permissions in tests/unit/acl.tcl",
+        "ACL GETUSER provides correct results in tests/unit/acl.tcl",
+        "ACL GETUSER provides reasonable results in tests/unit/acl.tcl",
+        "ACL GETUSER returns the password hash instead of the actual password in tests/unit/acl.tcl",
+        "ACL HELP should not have unexpected options in tests/unit/acl.tcl",
+        "ACL LOG RESET is able to flush the entries in the log in tests/unit/acl.tcl",
+        "ACL LOG aggregates similar errors together and assigns unique entry-id to new errors in tests/unit/acl.tcl",
+        "ACL LOG can accept a numerical argument to show less entries in tests/unit/acl.tcl",
+        "ACL LOG can distinguish the transaction context (1) in tests/unit/acl.tcl",
+        "ACL LOG can log failed auth attempts in tests/unit/acl.tcl",
+        "ACL LOG entries are limited to a maximum amount in tests/unit/acl.tcl",
+        "ACL LOG is able to log channel access violations and channel name in tests/unit/acl.tcl",
+        "ACL LOG is able to log keys access violations and key name in tests/unit/acl.tcl",
+        "ACL LOG is able to test similar events in tests/unit/acl.tcl",
+        "ACL LOG shows failed command executions at toplevel in tests/unit/acl.tcl",
+        "ACL LOG shows failed subcommand executions at toplevel in tests/unit/acl.tcl",
+        "ACL SETUSER RESET reverting to default newly created user in tests/unit/acl.tcl",
+        "ACL load non-existing configured ACL file in tests/unit/acl.tcl",
+        "ACL requires explicit permission for scripting for EVAL_RO, EVALSHA_RO and FCALL_RO in tests/unit/acl.tcl",
+        "ACL-Metrics invalid channels accesses in tests/unit/acl.tcl",
+        "ACL-Metrics invalid command accesses in tests/unit/acl.tcl",
+        "ACL-Metrics invalid key accesses in tests/unit/acl.tcl",
+        "ACL-Metrics user AUTH failure in tests/unit/acl.tcl",
+        "ACLLOG - zero max length is correctly handled in tests/unit/acl.tcl",
+        "ACLs can exclude single commands in tests/unit/acl.tcl",
+        "ACLs can exclude single subcommands, case 1 in tests/unit/acl.tcl",
+        "ACLs can exclude single subcommands, case 2 in tests/unit/acl.tcl",
+        "ACLs can include or exclude whole classes of commands in tests/unit/acl.tcl",
+        "ACLs can include single subcommands in tests/unit/acl.tcl",
+        "ACLs cannot exclude or include a container command with two args in tests/unit/acl.tcl",
+        "ACLs cannot exclude or include a container commands with a specific arg in tests/unit/acl.tcl",
+        "ACLs cannot include a subcommand with a specific arg in tests/unit/acl.tcl",
+        "ACLs including of a type includes also subcommands in tests/unit/acl.tcl",
+        "ACLs set can exclude subcommands, if already full command exists in tests/unit/acl.tcl",
+        "ACLs set can include subcommands, if already full command exists in tests/unit/acl.tcl",
+        "By default users are not able to access any command in tests/unit/acl.tcl",
+        "By default users are not able to access any key in tests/unit/acl.tcl",
+        "By default, only default user is able to publish to any channel in tests/unit/acl.tcl",
+        "By default, only default user is able to subscribe to any channel in tests/unit/acl.tcl",
+        "By default, only default user is able to subscribe to any pattern in tests/unit/acl.tcl",
+        "By default, only default user is able to subscribe to any shard channel in tests/unit/acl.tcl",
+        "By default, only default user is not able to publish to any shard channel in tests/unit/acl.tcl",
+        "Connections start with the default user in tests/unit/acl.tcl",
+        "Coverage: ACL USERS in tests/unit/acl.tcl",
+        "Default user can not be removed in tests/unit/acl.tcl",
+        "Delete a user that the client doesn't use in tests/unit/acl.tcl",
+        "Delete a user that the client is using in tests/unit/acl.tcl",
+        "Enabling the user allows the login in tests/unit/acl.tcl",
+        "In transaction queue publish/subscribe/psubscribe to unauthorized channel will fail in tests/unit/acl.tcl",
+        "It is possible to create new users in tests/unit/acl.tcl",
+        "It is possible to remove passwords from the set of valid ones in tests/unit/acl.tcl",
+        "It's possible to allow publishing to a subset of channels in tests/unit/acl.tcl",
+        "It's possible to allow publishing to a subset of shard channels in tests/unit/acl.tcl",
+        "It's possible to allow subscribing to a subset of channel patterns in tests/unit/acl.tcl",
+        "It's possible to allow subscribing to a subset of channels in tests/unit/acl.tcl",
+        "It's possible to allow subscribing to a subset of shard channels in tests/unit/acl.tcl",
+        "It's possible to allow the access of a subset of keys in tests/unit/acl.tcl",
+        "New users start disabled in tests/unit/acl.tcl",
+        "Only the set of correct passwords work in tests/unit/acl.tcl",
+        "Subscribers are killed when revoked of allchannels permission in tests/unit/acl.tcl",
+        "Subscribers are killed when revoked of channel permission in tests/unit/acl.tcl",
+        "Subscribers are killed when revoked of channel permission in tests/unit/acl.tcl",
+        "Subscribers are killed when revoked of channel permission in tests/unit/acl.tcl",
+        "Subscribers are killed when revoked of pattern permission in tests/unit/acl.tcl",
+        "Subscribers are pardoned if literal permissions are retained and/or gaining allchannels in tests/unit/acl.tcl",
+        "Test hashed passwords removal in tests/unit/acl.tcl",
+        "Test password hashes can be added in tests/unit/acl.tcl",
+        "Test password hashes validate input in tests/unit/acl.tcl",
+        "Usernames can not contain spaces or null characters in tests/unit/acl.tcl",
+        "Users can be configured to authenticate with any password in tests/unit/acl.tcl",
+        "Validate subset of channels is prefixed with resetchannels flag in tests/unit/acl.tcl",
+        "When a setname chain is used in the HELLO cmd, the last setname cmd has precedence in tests/unit/acl.tcl",
+        "When an authentication chain is used in the HELLO cmd, the last auth cmd has precedence in tests/unit/acl.tcl",
+        "When authentication fails in the HELLO cmd, the client setname should not be applied in tests/unit/acl.tcl",
+        "When default user has no command permission, hello command still works for other users in tests/unit/acl.tcl",
+        "When default user is off, new connections are not authenticated in tests/unit/acl.tcl"
+      ],
+      "seconds": {
+        "1s": 0.22,
+        "2s": 0.32
+      },
+      "sha256": "3df70e0f84ad19789bb6c13cd49a029e2542d0a02bb33f1032860897352c081f",
+      "skip_tests": {
+        "ACL LOG can distinguish the transaction context (2)": "documented: ACL LOG keeps its length per worker, a row that a script causes has no client line, and cmd= can name the command before (docs/RELEASE-1.3.md, Known limitations).",
+        "ACL LOG entries are still present on update of max len config": "documented: ACL LOG keeps its length per worker, a row that a script causes has no client line, and cmd= can name the command before (docs/RELEASE-1.3.md, Known limitations).",
+        "ACL can log errors in the context of Lua scripting": "documented: ACL LOG keeps its length per worker, a row that a script causes has no client line, and cmd= can name the command before (docs/RELEASE-1.3.md, Known limitations).",
+        "ACLs can block all DEBUG subcommands except one": "missing: DEBUG OBJECT.",
+        "blocked command gets rejected when reprocessed after permission change": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md)."
+      }
+    },
+    "unit/acl-v2": {
+      "sha256": "51b2b75a6fd3c15c5789cf87ca9cf7aff8506146b9132ca8e5bd83e368112473",
+      "passed_tests": [
+        "Test DRYRUN with wrong number of arguments in tests/unit/acl-v2.tcl",
+        "Test sharded channel permissions in tests/unit/acl-v2.tcl",
+        "Test various commands for command permissions in tests/unit/acl-v2.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "Cardinality commands require some type of permission to execute": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Existence test commands are not marked as access": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Intersection cardinaltiy commands are access commands": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test ACL GETUSER response information": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test ACL list idempotency": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test ACL log correctly identifies the relevant item when selectors are used": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test ACL selectors by default have no permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test BITFIELD with read and write permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test BITFIELD with separate read permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test BITFIELD with separate write permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test R+W is the same as all permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test SET with read and write permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test SET with separate read permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test SET with separate write permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test basic dry run functionality": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test basic multiple selectors": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test deleting selectors": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test flexible selector definition": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test general keyspace commands require some type of permission to execute": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test selector syntax error reports the error in the selector context": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test separate read and write permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test separate read and write permissions on different selectors are not additive": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test separate read permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test separate write permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test sort with ACL permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Test various odd commands for key permissions": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Validate read and write permissions format - empty pattern": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Validate read and write permissions format - empty permission": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Validate read and write permissions format - empty selector": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md).",
+        "Validate read and write permissions format - no pattern": "missing: ACL selectors and separate read and write permissions of keys, %R~ and %W~ (docs/configuration.md)."
+      },
+      "external_lines": [
+        1
+      ],
+      "extra_args": []
+    },
+    "unit/auth": {
+      "sha256": "8f21e5cb56e2560b77e9912a4f3f268fbac1d49382a3348c14b5d0eb4d4372cd",
+      "passed_tests": [
+        "AUTH fails if there is no password configured server side in tests/unit/auth.tcl",
+        "AUTH fails when a wrong password is given in tests/unit/auth.tcl",
+        "AUTH fails when binary password is wrong in tests/unit/auth.tcl",
+        "AUTH succeeds when binary password is correct in tests/unit/auth.tcl",
+        "AUTH succeeds when the right password is given in tests/unit/auth.tcl",
+        "Arity check for auth command in tests/unit/auth.tcl",
+        "For unauthenticated clients multibulk and bulk length are limited in tests/unit/auth.tcl",
+        "For unauthenticated clients output buffer is limited in tests/unit/auth.tcl",
+        "Once AUTH succeeded we can actually send commands to the server in tests/unit/auth.tcl"
+      ],
+      "known_setup_errors": [
+        {
+          "command": "r flushall",
+          "reply": "hentication required.",
+          "count": 1
+        }
+      ],
+      "skip_tests": {
+        "Arbitrary command gives an error when AUTH is required": "test setup: the harness logs in before the test, on Redis too."
+      },
+      "external_lines": [
+        1,
+        13,
+        68
+      ],
+      "extra_args": []
     },
     "unit/bitfield": {
       "extra_args": [],
@@ -167,8 +341,38 @@
       },
       "sha256": "b56448f28413d8dc43c2c376735502b00113e6c802a8390a757144ed4b48ae74",
       "skip_tests": {
-        "SETBIT/BITFIELD only increase dirty when the value changed": "failed on TomoKV 2s in the survey"
+        "SETBIT/BITFIELD only increase dirty when the value changed": "documented: rdb_changes_since_last_save counts key changes, and only while a save schedule is set (docs/info.md)."
       }
+    },
+    "unit/client-eviction": {
+      "sha256": "8486b0d8d380382ad58be9fd31719e0d37da72a6e3394975092eb1b9a068913d",
+      "passed_tests": [
+        "Verify blocked client eviction during unblock does not cause use-after-free in tests/unit/client-eviction.tcl",
+        "client evicted due to client tracking prefixes in tests/unit/client-eviction.tcl",
+        "client evicted due to large argv in tests/unit/client-eviction.tcl",
+        "client evicted due to large query buf in tests/unit/client-eviction.tcl",
+        "client evicted due to output buf in tests/unit/client-eviction.tcl",
+        "client evicted due to pubsub subscriptions in tests/unit/client-eviction.tcl",
+        "client evicted due to watched key list in tests/unit/client-eviction.tcl",
+        "client no-evict off in tests/unit/client-eviction.tcl",
+        "client no-evict on in tests/unit/client-eviction.tcl",
+        "client total memory grows during client no-evict in tests/unit/client-eviction.tcl",
+        "client total memory grows during maxmemory-clients disabled in tests/unit/client-eviction.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "avoid client eviction when client is freed by output buffer limit": "documented: the receive buffer of a large pending argument grows in larger steps, so its client reaches maxmemory-clients earlier (docs/RELEASE-1.3.md, Known limitations).",
+        "client evicted due to large multi buf": "documented: the receive buffer of a large pending argument grows in larger steps, so its client reaches maxmemory-clients earlier (docs/RELEASE-1.3.md, Known limitations).",
+        "client evicted due to percentage of maxmemory": "documented: the receive buffer of a large pending argument grows in larger steps, so its client reaches maxmemory-clients earlier (docs/RELEASE-1.3.md, Known limitations).",
+        "client evicted due to tracking redirection": "missing: DEBUG PAUSE-CRON.",
+        "decrease maxmemory-clients causes client eviction": "documented: the receive buffer of a large pending argument grows in larger steps, so its client reaches maxmemory-clients earlier (docs/RELEASE-1.3.md, Known limitations).",
+        "evict clients in right order (large to small)": "missing: DEBUG REPLYBUFFER.",
+        "evict clients only until below limit": "missing: DEBUG REPLYBUFFER."
+      },
+      "external_lines": [
+        1
+      ],
+      "extra_args": []
     },
     "unit/dump": {
       "extra_args": [],
@@ -189,12 +393,12 @@
       },
       "sha256": "555408b130b878fcf705cb295a79fa2b5542ffdc48eb8eabc3de2e3af673fc13",
       "skip_tests": {
-        "MIGRATE cached connections are released after some time": "failed on TomoKV 2s in the survey",
-        "RESTORE can set LFU": "failed on TomoKV 2s in the survey",
-        "RESTORE can set LRU": "failed on TomoKV 2s in the survey",
-        "RESTORE fail with invalid payload size": "failed on TomoKV 2s in the survey",
-        "RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK": "failed on TomoKV 2s in the survey",
-        "RESTORE with ABSTTL in the past": "failed on TomoKV 2s in the survey"
+        "MIGRATE cached connections are released after some time": "missing: MIGRATE.",
+        "RESTORE can set LFU": "documented: without maxmemory no access time or frequency is kept, and OBJECT IDLETIME answers 0 (docs/RELEASE-1.3.md, behavior changes).",
+        "RESTORE can set LRU": "documented: without maxmemory no access time or frequency is kept, and OBJECT IDLETIME answers 0 (docs/RELEASE-1.3.md, behavior changes).",
+        "RESTORE fail with invalid payload size": "missing: DEBUG SET-SKIP-CHECKSUM-VALIDATION.",
+        "RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "RESTORE with ABSTTL in the past": "missing: DEBUG OBJECT."
       }
     },
     "unit/expire": {
@@ -234,6 +438,7 @@
         "EXPIRE with unsupported options in tests/unit/expire.tcl",
         "EXPIREAT - Check for EXPIRE alike behavior in tests/unit/expire.tcl",
         "EXPIRETIME returns absolute expiration time in seconds in tests/unit/expire.tcl",
+        "GETEX use of PERSIST option should remove TTL after loadaof in tests/unit/expire.tcl",
         "GETEX use of PERSIST option should remove TTL in tests/unit/expire.tcl",
         "GETEX with big integer should report an error in tests/unit/expire.tcl",
         "GETEX with smallest integer should report an error in tests/unit/expire.tcl",
@@ -249,6 +454,7 @@
         "PTTL returns time to live in milliseconds in tests/unit/expire.tcl",
         "Redis should actively expire keys incrementally in tests/unit/expire.tcl",
         "Redis should lazy expire keys in tests/unit/expire.tcl",
+        "SET - use KEEPTTL option, TTL should not be removed after loadaof in tests/unit/expire.tcl",
         "SET - use KEEPTTL option, TTL should not be removed in tests/unit/expire.tcl",
         "SET command will remove expire in tests/unit/expire.tcl",
         "SET with EX with big integer should report an error in tests/unit/expire.tcl",
@@ -268,13 +474,11 @@
       },
       "sha256": "6014514d933562501738b0b8b9e03283be884f615689fe15929d629e89c294bc",
       "skip_tests": {
-        "All TTL in commands are propagated as absolute timestamp in replication stream": "failed on TomoKV 2s in the survey",
-        "GETEX propagate as to replica as PERSIST, DEL, or nothing": "failed on TomoKV 2s in the survey",
-        "GETEX use of PERSIST option should remove TTL after loadaof": "failed on TomoKV 2s in the survey",
-        "RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC": "failed on TomoKV 2s in the survey",
-        "Redis should not propagate the read command on lazy expire": "failed on TomoKV 2s in the survey",
-        "SCAN: Lazy-expire should not be wrapped in MULTI/EXEC": "failed on TomoKV 2s in the survey",
-        "SET - use KEEPTTL option, TTL should not be removed after loadaof": "failed on TomoKV 2s in the survey"
+        "All TTL in commands are propagated as absolute timestamp in replication stream": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "GETEX propagate as to replica as PERSIST, DEL, or nothing": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Redis should not propagate the read command on lazy expire": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "SCAN: Lazy-expire should not be wrapped in MULTI/EXEC": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
     },
     "unit/functions": {
@@ -288,6 +492,7 @@
         "FUNCTION - Create library with unexisting engine in tests/unit/functions.tcl",
         "FUNCTION - Load with unknown argument in tests/unit/functions.tcl",
         "FUNCTION - Test uncompiled script in tests/unit/functions.tcl",
+        "FUNCTION - deny oom in tests/unit/functions.tcl",
         "FUNCTION - deny oom on no-writes function in tests/unit/functions.tcl",
         "FUNCTION - function stats cleaned after flush in tests/unit/functions.tcl",
         "FUNCTION - function stats delete library in tests/unit/functions.tcl",
@@ -317,6 +522,8 @@
         "FUNCTION - test function dump and restore with flush argument in tests/unit/functions.tcl",
         "FUNCTION - test function dump and restore with replace argument in tests/unit/functions.tcl",
         "FUNCTION - test function flush in tests/unit/functions.tcl",
+        "FUNCTION - test function kill in tests/unit/functions.tcl",
+        "FUNCTION - test function kill not working on eval in tests/unit/functions.tcl",
         "FUNCTION - test function kill when function is not running in tests/unit/functions.tcl",
         "FUNCTION - test function list libraryname multiple times in tests/unit/functions.tcl",
         "FUNCTION - test function list with CRLF injection attempt in tests/unit/functions.tcl",
@@ -335,15 +542,18 @@
         "FUNCTION - test loading from rdb in tests/unit/functions.tcl",
         "FUNCTION - test replace argument in tests/unit/functions.tcl",
         "FUNCTION - test replace argument with failure keeps old libraries in tests/unit/functions.tcl",
+        "FUNCTION - test script kill not working on function in tests/unit/functions.tcl",
         "FUNCTION - test wrong subcommand in tests/unit/functions.tcl",
         "FUNCTION - trick global protection 1 in tests/unit/functions.tcl",
         "FUNCTION - unknown flag in tests/unit/functions.tcl",
+        "FUNCTION - verify OOM on function load and function restore in tests/unit/functions.tcl",
         "FUNCTION - verify allow-omm allows running any command in tests/unit/functions.tcl",
         "FUNCTION - write script on fcall_ro in tests/unit/functions.tcl",
         "FUNCTION - write script with no-writes flag in tests/unit/functions.tcl",
         "FUNCTION - wrong flag type in tests/unit/functions.tcl",
         "FUNCTION - wrong flags type named arguments in tests/unit/functions.tcl",
         "LIBRARIES - delete removed all functions on library in tests/unit/functions.tcl",
+        "LIBRARIES - load timeout in tests/unit/functions.tcl",
         "LIBRARIES - malicious access test in tests/unit/functions.tcl",
         "LIBRARIES - math.random from function load in tests/unit/functions.tcl",
         "LIBRARIES - named arguments in tests/unit/functions.tcl",
@@ -368,6 +578,7 @@
         "LIBRARIES - test registration with only name in tests/unit/functions.tcl",
         "LIBRARIES - test registration with to many arguments in tests/unit/functions.tcl",
         "LIBRARIES - test registration with wrong name format in tests/unit/functions.tcl",
+        "LIBRARIES - test shared function can access default globals in tests/unit/functions.tcl",
         "LIBRARIES - usage and code sharing in tests/unit/functions.tcl",
         "LIBRARIES - verify global protection on the load run in tests/unit/functions.tcl"
       ],
@@ -377,14 +588,7 @@
       },
       "sha256": "e8244a3b409f6bcd3b7a183301d263d23eb0880ae6d46b4c08b7951ca9203ba2",
       "skip_tests": {
-        "FUNCTION - async function flush rebuilds Lua VM without causing race condition between main and lazyfree thread": "failed on TomoKV 2s in the survey",
-        "FUNCTION - deny oom": "failed on TomoKV 2s in the survey",
-        "FUNCTION - test function kill": "failed on TomoKV 2s in the survey",
-        "FUNCTION - test function kill not working on eval": "failed on TomoKV 2s in the survey",
-        "FUNCTION - test script kill not working on function": "failed on TomoKV 2s in the survey",
-        "FUNCTION - verify OOM on function load and function restore": "failed on TomoKV 2s in the survey",
-        "LIBRARIES - load timeout": "failed on TomoKV 2s in the survey",
-        "LIBRARIES - test shared function can access default globals": "failed on TomoKV 2s in the survey"
+        "FUNCTION - async function flush rebuilds Lua VM without causing race condition between main and lazyfree thread": "missing: INFO field used_memory_vm_functions (list of absent fields in docs/info.md)."
       }
     },
     "unit/geo": {
@@ -498,10 +702,59 @@
       },
       "sha256": "c9ebf02056848c8c9420a02070198cce08e46a71ac9c3a6e7fa7c786701f7b91",
       "skip_tests": {
-        "Change hll-sparse-max-bytes": "failed on TomoKV 2s in the survey",
-        "HyperLogLogs are promote from sparse to dense": "failed on TomoKV 2s in the survey",
-        "Hyperloglog promote to dense well in different hll-sparse-max-bytes": "failed on TomoKV 2s in the survey"
+        "Change hll-sparse-max-bytes": "documented: hll-sparse-max-bytes is fixed at the start (docs/configuration.md).",
+        "HyperLogLogs are promote from sparse to dense": "documented: hll-sparse-max-bytes is fixed at the start (docs/configuration.md).",
+        "Hyperloglog promote to dense well in different hll-sparse-max-bytes": "documented: hll-sparse-max-bytes is fixed at the start (docs/configuration.md)."
       }
+    },
+    "unit/info": {
+      "sha256": "285a66f15e1ab5f0bc2238c3e0f36bcee0c8531746975f1d18b36260e8da143b",
+      "passed_tests": [
+        "errorstats: rejected call unknown command in tests/unit/info.tcl",
+        "latencystats: bad configure percentiles in tests/unit/info.tcl",
+        "latencystats: blocking commands in tests/unit/info.tcl",
+        "latencystats: configure percentiles in tests/unit/info.tcl",
+        "latencystats: disable/enable in tests/unit/info.tcl",
+        "latencystats: measure latency in tests/unit/info.tcl",
+        "latencystats: subcommands in tests/unit/info.tcl",
+        "stats: client input and output buffer limit disconnections in tests/unit/info.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "clients: pubsub clients": "missing: INFO field pubsub_clients (list of absent fields in docs/info.md).",
+        "clients: watching clients": "missing: INFO field watching_clients (list of absent fields in docs/info.md).",
+        "errorstats: blocking commands": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: failed call NOGROUP error": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: failed call NOSCRIPT error": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: failed call authentication error": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: failed call within LUA": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: failed call within MULTI/EXEC": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: limit errors will not increase indefinitely": "missing: ERRORSTATS, whose rows are all zero here (docs/info.md).",
+        "errorstats: rejected call by OOM error": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: rejected call by authorization error": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: rejected call due to wrong arity": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errorstats: rejected call within MULTI/EXEC": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "memory: database and pubsub overhead and rehashing dict count": "missing: INFO field mem_overhead_db_hashtable_rehashing (list of absent fields in docs/info.md).",
+        "stats: debug metrics": "missing: INFO field eventloop_duration_aof_sum and other DEBUG fields (list of absent fields in docs/info.md).",
+        "stats: eventloop metrics": "missing: INFO field eventloop_cycles (list of absent fields in docs/info.md).",
+        "stats: instantaneous metrics": "missing: INFO field instantaneous_eventloop_cycles_per_sec (list of absent fields in docs/info.md)."
+      },
+      "external_lines": [
+        26,
+        503
+      ],
+      "extra_args": []
+    },
+    "unit/info-command": {
+      "extra_args": [],
+      "known_setup_errors": [],
+      "passed_tests": [
+        "info command with at most one sub command in tests/unit/info-command.tcl",
+        "info command with multiple sub-sections in tests/unit/info-command.tcl",
+        "info command with one sub-section in tests/unit/info-command.tcl"
+      ],
+      "skip_tests": {},
+      "sha256": "e39b27f165651e984dd4a8cd2cc42028a3c86504ef0b17224cb92ccb983e7e33"
     },
     "unit/introspection": {
       "extra_args": [],
@@ -528,8 +781,10 @@
         "CLIENT SETNAME does not accept spaces in tests/unit/introspection.tcl",
         "CLIENT command unhappy path coverage in tests/unit/introspection.tcl",
         "CONFIG GET hidden configs in tests/unit/introspection.tcl",
+        "CONFIG GET multiple args in tests/unit/introspection.tcl",
         "CONFIG SET duplicate configs in tests/unit/introspection.tcl",
         "CONFIG SET rollback on apply error in tests/unit/introspection.tcl",
+        "CONFIG SET rollback on set error in tests/unit/introspection.tcl",
         "CONFIG SET set immutable in tests/unit/introspection.tcl",
         "MONITOR can log commands issued by the scripting engine in tests/unit/introspection.tcl",
         "MONITOR can log executed commands in tests/unit/introspection.tcl",
@@ -543,14 +798,12 @@
       },
       "sha256": "92fa93cdb4bcb77698c6f516bbed9c7e34cf02d757baa8e40ccf5f1f45dd2e7c",
       "skip_tests": {
-        "CLIENT KILL close the client connection during bgsave": "failed on TomoKV 2s in the survey",
-        "CONFIG GET multiple args": "failed on TomoKV 2s in the survey",
-        "CONFIG SET rollback on set error": "failed on TomoKV 2s in the survey",
-        "CONFIG SET with multiple args": "failed on TomoKV 2s in the survey",
-        "CONFIG sanity": "failed on TomoKV 2s in the survey",
-        "MONITOR can log commands issued by functions": "failed on TomoKV 2s in the survey",
-        "MONITOR supports redacting command arguments": "failed on TomoKV 2s in the survey",
-        "MONITOR log blocked command only once": "MONITOR-BLOCKED-ONCE: cross-connection completion ordering remains unresolved; V17 removes the one-fresh-server retry. Named known difference, not regression evidence."
+        "CLIENT KILL close the client connection during bgsave": "documented: rdb-key-save-delay is stored without effect, so the save is over before the test looks (docs/configuration.md).",
+        "CONFIG SET with multiple args": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "CONFIG sanity": "documented: hll-sparse-max-bytes is fixed at the start (docs/configuration.md).",
+        "MONITOR can log commands issued by functions": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "MONITOR log blocked command only once": "timing: expects the BLPOP of one connection in MONITOR ahead of the INFO that another one sends right after it; connections on different workers have no such order.",
+        "MONITOR supports redacting command arguments": "missing: MIGRATE."
       }
     },
     "unit/introspection-2": {
@@ -605,12 +858,12 @@
       },
       "sha256": "4a4c764022347e9dd3767645a518f9eb13f0f59486bd2855ef5ecea71b6744b7",
       "skip_tests": {
-        "COMMAND LIST FILTERBY PATTERN - list all commands/subcommands": "failed on TomoKV 2s in the survey",
-        "MIGRATE command is marked with movablekeys": "failed on TomoKV 2s in the survey",
-        "Operations in no-touch mode do not alter the last access time of a key": "failed on TomoKV 2s in the survey",
-        "TTL, TYPE and EXISTS do not alter the last access time of a key": "failed on TomoKV 2s in the survey",
-        "command stats for scripts": "failed on TomoKV 2s in the survey",
-        "errors stats for GEOADD": "failed on TomoKV 2s in the survey"
+        "COMMAND LIST FILTERBY PATTERN - list all commands/subcommands": "missing: cluster mode, so COMMAND has no cluster|help.",
+        "MIGRATE command is marked with movablekeys": "missing: MIGRATE.",
+        "Operations in no-touch mode do not alter the last access time of a key": "missing: DEBUG OBJECT.",
+        "TTL, TYPE and EXISTS do not alter the last access time of a key": "documented: without maxmemory no access time or frequency is kept, and OBJECT IDLETIME answers 0 (docs/RELEASE-1.3.md, behavior changes).",
+        "command stats for scripts": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "errors stats for GEOADD": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md)."
       }
     },
     "unit/keyspace": {
@@ -661,14 +914,14 @@
       },
       "sha256": "8192ff3d7a7e7f9e331a7ead1ab973f223810ff732858e4efce139d906691a73",
       "skip_tests": {
-        "COPY basic usage for $type set": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for hashtable hash": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for list - listpack": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for list - quicklist": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for listpack hash": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for listpack sorted set": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for skiplist sorted set": "failed on TomoKV 2s in the survey",
-        "COPY basic usage for stream": "failed on TomoKV 2s in the survey"
+        "COPY basic usage for $type set": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for hashtable hash": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for list - listpack": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for list - quicklist": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for listpack hash": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for listpack sorted set": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for skiplist sorted set": "missing: DEBUG DIGEST-VALUE.",
+        "COPY basic usage for stream": "missing: DEBUG DIGEST-VALUE."
       }
     },
     "unit/latency-monitor": {
@@ -696,12 +949,109 @@
       },
       "sha256": "9a037cb9359858b12570c8e8400ddb6fc80a8ab28d0246de20081f80823be9dc",
       "skip_tests": {
-        "LATENCY of expire events are correctly collected": "failed on TomoKV 2s in the survey"
+        "LATENCY of expire events are correctly collected": "documented: LATENCY records the event command only, no expire-cycle (docs/configuration.md)."
       },
       "server_args": [
         "--latency-tracking",
         "yes"
       ]
+    },
+    "unit/lazyfree": {
+      "sha256": "eba91cd10e83918dcea0101e4d20a6cd3a12ffdbce15f4c5a6992f0c09bcea89",
+      "passed_tests": [
+        "UNLINK can reclaim memory in background in tests/unit/lazyfree.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "Client closed in the middle of blocking FLUSHALL ASYNC": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "FLUSHALL SYNC in MULTI not optimized to run as blocking FLUSHALL ASYNC": "documented: FLUSHALL, FLUSHDB and DEBUG RELOAD are refused inside MULTI (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "FLUSHALL SYNC optimized to run in bg as blocking FLUSHALL ASYNC": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "FLUSHDB ASYNC can reclaim memory in background": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "Pending commands in querybuf processed once unblocking FLUSHALL ASYNC": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "Run consecutive blocking FLUSHALL ASYNC successfully": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "lazy free a stream with all types of metadata": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "lazy free a stream with deleted cgroup": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md)."
+      },
+      "extra_args": []
+    },
+    "unit/limits": {
+      "sha256": "d6d30aa6ecd1796f561fc86552c44608d7a131f72f14c435ede454d551bd2ebd",
+      "passed_tests": [
+        "Check if maxclients works refusing connections in tests/unit/limits.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {},
+      "external_lines": [
+        1
+      ],
+      "extra_args": []
+    },
+    "unit/maxmemory": {
+      "sha256": "f6692b11f86b682e05c5527fc0b4c94b87f632563345b7b1980f95481f4fc653",
+      "passed_tests": [
+        "With maxmemory and LRU policy integers are not shared in tests/unit/maxmemory.tcl",
+        "maxmemory - only allkeys-* should remove non-volatile keys (allkeys-lru) in tests/unit/maxmemory.tcl",
+        "maxmemory - only allkeys-* should remove non-volatile keys (allkeys-random) in tests/unit/maxmemory.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "Don't rehash if used memory exceeds maxmemory after rehash": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "With maxmemory and non-LRU policy integers are still shared": "inside Redis: OBJECT REFCOUNT of integers shared by all keys; there are none here.",
+        "Without maxmemory small integers are shared": "inside Redis: OBJECT REFCOUNT of integers shared by all keys; there are none here.",
+        "client tracking don't cause eviction feedback loop": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to input buffer of a dead client, client eviction: false": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to input buffer of a dead client, client eviction: true": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to output buffers of many MGET clients, client eviction: false": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to output buffers of many MGET clients, client eviction: true": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to output buffers of pubsub, client eviction: false": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "eviction due to output buffers of pubsub, client eviction: true": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "lru/lfu value of the key just added": "inside Redis: compares used_memory or the number of evicted keys with the memory Redis itself uses for clients and tables; here the limit covers the keys of each shard.",
+        "maxmemory - is the memory limit honoured? (policy allkeys-lfu)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy allkeys-lru)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy allkeys-random)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy volatile-lfu)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy volatile-lru)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy volatile-random)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - is the memory limit honoured? (policy volatile-ttl)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - only allkeys-* should remove non-volatile keys (volatile-lru)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - only allkeys-* should remove non-volatile keys (volatile-random)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - only allkeys-* should remove non-volatile keys (volatile-ttl)": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - policy volatile-lfu should only remove volatile keys.": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - policy volatile-lru should only remove volatile keys.": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - policy volatile-random should only remove volatile keys.": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "maxmemory - policy volatile-ttl should only remove volatile keys.": "documented: the limit is split over the shards, and a limit of a few KB per shard holds no hash table (docs/RELEASE-1.3.md, Known limitations).",
+        "propagation with eviction": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "propagation with eviction in MULTI": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "replica buffer don't induce eviction": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "slave buffer are counted correctly": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
+      },
+      "external_lines": [
+        1,
+        146,
+        304,
+        430,
+        456,
+        521,
+        560,
+        593
+      ],
+      "extra_args": []
+    },
+    "unit/memefficiency": {
+      "sha256": "015fcdd06cfc3e397d0fcf06867977f788f8d8f0e42eec79718b192eed369a6e",
+      "passed_tests": [
+        "Memory efficiency with values in range 1024 in tests/unit/memefficiency.tcl",
+        "Memory efficiency with values in range 128 in tests/unit/memefficiency.tcl",
+        "Memory efficiency with values in range 16384 in tests/unit/memefficiency.tcl",
+        "Memory efficiency with values in range 32 in tests/unit/memefficiency.tcl",
+        "Memory efficiency with values in range 64 in tests/unit/memefficiency.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {},
+      "external_lines": [
+        27
+      ],
+      "extra_args": []
     },
     "unit/multi": {
       "extra_args": [],
@@ -713,12 +1063,16 @@
         "DISCARD in tests/unit/multi.tcl",
         "DISCARD should UNWATCH all the keys in tests/unit/multi.tcl",
         "DISCARD should clear the WATCH dirty flag on the client in tests/unit/multi.tcl",
+        "DISCARD should not fail during OOM in tests/unit/multi.tcl",
         "Delete WATCHed stale keys should not fail EXEC in tests/unit/multi.tcl",
+        "EXEC and script timeout in tests/unit/multi.tcl",
         "EXEC fail on WATCHed key modified (1 key of 1 watched) in tests/unit/multi.tcl",
         "EXEC fail on WATCHed key modified (1 key of 5 watched) in tests/unit/multi.tcl",
         "EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty in tests/unit/multi.tcl",
         "EXEC fail on lazy expired WATCHed key in tests/unit/multi.tcl",
         "EXEC fails if there are errors while queueing commands #1 in tests/unit/multi.tcl",
+        "EXEC fails if there are errors while queueing commands #2 in tests/unit/multi.tcl",
+        "EXEC with at least one use-memory command should fail in tests/unit/multi.tcl",
         "EXEC with only read commands should not be rejected when OOM in tests/unit/multi.tcl",
         "EXEC works on WATCHed key not modified in tests/unit/multi.tcl",
         "FLUSHALL does not touch non affected keys in tests/unit/multi.tcl",
@@ -730,16 +1084,19 @@
         "If EXEC aborts, the client MULTI state is cleared in tests/unit/multi.tcl",
         "It is possible to UNWATCH in tests/unit/multi.tcl",
         "MULTI / EXEC basics in tests/unit/multi.tcl",
+        "MULTI and script timeout in tests/unit/multi.tcl",
         "MULTI where commands alter argc/argv in tests/unit/multi.tcl",
         "MULTI with SAVE in tests/unit/multi.tcl",
         "MULTI with SHUTDOWN in tests/unit/multi.tcl",
         "MULTI with config error in tests/unit/multi.tcl",
+        "MULTI-EXEC body and script timeout in tests/unit/multi.tcl",
         "Nested MULTI are not allowed in tests/unit/multi.tcl",
         "UNWATCH when there is nothing watched works as expected in tests/unit/multi.tcl",
         "WATCH inside MULTI is not allowed in tests/unit/multi.tcl",
         "WATCH stale keys should not fail EXEC in tests/unit/multi.tcl",
         "WATCH will consider touched expired keys in tests/unit/multi.tcl",
-        "WATCH will consider touched keys target of EXPIRE in tests/unit/multi.tcl"
+        "WATCH will consider touched keys target of EXPIRE in tests/unit/multi.tcl",
+        "just EXEC and script timeout in tests/unit/multi.tcl"
       ],
       "seconds": {
         "1s": 1.37,
@@ -747,27 +1104,61 @@
       },
       "sha256": "f994cb2f460e1478036f9b151db9e80d06af57d58e4173bb411580be35d3ce2b",
       "skip_tests": {
-        "DISCARD should not fail during OOM": "MULTI-OOM-QUEUE / MULTI-OOM-EXEC (D10): failed on TomoKV 2s in the survey",
-        "EXEC and script timeout": "failed on TomoKV 2s in the survey",
-        "EXEC fails if there are errors while queueing commands #2": "failed on TomoKV 2s in the survey",
-        "EXEC with at least one use-memory command should fail": "MULTI-OOM-QUEUE / MULTI-OOM-EXEC (D10): failed on TomoKV 2s in the survey",
-        "MULTI / EXEC is not propagated (single write command)": "failed on TomoKV 2s in the survey",
-        "MULTI / EXEC is propagated correctly (empty transaction)": "failed on TomoKV 2s in the survey",
-        "MULTI / EXEC is propagated correctly (multiple commands)": "failed on TomoKV 2s in the survey",
-        "MULTI / EXEC is propagated correctly (read-only commands)": "failed on TomoKV 2s in the survey",
-        "MULTI / EXEC is propagated correctly (write command, no effect)": "failed on TomoKV 2s in the survey",
-        "MULTI / EXEC with REPLICAOF": "failed on TomoKV 2s in the survey",
-        "MULTI and script timeout": "failed on TomoKV 2s in the survey",
-        "MULTI propagation of EVAL": "failed on TomoKV 2s in the survey",
-        "MULTI propagation of PUBLISH": "failed on TomoKV 2s in the survey",
-        "MULTI propagation of SCRIPT FLUSH": "failed on TomoKV 2s in the survey",
-        "MULTI propagation of SCRIPT LOAD": "failed on TomoKV 2s in the survey",
-        "MULTI propagation of XREADGROUP": "failed on TomoKV 2s in the survey",
-        "MULTI-EXEC body and script timeout": "failed on TomoKV 2s in the survey",
-        "exec with read commands and stale replica state change": "failed on TomoKV 2s in the survey",
-        "exec with write commands and state change": "failed on TomoKV 2s in the survey",
-        "just EXEC and script timeout": "failed on TomoKV 2s in the survey"
+        "MULTI / EXEC is not propagated (single write command)": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI / EXEC is propagated correctly (empty transaction)": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI / EXEC is propagated correctly (multiple commands)": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI / EXEC is propagated correctly (read-only commands)": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI / EXEC is propagated correctly (write command, no effect)": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI / EXEC with REPLICAOF": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI propagation of EVAL": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI propagation of PUBLISH": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI propagation of SCRIPT FLUSH": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI propagation of SCRIPT LOAD": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "MULTI propagation of XREADGROUP": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "exec with read commands and stale replica state change": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "exec with write commands and state change": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
+    },
+    "unit/networking": {
+      "sha256": "6e2151caaa15ed6a3a2613161c2c0cd6ca99d957ceb6268ba58cd1f3f83ed897",
+      "passed_tests": [
+        "CONFIG SET bind address in tests/unit/networking.tcl",
+        "CONFIG SET port number in tests/unit/networking.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "CONFIG SET bind-source-addr": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Default bind address configuration handling": "test setup: starts or looks at a Redis process of its own, which an external server does not have.",
+        "Protected mode works as expected": "test setup: starts or looks at a Redis process of its own, which an external server does not have."
+      },
+      "external_lines": [
+        25,
+        38,
+        96,
+        98
+      ],
+      "extra_args": []
+    },
+    "unit/obuf-limits": {
+      "sha256": "0534fd346a0b2e8f5a267f637d9f89df042562a1b2b09464fb55f4e429e9d000",
+      "passed_tests": [
+        "CONFIG SET client-output-buffer-limit in tests/unit/obuf-limits.tcl",
+        "Client output buffer hard limit is enforced in tests/unit/obuf-limits.tcl",
+        "Client output buffer soft limit is enforced if time is overreached in tests/unit/obuf-limits.tcl",
+        "Client output buffer soft limit is not enforced too early and is enforced when no traffic in tests/unit/obuf-limits.tcl",
+        "Execute transactions completely even if client output buffer limit is enforced in tests/unit/obuf-limits.tcl",
+        "No response for single command if client output buffer hard limit is enforced in tests/unit/obuf-limits.tcl",
+        "Obuf limit, HRANDFIELD with huge count stopped mid-run in tests/unit/obuf-limits.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "No response for multi commands in pipeline if client output buffer limit is enforced": "timing: expects that a PING of another connection is answered after the whole pipeline; connections on different workers have no such order.",
+        "Obuf limit, KEYS stopped mid-run": "inside Redis: a reply of 107 KB against a limit of 100,000 bytes counts 7 KB too much there; here its first 16 KiB are not counted. From 1,200 keys on the connection is closed here, too."
+      },
+      "external_lines": [
+        1
+      ],
+      "extra_args": []
     },
     "unit/other": {
       "extra_args": [],
@@ -801,10 +1192,10 @@
       },
       "sha256": "d268422d7e1b41c88ac0429681db2ad453dcaef6aacd1d708d3d1ea966d2662a",
       "skip_tests": {
-        "Check consistency of different data types after a reload": "failed on TomoKV 2s in the survey",
-        "Coverage: HELP commands": "failed on TomoKV 2s in the survey",
-        "EXPIRES after AOF reload (without rewrite)": "failed on TomoKV 2s in the survey",
-        "Same dataset digest if saving/reloading as AOF?": "failed on TomoKV 2s in the survey"
+        "Check consistency of different data types after a reload": "missing: DEBUG DIGEST.",
+        "Coverage: HELP commands": "missing: MODULE.",
+        "EXPIRES after AOF reload (without rewrite)": "documented: aof-use-rdb-preamble no is refused, the AOF base file is a snapshot (docs/configuration.md).",
+        "Same dataset digest if saving/reloading as AOF?": "missing: DEBUG DIGEST."
       }
     },
     "unit/pause": {
@@ -834,9 +1225,17 @@
       },
       "sha256": "ab08200bf658762cbe77f8a910ff7f25d224d5581200a328a2cca72fc798bc95",
       "skip_tests": {
-        "CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE": "failed on TomoKV 2s in the survey",
-        "Test may-replicate commands are rejected in RO scripts": "failed on TomoKV 2s in the survey"
+        "CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE": "timing: expects that CLIENT UNPAUSE has already moved the clients of other connections from the pause into BLPOP when it is answered; clients on other workers go on a moment later.",
+        "Test may-replicate commands are rejected in RO scripts": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
+    },
+    "unit/printver": {
+      "extra_args": [],
+      "known_setup_errors": [],
+      "passed_tests": [],
+      "skip_tests": {},
+      "sha256": "5ac5139d52011f72535c3149a8c3d0b3e36306797e7e69480a5229b7cd02a9fe",
+      "setup_only": true
     },
     "unit/protocol": {
       "extra_args": [],
@@ -868,12 +1267,12 @@
       },
       "sha256": "bc82b5dfec3df4342b9bdabf3725524ea2d0842f484f31475402bee23bd5cea6",
       "skip_tests": {
-        "RESP3 attributes": "failed on TomoKV 2s in the survey",
-        "RESP3 attributes on RESP2": "failed on TomoKV 2s in the survey",
-        "RESP3 attributes readraw": "failed on TomoKV 2s in the survey",
-        "test big number parsing": "failed on TomoKV 2s in the survey",
-        "test bool parsing": "failed on TomoKV 2s in the survey",
-        "test verbatim str parsing": "failed on TomoKV 2s in the survey"
+        "RESP3 attributes": "missing: DEBUG PROTOCOL.",
+        "RESP3 attributes on RESP2": "missing: DEBUG PROTOCOL.",
+        "RESP3 attributes readraw": "missing: DEBUG PROTOCOL.",
+        "test big number parsing": "missing: DEBUG PROTOCOL.",
+        "test bool parsing": "missing: DEBUG PROTOCOL.",
+        "test verbatim str parsing": "missing: DEBUG PROTOCOL."
       }
     },
     "unit/pubsub": {
@@ -885,6 +1284,7 @@
         "Keyspace notifications: expired events (triggered expire) in tests/unit/pubsub.tcl",
         "Keyspace notifications: general events test in tests/unit/pubsub.tcl",
         "Keyspace notifications: hash events test (hashtable) in tests/unit/pubsub.tcl",
+        "Keyspace notifications: hash events test (listpackex) in tests/unit/pubsub.tcl",
         "Keyspace notifications: list events test in tests/unit/pubsub.tcl",
         "Keyspace notifications: new key test in tests/unit/pubsub.tcl",
         "Keyspace notifications: set events test in tests/unit/pubsub.tcl",
@@ -901,6 +1301,7 @@
         "PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments in tests/unit/pubsub.tcl",
         "PUBLISH/PSUBSCRIBE basics in tests/unit/pubsub.tcl",
         "PUBLISH/PSUBSCRIBE with two clients in tests/unit/pubsub.tcl",
+        "PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsub.tcl",
         "PUBLISH/SUBSCRIBE basics in tests/unit/pubsub.tcl",
         "PUBLISH/SUBSCRIBE with two clients in tests/unit/pubsub.tcl",
         "PUNSUBSCRIBE and UNSUBSCRIBE should always reply in tests/unit/pubsub.tcl",
@@ -910,7 +1311,19 @@
         "PubSub messages with CLIENT REPLY OFF in tests/unit/pubsub.tcl",
         "SUBSCRIBE to one channel more than once in tests/unit/pubsub.tcl",
         "UNSUBSCRIBE from non-subscribed channels in tests/unit/pubsub.tcl",
+        "psubscribe  fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "psubscribe succeeds with small pattern but fails with large pattern due to OOM in tests/unit/pubsub.tcl",
+        "psubscribe with 2 clients fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "psubscribe with large pattern name fails due to OOM in tests/unit/pubsub.tcl",
         "publish to self inside multi in tests/unit/pubsub.tcl",
+        "ssubscribe  fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "ssubscribe succeeds with small channel but fails with large channel due to OOM in tests/unit/pubsub.tcl",
+        "ssubscribe with 2 clients fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "ssubscribe with large shard channel name fails due to OOM in tests/unit/pubsub.tcl",
+        "subscribe  fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "subscribe succeeds with small channel but fails with large channel due to OOM in tests/unit/pubsub.tcl",
+        "subscribe with 2 clients fails with OOM when memory limit exceeded in tests/unit/pubsub.tcl",
+        "subscribe with large channel name fails due to OOM in tests/unit/pubsub.tcl",
         "unsubscribe inside multi, and publish to self in tests/unit/pubsub.tcl"
       ],
       "seconds": {
@@ -919,21 +1332,7 @@
       },
       "sha256": "9d1d72ed2de74741ec115ab85024b0f9b2c5641cd67da1f491a6fb3ca83e5c32",
       "skip_tests": {
-        "Keyspace notifications: hash events test (listpackex)": "failed on TomoKV 2s in the survey",
-        "psubscribe  fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "psubscribe succeeds with small pattern but fails with large pattern due to OOM": "failed on TomoKV 2s in the survey",
-        "psubscribe with 2 clients fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "psubscribe with large pattern name fails due to OOM": "failed on TomoKV 2s in the survey",
-        "publish to self inside script": "failed on TomoKV 2s in the survey",
-        "ssubscribe  fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "ssubscribe succeeds with small channel but fails with large channel due to OOM": "failed on TomoKV 2s in the survey",
-        "ssubscribe with 2 clients fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "ssubscribe with large shard channel name fails due to OOM": "failed on TomoKV 2s in the survey",
-        "subscribe  fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "subscribe succeeds with small channel but fails with large channel due to OOM": "failed on TomoKV 2s in the survey",
-        "subscribe with 2 clients fails with OOM when memory limit exceeded": "failed on TomoKV 2s in the survey",
-        "subscribe with large channel name fails due to OOM": "failed on TomoKV 2s in the survey",
-        "PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments": "PUBSUB-DISCONNECT-LAG (D14): intermittent cross-owner disconnect lag observed on PRE and POST; no retry and no compatible-pass claim."
+        "publish to self inside script": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions)."
       },
       "isolated_tests": {
         "Mix SUBSCRIBE and PSUBSCRIBE": "Round-5 T61/D14 disconnect-lag family, reproduced on cmdfix2 PRE and POST: a previous assertion closes subscribers on other connections; cleanup is not ordered before the next publisher. Run each self-contained pub/sub assertion on a fresh listener, preserving its unchanged body, required pass and exact completion inventory.",
@@ -954,6 +1353,31 @@
         "publish to self inside multi": "Round-5 T61/D14 disconnect-lag family, reproduced on cmdfix2 PRE and POST: a previous assertion closes subscribers on other connections; cleanup is not ordered before the next publisher. Run each self-contained pub/sub assertion on a fresh listener, preserving its unchanged body, required pass and exact completion inventory.",
         "unsubscribe inside multi, and publish to self": "Round-5 T61/D14 disconnect-lag family, reproduced on cmdfix2 PRE and POST: a previous assertion closes subscribers on other connections; cleanup is not ordered before the next publisher. Run each self-contained pub/sub assertion on a fresh listener, preserving its unchanged body, required pass and exact completion inventory."
       }
+    },
+    "unit/pubsubshard": {
+      "sha256": "3dcd6bf6811905c0c36a149fa651a375a3418b031104483ae28ef34ced9700bf",
+      "passed_tests": [
+        "PUBSUB command basics in tests/unit/pubsubshard.tcl",
+        "PubSubShard with CLIENT REPLY OFF in tests/unit/pubsubshard.tcl",
+        "SPUBLISH/SSUBSCRIBE after UNSUBSCRIBE without arguments in tests/unit/pubsubshard.tcl",
+        "SPUBLISH/SSUBSCRIBE basics in tests/unit/pubsubshard.tcl",
+        "SPUBLISH/SSUBSCRIBE with PUBLISH/SUBSCRIBE in tests/unit/pubsubshard.tcl",
+        "SPUBLISH/SSUBSCRIBE with two clients in tests/unit/pubsubshard.tcl",
+        "SPUBLISH/SSUBSCRIBE with two clients in tests/unit/pubsubshard.tcl",
+        "SSUBSCRIBE to one channel more than once in tests/unit/pubsubshard.tcl",
+        "SUNSUBSCRIBE from non-subscribed channels in tests/unit/pubsubshard.tcl",
+        "publish message to master and receive on replica in tests/unit/pubsubshard.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "setup replication for following tests": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
+      },
+      "external_lines": [
+        1,
+        138,
+        139
+      ],
+      "extra_args": []
     },
     "unit/quit": {
       "extra_args": [],
@@ -1012,8 +1436,8 @@
       "known_setup_errors": [
         {
           "command": "r debug set-disable-deny-scripts 1",
-          "count": 2,
-          "reply": "ERR unknown subcommand or wrong number of arguments for 'debug' command"
+          "reply": "ERR unknown subcommand or wrong number of arguments for 'set-disable-deny-scripts'. Try DEBUG HELP.",
+          "count": 2
         }
       ],
       "passed_tests": [
@@ -1081,6 +1505,8 @@
         "EVAL - cmsgpack can pack double? in tests/unit/scripting.tcl",
         "EVAL - cmsgpack can pack negative int64? in tests/unit/scripting.tcl",
         "EVAL - cmsgpack can pack negative int64? in tests/unit/scripting.tcl",
+        "EVAL - cmsgpack pack/unpack smoke test in tests/unit/scripting.tcl",
+        "EVAL - cmsgpack pack/unpack smoke test in tests/unit/scripting.tcl",
         "EVAL - explicit error() call handling in tests/unit/scripting.tcl",
         "EVAL - is Lua able to call Redis API? in tests/unit/scripting.tcl",
         "EVAL - is Lua able to call Redis API? in tests/unit/scripting.tcl",
@@ -1107,10 +1533,15 @@
         "Globals protection reading an undeclared global variable in tests/unit/scripting.tcl",
         "Globals protection setting an undeclared global* in tests/unit/scripting.tcl",
         "Globals protection setting an undeclared global* in tests/unit/scripting.tcl",
+        "LUA redis.error_reply API in tests/unit/scripting.tcl",
         "LUA redis.error_reply API with CRLF injection attempt in tests/unit/scripting.tcl",
+        "LUA redis.error_reply API with empty string in tests/unit/scripting.tcl",
         "LUA redis.status_reply API in tests/unit/scripting.tcl",
         "LUA test pcall in tests/unit/scripting.tcl",
         "LUA test pcall with error in tests/unit/scripting.tcl",
+        "LUA test pcall with non string/integer arg in tests/unit/scripting.tcl",
+        "Measures elapsed time os.clock() in tests/unit/scripting.tcl",
+        "Measures elapsed time os.clock() in tests/unit/scripting.tcl",
         "Number conversion precision test (issue #1118) in tests/unit/scripting.tcl",
         "Number conversion precision test (issue #1118) in tests/unit/scripting.tcl",
         "Prohibit dangerous lua methods in sandbox in tests/unit/scripting.tcl",
@@ -1119,6 +1550,8 @@
         "SCRIPT LOAD - is able to register scripts in the scripting cache in tests/unit/scripting.tcl",
         "SCRIPTING FLUSH - is able to clear the scripts cache? in tests/unit/scripting.tcl",
         "SCRIPTING FLUSH ASYNC in tests/unit/scripting.tcl",
+        "Script ACL check in tests/unit/scripting.tcl",
+        "Script ACL check in tests/unit/scripting.tcl",
         "Script check unpack with massive arguments in tests/unit/scripting.tcl",
         "Script check unpack with massive arguments in tests/unit/scripting.tcl",
         "Script del key with expiration set in tests/unit/scripting.tcl",
@@ -1143,6 +1576,16 @@
         "Test loadfile are not available in tests/unit/scripting.tcl",
         "Test print are not available in tests/unit/scripting.tcl",
         "Test print are not available in tests/unit/scripting.tcl",
+        "Test script flush will not leak memory - script:0 in tests/unit/scripting.tcl",
+        "Test script flush will not leak memory - script:1 in tests/unit/scripting.tcl",
+        "Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall in tests/unit/scripting.tcl",
+        "Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall in tests/unit/scripting.tcl",
+        "Timedout read-only scripts can be killed by SCRIPT KILL in tests/unit/scripting.tcl",
+        "Timedout read-only scripts can be killed by SCRIPT KILL in tests/unit/scripting.tcl",
+        "Timedout script does not cause a false dead client in tests/unit/scripting.tcl",
+        "Timedout script does not cause a false dead client in tests/unit/scripting.tcl",
+        "Timedout script link is still usable after Lua returns in tests/unit/scripting.tcl",
+        "Timedout script link is still usable after Lua returns in tests/unit/scripting.tcl",
         "Try trick global protection 1 in tests/unit/scripting.tcl",
         "Try trick global protection 1 in tests/unit/scripting.tcl",
         "Try trick global protection 2 in tests/unit/scripting.tcl",
@@ -1174,7 +1617,8 @@
         "no-writes shebang flag in tests/unit/scripting.tcl",
         "random numbers are random now in tests/unit/scripting.tcl",
         "redis.sha1hex() implementation in tests/unit/scripting.tcl",
-        "redis.sha1hex() implementation in tests/unit/scripting.tcl"
+        "redis.sha1hex() implementation in tests/unit/scripting.tcl",
+        "reject script do not cause a Lua stack leak in tests/unit/scripting.tcl"
       ],
       "seconds": {
         "1s": 20.76,
@@ -1182,52 +1626,40 @@
       },
       "sha256": "badfa79dd4e0fe07fcc6335b8e2b5d553d812813cfd2ca89a9e0601ef7ac2852",
       "skip_tests": {
-        "CLUSTER RESET can not be invoke from within a script": "failed on TomoKV 2s in the survey",
-        "Consistent eval error reporting": "failed on TomoKV 2s in the survey",
-        "Correct handling of reused argv (issue #1939)": "failed on TomoKV 2s in the survey",
-        "EVAL - Lua number -> Redis integer conversion": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on XREAD with BLOCK option": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on XREADGROUP with BLOCK option": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on blmove command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on blpop command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on brpop command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on brpoplpush command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on bzpopmax command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on bzpopmin command": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on wait": "failed on TomoKV 2s in the survey",
-        "EVAL - Scripts do not block on waitaof": "failed on TomoKV 2s in the survey",
-        "EVAL - cmsgpack pack/unpack smoke test": "failed on TomoKV 2s in the survey",
-        "EXPIRE: We can call scripts rewriting client->argv from Lua": "failed on TomoKV 2s in the survey",
-        "INCRBYFLOAT: We can call scripts expanding client->argv from Lua": "failed on TomoKV 2s in the survey",
-        "LUA test pcall with non string/integer arg": "scriptfix2: argument error fixed; final PING assertion needs owner change to SCRIPT-CMD-WHITELIST.",
-        "LUA test trim string as expected": "failed or hung on TomoKV 2s in an earlier builder run (round 0)",
-        "MGET: mget shouldn't be propagated in Lua": "failed on TomoKV 2s in the survey",
-        "Measures elapsed time os.clock()": "scriptfix2: os.clock restored; SCRIPT-INSTRUCTION-LIMIT is an owner restriction (the test executes a one-second Lua loop).",
-        "SORT BY <constant> output gets ordered for scripting": "failed on TomoKV 2s in the survey",
-        "SORT BY <constant> with GET gets ordered for scripting": "failed on TomoKV 2s in the survey",
-        "SORT is normally not alpha re-ordered for the scripting engine": "failed on TomoKV 2s in the survey",
-        "SPOP: We can call scripts rewriting client->argv from Lua": "failed on TomoKV 2s in the survey",
-        "Script - disallow write on OOM": "failed on TomoKV 2s in the survey",
-        "Script ACL check": "scriptfix2 STOP: ACL-SCRIPTS-NEED-ALLCOMMANDS deliberate safety boundary and caller identity/nested ACL checks need owner approval.",
-        "Test script flush will not leak memory - script:0": "failed on TomoKV 2s in the survey",
-        "Test script flush will not leak memory - script:1": "failed on TomoKV 2s in the survey",
-        "Timedout read-only scripts can be killed by SCRIPT KILL": "failed on TomoKV 2s in the survey",
-        "Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall": "failed on TomoKV 2s in the survey",
-        "Timedout script does not cause a false dead client": "failed on TomoKV 2s in the survey",
-        "Timedout script link is still usable after Lua returns": "failed on TomoKV 2s in the survey",
-        "allow-oom shebang flag": "scriptfix2: shebang/flags parsed; test also needs global OOM admission and SCRIPT-UNDECLARED-KEY owner change.",
-        "not enough good replicas": "failed on TomoKV 2s in the survey",
-        "reject script do not cause a Lua stack leak": "scriptfix2: global maxmemory admission is an owner/architecture decision; current admission is per-shard object memory.",
-        "LUA redis.error_reply API": "rootcompat: generic errorstats prototype rejected by zero-cost proof; no command-specific counter remains. Wire replies are covered by scriptfix2.",
-        "LUA redis.error_reply API with empty string": "rootcompat: generic errorstats prototype rejected by zero-cost proof; no command-specific counter remains. Wire replies are covered by scriptfix2."
+        "CLUSTER RESET can not be invoke from within a script": "missing: cluster mode, so a script finds no CLUSTER command.",
+        "Consistent eval error reporting": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "Correct handling of reused argv (issue #1939)": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Lua number -> Redis integer conversion": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "EVAL - Scripts do not block on XREAD with BLOCK option": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on XREADGROUP with BLOCK option": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on blmove command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on blpop command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on brpop command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on brpoplpush command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on bzpopmax command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on bzpopmin command": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on wait": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EVAL - Scripts do not block on waitaof": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "EXPIRE: We can call scripts rewriting client->argv from Lua": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "INCRBYFLOAT: We can call scripts expanding client->argv from Lua": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "LUA test trim string as expected": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "MGET: mget shouldn't be propagated in Lua": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "SORT BY <constant> output gets ordered for scripting": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "SORT BY <constant> with GET gets ordered for scripting": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "SORT is normally not alpha re-ordered for the scripting engine": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions).",
+        "SPOP: We can call scripts rewriting client->argv from Lua": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Script - disallow write on OOM": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "allow-oom shebang flag": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "not enough good replicas": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
     },
     "unit/slowlog": {
       "extra_args": [],
       "known_setup_errors": [],
       "passed_tests": [
+        "SLOWLOG - Certain commands are omitted that contain sensitive information in tests/unit/slowlog.tcl",
         "SLOWLOG - EXEC is not logged, just executed commands in tests/unit/slowlog.tcl",
         "SLOWLOG - RESET subcommand works in tests/unit/slowlog.tcl",
         "SLOWLOG - blocking command is reported only after unblocked in tests/unit/slowlog.tcl",
@@ -1245,14 +1677,13 @@
       },
       "sha256": "065eb61bfd9ac4f2168c9900f8f5774a18b492f0d60c3a8228c8d7085f3747fd",
       "skip_tests": {
-        "SLOWLOG - Certain commands are omitted that contain sensitive information": "failed on TomoKV 2s in the survey",
-        "SLOWLOG - Some commands can redact sensitive fields": "failed on TomoKV 2s in the survey",
-        "SLOWLOG - GET optional argument to limit output len works": "SLOWLOG-MAXLEN-PER-THREAD: global ring was removed at integration (e98831c81); per-thread ring remains a documented difference.",
-        "SLOWLOG - can clean older entries": "SLOWLOG-MAXLEN-PER-THREAD: global ring was removed at integration (e98831c81); per-thread ring remains a documented difference.",
-        "SLOWLOG - get all slow logs": "SLOWLOG-MAXLEN-PER-THREAD: global ring was removed at integration (e98831c81); per-thread ring remains a documented difference.",
-        "SLOWLOG - logged entry sanity check": "SLOWLOG-MAXLEN-PER-THREAD: global ring was removed at integration (e98831c81); per-thread ring remains a documented difference.",
-        "SLOWLOG - max entries is correctly handled": "SLOWLOG-MAXLEN-PER-THREAD: global ring was removed at integration (e98831c81); per-thread ring remains a documented difference.",
-        "SLOWLOG - Rewritten commands are logged as their original command": "SLOWLOG-EXEC-BLOCKED-ORDER (D11): EXEC retirement ordering can log its waking BLPOP before queued SLOWLOG RESET erases it. Real execution-order defect; no retry."
+        "SLOWLOG - GET optional argument to limit output len works": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations).",
+        "SLOWLOG - Rewritten commands are logged as their original command": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations).",
+        "SLOWLOG - Some commands can redact sensitive fields": "missing: MIGRATE.",
+        "SLOWLOG - can clean older entries": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations).",
+        "SLOWLOG - get all slow logs": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations).",
+        "SLOWLOG - logged entry sanity check": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations).",
+        "SLOWLOG - max entries is correctly handled": "documented: SLOWLOG keeps its length and its entries per worker (docs/RELEASE-1.3.md, Known limitations)."
       },
       "fresh_tests": [
         "SLOWLOG - EXEC is not logged, just executed commands in tests/unit/slowlog.tcl"
@@ -1325,8 +1756,8 @@
       },
       "sha256": "1f420e031d3364ef31689af23c05c34dfee1589d677337f96640c913c7b5ec05",
       "skip_tests": {
-        "SORT STORE quicklist with the right options": "failed on TomoKV 2s in the survey",
-        "SORT sorted set BY nosort works as expected from scripts": "failed on TomoKV 2s in the survey"
+        "SORT STORE quicklist with the right options": "missing: DEBUG OBJECT.",
+        "SORT sorted set BY nosort works as expected from scripts": "documented: a script cannot call commands that block, publish or name several keys (docs/RELEASE-1.3.md, Scripts and transactions)."
       }
     },
     "unit/tracking": {
@@ -1343,6 +1774,7 @@
         "CLIENT TRACKINGINFO provides reasonable results when tracking on with options in tests/unit/tracking.tcl",
         "CLIENT TRACKINGINFO provides reasonable results when tracking optin in tests/unit/tracking.tcl",
         "CLIENT TRACKINGINFO provides reasonable results when tracking optout in tests/unit/tracking.tcl",
+        "CLIENT TRACKINGINFO provides reasonable results when tracking redir broken in tests/unit/tracking.tcl",
         "Clients are able to enable tracking and redirect it in tests/unit/tracking.tcl",
         "Clients can enable the BCAST mode with prefixes in tests/unit/tracking.tcl",
         "Clients can enable the BCAST mode with the empty prefix in tests/unit/tracking.tcl",
@@ -1355,15 +1787,22 @@
         "HELLO 3 reply is correct in tests/unit/tracking.tcl",
         "HELLO without protover in tests/unit/tracking.tcl",
         "Invalid keys should not be tracked for scripts in NOLOOP mode in tests/unit/tracking.tcl",
+        "Invalidation message received for flushall in tests/unit/tracking.tcl",
+        "Invalidation message received for flushdb in tests/unit/tracking.tcl",
         "Invalidation message sent when using OPTIN option with CLIENT CACHING yes in tests/unit/tracking.tcl",
         "Invalidation message sent when using OPTOUT option in tests/unit/tracking.tcl",
         "Invalidations of new keys can be redirected after switching to RESP3 in tests/unit/tracking.tcl",
         "Invalidations of previous keys can be redirected after switching to RESP3 in tests/unit/tracking.tcl",
         "No invalidation message when using OPTIN option in tests/unit/tracking.tcl",
         "No invalidation message when using OPTOUT option with CLIENT CACHING no in tests/unit/tracking.tcl",
+        "RESP2 based basic invalidation with client reply off in tests/unit/tracking.tcl",
         "RESP3 Client gets tracking-redir-broken push message after cached key changed when rediretion client is terminated in tests/unit/tracking.tcl",
         "RESP3 based basic invalidation in tests/unit/tracking.tcl",
+        "RESP3 based basic invalidation with client reply off in tests/unit/tracking.tcl",
+        "RESP3 based basic redirect invalidation with client reply off in tests/unit/tracking.tcl",
+        "RESP3 based basic tracking-redir-broken with client reply off in tests/unit/tracking.tcl",
         "RESP3 tracking redirection in tests/unit/tracking.tcl",
+        "Test ASYNC flushall in tests/unit/tracking.tcl",
         "The client is now able to disable tracking in tests/unit/tracking.tcl",
         "The connection gets invalidation messages about all the keys in tests/unit/tracking.tcl",
         "The other connection is able to get invalidations in tests/unit/tracking.tcl",
@@ -1371,6 +1810,8 @@
         "Tracking NOLOOP mode in standard mode works in tests/unit/tracking.tcl",
         "Tracking gets notification of expired keys in tests/unit/tracking.tcl",
         "Tracking gets notification of lazy expired keys in tests/unit/tracking.tcl",
+        "Tracking info is correct in tests/unit/tracking.tcl",
+        "Tracking invalidation message is not interleaved with multiple keys response in tests/unit/tracking.tcl",
         "Tracking invalidation message is not interleaved with transaction response in tests/unit/tracking.tcl",
         "Unblocked BLMOVE gets notification after response in tests/unit/tracking.tcl",
         "hdel deliver invalidate message after response in the same connection in tests/unit/tracking.tcl"
@@ -1381,23 +1822,13 @@
       },
       "sha256": "c22716470efe75b0e2d9ea9bf8a30a1227167210c47299ef98aff188ab6553de",
       "skip_tests": {
-        "CLIENT GETREDIR provides correct client id": "failed on TomoKV 2s in the survey",
-        "CLIENT TRACKINGINFO provides reasonable results when tracking redir broken": "failed on TomoKV 2s in the survey",
-        "Invalidation message received for flushall": "failed or hung on TomoKV 2s in an earlier builder run (round 0)",
-        "Invalidation message received for flushdb": "failed on TomoKV 2s in the survey",
-        "RESP2 based basic invalidation with client reply off": "failed on TomoKV 2s in the survey",
-        "RESP3 based basic invalidation with client reply off": "failed or hung on TomoKV 2s in an earlier builder run (round 0)",
-        "RESP3 based basic redirect invalidation with client reply off": "failed on TomoKV 2s in the survey",
-        "RESP3 based basic tracking-redir-broken with client reply off": "failed on TomoKV 2s in the survey",
-        "Regression test for #11715": "failed on TomoKV 2s in the survey",
-        "Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort": "failed on TomoKV 2s in the survey",
-        "Test ASYNC flushall": "failed on TomoKV 2s in the survey",
-        "Tracking gets notification on tracking table key eviction": "hung on TomoKV 2s in the survey",
-        "Tracking info is correct": "failed on TomoKV 2s in the survey",
-        "Tracking invalidation message is not interleaved with multiple keys response": "failed on TomoKV 2s in the survey",
-        "Tracking invalidation message of eviction keys should be before response": "failed on TomoKV 2s in the survey",
-        "Tracking only occurs for scripts when a command calls a read-only command": "failed on TomoKV 2s in the survey",
-        "flushdb tracking invalidation message is not interleaved with transaction response": "failed on TomoKV 2s in the survey"
+        "CLIENT GETREDIR provides correct client id": "follows from an excluded test: \"Tracking info is correct\" leaves the state that it reads, and sets tracking-table-max-keys, which is fixed at the start.",
+        "Regression test for #11715": "documented: tracking-table-max-keys is fixed at the start (docs/configuration.md).",
+        "Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort": "documented: tracking-table-max-keys is fixed at the start (docs/configuration.md).",
+        "Tracking gets notification on tracking table key eviction": "documented: tracking-table-max-keys is fixed at the start (docs/configuration.md).",
+        "Tracking invalidation message of eviction keys should be before response": "missing: INFO field lazyfreed_objects or lazyfree_pending_objects (list of absent fields in docs/info.md).",
+        "Tracking only occurs for scripts when a command calls a read-only command": "documented: a script may only touch the keys it declares (docs/configuration.md).",
+        "flushdb tracking invalidation message is not interleaved with transaction response": "documented: FLUSHALL, FLUSHDB and DEBUG RELOAD are refused inside MULTI (docs/RELEASE-1.3.md, Scripts and transactions)."
       }
     },
     "unit/type/hash": {
@@ -1485,8 +1916,128 @@
       },
       "sha256": "71ed7171f208d0fcd74b9937882f787c258d66bf509c79b86ba273c75f72db82",
       "skip_tests": {
-        "Is a ziplist encoded Hash promoted on big payload?": "failed on TomoKV 2s in the survey"
+        "Is a ziplist encoded Hash promoted on big payload?": "missing: DEBUG OBJECT."
       }
+    },
+    "unit/type/hash-field-expire": {
+      "sha256": "c728e2ae8a4da116556401ba5e274635ea2877968e61c9f15416f3c2c049192b",
+      "passed_tests": [
+        "A field with TTL overridden with another value (TTL discarded) (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "A field with TTL overridden with another value (TTL discarded) (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Active Expire - deletes hash that all its fields got expired (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Active Expire - deletes hash that all its fields got expired (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "DUMP / RESTORE are able to serialize / unserialize a hash in tests/unit/type/hash-field-expire.tcl",
+        "DUMP / RESTORE are able to serialize / unserialize a hash in tests/unit/type/hash-field-expire.tcl",
+        "DUMP / RESTORE are able to serialize / unserialize a hash with TTL 0 for all fields in tests/unit/type/hash-field-expire.tcl",
+        "DUMP / RESTORE are able to serialize / unserialize a hash with TTL 0 for all fields in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Verify that the expire time does not overflow in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Verify that the expire time does not overflow in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIREAT - Set time and then get TTL (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIREAT - Set time and then get TTL (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIREAT - Set time in the past (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIREAT - Set time in the past (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRETIME - returns TTL in Unix timestamp (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRETIME - returns TTL in Unix timestamp (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRETIME/HPEXPIRETIME - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HEXPIRETIME/HPEXPIRETIME - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBY - discards pending expired field and reset its value in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBY - discards pending expired field and reset its value in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBY - preserve expiration time of the field in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBY - preserve expiration time of the field in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBYFLOAT - discards pending expired field and reset its value in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBYFLOAT - discards pending expired field and reset its value in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBYFLOAT - preserve expiration time of the field in tests/unit/type/hash-field-expire.tcl",
+        "HINCRBYFLOAT - preserve expiration time of the field in tests/unit/type/hash-field-expire.tcl",
+        "HMGET - returns empty entries if fields or hash expired (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HMGET - returns empty entries if fields or hash expired (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - Returns array if the key does not exist (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - Returns array if the key does not exist (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - input validation (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - input validation (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - verify fields with TTL are persisted (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST - verify fields with TTL are persisted (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPERSIST/HEXPIRE - Test listpack with large values in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - DEL hash with non expired fields (valgrind test) (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - DEL hash with non expired fields (valgrind test) (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - Flushall deletes all pending expired fields (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - Flushall deletes all pending expired fields (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - parameter expire-time near limit of  2^46 (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - parameter expire-time near limit of  2^46 (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - wrong number of arguments (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE - wrong number of arguments (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'GT' flag (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'GT' flag (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'LT' flag (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'LT' flag (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'NX' flag (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'NX' flag (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'XX' flag (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIRE(AT) - Test 'XX' flag (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIREAT - field not exists or TTL is in the past (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HPEXPIREAT - field not exists or TTL is in the past (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPERSIST - Test expiry commands with non-volatile hash (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPERSIST - Test expiry commands with non-volatile hash (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Input validation gets failed on nonexists field or field without expire (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Input validation gets failed on nonexists field or field without expire (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Returns array if the key does not exist in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Verify TTL progress until expiration (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - Verify TTL progress until expiration (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - returns time to live in seconds/msillisec (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "HTTL/HPTTL - returns time to live in seconds/msillisec (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - HSCAN does not report expired fields (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - HSCAN does not report expired fields (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - delete hash with expired fields (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - delete hash with expired fields (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - fields are lazy deleted and propagated to replicas (ht) in tests/unit/type/hash-field-expire.tcl",
+        "Lazy Expire - fields are lazy deleted and propagated to replicas (listpack) in tests/unit/type/hash-field-expire.tcl",
+        "Modify TTL of a field (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Modify TTL of a field (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "RESTORE hash that had in the past HFEs but not during the dump in tests/unit/type/hash-field-expire.tcl",
+        "RESTORE hash that had in the past HFEs but not during the dump in tests/unit/type/hash-field-expire.tcl",
+        "Statistics - Hashes with HFEs (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test COPY hash that had HFEs but not during the copy (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test COPY hash that had HFEs but not during the copy (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Test Command propagated to replica as expected (ht) in tests/unit/type/hash-field-expire.tcl",
+        "Test Command propagated to replica as expected (listpack) in tests/unit/type/hash-field-expire.tcl",
+        "Test HGETALL not return expired fields (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test HGETALL not return expired fields (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Test HRANDFIELD deletes all expired fields (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test HRANDFIELD deletes all expired fields (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Test RENAME hash that had HFEs but not during the rename (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test RENAME hash that had HFEs but not during the rename (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Test RENAME hash with fields to be expired (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test RENAME hash with fields to be expired (listpackex) in tests/unit/type/hash-field-expire.tcl",
+        "Test listpack converts to ht and passive expiry works in tests/unit/type/hash-field-expire.tcl",
+        "Test listpack memory usage in tests/unit/type/hash-field-expire.tcl",
+        "Test listpack object encoding in tests/unit/type/hash-field-expire.tcl",
+        "Test return value of set operation (hashtable) in tests/unit/type/hash-field-expire.tcl",
+        "Test return value of set operation (listpackex) in tests/unit/type/hash-field-expire.tcl"
+      ],
+      "known_setup_errors": [],
+      "skip_tests": {
+        "All TTL in commands are propagated as absolute timestamp in replication stream": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "HRANDFIELD delete expired fields and propagate DELs to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Lazy Expire - HLEN does count expired fields (hashtable)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Lazy Expire - HLEN does count expired fields (listpackex)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Lazy Expire - fields are lazy deleted (hashtable)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Lazy Expire - fields are lazy deleted (listpackex)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Lazy Expire - verify various HASH commands handling expired fields (hashtable)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Lazy Expire - verify various HASH commands handling expired fields (listpackex)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Test HSCAN with mostly expired fields return empty result (hashtable)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Test HSCAN with mostly expired fields return empty result (listpackex)": "documented: an expired hash field is gone at once for HLEN, HDEL and HSCAN; Redis still counts it until its cycle removes it (docs/RELEASE-1.3.md, Known limitations).",
+        "Test listpack converts to ht and active expiry works": "inside Redis: OBJECT ENCODING of a hash whose fields have deadlines.",
+        "Test listpack debug listpack": "missing: DEBUG LISTPACK."
+      },
+      "external_lines": [
+        59,
+        886,
+        998,
+        1295
+      ],
+      "extra_args": []
     },
     "unit/type/incr": {
       "extra_args": [],
@@ -1530,8 +2081,8 @@
       },
       "sha256": "1ad750b56804317bf722ff2e6f902d7b29a5bb1dc3002109bd5f5c3c79a96505",
       "skip_tests": {
-        "INCR can modify objects in-place": "failed on TomoKV 2s in the survey",
-        "INCR uses shared objects in the 0-9999 range": "failed on TomoKV 2s in the survey"
+        "INCR can modify objects in-place": "missing: DEBUG OBJECT.",
+        "INCR uses shared objects in the 0-9999 range": "inside Redis: OBJECT REFCOUNT of integers shared by all keys; there are none here."
       }
     },
     "unit/type/list": {
@@ -1624,6 +2175,7 @@
         "BRPOPLPUSH with zero timeout should block indefinitely in tests/unit/type/list.tcl",
         "Basic LPOP/RPOP/LMPOP - listpack in tests/unit/type/list.tcl",
         "Basic LPOP/RPOP/LMPOP - quicklist in tests/unit/type/list.tcl",
+        "Blocking timeout following PAUSE should honor the timeout in tests/unit/type/list.tcl",
         "Check if list is still ok after a DEBUG RELOAD - listpack in tests/unit/type/list.tcl",
         "Check if list is still ok after a DEBUG RELOAD - listpack in tests/unit/type/list.tcl",
         "Check if list is still ok after a DEBUG RELOAD - quicklist in tests/unit/type/list.tcl",
@@ -1749,6 +2301,8 @@
         "LTRIM out of range negative end index - quicklist in tests/unit/type/list.tcl",
         "List encoding conversion when RDB loading in tests/unit/type/list.tcl",
         "List invalid list-max-listpack-size config in tests/unit/type/list.tcl",
+        "List listpack -> quicklist encoding conversion in tests/unit/type/list.tcl",
+        "List listpack -> quicklist encoding conversion in tests/unit/type/list.tcl",
         "List of various encodings - sanitize dump in tests/unit/type/list.tcl",
         "List of various encodings in tests/unit/type/list.tcl",
         "List quicklist -> listpack encoding conversion in tests/unit/type/list.tcl",
@@ -1792,30 +2346,28 @@
       },
       "sha256": "d6561e1a61fcf7648b3a36b714c016a053394c85b461b3e2681a8da67c26bcc1",
       "skip_tests": {
-        "BLMPOP propagate as pop with count command to replica": "failed on TomoKV 2s in the survey",
-        "BLMPOP with multiple blocked clients": "BLOCK-WAKE-ORDER-MULTI / BLOCK-CHAIN-ASYNC (D11): failed on TomoKV 2s in the survey",
-        "BLPOP/BLMOVE should increase dirty": "failed on TomoKV 2s in the survey",
-        "Blocking command accounted only once in commandstats": "failed on TomoKV 2s in the survey",
-        "Blocking command accounted only once in commandstats after timeout": "failed on TomoKV 2s in the survey",
-        "Blocking timeout following PAUSE should honor the timeout": "failed on TomoKV 2s in the survey",
-        "Circular BRPOPLPUSH": "BLOCK-WAKE-ORDER-MULTI / BLOCK-CHAIN-ASYNC (D11): failed on TomoKV 2s in the survey",
-        "Command being unblocked cause another command to get unblocked execution order test": "BLOCK-WAKE-ORDER-MULTI / BLOCK-CHAIN-ASYNC (D11): failed on TomoKV 2s in the survey",
-        "Crash due to delete entry from a compress quicklist node": "failed on TomoKV 2s in the survey",
-        "Crash due to split quicklist node wrongly": "failed on TomoKV 2s in the survey",
-        "LMPOP propagate as pop with count command to replica": "failed on TomoKV 2s in the survey",
-        "Linked LMOVEs": "BLOCK-WAKE-ORDER-MULTI / BLOCK-CHAIN-ASYNC (D11): failed on TomoKV 2s in the survey",
-        "List listpack -> quicklist encoding conversion": "failed on TomoKV 2s in the survey",
-        "Test LINDEX and LINSERT on plain nodes": "failed on TomoKV 2s in the survey",
-        "Test LMOVE on plain nodes": "failed on TomoKV 2s in the survey",
-        "Test LPOS on plain nodes": "failed on TomoKV 2s in the survey",
-        "Test LPUSH and LPOP on plain nodes": "failed on TomoKV 2s in the survey",
-        "Test LREM on plain nodes": "failed on TomoKV 2s in the survey",
-        "Test LSET with packed / plain combinations": "failed on TomoKV 2s in the survey",
-        "Test LSET with packed consist only one item": "failed on TomoKV 2s in the survey",
-        "Test LSET with packed is split in the middle": "failed on TomoKV 2s in the survey",
-        "Test LTRIM on plain nodes": "failed on TomoKV 2s in the survey",
-        "BRPOPLPUSH does not affect WATCH while still blocked": "BRPOPLPUSH-WATCH-ORDER / D11: cross-connection completion ordering remains unresolved; V17 removes the one-fresh-server retry. Named known difference, not regression evidence.",
-        "PUSH resulting from BRPOPLPUSH affect WATCH": "BRPOPLPUSH-WATCH-ORDER / D11: cross-connection completion ordering remains unresolved; V17 removes the one-fresh-server retry. Named known difference, not regression evidence."
+        "BLMPOP propagate as pop with count command to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "BLMPOP with multiple blocked clients": "documented: no order of ready keys or of chained wake-ups across shards; whether the test passes depends on the shards its keys are on (docs/ARCHITECTURE.md, blocking; docs/RELEASE-1.3.md, Known limitations).",
+        "BLPOP/BLMOVE should increase dirty": "documented: rdb_changes_since_last_save counts key changes, and only while a save schedule is set (docs/info.md).",
+        "BRPOPLPUSH does not affect WATCH while still blocked": "timing: sends EXEC on one connection and the push on another without waiting for the reply; connections on different workers have no such order, so the push may come first.",
+        "Blocking command accounted only once in commandstats": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "Blocking command accounted only once in commandstats after timeout": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "Circular BRPOPLPUSH": "documented: no order of ready keys or of chained wake-ups across shards; whether the test passes depends on the shards its keys are on (docs/ARCHITECTURE.md, blocking; docs/RELEASE-1.3.md, Known limitations).",
+        "Command being unblocked cause another command to get unblocked execution order test": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Crash due to delete entry from a compress quicklist node": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Crash due to split quicklist node wrongly": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "LMPOP propagate as pop with count command to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "Linked LMOVEs": "documented: no order of ready keys or of chained wake-ups across shards; whether the test passes depends on the shards its keys are on (docs/ARCHITECTURE.md, blocking; docs/RELEASE-1.3.md, Known limitations).",
+        "PUSH resulting from BRPOPLPUSH affect WATCH": "documented: a blocked BRPOPLPUSH can still be moving after the push was answered, so EXEC may come before the change of the watched key (docs/RELEASE-1.3.md, Known limitations).",
+        "Test LINDEX and LINSERT on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LMOVE on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LPOS on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LPUSH and LPOP on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LREM on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LSET with packed / plain combinations": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LSET with packed consist only one item": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LSET with packed is split in the middle": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD.",
+        "Test LTRIM on plain nodes": "missing: DEBUG QUICKLIST-PACKED-THRESHOLD."
       }
     },
     "unit/type/list-2": {
@@ -1836,7 +2388,11 @@
       "extra_args": [],
       "known_setup_errors": [],
       "passed_tests": [
+        "Check compression with recompress in tests/unit/type/list-3.tcl",
+        "Crash due to wrongly recompress after lrem in tests/unit/type/list-3.tcl",
         "Explicit regression for a list bug in tests/unit/type/list-3.tcl",
+        "LINSERT correctly recompress full quicklistNode after inserting a element after it in tests/unit/type/list-3.tcl",
+        "LINSERT correctly recompress full quicklistNode after inserting a element before it in tests/unit/type/list-3.tcl",
         "Regression for quicklist #3343 bug in tests/unit/type/list-3.tcl",
         "Stress tester for #3343-alike bugs comp: 0 in tests/unit/type/list-3.tcl",
         "Stress tester for #3343-alike bugs comp: 1 in tests/unit/type/list-3.tcl",
@@ -1849,12 +2405,7 @@
         "2s": 0.27
       },
       "sha256": "e5237bceebcd7947340370e594db9e0138c0b21d1d240a0f885ddd557574f29c",
-      "skip_tests": {
-        "Check compression with recompress": "failed on TomoKV 2s in the survey",
-        "Crash due to wrongly recompress after lrem": "failed on TomoKV 2s in the survey",
-        "LINSERT correctly recompress full quicklistNode after inserting a element after it": "failed on TomoKV 2s in the survey",
-        "LINSERT correctly recompress full quicklistNode after inserting a element before it": "failed on TomoKV 2s in the survey"
-      }
+      "skip_tests": {}
     },
     "unit/type/set": {
       "extra_args": [],
@@ -1926,6 +2477,7 @@
         "SMOVE non existing src set in tests/unit/type/set.tcl",
         "SMOVE only notify dstset when the addition is successful in tests/unit/type/set.tcl",
         "SMOVE with identical source and destination in tests/unit/type/set.tcl",
+        "SMOVE wrong dst key type in tests/unit/type/set.tcl",
         "SMOVE wrong src key type in tests/unit/type/set.tcl",
         "SPOP basics - intset in tests/unit/type/set.tcl",
         "SPOP basics - listpack in tests/unit/type/set.tcl",
@@ -1983,9 +2535,8 @@
       },
       "sha256": "651ecbfded23588aa44a99aa05ad3fc244af678858376b41152be3fe5b7792a3",
       "skip_tests": {
-        "SMOVE wrong dst key type": "failed or hung on TomoKV 2s in an earlier builder run (round 0)",
-        "SPOP new implementation: code path #1 propagate as DEL or UNLINK": "failed on TomoKV 2s in the survey",
-        "SRANDMEMBER with a dict containing long chain": "failed on TomoKV 2s in the survey"
+        "SPOP new implementation: code path #1 propagate as DEL or UNLINK": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "SRANDMEMBER with a dict containing long chain": "missing: DEBUG HTSTATS-KEY."
       }
     },
     "unit/type/stream": {
@@ -2081,8 +2632,8 @@
       "known_setup_errors": [
         {
           "command": "r config set $param $val",
-          "count": 1,
-          "reply": "ERR aof-use-rdb-preamble no is unsupported: the AOF base file is a TomoKV snapshot"
+          "reply": "ERR aof-use-rdb-preamble no is unsupported: the AOF base file is a TomoKV snapshot",
+          "count": 1
         }
       ],
       "passed_tests": [
@@ -2142,9 +2693,9 @@
       },
       "sha256": "3c701f4315918a9038d63542733806e611603189d4024ce403f501361d710d86",
       "skip_tests": {
-        "XREADGROUP from PEL does not change dirty": "failed on TomoKV 2s in the survey",
-        "XREADGROUP of multiple entries changes dirty by one": "failed on TomoKV 2s in the survey",
-        "XGROUP DESTROY should unblock XREADGROUP with -NOGROUP": "rootcompat: removed NOGROUP-only total_error_replies, errorstats and cmdstat timing/failed_calls. Generic error accounting remains unimplemented under the authorized zero-cost fallback."
+        "XGROUP DESTROY should unblock XREADGROUP with -NOGROUP": "documented: COMMANDSTATS has integer calls and rejected_calls per command, no usec, no failed_calls and no rows of subcommands (docs/RELEASE-1.3.md, docs/info.md).",
+        "XREADGROUP from PEL does not change dirty": "documented: rdb_changes_since_last_save counts key changes, and only while a save schedule is set (docs/info.md).",
+        "XREADGROUP of multiple entries changes dirty by one": "documented: rdb_changes_since_last_save counts key changes, and only while a save schedule is set (docs/info.md)."
       }
     },
     "unit/type/string": {
@@ -2238,8 +2789,8 @@
       },
       "sha256": "c93d0fe15783ef8a2d621066b7a0b386bb6a995dfdc536a40653bf095fa26b6d",
       "skip_tests": {
-        "GETDEL propagate as DEL command to replica": "failed on TomoKV 2s in the survey",
-        "GETEX without argument does not propagate to replica": "failed on TomoKV 2s in the survey"
+        "GETDEL propagate as DEL command to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "GETEX without argument does not propagate to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
     },
     "unit/type/zset": {
@@ -2572,9 +3123,9 @@
       },
       "sha256": "2a409e7625fd8244a1de5007db26158a5a231640afd3d9b758b83deee50e443d",
       "skip_tests": {
-        "BZMPOP propagate as pop with count command to replica": "failed on TomoKV 2s in the survey",
-        "BZMPOP with multiple blocked clients": "failed on TomoKV 1s in the survey",
-        "ZMPOP propagate as pop with count command to replica": "failed on TomoKV 2s in the survey"
+        "BZMPOP propagate as pop with count command to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md).",
+        "BZMPOP with multiple blocked clients": "documented: no order of ready keys or of chained wake-ups across shards; whether the test passes depends on the shards its keys are on (docs/ARCHITECTURE.md, blocking; docs/RELEASE-1.3.md, Known limitations).",
+        "ZMPOP propagate as pop with count command to replica": "missing: replication. The test needs a replica or a replication setting (docs/configuration.md)."
       }
     },
     "unit/violations": {
@@ -2589,128 +3140,12 @@
       },
       "sha256": "9dd152bbc556065d7631d104c0c42c984c21700f1745846e4dcdc5eb24be5a8e",
       "skip_tests": {}
-    },
-    "unit/info-command": {
-      "extra_args": [],
-      "known_setup_errors": [],
-      "passed_tests": [
-        "info command with at most one sub command in tests/unit/info-command.tcl",
-        "info command with one sub-section in tests/unit/info-command.tcl",
-        "info command with multiple sub-sections in tests/unit/info-command.tcl"
-      ],
-      "skip_tests": {},
-      "sha256": "e39b27f165651e984dd4a8cd2cc42028a3c86504ef0b17224cb92ccb983e7e33"
-    },
-    "unit/printver": {
-      "extra_args": [],
-      "known_setup_errors": [],
-      "passed_tests": [],
-      "skip_tests": {},
-      "sha256": "5ac5139d52011f72535c3149a8c3d0b3e36306797e7e69480a5229b7cd02a9fe",
-      "setup_only": true
-    },
-    "unit/acl": {
-      "extra_args": [],
-      "known_setup_errors": [],
-      "passed_tests": [
-        "ACL #5998 regression: memory leaks adding / removing subcommands in tests/unit/acl.tcl",
-        "ACL CAT category - list all commands/subcommands that belong to category in tests/unit/acl.tcl",
-        "ACL CAT with illegal arguments in tests/unit/acl.tcl",
-        "ACL CAT without category - list all categories in tests/unit/acl.tcl",
-        "ACL GENPASS command failed test in tests/unit/acl.tcl",
-        "ACL GETUSER is able to translate back command permissions in tests/unit/acl.tcl",
-        "ACL GETUSER provides correct results in tests/unit/acl.tcl",
-        "ACL GETUSER provides reasonable results in tests/unit/acl.tcl",
-        "ACL GETUSER returns the password hash instead of the actual password in tests/unit/acl.tcl",
-        "ACL HELP should not have unexpected options in tests/unit/acl.tcl",
-        "ACL LOG RESET is able to flush the entries in the log in tests/unit/acl.tcl",
-        "ACL LOG aggregates similar errors together and assigns unique entry-id to new errors in tests/unit/acl.tcl",
-        "ACL LOG can log failed auth attempts in tests/unit/acl.tcl",
-        "ACL SETUSER RESET reverting to default newly created user in tests/unit/acl.tcl",
-        "ACL load non-existing configured ACL file in tests/unit/acl.tcl",
-        "ACL requires explicit permission for scripting for EVAL_RO, EVALSHA_RO and FCALL_RO in tests/unit/acl.tcl",
-        "ACL-Metrics invalid channels accesses in tests/unit/acl.tcl",
-        "ACL-Metrics invalid command accesses in tests/unit/acl.tcl",
-        "ACL-Metrics invalid key accesses in tests/unit/acl.tcl",
-        "ACL-Metrics user AUTH failure in tests/unit/acl.tcl",
-        "ACLLOG - zero max length is correctly handled in tests/unit/acl.tcl",
-        "ACLs can exclude single commands in tests/unit/acl.tcl",
-        "ACLs can exclude single subcommands, case 1 in tests/unit/acl.tcl",
-        "ACLs can exclude single subcommands, case 2 in tests/unit/acl.tcl",
-        "ACLs can include or exclude whole classes of commands in tests/unit/acl.tcl",
-        "ACLs can include single subcommands in tests/unit/acl.tcl",
-        "ACLs cannot exclude or include a container command with two args in tests/unit/acl.tcl",
-        "ACLs cannot exclude or include a container commands with a specific arg in tests/unit/acl.tcl",
-        "ACLs cannot include a subcommand with a specific arg in tests/unit/acl.tcl",
-        "ACLs including of a type includes also subcommands in tests/unit/acl.tcl",
-        "ACLs set can exclude subcommands, if already full command exists in tests/unit/acl.tcl",
-        "ACLs set can include subcommands, if already full command exists in tests/unit/acl.tcl",
-        "By default users are not able to access any command in tests/unit/acl.tcl",
-        "By default users are not able to access any key in tests/unit/acl.tcl",
-        "By default, only default user is able to publish to any channel in tests/unit/acl.tcl",
-        "By default, only default user is able to subscribe to any channel in tests/unit/acl.tcl",
-        "By default, only default user is able to subscribe to any pattern in tests/unit/acl.tcl",
-        "By default, only default user is able to subscribe to any shard channel in tests/unit/acl.tcl",
-        "By default, only default user is not able to publish to any shard channel in tests/unit/acl.tcl",
-        "Connections start with the default user in tests/unit/acl.tcl",
-        "Coverage: ACL USERS in tests/unit/acl.tcl",
-        "Default user can not be removed in tests/unit/acl.tcl",
-        "Delete a user that the client doesn't use in tests/unit/acl.tcl",
-        "Enabling the user allows the login in tests/unit/acl.tcl",
-        "In transaction queue publish/subscribe/psubscribe to unauthorized channel will fail in tests/unit/acl.tcl",
-        "It is possible to create new users in tests/unit/acl.tcl",
-        "It is possible to remove passwords from the set of valid ones in tests/unit/acl.tcl",
-        "It's possible to allow publishing to a subset of channels in tests/unit/acl.tcl",
-        "It's possible to allow publishing to a subset of shard channels in tests/unit/acl.tcl",
-        "It's possible to allow subscribing to a subset of channel patterns in tests/unit/acl.tcl",
-        "It's possible to allow subscribing to a subset of channels in tests/unit/acl.tcl",
-        "It's possible to allow subscribing to a subset of shard channels in tests/unit/acl.tcl",
-        "It's possible to allow the access of a subset of keys in tests/unit/acl.tcl",
-        "New users start disabled in tests/unit/acl.tcl",
-        "Only the set of correct passwords work in tests/unit/acl.tcl",
-        "Subscribers are killed when revoked of allchannels permission in tests/unit/acl.tcl",
-        "Subscribers are killed when revoked of pattern permission in tests/unit/acl.tcl",
-        "Subscribers are pardoned if literal permissions are retained and/or gaining allchannels in tests/unit/acl.tcl",
-        "Test hashed passwords removal in tests/unit/acl.tcl",
-        "Test password hashes can be added in tests/unit/acl.tcl",
-        "Test password hashes validate input in tests/unit/acl.tcl",
-        "Usernames can not contain spaces or null characters in tests/unit/acl.tcl",
-        "Users can be configured to authenticate with any password in tests/unit/acl.tcl",
-        "Validate subset of channels is prefixed with resetchannels flag in tests/unit/acl.tcl",
-        "When a setname chain is used in the HELLO cmd, the last setname cmd has precedence in tests/unit/acl.tcl",
-        "When an authentication chain is used in the HELLO cmd, the last auth cmd has precedence in tests/unit/acl.tcl",
-        "When authentication fails in the HELLO cmd, the client setname should not be applied in tests/unit/acl.tcl",
-        "When default user has no command permission, hello command still works for other users in tests/unit/acl.tcl",
-        "When default user is off, new connections are not authenticated in tests/unit/acl.tcl"
-      ],
-      "seconds": {
-        "1s": 0.22,
-        "2s": 0.32
-      },
-      "sha256": "3df70e0f84ad19789bb6c13cd49a029e2542d0a02bb33f1032860897352c081f",
-      "skip_tests": {
-        "ACL LOG can distinguish the transaction context (1)": "Existing queue-time ACL LOG context is toplevel instead of multi.",
-        "ACL LOG can distinguish the transaction context (2)": "Existing EXEC-time ACL LOG object preserves INCR case.",
-        "ACL LOG entries are still present on update of max len config": "Existing acllog-max-len update discards old entries.",
-        "ACL LOG shows failed command executions at toplevel": "Existing ACL LOG client-info omits cmd=get.",
-        "ACL LOG shows failed subcommand executions at toplevel": "Existing ACL LOG object is script instead of script|help.",
-        "ACL can log errors in the context of Lua scripting": "Existing ACL LOG scripting context is toplevel instead of lua.",
-        "ACLs can block all DEBUG subcommands except one": "DEBUG OBJECT is not implemented.",
-        "Delete a user that the client is using": "Existing self-deletion disconnect precedes its reply.",
-        "Subscribers are killed when revoked of channel permission": "Existing subscribed-client permission-update disconnect behavior; discovery records the I/O error. All three identically named upstream invocations stay explicitly excluded.",
-        "blocked command gets rejected when reprocessed after permission change": "Existing INFO commandstats format/count mismatch after rejected BLPOP; permission rejection itself passes.",
-        "ACL LOG is able to test similar events": "Depends on antirez credentials/ACL LOG history created by the excluded top-level command-log test; unchanged assertion passes in the unfiltered survey but cannot run after that setup is skipped.",
-        "ACL LOG is able to log keys access violations and key name": "Depends on antirez credentials/ACL LOG history created by the excluded top-level command-log test; unchanged assertion passes in the unfiltered survey but cannot run after that setup is skipped.",
-        "ACL LOG is able to log channel access violations and channel name": "Depends on antirez credentials/ACL LOG history created by the excluded top-level command-log test; unchanged assertion passes in the unfiltered survey but cannot run after that setup is skipped.",
-        "ACL LOG can accept a numerical argument to show less entries": "Depends on antirez credentials/ACL LOG history created by the excluded top-level command-log test; unchanged assertion passes in the unfiltered survey but cannot run after that setup is skipped.",
-        "ACL LOG entries are limited to a maximum amount": "Depends on antirez credentials/ACL LOG history created by the excluded top-level command-log test; unchanged assertion passes in the unfiltered survey but cannot run after that setup is skipped."
-      }
     }
   },
   "redis_version": "7.4.10",
   "schema": 2,
-  "selection": "every upstream assertion passing in BOTH TomoKV modes; each file runs with --skipfile naming every test that failed or hung on TomoKV in the survey or the builder; the passing multiset was identical in 2 consecutive clean rounds in both modes; no assertion body modified",
-  "source_commit": "f103d127b9747965e28f20615ef790332661fc68",
+  "selection": "Every upstream test that passes on TomoKV, file by file on a fresh server; checked with repeated runs of this selection. Each test that Redis 7.4.10 passes and TomoKV does not is named in skip_tests with its reason: a missing feature, a documented difference, a look inside Redis, the timing between connections, or a test setup that needs its own Redis process. external_lines names the lines of a file that lose their external:skip tag: blocks that need only an empty server and settings that can be changed at runtime. The blocks that keep the tag need a replica, a cluster, a module, an append-only file or a restart.",
+  "source_commit": "a07d1a972ecd103e80723d3a3cbc8da125ca9f2d",
   "support": {
     "runtest": "0eabe18a80d49daf8242571cea768b0cb9e21ea46681cf9e444a98d43423d76d",
     "src/version.h": "d37be1fd3ccca0252941a0d7bd4f8ee24d6f30a80c595b6ccfd41dbfd20a7131",
@@ -2846,7 +3281,7 @@
   "scriptfix2": {
     "promoted_assertions": 78,
     "source": "tests/fixtures/redis-tcl-promotions.json",
-    "remaining_dependencies": "git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-scriptfix2.md"
+    "remaining_dependencies": "the original test selection"
   },
   "infofix_promotions": [
     {

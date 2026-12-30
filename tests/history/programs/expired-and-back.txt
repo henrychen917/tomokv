@@ -1,0 +1,17 @@
+# A write finds its key expired, and the next read of two keys on the same connection finds the key again.
+# modes: default
+# tries: 300
+# open: the instant of a read over several shards is older than the clock of the write before it
+place 0:0 1:0
+start SET k0 5 ; SET k1 6
+c1 +0 PEXPIRE k0 1
+c1 +700 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +800 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +900 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1000 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1100 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1200 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1300 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1400 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1500 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1
+c1 +1600 PEXPIRE k0 1 ; EXISTS k0 k1 ; PEXPIRE k0 1 ; MGET k0 k1

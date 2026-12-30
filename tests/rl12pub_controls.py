@@ -18,8 +18,8 @@ CONTROLS = {
                 'return (barrier_owners_ & ~static_cast<uint16_t>(BarrierOwner::Publish)) != 0;',
                 'return barrier_owners_ != 0;'),
                ('src/core/pubsub.inc', RELEASE, '    // negative-control: wait for retirement')],
-    'prefix': [('src/core/' + name, 'if (!broad_all_finished<true>(rob)) break;',
-                'if (false) break; // negative-control: publish skips older non-publishes') for name in PARSERS],
+    'prefix': [('src/core/' + name, 'if (!broad_all_finished<true>(rob)) {',
+                'if (false) { // negative-control: publish skips older non-publishes') for name in PARSERS],
     'suffix': [('src/core/' + name,
                 'if (__builtin_expect(c->barrier_held_by(BarrierOwner::Publish), false) &&',
                 'if (false &&') for name in PARSERS],
@@ -47,10 +47,10 @@ WITNESSES = {
 
 def recipes(flavor):
     target = 'build/strictorder-unit' if flavor == 'release' else 'build/core-concurrency-mdbqsbr-asan'
-    # Negative witnesses retain their split parser leg. These commands run in
+    # These commands run in
     # each isolated source copy, never against the main build's objects.
-    text = subprocess.check_output(['make', '-C', str(ROOT), 'TOMO_SPLIT_BUILD=1',
-                                    'TOMO_SPLIT_TREE=1', 'BUILD_ROOT=build', '-Bn', target], text=True)
+    text = subprocess.check_output(['make', '-C', str(ROOT),
+                                     'BUILD_ROOT=build', '-Bn', target], text=True)
     commands = [shlex.split(line) for line in text.splitlines()
                 if line.startswith(('g++ ', 'cc ', 'gcc ')) and ' -o ' in line]
     # Keep full debug information without multiplying its uncompressed disk
@@ -78,8 +78,8 @@ def build(kind, cores='0-111', jobs=32, flavor='release', cached_only=False):
             return binary
     if cached_only:
         raise RuntimeError('fresh negative-control build required: ' + kind)
-    if shutil.disk_usage('/').free < 45 * 1024**3:
-        raise RuntimeError('build refused: keep root above 40 GB free')
+    if shutil.disk_usage(out).free < 4 * 1024**3:  # one writes 0.5 GB, all seven together 3.5 GB
+        raise RuntimeError(f'build refused: less than 4 GB free for {out}')
     # Freeze every definition, including fixture copies and generated R7 bodies.
     # The same source snapshot supplies every object; no mixed-inline-definition link.
     for directory in ('src', 'tests'):
@@ -133,7 +133,7 @@ def main():
     for kind in a.case or CONTROLS:
         binary=build(kind, a.cores, a.jobs, cached_only=a.no_build)
         variant, assertion=WITNESSES[kind]
-        for mode, parser, local in [('1s','plain',0),('1s','plain',1),('1s','r7',0),('1s','r7',1),('2s','plain',0)]:
+        for mode, parser, local in [('1s','plain',0),('1s','plain',1),('1s','r7',0),('1s','r7',1)]:
             for atomic in (0,1):
                 case=f'rl12pub-{variant}-{mode}-{parser}-rl{local}-at{atomic}'
                 logfile=out/(kind+'-'+case+'.log')

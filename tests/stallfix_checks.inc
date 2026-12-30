@@ -3,7 +3,7 @@
 inline static Fixture<true>* stallfix_fixture = nullptr;
 inline static bool stallfix_planted = false;
 inline static unsigned stallfix_hook_calls = 0;
-inline static Fixture<false>* stallfix_client_fixture = nullptr;
+inline static Fixture<true>* stallfix_client_fixture = nullptr;
 
 static void stallfix_client_after_observe(IoLoop&) {
     auto& f = *stallfix_client_fixture;
@@ -45,7 +45,7 @@ static void stallfix_after_observe(IoLoop& io) {
         require(f.server.lb_begin_ex_drain(), "coordinator advances between stage read and ack");
     });
     coordinator.join();
-    require(f.server.atomic_inflight() == 1 && !f.loops[f.io_id].flip_quiesced(),
+    require(f.server.atomic_inflight() == 1 && !f.loops[f.io_id].owner_quiesced(),
             "one cross-shard EVALSHA still prevents quiescence in the forced window");
     // Exact pre-fix IO operation, injected only in the negative selection. It writes
     // ExDrain into the fused slot despite the still-live script. Production has no knob.
@@ -184,10 +184,10 @@ static void stallfix_ack_and_timeout() {
         f.server.lb_stage_ = stage;
         f.server.lb_shard_moves_ = {{sid, f.source, f.destination, 1, 0}};
         f.server.lb_deadline_ns_ = now_ns() - 1;
-        const auto before = now_ns() / 1000000;
+        const auto original_owner = f.server.worker_of_shard(sid);
         f.server.lb_stage_timed_out();
-        require(f.server.lb_stage() == LbStage::Idle && f.server.lb_shard_last_move_ms_[sid] >= before,
-                "timed-out shard plan resumes traffic and cools down each named shard");
+        require(f.server.lb_stage() == LbStage::Idle && f.server.worker_of_shard(sid) == original_owner && !f.server.lb_dispatch_paused(),
+                "timed-out shard plan resumes traffic without changing ownership");
     }
     require(f.server.lb_policy_->stall.shard_timeouts == 2 &&
                 f.server.lb_policy_->stall.shard_timeout_ns_max >= LbAutotune::kMoveTimeoutNs,
@@ -211,7 +211,7 @@ static void stallfix_cut_fifo() {
     require(acl_initialize(f.server, f.server.cfg(), acl_error), "default ACL for queued EXEC reader");
     auto& pool = f.io.scatter_pool_;
     uint64_t generation = 0;
-    require(f.server.atomic_try_admit(f.io_id, generation), "arm active atomic work for cut admission");
+    require(f.server.atomic_try_admit(f.io_id, generation, 1), "arm active atomic work for cut admission");
     SnapshotCut cuts[8];
     for (auto& cut : cuts) {
         cut.snapshot = f.server.atomic_snapshot();

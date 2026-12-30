@@ -12,18 +12,14 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
     command_bind_server(&f.server);
     std::string error;
     require(acl_initialize(f.server, f.server.cfg(), error), "strict default ACL");
-    if (r7) {
-        f.server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(f.server.nthreads());
-        for (unsigned i = 0; i < command_registry_size(); ++i)
-            if (const auto* spec = command_registry_at(i))
-                f.server.reorder_learn_storage_->register_command(*spec);
-    }
+    require(f.server.reorder_learning(), "shared owner cost table from Server::init");
     if constexpr (Fused) {
         f.io.fused_executor_ = &f.loops[f.io_id];
         if (local) {
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
                 auto& loop = f.loops[tid];
                 auto& thread = f.server.thread(tid);
+                thread.publish_read_local_parked(f.server.read_local_epoch());
                 loop.read_local_.impl = std::make_unique<ReadLocalExImpl>();
                 auto& lane = loop.read_local_impl();
                 lane.lane = std::make_unique<ReadLocalExImpl::LaneEntry[]>(kInboxSlots);
@@ -35,7 +31,6 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
                 loop.bind_fused_completion(nullptr, [](void*, Client*) {});
             }
             f.server.thread(f.io_id).set_read_local_lane_active(true);
-            f.server.thread(f.io_id).publish_read_local_tick(f.server.read_local_epoch());
             f.loops[f.io_id].bind_read_local_demotion(&f.io,
                 [](void* p, Client* c, const uint64_t* ids, const ReadLocalFallbackReason* reasons,
                    uint32_t n, uint32_t& demoted) {
@@ -74,6 +69,8 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         std::memcpy(c.rbuf() + c.rlen(), text.data(), text.size());
         c.commit_read(text.size());
     };
+    // The next frame may be parsed already, but it is not admitted.
+    auto waits = [&](size_t pos) { return reader.rpos() == pos || reader.has_frame(); };
     auto parse = [&](Client& c) {
         constexpr uint32_t batch = Fused ? kGenthreadIfidBatchOps : 0;
         if constexpr (Fused) if (r7) return f.io.template r7_parse_entry<false, batch>(&c);
@@ -127,11 +124,11 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
 #endif
     };
     auto finish = [&](Client& c) {
-        for (unsigned pass = 0; pass < 128 && (c.rpos() != c.rlen() || !c.rob().quiesced()); ++pass) {
-            if (c.rpos() != c.rlen()) parse(c);
+        for (unsigned pass = 0; pass < 128 && (c.has_input() || !c.rob().quiesced()); ++pass) {
+            if (c.has_input()) parse(c);
             lane(); owners(); multi_owner_pass_entry(f.io); f.io.pubsub_drain_events(); f.io.pubsub_pass_flush(); retire(c);
         }
-        if (c.rpos() != c.rlen() || !c.rob().quiesced()) {
+        if (c.has_input() || !c.rob().quiesced()) {
             std::fprintf(stderr, "strict progress: rpos=%u rlen=%u dispatch=%llu flush=%llu barrier=%d state=%u\n",
                          c.rpos(), c.rlen(), (unsigned long long)c.rob().dispatch_id(),
                          (unsigned long long)c.rob().flush_id(), c.scatter_barrier(),
@@ -143,7 +140,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
                          c.rob().at(c.rob().flush_id()).cmd_name().p,
                          (unsigned long long)c.id(), f.io.self_->id());
         }
-        require(c.rpos() == c.rlen() && c.rob().quiesced(), "strict schedule makes bounded progress");
+        require(!c.has_input() && c.rob().quiesced(), "strict schedule makes bounded progress");
     };
     // Arm the existing RYOW bookkeeping before recording the schedule's frontiers.
     input(reader, wire({"GET", y})); finish(reader); replies.clear();
@@ -161,7 +158,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         // MKOPT: the lean reader retries its own scatter wave (no EXEC retry counter).
         const auto lean_retries = order::test_strict_lean_retries.load();
         input(reader, wire({"MGET", x, y}) + wire({"GET", x})); parse(reader);
-        require(reader.rob().dispatch_id() == first + 1 && reader.rpos() < reader.rlen(),
+        require(reader.rob().dispatch_id() == first + 1 && reader.has_input(),
                 "local younger GET held at its original position");
         // MKOPT: the lean reader validates when its last fragment completes. x's owner reads
         // first, the write lands, then y's owner completes the wave: round 2 sees x's mark move.
@@ -196,13 +193,15 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         f.io.script_busy_active_ = true; f.io.script_busy_client_ = &writer;
         input(reader, wire({"HELLO", "2"})); const auto pos = reader.rpos();
         // Exercise the direct script-service ingress, not the ordinary parser.
-        const auto result = f.io.script_busy_parse_entry(&reader);
-        require(reader.rpos() == pos, "busy service preserves the broad command fence in both modes");
+        // Parsing the frame is progress; looking at it again is not.
+        auto result = f.io.script_busy_parse_entry(&reader);
+        if (result == IoLoop::DispatchResult::Progress) result = f.io.script_busy_parse_entry(&reader);
+        require(waits(pos), "busy service preserves the broad command fence in both modes");
         if (enabled) require(result == IoLoop::DispatchResult::NeedInput, "busy owner waiter does not spin");
         owners();
         require(!reader.rob().quiesced(), "busy completion resumes before reply retirement");
         f.io.script_busy_parse_entry(&reader);
-        require(reader.rpos() == reader.rlen(), "busy owner completion wakes the retained frame");
+        require(!reader.has_input(), "busy owner completion wakes the retained frame");
         f.io.script_busy_active_ = false; f.io.script_busy_client_ = nullptr; f.io.script_busy_first_.clear();
         finish(reader);
     } else if (klass == "busy-watermark") {
@@ -211,10 +210,10 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         f.io.script_busy_active_ = true; f.io.script_busy_client_ = &writer;
         input(reader, wire({"PING"})); const auto pos = reader.rpos();
         parse(reader);
-        require((reader.rpos() == pos) == enabled, "watermark blocks exactly strict frames");
+        require(waits(pos) == enabled, "watermark blocks exactly strict frames");
         if (enabled) {
             require(f.io.script_busy_parse_entry(&reader) == IoLoop::DispatchResult::Progress &&
-                    reader.rpos() == pos, "direct busy service also waits for watermark");
+                    waits(pos), "direct busy service also waits for watermark");
         }
 
 #if TOMO_STRICT_BUILD
@@ -223,7 +222,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         f.server.atomic_commit_publish();
 #endif
  f.io.script_busy_parse_entry(&reader);
-        require(reader.rpos() == reader.rlen(), "busy watermark completion admits frame");
+        require(!reader.has_input(), "busy watermark completion admits frame");
         f.io.script_busy_active_ = false; f.io.script_busy_client_ = nullptr; f.io.script_busy_first_.clear();
         finish(reader);
     } else if (klass == "watermark") {
@@ -232,7 +231,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         input(reader, wire({"STRLEN", y}));
         const auto pos = reader.rpos();
         const auto result = parse(reader);
-        require((reader.rpos() == pos) == enabled, "watermark blocks exactly strict frames");
+        require(waits(pos) == enabled, "watermark blocks exactly strict frames");
         if (enabled) require(result == IoLoop::DispatchResult::Progress, "watermark has no wake source");
 
 #if TOMO_STRICT_BUILD
@@ -260,8 +259,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
                 f.io.pending_serve_.pop_front();
             }
             f.io.enqueue_serve(&reader);
-            const auto work = r7 ? f.io.template strict_serve<false, false, Fused, true>()
-                                 : f.io.template strict_serve<false, false, Fused>();
+            const auto work = f.io.template strict_serve<false, false, Fused>();
             require(work && reader.rob().flush_id() == first && reader.serve_pending() &&
                         f.io.pending_serve_.size() == 1,
                     "held ack retains its FIFO lifetime pin and retries without retiring");
@@ -283,7 +281,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         op->state.store(OpState::AofWait, std::memory_order_release); reader.rob().publish();
         require(reader.rob().strict_all_finished(), "AofWait is effect-complete");
         input(reader, wire({"STRLEN", y})); parse(reader);
-        require(reader.rpos() == reader.rlen(), "AofWait admits younger command before fsync");
+        require(!reader.has_input(), "AofWait admits younger command before fsync");
         op->state.store(OpState::Done, std::memory_order_release); finish(reader);
     } else if (klass == "no-cut") {
         // Advance the real watermark after the pass sampled its old cut. A later
@@ -344,21 +342,23 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
     } else if (klass.starts_with("inline-")) {
         require(local && Fused, "inline class only runs with local reads");
         unsigned fired = 0;
-        std::unique_ptr<FlatStore::ReadLocalTableGuard> table;
+        uint64_t saved_root = 0;
         const bool mget = klass == "inline-mget";
         const bool expired = klass == "inline-expired";
         const bool stale_clock = klass == "inline-clock";
         if (expired) command(f, writer, {Slice("SET"), slice(x), Slice("old"), Slice("PXAT"), Slice("1001")});
         if (stale_clock) {
-            const std::string deadline = std::to_string(FusedExLoop::realtime_ms() - 5);
+            const std::string deadline = std::to_string(now_realtime_ms() - 5);
             command(f, writer, {Slice("SET"), slice(x), Slice("old"), Slice("PXAT"), slice(deadline)});
             f.loops[f.io_id].cached_now_ms_ = 0;
         }
         strict_order_interleave = [&] {
             ++fired;
             IoLoop::test_strict_before_inline_ = nullptr;
-            if (klass == "inline-churn") table = std::make_unique<FlatStore::ReadLocalTableGuard>(store);
-            else if (expired) f.loops[f.io_id].cached_now_ms_ = 2000;
+            if (klass == "inline-churn") {
+                saved_root = store.read_local_store_state_required().lookup.exchange(0);
+                require(saved_root, "strict inline root withdrawn");
+            } else if (expired) f.loops[f.io_id].cached_now_ms_ = 2000;
             else if (!stale_clock) store.foreign_read_scope_open(hash);
         };
         IoLoop::test_strict_before_inline_ = strict_order_before_inline;
@@ -366,7 +366,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         parse(reader); IoLoop::test_strict_before_inline_ = nullptr;
         if (enabled) {
             require(fired == 1, "strict inline execution window opened");
-            require(reader.rob().dispatch_id() == first + 1 && reader.rpos() < reader.rlen(),
+            require(reader.rob().dispatch_id() == first + 1 && reader.has_input(),
                     "failed inline read fences younger frame");
             require(!reader.rob().has_pending_read_local(), "failed strict read never enters lane");
             require(reader.rob().at(first).has_scatter_state() == mget, "MGET fallback uses scatter");
@@ -377,9 +377,14 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
                         "strict parse wake refreshes the local expiry clock");
         }
         if (fired && !expired && !stale_clock && klass != "inline-churn") store.foreign_read_scope_close(hash);
-        table.reset(); f.loops[f.io_id].cached_now_ms_ = 1000;
+        if (saved_root) {
+            store.read_local_store_state_required().lookup.store(saved_root);
+            require(f.server.thread(f.io_id).read_local_stats().fallback_seq_churn == 1,
+                    "inline read demoted once on unavailable root");
+        }
+        f.loops[f.io_id].cached_now_ms_ = 1000;
         if (stale_clock && enabled)
-            f.loops[f.server.worker_of_shard(f.server.router().shard_of(hash))].cached_now_ms_ = FusedExLoop::realtime_ms();
+            f.loops[f.server.worker_of_shard(f.server.router().shard_of(hash))].cached_now_ms_ = now_realtime_ms();
         finish(reader);
     } else if (klass == "publish-chain") {
         // An already completed write has not retired. P must wait for its event
@@ -395,6 +400,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         // home has no recipients. ASAN/TSAN then cover the strict callback's
         // client pin, count reply and release, not only P's admission guard.
         f.server.pubsub_active_channel_added();
+        notify_subscription("__key*", true, true);
         f.server.pubsub_active_channel_added(true);
         for (bool notify : {true, false}) {
             if (!notify) {
@@ -410,20 +416,19 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
                 input(reader, wire({publish, channel, "signal"}));
                 const auto pos = reader.rpos(); parse(reader);
                 if (enabled)
-                    require(reader.rpos() == pos, "strict P waits for notification retirement");
+                    require(waits(pos), "strict P waits for notification retirement");
                 else
-                    require(reader.rpos() == reader.rlen(),
+                    require(!reader.has_input(),
                             "relaxed PUBLISH admits after effects before notification retirement");
                 retire(reader);
                 if (enabled) {
                     parse(reader);
-                    require(f.io.pubsub_notification_chains_.size() == 1 &&
-                                f.io.pubsub_local_.at(reader.id()).pending == 1 &&
+                    require(f.io.pubsub_local_.at(reader.id()).pending == 1 &&
                                 !reader.rob().strict_all_finished(),
                             "strict publish owns a live asynchronous chain and client pin");
                 }
                 finish(reader);
-                require(replies.back() == ":0\r\n" && f.io.pubsub_notification_chains_.empty() &&
+                require(replies.back() == ":0\r\n" &&
                             !f.io.pubsub_local_.contains(reader.id()),
                         "publish continuation replies with count and releases its client pin");
             }
@@ -457,12 +462,15 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         input(reader, head + tail); parse(reader);
         if (force_owner) { store.foreign_read_scope_close(hash); ystore.foreign_read_scope_close(FlatStore::hash_key(slice(y))); }
         if (enabled) {
-            require(reader.rob().dispatch_id() == first + 1 && reader.rpos() == head.size(),
+            require(reader.rob().dispatch_id() == first + 1 && waits(head.size()),
                     "strict frame fence leaves every younger frame unconsumed");
             const auto pos = reader.rpos();
             // Also covers the script-busy bypass: no younger command may reach it.
             f.io.script_busy_active_ = klass == "wake";
-            require(parse(reader) == IoLoop::DispatchResult::NeedInput && reader.rpos() == pos,
+            // Parsing the frame is progress; looking at it again is not.
+            auto again = parse(reader);
+            if (again == IoLoop::DispatchResult::Progress) again = parse(reader);
+            require(again == IoLoop::DispatchResult::NeedInput && waits(pos),
                     "unfinished entry returns NeedInput without touching frame");
             f.io.script_busy_active_ = false;
             require(!reader.rob().has_pending_read_local(), "strict parser has no local lane entry");
@@ -474,16 +482,18 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
             }
             if (klass == "local-after-owner" && local) {
                 owners(); parse(reader);
-                require(reader.rpos() == reader.rlen() && reader.rob().strict_all_finished(),
+                require(!reader.has_input() && reader.rob().strict_all_finished(),
                         "admitted strict local read completes synchronously");
                 require(!reader.rob().has_pending_read_local() && !reader.rob().local_mget_fence_pending(),
                         "inline completion uses neither pending bit nor MGET fence");
             }
         } else if (klass == "publish" || klass == "publish-after-owner") {
-            require(reader.rob().dispatch_id() == first + 1 && reader.rpos() == head.size(),
+            // The next frame may already be parsed, but it is not admitted.
+            require(reader.rob().dispatch_id() == first + 1 &&
+                        waits(head.size()),
                     "relaxed broad PUBLISH conflicts with the whole connection");
         } else if (klass != "exec") {
-            require(reader.rpos() == reader.rlen(), "zero knob preserves parallel admission");
+            require(!reader.has_input(), "zero knob preserves parallel admission");
         }
         finish(reader);
     }
@@ -505,6 +515,7 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         script_window_forget(f.server, f.io_id, *c);
         f.server.thread(f.io_id).release_wb_slot(c->wb_slot());
     }
+    if constexpr (Fused) if (local) f.leave_read_local();
     if constexpr (Fused) if (local)
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
             f.loops[tid].read_local_impl().deferred.drain_shutdown();
@@ -512,31 +523,29 @@ static void strict_order_cycle(const std::string& klass, bool r7, bool local, bo
         }
     for (unsigned shard = 0; shard < f.server.nshards(); ++shard)
         f.server.shard(shard).store().atomic_shutdown_release_records();
+    for (auto& c : clients) command_client_disconnected(c.get());
     f.io.scatter_pool_.reap_deferred(); acl_shutdown(); command_bind_server(nullptr);
 }
 
 static void strict_order_all(const std::string& row) {
+#ifdef TOMO_MDBQSBR_TEST
     static_assert(offsetof(IoLoop, strict_order_) == offsetof(IoLoop, save_config_armed_) + 1);
+#endif
     static_assert(offsetof(IoLoop, proto_max_bulk_len_) == offsetof(IoLoop, notify_config_version_) + 16);
     bool ran = false;
     for (const char* name : {"owner-owner", "write-write", "scatter-point", "point-scatter",
                              "local-after-owner", "inline-atomic", "inline-churn", "inline-expired", "inline-clock", "inline-mget",
                              "exec", "publish", "publish-after-owner", "publish-chain", "no-cut", "watermark", "ack-visible", "aofwait", "wake", "busy", "busy-watermark"})
-        for (const char* arm : {"plain", "r7", "split"})
+        for (const char* arm : {"plain", "r7"})
             for (bool local : {false, true})
                 for (bool enabled : {false, true}) {
                     const std::string klass = name;
-                    const bool split = std::string(arm) == "split";
-#if TOMO_STRICT_BUILD
-                    if (split) continue;
-#endif
-                    if ((split && local) || (klass.starts_with("inline-") && !local)) continue;
+                    if (klass.starts_with("inline-") && !local) continue;
                     const std::string id = "strictorder-" + klass + "-" + arm + "-rl" +
                                           std::to_string(local) + "-so" + std::to_string(enabled);
                     if (row != "strictorder" && row != "strictorder-" + klass && row != id) continue;
                     ran = true;
-                    if (split) strict_order_cycle<false>(klass, false, false, enabled);
-                    else strict_order_cycle<true>(klass, std::string(arm) == "r7", local, enabled);
+                    strict_order_cycle<true>(klass, std::string(arm) == "r7", local, enabled);
                 }
     require(ran, "select strictorder, strictorder-<class> or a full variant");
 }
@@ -545,18 +554,12 @@ static void rl12strictfix_all(const std::string& row) {
     bool ran = false;
     for (const char* name : {"f2-wb0", "f2-wb1", "f2-wb2", "f3", "f3-default", "f4-prefix", "f4-children", "f4-tracking",
                              "f5", "f6-shutdown", "f6-latency"})
-        for (const char* arm : {"plain", "r7", "split"})
+        for (const char* arm : {"plain", "r7"})
             for (bool local : {false, true}) {
-                const bool split = std::string(arm) == "split";
-#if TOMO_STRICT_BUILD
-                if (split) continue;
-#endif
-                if (split && local) continue;
                 const std::string id = std::string("rl12strictfix-") + name + "-" + arm + "-rl" + std::to_string(local);
                 if (row != "rl12strictfix" && row != std::string("rl12strictfix-") + name && row != id) continue;
                 ran = true;
-                if (split) strict_order_cycle<false>(std::string("fix-") + name, false, false, std::string(name) != "f3-default");
-                else strict_order_cycle<true>(std::string("fix-") + name, std::string(arm) == "r7", local, std::string(name) != "f3-default");
+                strict_order_cycle<true>(std::string("fix-") + name, std::string(arm) == "r7", local, std::string(name) != "f3-default");
             }
     require(ran, "select rl12strictfix or a named witness");
 }

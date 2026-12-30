@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Emit one-source-reversion overlays; compile/run only under lk-build."""
+import source_tokens as cpp
 import pathlib
+import re
 import shutil
 import sys
 
@@ -15,6 +17,8 @@ if arm == 'xread':
     new = '!(spec->flags & CmdFlags::Blocking)'
 else:
     raise SystemExit('unknown control ' + arm)
-source = path.read_text()
-assert source.count(old) == 1, (arm, source.count(old))
-path.write_text(source.replace(old, new))
+source = str(cpp.original(path))
+# Where the source breaks its lines does not matter.
+found = list(re.finditer(r'\s*'.join(map(re.escape, re.findall(r'\w+|\W', old.replace(' ', '')))), source))
+assert len(found) == 1, (arm, len(found))
+path.write_text(source[:found[0].start()] + new + source[found[0].end():])

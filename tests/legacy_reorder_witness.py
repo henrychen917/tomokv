@@ -283,10 +283,7 @@ def run_control(args, binary, out, mode, reorder):
     initial_value = b"\0" * HELD_BYTES if held_read else (b"0" if read_local else OLD)
     nthreads = len(abba.cpus(args.server_cores) + abba.cpus(args.server_smt))
     ex = nthreads // 2
-    server_args = ["--atomic", "1", "--flip-auto", "0",
-                   "--shards", str(min(256, 8 * (ex if mode == "2s" else nthreads)))]
-    if mode == "2s":
-        server_args += ["--ratio", f"{nthreads-ex}:{ex}"]
+    server_args = ["--atomic", "1", "--shards", str(min(256, 8 * (nthreads)))]
     for name, value in knobs.items():
         server_args += ["--" + name, str(value)]
     row = {"mode": mode, "reorder": reorder, "knobs": knobs, "attempts": [], "verdict": "FAIL",
@@ -389,7 +386,7 @@ def run_control(args, binary, out, mode, reorder):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path)
-    parser.add_argument("--mode", choices=("both", "1s", "2s"), default="both")
+    parser.add_argument("--mode", choices=("both", "1s"), default="both")
     parser.add_argument("--read-local", type=int, choices=(0, 1), default=0)
     for name in ("server-cores", "load-cores", "load-smt"):
         parser.add_argument("--" + name, default=None)
@@ -432,9 +429,9 @@ def main(args):
         binary = out / "unchanged-binary"
         shutil.copy2(args.binary, binary)
         require(abba.sha256(binary) == report["binary_sha256"], "binary changed while copying")
-        modes = ("1s", "2s") if args.mode == "both" else (args.mode,)
+        modes = ('1s',) if args.mode == "both" else (args.mode,)
         for mode in modes:
-            for reorder in ((0, 1) if mode == "1s" else (0,)):
+            for reorder in ((0, 1)):
                 row = run_control(args, binary, out / f"{mode}-reorder-{reorder}", mode, reorder)
                 report["controls"].append(row)
                 print(f"{mode} reorder={reorder}: {row['verdict']} armed={row.get('armed_attempts', 0)} "

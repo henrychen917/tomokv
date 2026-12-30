@@ -1,0 +1,7 @@
+# A DEL of keys on three workers beside FLUSHDB counted one key: half of the flush was seen.
+# modes: default strict
+# tries: 1000
+place 0:0 1:0 2:0
+start SET k2 511 ; SET k0 512
+c1 +0 DEL k0 k2 k1
+c2 +20/2 FLUSHDB

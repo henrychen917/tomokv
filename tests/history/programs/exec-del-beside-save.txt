@@ -1,0 +1,8 @@
+# DEL inside EXEC beside a save: the second key refused while its long picture was taken, the next visit began again from the first key,
+# found that it had deleted it itself, and answered 2 or 3 for four keys. Also in 1.2.1.
+# modes: default strict epoll
+# tries: 300
+place 0:0 0:1 0:0 0:1
+scale 24000
+side +3 bgsave
+c1 +0 MSET k3 715 k2 715 k1 715 k0 715 ; MULTI ; DEL k3 k2 k0 k1 ; EXEC

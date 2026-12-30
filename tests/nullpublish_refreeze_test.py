@@ -39,7 +39,7 @@ class RefreezeControls(unittest.TestCase):
                 return run('git', 'rev-parse', 'HEAD').strip()
 
             def land():
-                run('git', 'update-ref', 'refs/remotes/origin/cpp', 'HEAD')
+                run('git', 'update-ref', 'refs/remotes/origin/HEAD', 'HEAD')
 
             caller_cpus = sorted(os.sched_getaffinity(0))[:2]
             caller_mask = ','.join(map(str, caller_cpus))
@@ -99,7 +99,7 @@ class RefreezeControls(unittest.TestCase):
                 (root / 'src/identity').write_bytes(original + b'changed')
                 self.assertIn('dirty worktree', refreeze(good=False))
                 (root / 'src/identity').write_bytes(original)
-            with self.subTest(guard='HEAD ahead of origin/cpp'):
+            with self.subTest(guard='HEAD ahead of origin/HEAD'):
                 (root / 'ahead').write_text('unlanded')
                 commit('unlanded fixture')
                 self.assertIn('REFREEZE REFUSED', refreeze(good=False))

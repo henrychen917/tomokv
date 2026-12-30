@@ -33,8 +33,6 @@ def boot(args, mode):
         argv.append(str(args.config.resolve()))
     argv += ["--port", str(args.port), "--bind", "127.0.0.1", "--thread-mode", mode,
              "--shards", "16", "--dir", str(data), "--save", "", "--appendonly", "no"]
-    if mode == "2s":
-        argv += ["--ratio", args.ratio]
     if args.databases is not None:
         argv += ["--databases", str(args.databases)]
     result = dict(argv=argv, expected=args.expect, mode=mode)
@@ -147,8 +145,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--cores", required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--ratio", default="6:2")
-    parser.add_argument("--mode", choices=("1s", "2s", "both"), default="both")
+    parser.add_argument("--mode", choices=("1s", "both"), default="both")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--databases", type=int)
     parser.add_argument("--expect", type=int, default=16)
@@ -156,7 +153,7 @@ def main():
     args = parser.parse_args()
     install_signals()
     started = time.monotonic()
-    results = [boot(args, mode) for mode in (("1s", "2s") if args.mode == "both" else (args.mode,))]
+    results = [boot(args, mode) for mode in (('1s',) if args.mode == "both" else (args.mode,))]
     report = dict(results=results, seconds=time.monotonic() - started)
     (args.output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

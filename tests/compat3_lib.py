@@ -26,7 +26,7 @@ def run(probe, cases, prepare=None):
     p.add_argument("port", type=int)
     p.add_argument("--oracle", nargs=2, required=True)
     p.add_argument("--case", choices=cases, required=True)
-    p.add_argument("--mode", choices=("1s", "2s"), required=True)
+    p.add_argument("--mode", choices=('1s',), required=True)
     p.add_argument("--engine", choices=("epoll", "uring"), required=True)
     p.add_argument("--atomic", type=int, required=True)
     p.add_argument("--read-local", type=int, required=True)
@@ -50,7 +50,7 @@ def run(probe, cases, prepare=None):
                 topo = topology(c)
                 equal(len(topo.roles), 8, "eight threads")
                 roles = {r: list(topo.roles.values()).count(r) for r in ("io", "ex", "fused")}
-                equal(roles, dict(io=6, ex=2, fused=0) if args.mode == "2s" else dict(io=0, ex=0, fused=8), "roles")
+                equal(roles, dict(io=0, ex=0, fused=8), "roles")
                 print("GEOMETRY " + json.dumps(wanted), flush=True)
             equal(c.cmd("CONFIG", "SET", "maxmemory", 0), b"OK", "clear cap")
             equal(c.cmd("FLUSHALL"), b"OK", "fresh keys")

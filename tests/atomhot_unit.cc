@@ -34,42 +34,6 @@ void cancellation(Server& server, bool expect_skip) {
 
 }
 
-void script_record(Server& server, bool flush = false) {
-    const std::string key = "atomhot-script";
-    const auto hash = FlatStore::hash_key(slice(key));
-    FlatStore store(64);
-    ScatterState script{};
-    script.kind = Kind::Script;
-    KeyRef key_ref{};
-    key_ref.hash = hash;
-    uint32_t key_order = 0;
-    script.keys = &key_ref;
-    script.key_order = &key_order;
-    script.key_count = 1;
-    script.record_refs.store(1);
-    void* record = store.atomic_prepare_group(&script, 0, 1, &script.epoch,
-        &script.record_refs, &script.aborted, 77, nullptr, UINT64_MAX, true, key.size());
-    require(record && store.atomic_prepare_capacity(1), "script record prepared");
-    store.atomic_install_group(record, hash, slice(key), nullptr);
-    store.atomic_publish_group(record, true);
-    ScatterState writer{};
-    if (flush) {
-        store.bind_atomic_state([](void*) -> uint64_t { return 1; }, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-        require(store.atomic_tombstone_all(), "FLUSH installs tombstones and cancels script");
-        store.clear();
-    } else {
-        cancel_applied_scripts(store, hash, slice(key), &writer);
-    }
-    require(script.epoch.load() == kAtomicCancelledEpoch && script.aborted.load() &&
-            script.script_conflict.load(), "undecided script actually cancelled");
-    require(store.atomic_cancel_targets() == 1, "decided script retained until owner collapse");
-    require(store.atomic_promote_key(hash, slice(key), UINT64_MAX, UINT64_MAX), "aborted script collapsed");
-    require(store.atomic_cancel_targets() == 0 && script.record_refs.load() == 0,
-            "script count and reference return to zero");
-    (void)server;
-}
-
 void exec_record(Server& server) {
     const auto a = key_on(server, 0, "atomhot-exec-a"), b = key_on(server, 1, "atomhot-exec-b");
     MultiExecState parent;
@@ -164,14 +128,14 @@ void lifetime(Server& server) {
     require(pool.deferred_waiting() == n, "all referenced states deferred");
     for (unsigned pass = 0; pass < 4; ++pass) {
         require(pool.reap_deferred() == 0, "no state destroyed before last reference");
-        require(pool.deferred_last_examined() == 32 && pool.deferred_waiting() == n,
-                "blocked passes bounded at 32");
+        require(pool.deferred_last_examined() == (pass ? 1 : n) && pool.deferred_waiting() == n,
+                "F3 examines one per retirement plus one, capped by queue depth");
     }
     // Release only one state late, behind the rotating cursor, then find it.
     states[60]->record_refs.store(0, std::memory_order_release);
     unsigned destroyed = 0;
     for (unsigned pass = 0; pass < 4; ++pass) {
-        destroyed += pool.reap_deferred();
+        destroyed += pool.reap_deferred(32);
         require(pool.deferred_last_examined() <= 32, "mixed ready/blocked work bounded");
     }
     require(destroyed == 1 && pool.deferred_waiting() == n - 1,
@@ -182,15 +146,15 @@ void lifetime(Server& server) {
         states[i]->watch_refs.store(0, std::memory_order_release);
     }
     for (unsigned pass = 0; pass < 4; ++pass) {
-        destroyed += pool.reap_deferred();
+        destroyed += pool.reap_deferred(32);
         require(pool.deferred_last_examined() <= 32, "ready passes bounded");
     }
     require(destroyed == n && !pool.deferred_waiting(), "all late references eventually reclaimed");
     const auto& stats = server.thread(0).atomic_admission_state();
-    require(stats.deferred_examined_max == 32 && stats.deferred_waiting_hwm == n,
+    require(stats.deferred_examined_max == n && stats.deferred_waiting_hwm == n,
             "INFO counters witness bounded passes and high water");
     const auto info = local(server, {"INFO", "STATS"});
-    require(info.find("atomic_deferred_examined_max:32\r\n") != std::string::npos &&
+    require(info.find("atomic_deferred_examined_max:97\r\n") != std::string::npos &&
             info.find("atomic_deferred_waiting_hwm:97\r\n") != std::string::npos &&
             info.find("atomic_cancel_walks_skipped:") != std::string::npos &&
             info.find("atomic_cancel_walks_taken:") != std::string::npos,
@@ -208,9 +172,9 @@ int main(int argc, char** argv) {
     cfg.atomic = 1;
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owner setup");
     bool notify_pending[kMaxThreads] = {};
@@ -221,10 +185,6 @@ int main(int argc, char** argv) {
     else {
         std::fprintf(stderr, "atomhot: cancellation(server);\n");
         cancellation(server, !(argc == 2 && std::string(argv[1]) == "semantics"));
-        std::fprintf(stderr, "atomhot: script_record(server);\n");
-        script_record(server);
-        std::fprintf(stderr, "atomhot: script_record(server, true);\n");
-        script_record(server, true);
         std::fprintf(stderr, "atomhot: exec_record(server);\n");
         exec_record(server);
         std::fprintf(stderr, "atomhot: plain_record(server);\n");

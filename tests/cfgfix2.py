@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Round-5 configuration witnesses, through gate.sh's selected-job interface.
 
-CG5.1 follows round5-read/tests/config-gate/live_config.py T5.
-SV5.1/2 follow round5-read/tests/cmd-server/probes.py T2--T5.
 All children are owned, CPU pinned, and boot with LC_ALL=C. No rate scoring.
 """
 import argparse
@@ -38,11 +36,7 @@ class Server:
                 '--appendonly', 'no', '--dir', str(self.directory)]
         if mode != 'redis':
             cmd += ['--thread-mode', mode, '--shards', str(shards), '--net-io', engine]
-            if mode == '2s':
-                cmd += ['--ratio', a.ratio]
         cmd += list(extra)
-        from splitroute import route
-        cmd = route(cmd)
         binary = cmd[3]
         self.record = dict(argv=cmd, binary=str(binary), binary_sha256=hashlib.sha256(Path(binary).read_bytes()).hexdigest())
         self.logpath = self.directory / (label + '.log')
@@ -241,7 +235,7 @@ def latency_case(a, mode, engine):
             extra += ['--atomic', '1']
             if mode == '1s':
                 extra += ['--read-local', '1', '--reorder', '1']
-        shards = 2 if mode == '2s' else 16
+        shards = 16
         result = dict(databases=databases, shards=None if mode == 'redis' else shards,
                       writes=0, reads=0, torn=0, corrupt=0, first=None, errors=[])
         with Server(a, label, mode, engine, extra=extra, shards=shards):
@@ -607,41 +601,15 @@ def cpu_list(text):
     return cpus
 
 
-def clock_ranges(binary):
-    """Load-relative ranges of the functions that allocate ObjectIdleClock nodes."""
-    out = subprocess.run(['nm', '-C', '--defined-only', '-S', binary], check=True,
-                         capture_output=True, text=True).stdout
-    ranges = []
-    for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) != 4:
-            continue
-        address, size, _, name = parts
-        from source_tokens import canonical_symbol
-        name = canonical_symbol(name)
-        if name.endswith('FlatStore::configure_object_idle(bool)') or 'ObjectIdleClock::install(' in name:
-            first = int(address, 16)
-            ranges.append(f'{first:x}-{first + int(size, 16):x}')
-    assert ranges, 'no ObjectIdleClock construction sites found'
-    return ','.join(sorted(set(ranges)))
-
-
 def maxmemory_case(a, mode, engine):
-    """SO5.1: enabling maxmemory never aborts when an idle clock cannot allocate.
+    """SO5.1. Enabling and disabling the five-bit clock charges no dataset bytes.
 
-    TomoKV legs preload tests/cfgfix2_alloc_fail.cc, which fails one clock allocation on one
-    owner after every owner has started building its clock. CONFIG SET maxmemory 0 -> N must
-    still return OK and the server stay up, like Redis; the affected store's OBJECT IDLETIME
-    degrades to 0 (eviction uses the five-bit LRU meta, not the clock) and a warning is logged.
-    PRE either aborts on std::bad_alloc or returns ERR out of memory. The oracle has no
-    per-key allocation to fail.
+    The serverless wave15 unit separately arms allocation failure and proves
+    that the clock makes no allocation attempt, including with a held reader.
     """
-    hook = a.output / 'cfgfix2_alloc_fail.so'
-    if mode != 'redis' and not hook.exists():
-        subprocess.run(['g++', '-std=c++20', '-O2', '-shared', '-fPIC', '-o', str(hook),
-                        str(Path(__file__).with_name('cfgfix2_alloc_fail.cc'))], check=True)
+    from evict_capacity import settled
     cpus = cpu_list(a.cores)
-    owners = int(a.ratio.split(':')[1]) if mode == '2s' else len(cpus)
+    owners = len(cpus)
     target = cpus[-1]
     keys = 60000
     results = []
@@ -654,17 +622,9 @@ def maxmemory_case(a, mode, engine):
                 extra += ['--read-local', '1', '--reorder', '1']
         directory = a.output / label
         directory.mkdir(parents=True, exist_ok=True)
-        marker, receipt = directory / 'armed', directory / 'allocations.txt'
-        marker.unlink(missing_ok=True)
-        receipt.unlink(missing_ok=True)
-        env = None
-        if mode != 'redis':
-            env = dict(LD_PRELOAD=str(hook), CFGFIX2_FAIL_ARM=str(marker),
-                       CFGFIX2_FAIL_RECEIPT=str(receipt), CFGFIX2_FAIL_RANGES=clock_ranges(__import__('splitroute').route([a.binary, '--thread-mode', mode])[0]),
-                       CFGFIX2_FAIL_CPU=str(target), CFGFIX2_FAIL_OWNERS=str(owners))
         result = dict(databases=databases, owners=None if mode == 'redis' else owners,
                       target_cpu=None if mode == 'redis' else target)
-        with Server(a, label, mode, engine, extra=extra, directory=directory, env=env) as child:
+        with Server(a, label, mode, engine, extra=extra, directory=directory) as child:
             if mode != 'redis':
                 layout = re.findall(r'thread t\d+: role=\S+ cpu=(\d+) .*?shards=(\d+)',
                                     child.logpath.read_text())
@@ -684,32 +644,26 @@ def maxmemory_case(a, mode, engine):
                     assert c.must('CONFIG', 'SET', 'maxmemory', '0') == b'OK'
                     results.append(result)
                     continue
-                marker.write_text('armed\n')
-                try:
-                    reply = c.cmd('CONFIG', 'SET', 'maxmemory', '100mb')
-                except (OSError, EOFError) as error:
-                    reply = error
-                finally:
-                    marker.unlink(missing_ok=True)
+                def census():
+                    state = settled(c)
+                    assert not state.get('unsettled') and state['keys'] == keys, state
+                    assert state['dataset'] > 0, state
+                    return state['dataset']
+
+                result['before'] = census()
+                reply = c.must('CONFIG', 'SET', 'maxmemory', '100mb')
                 result['set'] = repr(reply)
-                events = [line.split() for line in receipt.read_text().splitlines()]
-                result.update(failures=sum(e[0] == 'F' for e in events),
-                              owner_cpus=len({e[2] for e in events if e[0] == '+'}),
-                              warned=sum('idle clock allocation failed' in ln
-                                         for ln in child.logpath.read_text(errors='replace').splitlines()),
-                              terminated='terminate called' in child.logpath.read_text(errors='replace'))
-                # The injected failure fired once, after every owner had begun its clock.
-                assert result['failures'] == 1 and result['owner_cpus'] >= owners, result
-                # Never aborts, returns OK like Redis, stays up, and keeps maxmemory enabled.
-                assert reply == b'OK' and not result['terminated'], result
-                assert c.must('PING') == b'PONG'
+                assert reply == b'OK' and c.must('PING') == b'PONG', result
                 assert c.must('CONFIG', 'GET', 'maxmemory') == [b'maxmemory', b'104857600'], result
-                assert c.must('DBSIZE') == keys and c.must('GET', 'so51:7') == b'v7'
-                # The one store without a clock reports 0; every other store times normally.
+                result['enabled'] = census()
+                assert c.must('GET', 'so51:7') == b'v7'
                 idles = [c.must('OBJECT', 'IDLETIME', f'so51:{i}') for i in range(0, keys, 997)]
-                assert all(isinstance(v, int) for v in idles), result
-                result['warned_shards'] = result['warned']
-                assert result['warned'] >= 1, result
+                # Nothing was recorded before the limit: idle since then.
+                assert all(isinstance(v, int) and 0 <= v < 600 for v in idles), idles
+                assert c.must('CONFIG', 'SET', 'maxmemory', '0') == b'OK'
+                result['disabled'] = census()
+                assert result['before'] == result['enabled'] == result['disabled'], result
+                assert c.must('OBJECT', 'IDLETIME', 'so51:7') == 0
         results.append(result)
     (a.output / f'maxmemory-{mode}-{engine}-observations.json').write_text(json.dumps(results, indent=2))
     if mode == 'redis':
@@ -724,7 +678,6 @@ def main():
     p.add_argument('--binary', required=True)
     p.add_argument('--oracle', required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
@@ -732,7 +685,7 @@ def main():
     a.output = a.output.resolve()
     a.output.mkdir(parents=True, exist_ok=True)
     rows = []
-    for mode, engine in [('redis', 'oracle')] + [(m, e) for m in ('1s', '2s') for e in ('uring', 'epoll')]:
+    for mode, engine in [('redis', 'oracle')] + [(m, e) for m in ('1s',) for e in ('uring', 'epoll')]:
         row = dict(mode=mode, engine=engine)
         try:
             row.update(result=globals()[a.case + '_case'](a, mode, engine), passed=True)

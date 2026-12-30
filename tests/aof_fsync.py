@@ -123,13 +123,16 @@ if MODE == "populate":
     if POLICY == "no":
         if after.get("aof_fsyncs", -1) != 0:
             raise AssertionError("no policy submitted a data-sync: %r" % after)
-        if after.get("aof_send_gate_waits", -1) != 0:
-            raise AssertionError("no policy entered the reply gate: %r" % after)
     else:
         if after.get("aof_fsyncs", 0) <= before.get("aof_fsyncs", 0):
             raise AssertionError("data-sync counter did not advance: %r" % after)
-        if after.get("aof_send_gate_waits", 0) <= 0:
-            raise AssertionError("reply gate counter did not advance: %r" % after)
+    # always: every engine waits for the sync. everysec and no: the strict engine waits for the write,
+    # and the default engine never waits for the log.
+    waits = after.get("aof_send_gate_waits", -1)
+    strict = client.cmd("CONFIG", "GET", "strict-order") in ([b"strict-order", b"1"],
+                                                             [b"strict-order", b"yes"])
+    if (POLICY == "always" or strict) != (waits > 0) or waits < 0:
+        raise AssertionError("reply gate counter breaks the rule of this policy: %r" % after)
 
     state = {"count": COUNT, "policy": POLICY, "window_tail": POLICY == "everysec"}
     with open(STATE_PATH, "w", encoding="utf-8") as stream:

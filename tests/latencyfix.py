@@ -352,8 +352,7 @@ def allocations(run, label, binary):
 
 
 def off_allocations(run, mode, label, extra):
-    from splitroute import route
-    binary = route([str(run.binary), '--thread-mode', mode])[0]
+    binary = str(run.binary)
     with allocations(run, label, binary) as path, Server(
             run, label, mode, extra=extra + ['--slowlog-log-slower-than', '-1']) as server:
         with server.client() as c:
@@ -414,7 +413,6 @@ def main():
     parser.add_argument('--oracle', required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--case', choices=('grammar', 'shape', 'off'), required=True)
     args = parser.parse_args()

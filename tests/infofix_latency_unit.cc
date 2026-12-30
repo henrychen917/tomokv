@@ -16,26 +16,30 @@ static bool tracking = true;
 #include <memory>
 #include <string>
 
-// Drive the real executor's clocks, rather than testing a recorder helper in
-// isolation. Alternating 1 us / 16 ms commands must remain separate samples.
+// Cost sampling can insert reads inside a GET. Advance the clock at one
+// command's completion so a sample cannot steal the outlier or count it twice.
 static bool exact_clock_active = false;
 static uint64_t exact_clock_calls = 0, exact_clock_ns = 0;
+static const tomo::Op* outlier = nullptr;
+extern "C" void __real__ZN4tomo16slowlog_completeERKNS_2OpE(const tomo::Op&);
+extern "C" void __wrap__ZN4tomo16slowlog_completeERKNS_2OpE(const tomo::Op& op) {
+    if (exact_clock_active && &op == outlier) {
+        exact_clock_ns += 16000000 - 1000;
+        outlier = nullptr;
+    }
+    __real__ZN4tomo16slowlog_completeERKNS_2OpE(op);
+}
 extern "C" int __real_clock_gettime(clockid_t, timespec*);
 extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* out) {
     if (!exact_clock_active || clock != CLOCK_MONOTONIC) return __real_clock_gettime(clock, out);
-    const uint64_t call = exact_clock_calls++;
-    exact_clock_ns += (call & 1) && ((call / 2) & 1) ? 16000000 : 1000;
+    ++exact_clock_calls;
+    exact_clock_ns += 1000;
     out->tv_sec = exact_clock_ns / 1000000000;
     out->tv_nsec = exact_clock_ns % 1000000000;
     return 0;
 }
 
 using namespace tomo;
-extern "C" void batch_split(void*, const Task*, uint32_t) asm(
-    "_ZN4tomo7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
-extern "C" void batch_fused(void*, const Task*, uint32_t) asm(
-    "_ZN4tomo7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
-
 namespace tomo {
 struct CoreConcurrencyTest {
     static void need(bool okay, const char* why) {
@@ -67,21 +71,21 @@ struct CoreConcurrencyTest {
         if constexpr (Fused)
             need(server.placement_.build_fused(server.topo_, placement.c_str()), "fused fixture");
         else
-            need(server.placement_.build_even(server.topo_, 6, 2), "split 6:2 fixture");
-        need(server.placement_.reserve_runtime_roles(8), "roles");
+            need(server.placement_.build_fused(server.topo_, nullptr), "split 6:2 fixture");
+        need(server.placement_.total_threads() == 8, "roles");
         Config config;
         config.databases = 1;
         config.shards = 16;
         config.save.clear();
-        config.key_lb = config.client_lb = config.flip_auto = 0;
-        config.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        config.key_lb = config.client_lb = 0;
+        config.thread_mode = ThreadMode::Fused;
         config.slowlog_log_slower_than = threshold;
         config.slowlog_max_len = 0;
         config.latency_tracking = tracking;
         need(server.init(config), "memory-only server");
         command_bind_server(&server);
         const uint32_t source = Fused ? 0 : 6, io = Fused ? 7 : 0;
-        auto owner = std::make_unique<ExLoopT<Fused>>();
+        auto owner = std::make_unique<ExLoop>();
         owner->srv_ = &server;
         owner->self_ = &server.thread(source);
         owner->cached_now_ms_ = now_realtime_ms();
@@ -138,7 +142,9 @@ struct CoreConcurrencyTest {
             }) == batch,
                  "all commands completed");
         };
-        auto entry = Fused ? batch_fused : batch_split;
+        auto entry = [](ExLoop* loop, const Task* tasks, uint32_t n) {
+            loop->exec_batch_prefetched<false>(tasks, n);
+        };
         for (unsigned warm = 0; warm < 4; ++warm) {
             prepare();
             entry(owner.get(), tasks, batch);
@@ -147,14 +153,26 @@ struct CoreConcurrencyTest {
         latency_tracking_reset();
         infofix_batch_locks = 0;
         prepare();
+        // Warm-up can be interrupted twice, opening a cost investigation that
+        // times every GET. The clock bound below is for a known ordinary batch.
+        if (auto* costs = server.reorder_learning()) {
+            auto& table = costs->workers[source].table;
+            const auto cell = cost::shape(client.rob().at(tasks[0].op_id));
+            need(cell < table.size, "GET cost history");
+            table.cells[cell] = {};
+            table.cells[cell].state = cost::State::Ordinary;
+        }
         exact_clock_ns = now_ns();
         exact_clock_calls = 0;
+        outlier = tracking ? &client.rob().at(tasks[batch / 2].op_id) : nullptr;
         exact_clock_active = true;
         entry(owner.get(), tasks, batch);
         exact_clock_active = false;
+        need(!outlier, "the timed GET reached its completion");
         finish();
-        need(exact_clock_calls == (tracking ? 2 * batch : 0),
-             "exact per-command clocks, zero clocks off");
+        // The batch itself and one command of it are timed for their cost: up to four reads.
+        need(exact_clock_calls - (tracking ? 2 * batch : 0) <= 4,
+             "exact per-command clocks, none of them with tracking off");
         const auto values = collect();
         uint64_t samples = 0;
         for (const auto& [id, histogram] : values) samples += histogram.calls;
@@ -166,9 +184,11 @@ struct CoreConcurrencyTest {
         if (tracking) {
             need(values.size() == 1, "GET histogram only");
             const auto& histogram = values.begin()->second;
-            need(histogram.bins[Histogram::index(1000)] == (batch + 1) / 2 &&
-                     histogram.bins[Histogram::index(16000000)] == batch / 2,
-                 "real batch preserves short commands and long outliers separately");
+            uint64_t brief = 0;
+            for (auto i = Histogram::index(1000); i <= Histogram::index(5000); ++i)
+                brief += histogram.bins[i];
+            need(histogram.bins[Histogram::index(16000000)] == 1 && brief == batch - 1,
+                 "real batch preserves short commands and a long outlier separately");
         }
         if (tracking && batch > 1) {
             // Model a batch selected by an owner that completes no commands.

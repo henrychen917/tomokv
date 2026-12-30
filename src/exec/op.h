@@ -32,6 +32,7 @@ enum class OpState : uint8_t {
     Issued = 1,   // shutdown drain sentinel; runtime dispatch does not store Issued
     Done = 2,     // worker finished; reply is complete and safe to read
     AofWait = 3,  // owner finished; persistence still owns the completion
+    Waits = 4,    // not finished: it waits for somebody else, and for long (ExLoop::tell_wait)
 };
 
 // Most commands are 2-3 arguments (GET k / SET k v / DEL k). Spill only for the multi-key forms.
@@ -39,7 +40,7 @@ inline constexpr uint32_t kInlineArgv = 8;
 
 // A GET reply for a 64-byte value is about 72 bytes, fitting the 96-byte inline buffer.
 // The inline capacity budgets room for direct-reply and borrowed-value descriptors within
-// the 384-byte Op stride. See docs/decisions/readability-a6.md for the footprint measurement.
+// the 384-byte Op stride.
 inline constexpr size_t kInlineReply = 96;
 
 // Coded replies carry a predetermined result or an executor-computed integer. For armed ROB
@@ -69,9 +70,35 @@ inline constexpr uint32_t kReplyCodeMax = 16;
 // pub/sub, script-escalation and persistence paths own their completion protocols until Done.
 // The connection owner acquires Done before retirement/reuse. Argument slices, direct buffers and
 // borrowed/tagged zc_ptr state must outlive their consumers; Op owns only its argv allocation and
-// SmallBuf. push_arg returns false on allocation failure; SmallBuf::grow does not check malloc's
-// result, so reply allocation failure is not handled. reset requires a reusable slot with all
+// SmallBuf. push_arg returns false on allocation failure. A failed reply stays marked through
+// the Done handoff to writeback. reset requires a reusable slot with all
 // external resources already released.
+class Op;
+
+// The bytes of a reply. Everybody may read them. Only the op itself writes them, for everyone else
+// through its Sink, which charges what it takes to the account of a connection with an output limit.
+// A writer that went past it put bytes on the wire that nobody had charged, and giving them back
+// stopped the server (audit NET.1). The compiler refuses such a writer now.
+class ReplyBytes : private SmallBuf<kInlineReply, true> {
+    using Buffer = SmallBuf<kInlineReply, true>;
+    friend class Op;
+
+public:
+    const char* data() const { return Buffer::data(); }
+    using Buffer::cap;
+    using Buffer::empty;
+    using Buffer::failed;
+    using Buffer::size;
+};
+template <class Bytes>
+concept WritableReply =
+    requires(Bytes& b) { b.append("x", size_t{1}); } ||
+    requires(Bytes& b) { b.reserve(size_t{1}); } || requires(Bytes& b) { b.advance(size_t{1}); } ||
+    requires(Bytes& b) { b.commit_raw(size_t{1}); } || requires(Bytes& b) { b.push_back('x'); } ||
+    requires(Bytes& b) { b.clear(); } || requires(Bytes& b) { *b.data() = 'x'; };
+static_assert(WritableReply<SmallBuf<kInlineReply, true>> && !WritableReply<ReplyBytes>,
+              "a reply is written through Op::sink() only");
+
 class alignas(64) Op {
 public:
     static constexpr int32_t kScatterStateMarker = -2;
@@ -81,6 +108,22 @@ public:
     // A scatter whose final RESP/code is already in this Op. Its state still needs the
     // ordinary IO retire hook, but WB can count the reply without walking the arena.
     static constexpr int32_t kScatterReplyMarker = -6;
+    // IO owns this KvObj until the remote SET handler detaches it or the post is abandoned.
+    static constexpr int32_t kPrebuiltSetMarker = kScatterReplyMarker - 1;
+    static_assert(kPrebuiltSetMarker < -1 && kPrebuiltSetMarker != kScatterStateMarker &&
+                  kPrebuiltSetMarker != kLocalXshardMarker &&
+                  kPrebuiltSetMarker != kBlockingStateMarker &&
+                  kPrebuiltSetMarker != kMultiStateMarker &&
+                  kPrebuiltSetMarker != kScatterReplyMarker);
+    bool has_prebuilt_set() const { return aside_ && zc_ptr && zc_shard == kPrebuiltSetMarker; }
+    void attach_prebuilt_set(const void* value) {
+        zc_ptr = static_cast<const char*>(value);
+        zc_len = 0;
+        zc_shard = kPrebuiltSetMarker;
+        aside_ = true;
+    }
+    // The parser left a state, a prepared value or a routing marker with this command.
+    bool has_attachment() const { return aside_ && (zc_ptr || local_xshard()); }
     Op() = default;
     ~Op() { std::free(argv_heap_); }
     Op(const Op&) = delete;
@@ -94,7 +137,7 @@ public:
     // benefit from it. Defaults to true so the heap child Ops in multi.inc, which call reset()
     // directly and are never acquired, keep the unconditional clear.
     template <bool Codes = true>
-    void reset(uint8_t route_flags = 0) {
+    [[gnu::always_inline]] void reset(uint8_t route_flags = 0) {
 #if TOMO_STRICT_BUILD
         ord_prev = UINT64_MAX;
         ord_x.store(0, std::memory_order_relaxed);
@@ -103,15 +146,20 @@ public:
         ord_gate_owners[0].store(0, std::memory_order_relaxed);
         ord_gate_owners[1].store(0, std::memory_order_relaxed);
 #endif
+        cost_width = 0;
+        aside_ = false;
         argc_ = 0;
         spec = nullptr;
         shard = -1;
-        read_cut_lo = 0;
         route_flags_ = route_flags;
+        // A parser retry can abandon a slot before publication. First, for the words below hold
+        // what is to go back.
+        if (auto* a = output_account()) a->give(take_receipt());
         if constexpr (Codes) {
             reply_code_ = 0;
             reply_ival_ = 0;
         }
+        output_bound_ = false;
         reply.clear();
         direct = nullptr;
         direct_cap = direct_len = 0;
@@ -123,12 +171,10 @@ public:
         state.store(OpState::Free, std::memory_order_relaxed);
     }
 
-    // Bit 7 overlaps Client::kBlocked; connection bit 6 is unused. The armed coarse parser
-    // clears both read-local classification bits before classifying the slot; ordinary ROB
-    // acquisition uses reset() without this read-local flag sanitization.
-    void reset_read_local(uint8_t route_flags = 0) {
-        reset<true>(static_cast<uint8_t>(
-            route_flags & static_cast<uint8_t>(~(kReadLocal | kReadLocalPreciseWrite))));
+    // Bit 7 belongs to Client::kBlocked and bit 6 is reserved for local reads.
+    [[gnu::always_inline]] void reset_read_local(uint8_t route_flags = 0) {
+        reset<true>(static_cast<uint8_t>(route_flags &
+                                         static_cast<uint8_t>(~(kReadLocal | kClientBlocked))));
     }
 
     bool push_arg(Slice s) {
@@ -151,6 +197,11 @@ public:
         return true;
     }
 
+    // The IO parser alone reallocates a public slot's argv. Inline RESP
+    // decoding can put the decoded bytes after the Slice array in this block.
+    size_t argument_allocation() const {
+        return argv_heap_ ? output_limit::allocated(argv_heap_) : 0;
+    }
     size_t retained_heap_bytes() const {
         return (reply.cap() > kInlineReply ? reply.cap() : 0) + argv_cap_ * sizeof(Slice);
     }
@@ -160,16 +211,14 @@ public:
         __builtin_prefetch(&argv_inline_[1], 0, 3);
     }
     Slice arg(uint32_t i) const { return argv_heap_ ? argv_heap_[i] : argv_inline_[i]; }
-#if TOMO_STRICT_BUILD
     // STRICT10EFF item 1 (strict weave warm): where argument slot i lives (a prefetch target only).
     const void* arg_slot(uint32_t i) const {
         return argv_heap_ ? static_cast<const void*>(argv_heap_ + i)
                           : static_cast<const void*>(argv_inline_ + i);
     }
     const void* arg_slots() const { return arg_slot(0); }
-#endif
     __attribute__((always_inline)) Slice cmd_name() const { return argc_ ? arg(0) : Slice{}; }
-    Slice key() const {
+    [[gnu::always_inline]] Slice key() const {
         return argc_ > 1 ? arg(1) : Slice{};
     }  // point-key accessor; routed subcommands may differ
 
@@ -209,24 +258,35 @@ public:
     const CommandSpec* spec = nullptr;
     int32_t shard = -1;  // resolved by the router before publishing
 
-    // IO stamps read-only operations at prepare so GET and multi-key reads on one connection
-    // use cuts in program order. Sampling a plain read only at execution could make an earlier
-    // GET newer than a following MGET pinned before a foreign commit. Writes use the newest
-    // view because a stale update base can lose an intervening write.
-    //
-    // Only the low 32 bits are kept, filling the four-byte alignment hole after shard within
-    // the fixed 384-byte Op. read_cut() reconstructs the
-    // most recent congruent sequence at/before now; exact reconstruction requires less than
-    // 2^32 intervening commits. This helper does not enforce that age bound or saturate older
-    // stamps. A bound over the full dispatch-to-execution lifetime is not established here.
-    uint32_t read_cut_lo = 0;
+    // THE LINES OF A SLOT. A command's lines go from the parser's core to the owner's and back, so
+    // a plain command should use few. The first has what each side needs of every command: what to
+    // run, its completion, and the head of the reply. The second takes the rest of a short value
+    // (written by the owner), the fourth the arguments (written by the parser). The third has what
+    // few commands need. It stays with the connection's worker, which resets it at no cost, unless
+    // `aside_` tells the owner that there is something for it.
+
+    // The integer that goes with ReplyCode::Int -- a value the executor computed, not a format.
+    // Integers outside the int32 range use byte replies, preserving the numeric result without
+    // growing Op.
+    int32_t reply_ival_ = 0;
     uint64_t hash = 0;  // computed once by IO, reused by the worker
 
-    // Offset into the connection's read buffer where this op's arguments begin. Because the ROB
-    // retires strictly in order, the oldest live op's rbuf_off is the low-water mark below which
-    // every byte is dead — that is how the read buffer gets compacted without refcounting the
-    // Slices that point into it.
-    uint32_t rbuf_off = 0;
+    // The mutable field accessed concurrently. Release Done (or AofWait) publishes every
+    // write the completer made to this Op, including flags/descriptors, before an acquiring
+    // observer; IO must acquire Done before retirement.
+    std::atomic<OpState> state{OpState::Free};
+    uint8_t physical_db = 0;   // immutable routing namespace for this operation
+    uint8_t secondary_db = 0;  // COPY/MOVE destination, captured with physical_db
+    uint8_t target_db = 0;     // destination's logical name
+
+    // A script names no second database, so its Op carries the ACL slot of its caller there: the
+    // commands it runs at the owner answer to that user's rules. The slot is as wide as
+    // kAclMaxUsers needs.
+    void set_script_user(uint32_t user) {
+        secondary_db = static_cast<uint8_t>(user);
+        target_db = static_cast<uint8_t>(user >> 8);
+    }
+    uint32_t script_user() const { return secondary_db | uint32_t{target_db} << 8; }
 
     // IO knows whether this command was issued behind an unfinished cross-shard atomic group on
     // the same connection. Capture that fact before publish so executors can skip the owner-local
@@ -252,37 +312,30 @@ public:
     // unstamped operation therefore uses the newest view after reset() copies those flags.
     void set_read_cut(uint64_t cut) {
         read_cut_lo = static_cast<uint32_t>(cut);
+        read_cut_hi = static_cast<uint32_t>(cut >> 32);
         route_flags_ |= kReadCut;
     }
     bool has_read_cut() const { return route_flags_ & kReadCut; }
-    // `now` must be a sequence value observed no earlier than the stamp, which every caller has
-    // because commit sequences only move forward and the stamp happened on this connection's IO
-    // thread before dispatch.
-    uint64_t read_cut(uint64_t now) const {
+    // Only valid on a stamped Op. reset clears kReadCut on slot reuse.
+    uint64_t read_cut([[maybe_unused]] uint64_t now) const {
 #if TOMO_STRICT_BUILD && !defined(TOMO_STRICT3_READ_PUBLICATION_CUT)
         // MODEL-1: the stamp retains history; it is not the strict read view.
         // Same-key owner FIFO supplies coherence, including after a bundle retry.
         return now;
 #else
-        uint64_t cut = (now & ~uint64_t{0xFFFFFFFF}) | read_cut_lo;
-        if (cut > now) cut -= uint64_t{1} << 32;
-        return cut;
+        return (uint64_t{read_cut_hi} << 32) | read_cut_lo;
 #endif
     }
     // Fused read-local bookkeeping uses bit 6, cleared by reset_read_local() above.
     void mark_read_local() { route_flags_ |= kReadLocal; }
     bool read_local() const { return route_flags_ & kReadLocal; }
-    // A precise write promises that it cannot mutate outside its declared point/keyset. If an
-    // evicting maxmemory policy becomes live after IO made that classification, the owner uses
-    // this immutable stamp to suspend eviction for this operation. Bit 7 is Client's blocked
-    // flag; reset_read_local() masks the captured connection value before armed code reuses it.
-    void mark_read_local_precise_write() { route_flags_ |= kReadLocalPreciseWrite; }
-    bool read_local_precise_write() const { return route_flags_ & kReadLocalPreciseWrite; }
     uint8_t route_flags_ = 0;
 
     // The code shares the four-byte flag region before pointer-aligned SmallBuf, within the
     // 384-byte stride. Nonzero selects a reply the connection owner formats at retirement.
-    uint8_t reply_code_ = 0;
+    uint8_t reply_code_ : 7 = 0;
+    // The third line has something for the owner: a direct region, a prepared value or a state.
+    bool aside_ : 1 = false;
 
     // WHO MAY CARRY A CODE. Only an Op the ROB handed out, because only those retire through
     // WbEngine::serve, which is the one place that knows how to turn a code back into bytes.
@@ -295,10 +348,39 @@ public:
     // must not touch the arming. Rob::acquire<true>() and acquire_read_local() arm on every
     // acquisition; acquire<false>() leaves split slots unarmed. A borrowed-MGET splice
     // disarms its Op for the rest of that operation.
-    uint8_t reply_code_ok_ = 0;
+    uint8_t reply_code_ok_ : 1 = 0;
+    bool output_bound_ : 1 = false;
+    // Argument bit length + 1, zero for unstamped internal Ops (cost::stamped). The owner asks for
+    // it before anything else, so it lies in the line the owner needs first, and not beside the
+    // sender's reply groups, which are written again after the command has been posted.
+    uint8_t cost_width : 6 = 0;
+    // The lines an owner uses of a plain command: the first and the arguments.
+    [[gnu::always_inline]] void warm_for_owner(bool shared) const {
+        // Every fragment consults the same verb and shape. Only the last
+        // completion publishes the command, so keep this line shared.
+        if (shared)
+            __builtin_prefetch(this, 0, 3);
+        else
+            __builtin_prefetch(this, 1, 3);
+        __builtin_prefetch(&argc_, 0, 3);
+    }
+    // The lines a parser writes. The owner of the last command in this slot has read them, so the
+    // first write takes them back from another core, and the first read after it waits for that.
+    [[gnu::always_inline]] void warm_for_parser() const {
+        __builtin_prefetch(this, 1, 3);
+        __builtin_prefetch(&argc_, 1, 3);
+    }
+    // A short value lies in the slot's second line: an owner writes it, the sender reads it.
+    [[gnu::always_inline]] void warm_value_to_write() const {
+        __builtin_prefetch(reinterpret_cast<const char*>(this) + 64, 1, 3);
+    }
+    [[gnu::always_inline]] void warm_reply_to_read() const {
+        __builtin_prefetch(this, 0, 3);
+        __builtin_prefetch(reinterpret_cast<const char*>(this) + 64, 0, 3);
+    }
     uint8_t db = 0;  // logical database captured at parse time
 
-    SmallBuf<kInlineReply> reply;  // worker writes RESP here (the spill/general sink)
+    ReplyBytes reply;  // worker writes RESP here through sink() (the spill/general sink)
 
     // DIRECT REPLY (owner's c->buf trick, both postures). When io dispatches an op that is the ROB
     // HEAD of a connection with an EMPTY fill buffer, it points `direct` at that buffer's storage.
@@ -313,6 +395,56 @@ public:
     char* direct = nullptr;
     uint32_t direct_cap = 0;
     uint32_t direct_len = 0;
+    void arm_direct(char* region, size_t capacity) {
+        direct = region;
+        direct_cap = static_cast<uint32_t>(std::min<size_t>(UINT32_MAX, capacity));
+        aside_ = true;
+    }
+    // The command does not go out now, and gets no region. A bound op has none: there the words
+    // hold its account and its receipt.
+    void disarm_direct() {
+        if (output_bound_) return;
+        direct = nullptr;
+        direct_len = direct_cap = 0;
+    }
+
+    // Tag the pointer explicitly. A direct prefix may have no writable
+    // capacity left, and must remain readable through spill transfer.
+    // A finite sink borrows the connection's debit until Done is consumed.
+    void bind_output(output_limit::Account& a) {
+        direct = reinterpret_cast<char*>(&a);
+        output_bound_ = true;
+        reply_code_ok_ = 0;
+        set_receipt(0);
+    }
+    output_limit::Account* output_account() const {
+        return output_bound_ ? reinterpret_cast<output_limit::Account*>(direct) : nullptr;
+    }
+    // The IO owner takes over existing charges without freeing headroom
+    // between the worker handoff and the final staging reconciliation.
+    void finish_output() {
+        if (auto* a = output_account()) {
+            a->settled += take_receipt();
+            direct = nullptr;
+            output_bound_ = false;
+        }
+    }
+    // The connection has staged what was written so far, and the same command goes on writing.
+    void reply_staged() {
+        if (auto* a = output_account()) a->settled += take_receipt();
+        direct_len = 0;
+        reply.clear();
+    }
+    // The reply cannot be told. Its connection closes when the reply's turn comes.
+    void fail_reply() { reply.fail(); }
+    // The block of a large reply changes hands instead of being copied. `take(block)` says whether
+    // it did.
+    template <class Take>
+    bool hand_over_block(Take&& take) {
+        if (!take(reply.Buffer::data())) return false;
+        reply.disown_heap();
+        return true;
+    }
 
     // A borrowed GET value is published with Done exactly like reply bytes. The pointer names
     // FlatStore-owned memory; the shard id is the return address for the eventual io->ex release.
@@ -321,13 +453,15 @@ public:
     uint32_t zc_len = 0;
     int32_t zc_shard = -1;
 
-    // The mutable field accessed concurrently. Release Done (or AofWait) publishes every
-    // write the completer made to this Op, including flags/descriptors, before an acquiring
-    // observer; IO must acquire Done before retirement.
-    std::atomic<OpState> state{OpState::Free};
-    uint8_t physical_db = 0;   // immutable routing namespace for this operation
-    uint8_t secondary_db = 0;  // COPY/MOVE destination, captured with physical_db
-    uint8_t target_db = 0;     // destination's logical name
+    // IO stamps read-only operations at prepare so GET and multi-key reads on one connection
+    // use cuts in program order. Sampling a plain read only at execution could make an earlier
+    // GET newer than a following MGET pinned before a foreign commit. Writes use the newest
+    // view because a stale update base can lose an intervening write.
+    //
+    // A 64-slot ROB bounds one connection's outstanding operations, not the number of foreign
+    // commits while a read is queued. An owner asks for the cut only while versions are kept.
+    uint32_t read_cut_lo = 0;
+    uint32_t read_cut_hi = 0;
 
     void set_arg_namespace(uint32_t i, uint8_t ns) {
         (argv_heap_ ? argv_heap_[i] : argv_inline_[i]).set_namespace(ns);
@@ -335,11 +469,6 @@ public:
     void replace_arg(uint32_t i, Slice value) {
         (argv_heap_ ? argv_heap_[i] : argv_inline_[i]) = value;
     }
-
-    // The integer that goes with ReplyCode::Int -- a value the executor computed, not a format.
-    // It occupies the four-byte-aligned field at 188 before the argv header at 192. Integers
-    // outside the int32 range use byte replies, preserving the numeric result without growing Op.
-    int32_t reply_ival_ = 0;
 
     // Contract: a handler's temporary, non-owning view of one Op; the caller exclusively owns
     // reply construction. reserve/advance must stay paired on this Sink and within reserved
@@ -349,15 +478,19 @@ public:
     class Sink {
     public:
         explicit Sink(Op& o) : op_(o) {}
-        char* reserve(size_t n) {
-            if (op_.direct && op_.reply.empty() && op_.direct_len + n <= op_.direct_cap) {
+        bool bounded() const { return op_.output_account() != nullptr; }
+        [[gnu::always_inline]] char* reserve(size_t n) {
+            if (bounded()) [[unlikely]]
+                return reserve_limited(n);
+            if (op_.aside_ && op_.direct && op_.reply.empty() && !op_.reply.failed() &&
+                n <= op_.direct_cap - op_.direct_len) {
                 last_direct_ = true;
                 return op_.direct + op_.direct_len;
             }
             last_direct_ = false;
             return op_.reply.reserve(n);
         }
-        void advance(size_t n) {
+        [[gnu::always_inline]] void advance(size_t n) {
             if (last_direct_)
                 op_.direct_len += static_cast<uint32_t>(n);
             else
@@ -368,9 +501,11 @@ public:
         // connection's direct region or op.reply's storage, and neither can alias a handler's
         // source bytes, so the no-overlap contract holds. Small runtime copies use bytes_copy;
         // larger copies use memcpy. Fixed replies take the array overload below. The archived
-        // instruction-count comparison is in docs/decisions/readability-a6.md.
+        // instruction counts were compared for this layout.
         void append(const char* s, size_t n) {
             char* p = reserve(n);
+            if (!p) [[unlikely]]
+                return;
             if (__builtin_expect(n > kInlineByteCopyMax, false))
                 std::memcpy(p, s, n);
             else
@@ -386,14 +521,23 @@ public:
             static_assert(N >= 1, "append() takes a string literal");
             if constexpr (N - 1 <= kInlineLiteralMax) {
                 char* p = reserve(N - 1);
+                if (!p) [[unlikely]]
+                    return;
                 __builtin_memcpy(p, lit, N - 1);
                 advance(N - 1);
             } else {
                 append(static_cast<const char*>(lit), N - 1);
             }
         }
+        // About n bytes will follow (SmallBuf::expect). Where the output of a client is limited, its reply
+        // is charged, and refused, as it grows.
+        void expect(size_t n) {
+            if (!bounded()) op_.reply.expect(n);
+        }
         void push_back(char ch) {
             char* p = reserve(1);
+            if (!p) [[unlikely]]
+                return;
             *p = ch;
             advance(1);
         }
@@ -415,16 +559,37 @@ public:
             // it with the unlikely nonempty test would bias all modes toward
             // the same answer. Keep the layout/branch decision in the decision log.
             if (!op_.reply_code_ok_) return false;
-            if (__builtin_expect(op_.reply_code_ != 0 || op_.direct_len != 0 || !op_.reply.empty(),
+            if (__builtin_expect(op_.reply_code_ != 0 || (op_.aside_ && op_.direct_len != 0) ||
+                                     !op_.reply.empty(),
                                  false))
                 return false;
             op_.reply_code_ = static_cast<uint8_t>(c);
             op_.reply_ival_ = v;
-            op_.direct = nullptr;
+            if (op_.aside_) op_.direct = nullptr;
             return true;
         }
 
     private:
+        [[gnu::noinline]] char* reserve_limited(size_t n) {
+            last_direct_ = false;
+            if (op_.reply.failed()) return nullptr;
+            // A skipped reply has no wire charge. It still uses physical
+            // credit if its builder needs storage.
+            auto& a = *op_.output_account();
+            if (op_.reply_skip() && op_.reply.empty()) {
+                a.give(op_.take_receipt());
+                op_.direct = nullptr;
+                op_.output_bound_ = false;
+                return op_.reply.reserve(n);
+            }
+            if (!a.take(n)) {
+                op_.reply.fail();
+                return nullptr;
+            }
+            // Whatever is written of it, and whether it finds storage: this was taken.
+            op_.set_receipt(op_.receipt() + n);
+            return op_.reply.reserve(n, a.hard.load(std::memory_order_relaxed));
+        }
         Op& op_;
         bool last_direct_ = false;
     };
@@ -440,6 +605,7 @@ public:
     // place must drop the code too, or the discarded reply survives as five bytes the handler
     // no longer believes it wrote. One method so a future reset site cannot forget the field.
     void clear_reply() {
+        if (auto* a = output_account()) a->give(take_receipt());
         reply.clear();
         direct_len = 0;
         reply_code_ = 0;
@@ -458,6 +624,7 @@ public:
         zc_ptr = reinterpret_cast<const char*>(state_);
         zc_len = 0;
         zc_shard = kScatterStateMarker;
+        aside_ = true;
     }
     void detach_scatter_state() {
         zc_ptr = nullptr;
@@ -466,14 +633,16 @@ public:
     }
     void mark_local_xshard() {
         zc_ptr = nullptr;
-        zc_len = 0;  // snapshot write-gate cursor
+        zc_len = 0;  // the key that the gate of a save asks first
         zc_shard = kLocalXshardMarker;
+        aside_ = true;
     }
     bool local_xshard() const { return zc_shard == kLocalXshardMarker; }
     void attach_multi_state(void* state_) {
         zc_ptr = static_cast<const char*>(state_);
         zc_len = 0;
         zc_shard = kMultiStateMarker;
+        aside_ = true;
     }
     bool has_multi_state() const { return zc_ptr != nullptr && zc_shard == kMultiStateMarker; }
     void* multi_state() const { return has_multi_state() ? const_cast<char*>(zc_ptr) : nullptr; }
@@ -489,6 +658,7 @@ public:
         zc_ptr = reinterpret_cast<const char*>(state_);
         zc_len = 0;
         zc_shard = kBlockingStateMarker;
+        aside_ = true;
     }
     void detach_blocking_state() {
         zc_ptr = nullptr;
@@ -507,6 +677,7 @@ public:
         zc_ptr = static_cast<const char*>(state_);
         zc_len = 0;
         if (!local_xshard()) zc_shard = -1;
+        aside_ = true;
     }
     void detach_notify_state() {
         zc_ptr = nullptr;
@@ -516,6 +687,20 @@ public:
     void* notify_state() const { return has_notify_state() ? const_cast<char*>(zc_ptr) : nullptr; }
 
 private:
+    // What the sink took from the account for this reply so far. A bound reply has no direct region
+    // and no code; the words of those two hold it.
+    uint64_t receipt() const {
+        return uint64_t{static_cast<uint32_t>(reply_ival_)} << 32 | direct_cap;
+    }
+    void set_receipt(uint64_t n) {
+        direct_cap = static_cast<uint32_t>(n);
+        reply_ival_ = static_cast<int32_t>(static_cast<uint32_t>(n >> 32));
+    }
+    uint64_t take_receipt() {
+        const uint64_t n = receipt();
+        set_receipt(0);
+        return n;
+    }
     // The cold inline decoder stores Slices and their decoded bytes in one malloc block
     // at argv_heap_; shrink() and ~Op release both with the single argv free.
     friend struct RespInlineDecoder;
@@ -526,7 +711,7 @@ private:
     static constexpr uint8_t kNoTouch = 1u << 4;
     static constexpr uint8_t kReadCut = 1u << 5;
     static constexpr uint8_t kReadLocal = 1u << 6;
-    static constexpr uint8_t kReadLocalPreciseWrite = 1u << 7;
+    static constexpr uint8_t kClientBlocked = 1u << 7;
     // The hot pair is argc_ (reset/incremented by parsing, checked by execution) and argv_heap_
     // (tested by push_arg, every arg access, and oversized at retirement even when it is null).
     // The 16-byte argv header sits beside the first argument slots. At a 64-aligned base a GET's
@@ -539,19 +724,13 @@ private:
     Slice argv_inline_[kInlineArgv];
 
 public:
-    // IO-only metadata in the former 48-byte tail padding (336..383). Stamped
-    // from the already sampled IO pass clock before publication, including local
-    // and scatter dispatch. Owners neither read nor write these fields. Reparse
-    // overwrites them; reset() on owner-side child Ops deliberately leaves them alone.
-    union {
-        uint64_t wb_dispatch_us = 0;  // policies 0/1, unchanged
-        uint64_t wb_owners_lo;       // policy 2, IO-owned routing snapshot
-    };
-    bool wb_latency_sample = false;  // consume at most once, after acquiring Done
-    uint8_t wb_class = 3;  // IO snapshot, independent of owner-mutated spec/retire hooks
+    // IO-owned routing snapshot. No owner reads this line.
+    uint64_t wb_owners_lo = 0;
+    uint8_t reserved_width_ = 0;
+    uint8_t wb_class = 3;       // IO snapshot, independent of owner-mutated spec/retire hooks
     uint16_t wb_group_end = 0;  // low 16 bits of the exclusive IF/ID group end
     bool wb_group_valid = false;
-    uint8_t wb_key_range = 0;  // first:2, step:2, last:4 (0 last = argc-1)
+    uint8_t wb_key_range = 0;          // first:2, step:2, last:4 (0 last = argc-1)
     uint16_t wb_route_shard = 0x7fff;  // low 15 bits: shard/unset; high bit: IO-attached scatter
     // Policy 2's connection cache lives in its current ROB head. The full head
     // generation validates it across retirement, slot reuse and connection moves.
@@ -578,7 +757,7 @@ public:
 #if TOMO_STRICT_BUILD
     // UINT64_MAX is none: ROB ids start at zero and slots wrap independently.
     alignas(64) uint64_t ord_prev = UINT64_MAX;
-    std::atomic<uint64_t> ord_x{0}; // fragments can draw concurrently on different owners
+    std::atomic<uint64_t> ord_x{0};  // fragments can draw concurrently on different owners
     uint32_t ord_dispatch_us = 0;
     uint8_t ord_flags = 0;
     // IO initializes; owners record their own gate passage atomically. In
@@ -586,16 +765,22 @@ public:
     std::atomic<uint64_t> ord_gate_owners[2]{};
     void ord_record_x(uint64_t ticket) {
         uint64_t old = ord_x.load(std::memory_order_relaxed);
-        while (old < ticket && !ord_x.compare_exchange_weak(
-            old, ticket, std::memory_order_relaxed)) {}
+        while (old < ticket &&
+               !ord_x.compare_exchange_weak(old, ticket, std::memory_order_relaxed)) {
+        }
     }
 #endif
-
 };
 
 // Layout contract: the ROB uses a 64-aligned, 384-byte Op stride. New fields must fit that budget.
-// Historical footprint evidence is archived in docs/decisions/readability-a6.md.
+// Keep the operation stride fixed across builds.
 static_assert(alignof(Op) == 64, "Op must keep neighbouring ROB slots on separate cache lines");
+static_assert(offsetof(Op, state) < 64 && offsetof(Op, reply_ival_) < 64 &&
+                  offsetof(Op, reply) < 64,
+              "the first line holds what every command needs");
+static_assert(offsetof(Op, direct) / 64 == 2 && offsetof(Op, zc_shard) / 64 == 2 &&
+                  offsetof(Op, read_cut_hi) / 64 == 2,
+              "the third line holds what few need");
 #if TOMO_STRICT_BUILD
 static_assert(sizeof(Op) == 448, "strict Op is exactly seven cache lines");
 static_assert(offsetof(Op, ord_prev) == 384 && offsetof(Op, ord_x) == 392);

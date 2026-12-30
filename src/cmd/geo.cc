@@ -2,6 +2,7 @@
 //
 // Coordinates use the public 52-bit geohash scheme (26 longitude bits interleaved with 26
 // latitude bits). All key access stays on the shard owner through the narrow t_zset.h bridge.
+#include "long_reply.h"
 #include "geo.h"
 
 #include "blocking.h"
@@ -31,7 +32,7 @@ namespace {
 constexpr double kLatitudeMax = 85.05112878;
 constexpr double kEarthRadiusMeters = 6372797.560856;
 constexpr double kPi = 3.141592653589793238462643383279502884;
-constexpr uint64_t kAxisCells = uint64_t{1} << 26;
+constexpr uint8_t kAxisBits = 26;
 
 enum class GeoShape : uint8_t { Radius, Box };
 enum class GeoOrder : uint8_t { None, Asc, Desc };
@@ -113,43 +114,9 @@ void reply_invalid_coordinates(Op& op, double longitude, double latitude) {
     reply_err(op.sink(), error.c_str());
 }
 
-uint64_t spread26(uint32_t value) {
-    uint64_t result = 0;
-    for (int bit = 25; bit >= 0; bit--) result = (result << 2) | ((value >> bit) & 1u);
-    return result;
-}
-
-uint64_t geo_encode(double longitude, double latitude) {
-    const double lon_scaled = (longitude + 180.0) / 360.0 * static_cast<double>(kAxisCells);
-    const double lat_scaled =
-        (latitude + kLatitudeMax) / (2.0 * kLatitudeMax) * static_cast<double>(kAxisCells);
-    const uint32_t lon = static_cast<uint32_t>(std::min<double>(lon_scaled, kAxisCells - 1));
-    const uint32_t lat = static_cast<uint32_t>(std::min<double>(lat_scaled, kAxisCells - 1));
-    return (spread26(lon) << 1) | spread26(lat);
-}
-
-void geo_decode(double stored_score, double& longitude, double& latitude) {
-    const uint64_t hash = static_cast<uint64_t>(stored_score);
-    uint32_t lon = 0, lat = 0;
-    for (uint32_t bit = 0; bit < 26; bit++) {
-        lat |= static_cast<uint32_t>((hash >> (bit * 2)) & 1u) << bit;
-        lon |= static_cast<uint32_t>((hash >> (bit * 2 + 1)) & 1u) << bit;
-    }
-    const double lon_low =
-        -180.0 + static_cast<double>(lon) * 360.0 / static_cast<double>(kAxisCells);
-    const double lon_high =
-        -180.0 + static_cast<double>(lon + 1) * 360.0 / static_cast<double>(kAxisCells);
-    const double lat_low = -kLatitudeMax + static_cast<double>(lat) * (2.0 * kLatitudeMax) /
-                                               static_cast<double>(kAxisCells);
-    const double lat_high = -kLatitudeMax + static_cast<double>(lat + 1) * (2.0 * kLatitudeMax) /
-                                                static_cast<double>(kAxisCells);
-    longitude = (lon_low + lon_high) * 0.5;
-    latitude = (lat_low + lat_high) * 0.5;
-}
-
 double radians(double degrees) { return degrees * (kPi / 180.0); }
 
-// Faithful Redis 7.4 geohash search cover and predicates (CD5.1).
+// Faithful Redis 7.4 geohash search cover and predicates.
 // Only the shape adapter and interval container are TomoKV-specific. Keep the
 // north/south/east/west order: COUNT ANY observes the traversal order.
 /*
@@ -345,6 +312,29 @@ int geohashDecode(const GeoHashRange long_range, const GeoHashRange lat_range,
     return 1;
 }
 
+// Inclusive upper endpoints scale to 2^26. Keep that extra bit when
+// interleaving, just as the search cover does. Zset storage rounds to double.
+uint64_t geo_encode(double longitude, double latitude, double latitude_limit = kLatitudeMax) {
+    const GeoHashRange lon{-180.0, 180.0}, lat{-latitude_limit, latitude_limit};
+    GeoHashBits hash{};
+    geohashEncode(&lon, &lat, longitude, latitude, kAxisBits, &hash);
+    return hash.bits;
+}
+
+bool geo_decode(double score, double& longitude, double& latitude) {
+    // A GEO key can contain arbitrary ZADD scores. Check the conversion domain
+    // before the unsigned cast, including for imported scores and FROMMEMBER.
+    if (!(score >= 0 && score < static_cast<double>(UINT64_MAX))) return false;
+    GeoHashRange lon, lat;
+    geohashGetCoordRange(&lon, &lat);
+    GeoHashArea cell;
+    if (!geohashDecode(lon, lat, {static_cast<uint64_t>(score), kAxisBits}, &cell)) return false;
+    // At the upper endpoints the cell extends outside the legal coordinate range.
+    longitude = std::clamp((cell.longitude.min + cell.longitude.max) * 0.5, lon.min, lon.max);
+    latitude = std::clamp((cell.latitude.min + cell.latitude.max) * 0.5, lat.min, lat.max);
+    return true;
+}
+
 static void geohash_move_x(GeoHashBits* hash, int8_t d) {
     if (d == 0) return;
 
@@ -417,7 +407,7 @@ void geohashNeighbors(const GeoHashBits* hash, GeoHashNeighbors* neighbors) {
 }
 
 uint8_t geohashEstimateStepsByRadius(double range_meters, double lat) {
-    if (range_meters == 0) return 26;
+    if (range_meters == 0) return kAxisBits;
     int step = 1;
     while (range_meters < MERCATOR_MAX) {
         range_meters *= 2;
@@ -435,7 +425,7 @@ uint8_t geohashEstimateStepsByRadius(double range_meters, double lat) {
 
     /* Frame to valid range. */
     if (step < 1) step = 1;
-    if (step > 26) step = 26;
+    if (step > kAxisBits) step = kAxisBits;
     return step;
 }
 
@@ -632,7 +622,7 @@ std::vector<ScoreInterval> geo_neighbor_intervals(const GeoSearchOptions& option
         if (last_processed && hash.bits == neighbors[last_processed].bits &&
             hash.step == neighbors[last_processed].step)
             continue;
-        const unsigned shift = 52 - hash.step * 2;
+        const unsigned shift = (kAxisBits - hash.step) * 2;
         intervals.push_back({hash.bits << shift, (hash.bits + 1) << shift});
         last_processed = i;
     }
@@ -641,7 +631,24 @@ std::vector<ScoreInterval> geo_neighbor_intervals(const GeoSearchOptions& option
 
 // Validation runs only after the source lookup (including for STORE's gathered image).
 // Redis resolves members while walking options, so a later malformed shape cannot mask it.
-bool parse_search(Op& op, GeoSearchOptions& options, const std::vector<ZsetEntry>& source) {
+// Where a search looks up a member that names its centre: the rows of a small set, or an expanded set
+// itself, which is not copied for that.
+struct GeoSource {
+    const std::vector<ZsetEntry>* rows = nullptr;
+    KvObj* object = nullptr;
+    bool empty() const { return !object && rows->empty(); }
+    bool score(Slice name, double& out) const {
+        if (object) return zset_member_score(object, name, out);
+        for (const ZsetEntry& e : *rows)
+            if (Slice(e.member.data(), static_cast<uint32_t>(e.member.size())) == name) {
+                out = e.score;
+                return true;
+            }
+        return false;
+    }
+};
+
+bool parse_search(Op& op, GeoSearchOptions& options, const GeoSource& source) {
     const bool search_store = op.cmd_name().eq_icase("geosearchstore");
     const bool search = op.cmd_name().eq_icase("geosearch") || search_store;
     const bool by_member = op.cmd_name().eq_icase("georadiusbymember") ||
@@ -666,16 +673,12 @@ bool parse_search(Op& op, GeoSearchOptions& options, const std::vector<ZsetEntry
     };
     auto member = [&](uint32_t arg) {
         if (source.empty()) return true;
-        const Slice name = op.arg(arg);
-        auto it = std::find_if(source.begin(), source.end(), [&](const ZsetEntry& e) {
-            return Slice(e.member.data(), e.member.size()) == name;
-        });
-        if (it == source.end() || !std::isfinite(it->score) || it->score < 0 ||
-            it->score >= static_cast<double>(uint64_t{1} << 52)) {
+        double score = 0;
+        if (!source.score(op.arg(arg), score) ||
+            !geo_decode(score, options.longitude, options.latitude)) {
             reply_err(op.sink(), "ERR could not decode requested zset member");
             return false;
         }
-        geo_decode(it->score, options.longitude, options.latitude);
         return true;
     };
     auto radius = [&](uint32_t arg) {
@@ -803,6 +806,19 @@ bool parse_search(Op& op, GeoSearchOptions& options, const std::vector<ZsetEntry
     return true;
 }
 
+// One candidate against the shape of the search: false if it is outside or no position at all.
+bool geo_inside(const GeoSearchOptions& options, double center_lon, double center_lat, double score,
+                double& longitude, double& latitude, double& distance) {
+    if (!geo_decode(score, longitude, latitude)) return false;
+    distance = 0;
+    return options.shape == GeoShape::Radius
+               ? geohashGetDistanceIfInRadius(center_lon, center_lat, longitude, latitude,
+                                              options.radius * options.unit_m, &distance)
+               : geohashGetDistanceIfInRectangle(options.width * options.unit_m,
+                                                 options.height * options.unit_m, center_lon,
+                                                 center_lat, longitude, latitude, &distance);
+}
+
 GeoBuildResult run_search(const GeoSearchOptions& options, const std::vector<ZsetEntry>& source,
                           std::vector<GeoResult>& output) {
     output.clear();
@@ -815,15 +831,12 @@ GeoBuildResult run_search(const GeoSearchOptions& options, const std::vector<Zse
                    (!options.member.n ||
                     !std::memcmp(entry.member.data(), options.member.p, options.member.n));
         });
-        if (found == source.end()) return GeoBuildResult::MissingMember;
-        geo_decode(found->score, center_lon, center_lat);
+        if (found == source.end() || !geo_decode(found->score, center_lon, center_lat))
+            return GeoBuildResult::MissingMember;
     }
     try {
         const std::vector<ScoreInterval> intervals =
             geo_neighbor_intervals(options, center_lon, center_lat);
-        const double radius_m = options.radius * options.unit_m;
-        const double width_m = options.width * options.unit_m;
-        const double height_m = options.height * options.unit_m;
         output.reserve(source.size());
         bool early = false;
         for (const ScoreInterval& interval : intervals) {
@@ -833,20 +846,9 @@ GeoBuildResult run_search(const GeoSearchOptions& options, const std::vector<Zse
                                           });
             for (; entry != source.end() && entry->score < static_cast<double>(interval.last);
                  ++entry) {
-                // A GEO key is an ordinary zset. Reject scores outside the 52-bit
-                // domain before decoding; casting negative/huge doubles also breaks
-                // lower_bound's ordering and can hide every valid member (CD5.2).
-                if (!(entry->score >= 0 && entry->score < double(uint64_t{1} << 52))) continue;
-                double longitude = 0, latitude = 0;
-                geo_decode(entry->score, longitude, latitude);
-                double distance = 0;
-                const bool inside =
-                    options.shape == GeoShape::Radius
-                        ? geohashGetDistanceIfInRadius(center_lon, center_lat, longitude, latitude,
-                                                       radius_m, &distance)
-                        : geohashGetDistanceIfInRectangle(width_m, height_m, center_lon, center_lat,
-                                                          longitude, latitude, &distance);
-                if (inside)
+                double longitude = 0, latitude = 0, distance = 0;
+                if (geo_inside(options, center_lon, center_lat, entry->score, longitude, latitude,
+                               distance))
                     output.push_back({entry->member, entry->score, longitude, latitude, distance});
                 if (options.any && options.count && output.size() >= options.count) {
                     early = true;
@@ -897,6 +899,8 @@ void reply_coordinate(Op& op, double value) {
     }
     auto&& sink = op.sink();
     char* frame = sink.reserve(static_cast<size_t>(length) + 3);
+    if (!frame) [[unlikely]]
+        return;
     *frame = ',';
     std::memcpy(frame + 1, text, length);
     frame[length + 1] = '\r';
@@ -904,24 +908,113 @@ void reply_coordinate(Op& op, double value) {
     sink.advance(static_cast<size_t>(length) + 3);
 }
 
+void reply_geo_result(Op& op, const GeoSearchOptions& options, const GeoResult& result) {
+    if (options.with_coord || options.with_dist || options.with_hash)
+        reply_array_header(op.sink(),
+                           1 + options.with_dist + options.with_hash + options.with_coord);
+    reply_bulk(op.sink(), Slice(result.member.data(), static_cast<uint32_t>(result.member.size())));
+    if (options.with_dist) reply_fixed_bulk(op, result.distance_m / options.unit_m, 4);
+    if (options.with_hash) reply_int(op.sink(), static_cast<long long>(result.score));
+    if (options.with_coord) {
+        reply_array_header(op.sink(), 2);
+        reply_coordinate(op, result.longitude);
+        reply_coordinate(op, result.latitude);
+    }
+}
+
 void reply_geo_results(Op& op, const GeoSearchOptions& options,
                        const std::vector<GeoResult>& results) {
     reply_array_header(op.sink(), results.size());
-    const bool details = options.with_coord || options.with_dist || options.with_hash;
-    for (const GeoResult& result : results) {
-        if (details)
-            reply_array_header(op.sink(),
-                               1 + options.with_dist + options.with_hash + options.with_coord);
-        reply_bulk(op.sink(),
-                   Slice(result.member.data(), static_cast<uint32_t>(result.member.size())));
-        if (options.with_dist) reply_fixed_bulk(op, result.distance_m / options.unit_m, 4);
-        if (options.with_hash) reply_int(op.sink(), static_cast<long long>(result.score));
-        if (options.with_coord) {
-            reply_array_header(op.sink(), 2);
-            reply_coordinate(op, result.longitude);
-            reply_coordinate(op, result.latitude);
+    for (const GeoResult& result : results) reply_geo_result(op, options, result);
+}
+
+// A search in an expanded set. It looks at the members of the cells around the centre and at no other:
+// `cells` are cursors over their ranks. Small or large, the same work, at once or in slices.
+LongWork geo_answer(Op& op, GeoSearchOptions options, std::vector<PinnedReadPtr> cells) {
+    std::vector<GeoResult> found;
+    const uint64_t enough = options.any ? options.count : UINT64_MAX;
+    uint64_t candidates = 0;
+    for (const auto& cell : cells) candidates += cell->count;
+    found.reserve(
+        std::min(candidates, enough));  // address space: growing would move all of them in one step
+    const auto visit = [&](const PinnedRow& row) {
+        if (found.size() >= enough) return;
+        double longitude = 0, latitude = 0, distance = 0;
+        if (geo_inside(options, options.longitude, options.latitude, row.score, longitude, latitude,
+                       distance))
+            found.push_back(
+                {std::string(row.name.p, row.name.n), row.score, longitude, latitude, distance});
+    };
+    uint64_t left = co_await slices::GeoPoint;
+    for (auto& cell : cells) {
+        for (uint64_t at = 0; at < cell->count && found.size() < enough;) {
+            const auto n = static_cast<uint32_t>(std::min(left, cell->count - at));
+            cell->next(n, visit);
+            at += n;
+            left = co_await Units{n};
         }
+        cell.reset();
     }
+    struct Key {
+        double distance, score;
+        uint32_t index;
+    };
+    std::vector<Key> order;
+    order.reserve(found.size());
+    left = co_await slices::Merge;
+    while (order.size() < found.size()) {
+        const uint64_t n = std::min<uint64_t>(left, found.size() - order.size());
+        for (uint64_t i = 0; i < n; ++i) {
+            const auto index = static_cast<uint32_t>(order.size());
+            order.push_back({found[index].distance_m, found[index].score, index});
+        }
+        left = co_await Units{n};
+    }
+    if (options.order != GeoOrder::None)
+        co_await stable_sort_in_slices(
+            order, [desc = options.order == GeoOrder::Desc](const Key& a, const Key& b) {
+                if (a.distance != b.distance)
+                    return desc ? a.distance > b.distance : a.distance < b.distance;
+                return a.score < b.score;
+            });
+    const uint64_t rows =
+        options.count ? std::min<uint64_t>(options.count, order.size()) : order.size();
+    reply_array_header(op.sink(), rows);
+    left = co_await slices::GeoPoint;
+    for (uint64_t at = 0; at < rows && !op.reply.failed();) {
+        const uint64_t n = std::min(left, rows - at);
+        for (const uint64_t end = at + n; at < end; ++at)
+            reply_geo_result(op, options, found[order[at].index]);
+        left = co_await Units{n};
+    }
+    co_await give_back(order);
+    co_await give_back(found);
+}
+
+// The cursors of a search over an expanded set and the work. False: no stable view, read it whole.
+bool search_expanded(Op& op, KvObj* object, const GeoSearchOptions& options) try {
+    std::vector<PinnedReadPtr> cells;
+    uint64_t candidates = 0;
+    for (const ScoreInterval& interval :
+         geo_neighbor_intervals(options, options.longitude, options.latitude)) {
+        uint64_t rank = 0, count = 0;
+        if (!zset_rank_span(object, static_cast<double>(interval.first),
+                            static_cast<double>(interval.last), rank, count))
+            continue;
+        auto cell = pin_zset(object, rank, count, false);
+        if (!cell) return false;
+        candidates += count;
+        cells.push_back(std::move(cell));
+    }
+    auto work = geo_answer(op, options, std::move(cells));
+    if (collection_yielding(op, slices::GeoPoint, candidates))
+        yield_work(op, slices::GeoPoint, std::move(work));
+    else
+        run_to_end(slices::GeoPoint, std::move(work));
+    return true;
+} catch (const std::bad_alloc&) {
+    op.clear_reply();
+    return false;
 }
 
 void reply_owner_error(Op& op, ZsetOwnerResult result) {
@@ -959,12 +1052,7 @@ void cmd_geoadd(Shard& shard, Op& op) {
         return;
     }
 
-    struct Addition {
-        double longitude, latitude;
-        Slice member;
-        uint64_t score;
-    };
-    std::vector<Addition> additions;
+    std::vector<ZsetScoreMember> additions;
     try {
         additions.reserve((op.argc() - arg) / 3);
     } catch (const std::bad_alloc&) {
@@ -982,91 +1070,27 @@ void cmd_geoadd(Shard& shard, Op& op) {
             return;
         }
         additions.push_back(
-            {longitude, latitude, op.arg(arg + 2), geo_encode(longitude, latitude)});
+            {static_cast<double>(geo_encode(longitude, latitude)), op.arg(arg + 2)});
     }
+    zset_geoadd(shard, op, additions, nx, xx, ch, kNotify);
+}
 
-    std::vector<ZsetEntry> entries;
-    int64_t expire_at_ms = -1;
-    bool reserve_ttl_slot = false;
-    const ZsetOwnerResult read = zset_owner_read(shard, op.key(), op.hash, kNotify, false, entries,
-                                                 expire_at_ms, &reserve_ttl_slot);
-    if (read != ZsetOwnerResult::Ok && read != ZsetOwnerResult::Missing) {
-        reply_owner_error(op, read);
-        return;
-    }
-    uint64_t added = 0, changed = 0;
-    try {
-        for (const Addition& addition : additions) {
-            auto found = std::find_if(entries.begin(), entries.end(), [&](const ZsetEntry& entry) {
-                return entry.member.size() == addition.member.n &&
-                       (!addition.member.n ||
-                        !std::memcmp(entry.member.data(), addition.member.p, addition.member.n));
-            });
-            if (found == entries.end()) {
-                if (xx) continue;
-                entries.push_back({std::string(addition.member.p, addition.member.n),
-                                   static_cast<double>(addition.score)});
-                added++;
-            } else if (!nx && found->score != static_cast<double>(addition.score)) {
-                found->score = static_cast<double>(addition.score);
-                changed++;
-            }
-        }
-        std::sort(entries.begin(), entries.end(), [](const ZsetEntry& a, const ZsetEntry& b) {
-            if (a.score != b.score) return a.score < b.score;
-            return a.member < b.member;
-        });
-    } catch (const std::bad_alloc&) {
-        reply_err(op.sink(), "ERR out of memory");
-        return;
-    }
-    if (added || changed) {
-        // GEOADD is an in-place ZADD in Redis: retain the touched key's eviction history and
-        // never demote its encoding. The owner read above already removed an expired key.
-        KvObj* previous = shard.store().find_resident(op.hash, op.key());
-        const uint8_t eviction_meta = previous ? previous->eviction_meta() : 0;
-        const bool expanded =
-            previous && CollectionRef(previous).encoding() != CollectionEncoding::Compact;
-        const ZsetOwnerResult stored =
-            zset_owner_replace(shard, op.key(), op.hash, kNotify, entries, expire_at_ms,
-                               eviction_meta, expanded, reserve_ttl_slot);
-        if (stored != ZsetOwnerResult::Ok) {
-            reply_owner_error(op, stored);
-            return;
-        }
-        if constexpr (kNotify) notify_record(shard, op, NOTIFY_ZSET, NotifyEventId::Zadd, op.key());
-        if (shard.has_blocking_waiters()) blocking_publish_zset_op(shard, op);
-    }
-    reply_int(op.sink(), static_cast<long long>(ch ? added + changed : added));
+bool geo_point(KvObj* object, Slice member, double& longitude, double& latitude) {
+    double score;
+    return zset_member_score(object, member, score) && geo_decode(score, longitude, latitude);
 }
 
 template <bool kNotify>
 void cmd_geopos(Shard& shard, Op& op) {
-    std::vector<ZsetEntry> entries;
-    int64_t expire = -1;
-    const ZsetOwnerResult read =
-        zset_owner_read(shard, op.key(), op.hash, kNotify, true, entries, expire);
-    if (read == ZsetOwnerResult::WrongType) {
-        reply_wrongtype(op.sink());
-        return;
-    }
-    if (read != ZsetOwnerResult::Ok && read != ZsetOwnerResult::Missing) {
-        reply_owner_error(op, read);
-        return;
-    }
+    KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
+    if (!obj_type_check(object, Type::Zset, op.sink())) return;
     reply_array_header(op.sink(), op.argc() - 2);
     for (uint32_t arg = 2; arg < op.argc(); arg++) {
-        auto found = std::find_if(entries.begin(), entries.end(), [&](const ZsetEntry& entry) {
-            return entry.member.size() == op.arg(arg).n &&
-                   (!op.arg(arg).n ||
-                    !std::memcmp(entry.member.data(), op.arg(arg).p, op.arg(arg).n));
-        });
-        if (found == entries.end()) {
+        double longitude = 0, latitude = 0;
+        if (!geo_point(object, op.arg(arg), longitude, latitude)) {
             reply_null_array(op.sink(), op.resp3());
             continue;
         }
-        double longitude = 0, latitude = 0;
-        geo_decode(found->score, longitude, latitude);
         reply_array_header(op.sink(), 2);
         reply_coordinate(op, longitude);
         reply_coordinate(op, latitude);
@@ -1075,58 +1099,22 @@ void cmd_geopos(Shard& shard, Op& op) {
 
 template <bool kNotify>
 void cmd_geohash(Shard& shard, Op& op) {
-    std::vector<ZsetEntry> entries;
-    int64_t expire = -1;
-    const ZsetOwnerResult read =
-        zset_owner_read(shard, op.key(), op.hash, kNotify, true, entries, expire);
-    if (read == ZsetOwnerResult::WrongType) {
-        reply_wrongtype(op.sink());
-        return;
-    }
-    if (read != ZsetOwnerResult::Ok && read != ZsetOwnerResult::Missing) {
-        reply_owner_error(op, read);
-        return;
-    }
+    KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
+    if (!obj_type_check(object, Type::Zset, op.sink())) return;
     static constexpr char alphabet[] = "0123456789bcdefghjkmnpqrstuvwxyz";
     reply_array_header(op.sink(), op.argc() - 2);
     for (uint32_t arg = 2; arg < op.argc(); arg++) {
-        auto found = std::find_if(entries.begin(), entries.end(), [&](const ZsetEntry& entry) {
-            return entry.member.size() == op.arg(arg).n &&
-                   (!op.arg(arg).n ||
-                    !std::memcmp(entry.member.data(), op.arg(arg).p, op.arg(arg).n));
-        });
-        if (found == entries.end()) {
+        double longitude = 0, latitude = 0;
+        if (!geo_point(object, op.arg(arg), longitude, latitude)) {
             reply_null(op.sink(), op.resp3());
             continue;
         }
-        double longitude = 0, latitude = 0;
-        geo_decode(found->score, longitude, latitude);
         char hash[11];
-        double lon_min = -180, lon_max = 180, lat_min = -90, lat_max = 90;
-        for (uint32_t character = 0; character < 10; character++) {
-            uint8_t value = 0;
-            for (uint32_t bit = 0; bit < 5; bit++) {
-                const bool longitude_bit = ((character * 5 + bit) & 1u) == 0;
-                bool high = false;
-                if (longitude_bit) {
-                    const double mid = (lon_min + lon_max) * 0.5;
-                    high = longitude >= mid;
-                    if (high)
-                        lon_min = mid;
-                    else
-                        lon_max = mid;
-                } else {
-                    const double mid = (lat_min + lat_max) * 0.5;
-                    high = latitude >= mid;
-                    if (high)
-                        lat_min = mid;
-                    else
-                        lat_max = mid;
-                }
-                value = static_cast<uint8_t>((value << 1) | high);
-            }
-            hash[character] = alphabet[value];
-        }
+        // Standard geohashes use +/-90 latitude and the high ten base32
+        // digits of the low 52 bits. The compatibility digit is always zero.
+        const uint64_t bits = geo_encode(longitude, latitude, 90.0);
+        for (unsigned i = 0; i < 10; ++i)
+            hash[i] = alphabet[(bits >> (2 * kAxisBits - 5 * (i + 1))) & 31];
         hash[10] = '0';
         reply_bulk(op.sink(), Slice(hash, sizeof(hash)));
     }
@@ -1134,39 +1122,22 @@ void cmd_geohash(Shard& shard, Op& op) {
 
 template <bool kNotify>
 void cmd_geodist(Shard& shard, Op& op) {
+    if (op.argc() > 5) {
+        reply_syntax(op.sink());
+        return;
+    }
     double unit_m = 1;
     if (op.argc() == 5 && !parse_unit(op.arg(4), unit_m)) {
         reply_bad_unit(op);
         return;
     }
-    std::vector<ZsetEntry> entries;
-    int64_t expire = -1;
-    const ZsetOwnerResult read =
-        zset_owner_read(shard, op.key(), op.hash, kNotify, true, entries, expire);
-    if (read == ZsetOwnerResult::WrongType) {
-        reply_wrongtype(op.sink());
-        return;
-    }
-    if (read != ZsetOwnerResult::Ok && read != ZsetOwnerResult::Missing) {
-        reply_owner_error(op, read);
-        return;
-    }
-    auto find = [&](Slice member) -> const ZsetEntry* {
-        auto it = std::find_if(entries.begin(), entries.end(), [&](const ZsetEntry& entry) {
-            return entry.member.size() == member.n &&
-                   (!member.n || !std::memcmp(entry.member.data(), member.p, member.n));
-        });
-        return it == entries.end() ? nullptr : &*it;
-    };
-    const ZsetEntry* first = find(op.arg(2));
-    const ZsetEntry* second = find(op.arg(3));
-    if (!first || !second) {
+    KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
+    if (!obj_type_check(object, Type::Zset, op.sink())) return;
+    double lon1, lat1, lon2, lat2;
+    if (!geo_point(object, op.arg(2), lon1, lat1) || !geo_point(object, op.arg(3), lon2, lat2)) {
         reply_null(op.sink(), op.resp3());
         return;
     }
-    double lon1, lat1, lon2, lat2;
-    geo_decode(first->score, lon1, lat1);
-    geo_decode(second->score, lon2, lat2);
     reply_fixed_bulk(op, geo_distance(lon1, lat1, lon2, lat2) / unit_m, 4);
 }
 
@@ -1174,19 +1145,24 @@ template <bool kNotify>
 void cmd_geosearch(Shard& shard, Op& op) {
     GeoSearchOptions options;
     std::vector<ZsetEntry> entries;
-    int64_t expire = -1;
     const Slice key = op.arg(op.cmd_name().eq_icase("geosearchstore") ? 2 : 1);
     const uint64_t hash = FlatStore::hash_key(key);
-    const ZsetOwnerResult read = zset_owner_read(shard, key, hash, kNotify, true, entries, expire);
-    if (read == ZsetOwnerResult::WrongType) {
+    KvObj* object = shard.store_find_read<kNotify>(hash, key);
+    if (object && !object->is_type(Type::Zset)) {
         reply_wrongtype(op.sink());
         return;
     }
-    if (read != ZsetOwnerResult::Ok && read != ZsetOwnerResult::Missing) {
-        reply_owner_error(op, read);
+    // An expanded set is searched where it is: only the cells around the centre are read.
+    if (object && CollectionRef(object).encoding() != CollectionEncoding::Compact) {
+        if (!parse_search(op, options, {nullptr, object})) return;
+        if (search_expanded(op, object, options)) return;
+        options = {};
+    }
+    if (object && zset_copy_entries(object, entries) != ZsetOwnerResult::Ok) {
+        reply_owner_error(op, ZsetOwnerResult::Oom);
         return;
     }
-    if (!parse_search(op, options, entries)) return;
+    if (!parse_search(op, options, {&entries})) return;
     std::vector<GeoResult> results;
     const GeoBuildResult built = run_search(options, entries, results);
     if (built == GeoBuildResult::MissingMember) {
@@ -1217,21 +1193,24 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     // Minimum 2 for the member-list readers: redis answers "GEOPOS key" with an empty array.
     {"GEOPOS", 2, -1, CmdFlags::Readonly, cmd_geopos_clean, 1, 1, 1,
      notify_handler<cmd_geopos_armed>},
-    {"GEODIST", 4, 5, CmdFlags::Readonly, cmd_geodist_clean, 1, 1, 1,
+    {"GEODIST", 4, -1, CmdFlags::Readonly, cmd_geodist_clean, 1, 1, 1,
      notify_handler<cmd_geodist_armed>},
     {"GEOHASH", 2, -1, CmdFlags::Readonly, cmd_geohash_clean, 1, 1, 1,
      notify_handler<cmd_geohash_armed>},
-    {"GEOSEARCH", 7, -1, CmdFlags::Readonly, cmd_geosearch_clean, 1, 1, 1,
+    {"GEOSEARCH", 7, -1, CmdFlags::Readonly | CmdFlags::Pausable, cmd_geosearch_clean, 1, 1, 1,
      notify_handler<cmd_geosearch_armed>},
     {"GEOSEARCHSTORE", 8, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard,
      cmd_xshard_only, 1, 2, 1},
-    {"GEORADIUS", 6, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard,
+    {"GEORADIUS", 6, -1,
+     CmdFlags::Write | CmdFlags::Pausable | CmdFlags::DenyOom | CmdFlags::MultiShard,
      cmd_xshard_only, 1, -1, 1},
-    {"GEORADIUSBYMEMBER", 5, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard,
+    {"GEORADIUSBYMEMBER", 5, -1,
+     CmdFlags::Write | CmdFlags::Pausable | CmdFlags::DenyOom | CmdFlags::MultiShard,
      cmd_xshard_only, 1, -1, 1},
-    {"GEORADIUS_RO", 6, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1, 1, 1},
-    {"GEORADIUSBYMEMBER_RO", 5, -1, CmdFlags::Readonly | CmdFlags::MultiShard, cmd_xshard_only, 1,
-     1, 1},
+    {"GEORADIUS_RO", 6, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, 1, 1},
+    {"GEORADIUSBYMEMBER_RO", 5, -1, CmdFlags::Readonly | CmdFlags::Pausable | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, 1, 1},
 };
 
 }  // namespace
@@ -1263,7 +1242,7 @@ bool geo_prepare_route(Op& op, GeoRoute& route) {
 GeoBuildResult geo_build_store(Op& op, const std::vector<ZsetEntry>& source,
                                std::vector<ZsetEntry>& destination) {
     GeoSearchOptions options;
-    if (!parse_search(op, options, source)) return GeoBuildResult::Invalid;
+    if (!parse_search(op, options, {&source})) return GeoBuildResult::Invalid;
     std::vector<GeoResult> results;
     const GeoBuildResult built = run_search(options, source, results);
     if (built != GeoBuildResult::Ok) return built;
@@ -1337,7 +1316,7 @@ void cmd_geo_xshard_local(Shard& shard, Op& op, bool notify) {
         shard.store().watch_deadline(destination_hash, destination_key) < 0)
         previous = nullptr;
     // Redis setKey keeps the old destination's LRU/LFU bits, but STORE may compact the value.
-    const uint8_t eviction_meta = previous ? previous->eviction_meta() : 0;
+    const uint8_t eviction_meta = previous ? shard.store().eviction_score(previous) : 0;
     const ZsetOwnerResult stored = zset_owner_replace(shard, destination_key, destination_hash,
                                                       notify, output, -1, eviction_meta, false);
     if (stored != ZsetOwnerResult::Ok) {

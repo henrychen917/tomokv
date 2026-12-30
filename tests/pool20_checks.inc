@@ -1,7 +1,8 @@
 // POOL20: one per-IO read-cut floor slot, several pools. An EXEC state's private scatter_pool
-// (multi.inc, MultiExecState::scatter_pool) registers its children's cuts (the strict RANDOMKEY and
-// PFCOUNT children, the strict synthetic readers' among them) on the connection's IO thread, beside
-// that IO's own pool (bare scatter readers, the EXEC states' own cuts, plain read holds). Both used
+// (multi.inc, MultiExecState::scatter_pool) registered its children's cuts (the strict RANDOMKEY and
+// PFCOUNT children) on the connection's IO thread, beside that IO's own pool (bare scatter readers,
+// the EXEC states' own cuts, plain read holds). Children register none any more
+// (tests/exec_childcut_model.py); the rows hold for any second pool of an IO. Both pools used
 // to publish their own minimum into Server::atomic_read_floors_[io], last writer wins, so a pool's
 // newer cut, or its drain to UINT64_MAX, lifted the slot over a cut the other pool still held, and
 // the other pool republished only when its own minimum changed. A claimed strict reader reads at its

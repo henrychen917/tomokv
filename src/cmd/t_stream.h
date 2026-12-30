@@ -19,7 +19,7 @@ struct StreamXreadArgs {
     uint32_t key_count = 0;
     uint32_t first_id = 0;
     uint64_t count = 0;  // zero = unlimited
-    uint64_t block_ms = 0;
+    int64_t deadline_ms = 0;
     bool block = false;
 };
 
@@ -29,7 +29,7 @@ struct StreamXreadGroupArgs {
     uint32_t key_arg = 0;
     uint32_t id_arg = 0;
     uint64_t count = 0;  // zero = unlimited
-    uint64_t block_ms = 0;
+    int64_t deadline_ms = 0;
     bool block = false;
     bool noack = false;
     bool new_entries = false;
@@ -58,7 +58,19 @@ enum class StreamReadResult : uint8_t { Empty, Ready, Missing, WrongType, Oom, C
 
 bool stream_parse_xread(Op& op, StreamXreadArgs& parsed);
 bool stream_parse_xreadgroup(Op& op, StreamXreadGroupArgs& parsed);
+// Absolute argument index, or zero when there is no STREAMS tail.
+uint32_t stream_xreadgroup_first_key(const Op& op, uint32_t command);
 bool stream_xread_has_block_option(const Op& op);
+// The one reader of a stream ID, for every command, with the grammar of Redis: at most 127 bytes,
+// <ms> or <ms>-<seq>, each a number as string2ull reads it. That takes canonical digits and also
+// what strtoull takes as a whole: blanks or a plus sign in front, leading zeros. A command that
+// accepts the ends of the ID space passes `ends` for `-` and `+`; XADD passes `next_seq` and hears
+// there that the sequence was given as `*`.
+bool stream_parse_id(Slice text, StreamID& id, uint64_t missing_seq = 0, bool ends = false,
+                     bool* next_seq = nullptr);
+// A bound of an interval, `(` in front for an open one. Both answer an invalid one.
+bool stream_parse_range_start(Op& op, Slice input, StreamID& id);
+bool stream_parse_range_end(Op& op, Slice input, StreamID& id);
 bool stream_parse_xread_id(Slice input, StreamID& id, bool& latest);
 bool stream_object_last_id(const KvObj* object, StreamID& id);
 // Resolve the $/+-only cursor produced by stream_parse_xread_id on its owner.
@@ -94,9 +106,11 @@ StreamGroupProbe stream_group_prepare_waiter(Shard& shard, Slice key, uint64_t h
 bool stream_xreadgroup_execute(Shard& shard, Op& op, bool may_block = true);
 void stream_xreadgroup_reply_nogroup(Op& op);
 
+struct SnapshotSaveCursor;
+struct SnapshotElementEmitter;
+bool stream_groups_snapshot_emit(const void* groups, SnapshotSaveCursor& cursor,
+                                 SnapshotElementEmitter& emitter);
 uint64_t stream_groups_snapshot_size(const void* groups);
-bool stream_groups_snapshot_read(const void* groups, uint64_t offset, uint8_t* destination,
-                                 size_t capacity, size_t& written);
 bool stream_groups_snapshot_load(StreamVal& stream, Slice payload);
 
 // Payload is a lane-owned binary gather format. It is decoded only after every shard completes;
@@ -104,6 +118,11 @@ bool stream_groups_snapshot_load(StreamVal& stream, Slice payload);
 StreamReadResult stream_xread_gather(Shard& shard, Slice key, uint64_t hash, const StreamID& cursor,
                                      bool latest, uint64_t count, std::vector<uint8_t>& payload,
                                      const StreamID* upper_bound = nullptr);
+// The same from a stream that the caller has already found. A second search for the key can find another version: a
+// transaction is decided by any worker, also between two steps of this one.
+StreamReadResult stream_xread_collect(KvObj* object, const StreamID& cursor, bool latest,
+                                      uint64_t count, std::vector<uint8_t>& payload,
+                                      const StreamID* upper_bound = nullptr);
 bool stream_reply_xread_payload(Op& op, Slice key, const std::vector<uint8_t>& payload);
 
 }  // namespace tomo

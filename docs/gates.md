@@ -9,11 +9,15 @@ reference tools and CPU/network resources.
 ## Serverless checks
 
 ```sh
-make -j16 unit
-python3 tests/docs_drift.py --self-test
-python3 tests/gateplan.py --self-test
-python3 tests/gate_ledger_fixture.py
+make test
 ```
+
+`make test` sends a large GET and a PING through the epoll loop over a Unix
+socket pair. It checks the complete value and PONG after the client closes
+its sending side. It also runs the history checker's self-test, verifies the
+documentation, constants and test inventory, exercises the gate planner, and
+checks the expected row labels. It opens no listener. Run it in a source
+archive or a full checkout.
 
 `make unit` runs the parser, reorder, controller, read-local ring, fence, and
 wait-state units. It also builds supplementary scan/fence controls used by the
@@ -47,11 +51,9 @@ tests/gate.sh perf --dry-run \
   --load-cores 32-127 --load-smt '' --ports 27400-27499
 ```
 
-Correctness slots use eight physical server cores and an explicitly derived
-IO/executor geometry, ordinarily six IO plus two executor threads and 16
-shards. Reproduce a failed row with its recorded geometry. Tests exercise
-split/fused execution, both atomic modes, local reads, and the applicable
-network engines. Partial job selection via `GATE_ONLY_JOBS` produces a separate
+Correctness slots use eight physical server cores and ordinarily 16 shards.
+Reproduce a failed row with its recorded geometry. Tests exercise both atomic
+modes, both orders, local reads, and the applicable network engines. Partial job selection via `GATE_ONLY_JOBS` produces a separate
 partial ledger and cannot earn a release receipt.
 
 ## Dependencies and reference data
@@ -60,7 +62,7 @@ Besides the server build dependencies, individual batteries require Python 3,
 Redis CLI, a pinned Redis 7.4 source tree and built server, and tools used by
 the selected row. `REDIS74_ROOT` supplies the ordinary oracle;
 `REDIS74_TLS_ROOT` supplies the TLS oracle. The gate preflight identifies
-missing reference components. Performance tiers require their load generators
+missing reference components. Use `GATE_ABBA_BINS` for reference binaries. Performance tiers require their load generators
 and the NIC rows require the configured 25GbE network-namespace rig; this
 infrastructure is external to the repository.
 
@@ -70,8 +72,8 @@ Keep the gate's reference and expectation data with its scripts:
   expectations, assertion pins, reorder inventories, and ledger labels.
 - `tests/headline_cells.txt` and `tests/netio_cells.txt` define the performance
   cell inventories; `tests/gate_refs.txt` contains NIC references.
-- `tests/standing-null/` and its registry carry the content-addressed control
-  data read by the publication instrument.
+- `tests/fixtures/null-replay/` holds an anonymized historical replay for
+  offline tests. Supply fresh control data for publication.
 - `tests/survey/` contains the native survey client and Python entry points
   whose self-tests are a publication-gate row. These remain gate dependencies
   even though they can also collect measurements.

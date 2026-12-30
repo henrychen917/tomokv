@@ -1,7 +1,8 @@
 // Per-thread EXEC counters and fused-owner scheduling hints, shared by core and ring headers.
-// Counters are single-writer and read after worker join. Atomic bells carry no object pointers;
-// the ordinary executor pass remains the liveness backstop. Storage is outside hot layout locks.
+// Counters are single-writer and read after worker join. Atomic bells carry no object pointers.
+// Storage is outside hot layout locks.
 #pragma once
+#include "../base/geometry.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -18,20 +19,20 @@ struct alignas(64) Exec1sCounters {
     uint64_t blind_clear = 0, record_visits = 0;
     uint64_t parked_polls = 0, parked_visits = 0;  // share the final counter cache line
 };
-inline std::array<Exec1sCounters, 128> exec1s_counters{};
-// Contract: a release store marks an owner's runnable work; the fused thread consumes the hint
-// with an acquire exchange. The bit owns no shard/client and is safe across ownership moves.
-// Coalesced or absent hints do not replace the ordinary pass's polling obligation.
+inline std::array<Exec1sCounters, kMaxThreads> exec1s_counters{};
+// Contract: the bell is a door (Door::Owner in thread.h). Whoever moves a transaction on publishes
+// that first and then raises it, always with an exchange; the fused thread takes it down with an
+// acquire exchange and then looks. The bit owns no shard/client and is safe across ownership moves.
 struct alignas(64) FusedOwnerBell {
     std::atomic<bool> runnable{false};
 };
-inline std::array<FusedOwnerBell, 128> fused_owner_bells{};
+inline std::array<FusedOwnerBell, kMaxThreads> fused_owner_bells{};
 // Contract: each ring's issuer alone increments its counters; readers wait for worker join.
 // Cache-line alignment isolates adjacent issuers. No atomic publication is provided.
 struct alignas(64) Exec1sRingCounters {
     uint64_t enters = 0, waits = 0;
 };
-inline std::array<Exec1sRingCounters, 256> exec1s_ring_counters{};
+inline std::array<Exec1sRingCounters, 2 * kMaxThreads> exec1s_ring_counters{};
 inline void exec1s_print(const Exec1sCounters& c, bool json) {
     if (json)
         std::printf("\"exec1s\":{");

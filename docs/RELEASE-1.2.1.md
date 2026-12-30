@@ -8,7 +8,7 @@
 | Long reads with `--reorder 1` | The key balancer defers shard moves while any worker reports held commands. The two drain stages share a 200 µs deadline. Idle io_uring workers can spend spare time serving held commands. | A move could pause dispatch while workers finished queued long reads. Workers could stop serving them even with time to spare. |
 | BITCOUNT | The word loop fits in one instruction cache line in both release engines. | The loop could straddle two cache lines. |
 | Pipelined MSET | When the atomic window fills, the default engine gives an MSET with more input buffered up to 4 ms to get a normal credit before borrowing one. More replies can share a send. | A connection with no admitted group could borrow immediately and end up sending just one reply at a time. |
-| INFO stats | Four new [fused drain counters](info.md#fused-drain-statistics-in-121) report budget hits, maximum elapsed time, batches and batches with a reduced cap. | No corresponding counters. |
+| INFO stats | Four new [fused drain counters](info.md#worker-service) report budget hits, maximum elapsed time, batches and batches with a reduced cap. | No corresponding counters. |
 | Version | INFO `tomokv_version`, `--version` and the LOLWUT footer report `1.2.1-cpp`. | `1.2-cpp`. |
 
 No configuration changes are needed when upgrading from 1.2. For an upgrade
@@ -86,7 +86,7 @@ to +0.1%.
 | 16 GiB of 256 KiB values | 44 µs | 35 µs |
 
 The single-value result matches 1.1.7 at 31 µs. In the release check with
-BITCOUNT running on the owner thread and local reads disabled, the three
+BITCOUNT running on the worker thread and local reads disabled, the three
 GET p99.9 changes against 1.2 were −3.6%, −3.4% and −16.5%.
 
 ### Pipelined MSET

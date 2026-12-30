@@ -32,7 +32,7 @@ void admit_denyoom_mover(Shard& shard, Op& op, ScatterState& state, const ShardG
 }
 
 // Atomic-0 phase two of RENAME, RENAMENX (MOVE) and COPY: the ordinary image apply, out of line.
-// CD5.4: a RENAME's source erase and destination install run on their two owners with no order
+// A RENAME's source erase and destination install run on their two owners with no order
 // between them, so (no DENYOOM, like Redis) neither half may be refused for memory, including the
 // plain-version clone a key with an MVCC record takes first. COPY changes no source and keeps
 // every budget check.
@@ -58,7 +58,7 @@ void admit_denyoom_mover(Shard& shard, Op& op, ScatterState& state, const ShardG
             plain_active = true;
         }
         const bool watch_present =
-            shard.has_watches() && shard.store().find_no_touch(key.hash, op.arg(key.arg));
+            shard.has_watches() && shard.store().find_and_leave(key.hash, op.arg(key.arg));
         const WorkError result = apply_image_selected(notify, shard, op.arg(key.arg), key.hash,
                                                       state.apply[pos], rename && pos == 0);
         state.status[pos] = static_cast<uint8_t>(result);
@@ -78,9 +78,11 @@ ScatterTaskResult execute_plain_element_mover(const Task& task, Shard& shard, Op
     // the deferred queue, leaving this owner free to run the source of another
     // move (including an opposing move). Same-owner groups visit source first.
     if (state.key_order[group.begin] == 1 &&
-        state.direct_ready.load(std::memory_order_acquire) == 0)
+        state.direct_ready.load(std::memory_order_acquire) == 0) {
+        step_wait_known = true;  // the source hop
         return ScatterTaskResult::Defer;
-    // CD5.4: hop one admitted a DENYOOM mover; neither half is refused for memory now.
+    }
+    // Hop one admitted a DENYOOM mover; neither half is refused for memory now.
     MoverMemoryScope mover_memory(shard.store());
     MoverLiveRead live(shard.store(), state);
     for (uint32_t i = 0; i < group.count; ++i) {
@@ -98,8 +100,8 @@ ScatterTaskResult execute_plain_element_mover(const Task& task, Shard& shard, Op
         }
         bool set_member_present = false;
         if (shard.has_watches() && state.kind == Kind::Smove && pos == 1)
-            xshard_set_contains(shard.store().find_no_touch(key.hash, op.arg(key.arg)), op.arg(3),
-                                set_member_present);
+            xshard_set_contains(shard.store().find_and_leave(key.hash, op.arg(key.arg)),
+                                op.arg(3), set_member_present);
         XshardElementResult moved = XshardElementResult::Missing;
         if (error == WorkError::None) {
             if (state.kind == Kind::Smove) {
@@ -129,22 +131,22 @@ ScatterTaskResult execute_plain_element_mover(const Task& task, Shard& shard, Op
         if (moved == XshardElementResult::Ok && !set_member_present)
             watch_record_modified(shard, op.arg(key.arg));
         if (plain_active) shard.store().atomic_finish_plain();
-        if (pos == 0)
+        if (pos == 0) {
             state.direct_ready.store(moved == XshardElementResult::Ok ? 1 : 2,
                                      std::memory_order_release);
+            step_taken(state, state.server->worker_of_shard(shard.id()));
+        }
     }
     return ScatterTaskResult::Complete;
 }
 
-ScatterTaskResult execute_live_pop(const Task& task, Shard& shard, Op& op) {
-    auto& state = *task.scatter;
-    auto& group = *group_for(state, shard.id());
+// Takes from the key at this position where it is, as a single write does. The state has what was popped, or the
+// error at this position.
+XshardPopResult live_pop(ScatterState& state, Shard& shard, Op& op, uint32_t pos) {
     MoverLiveRead live(shard.store(), state);
-    const uint32_t pos = state.key_order[group.begin];
     const KeyRef& key = state.keys[pos];
-    // The bare phase-two pop may mutate in place without needing an MVCC record.
-    // Publish its selected key for the complete handler interval anyway; an EXEC
-    // child can safely hold this duplicate scope beside its transaction entry.
+    // The pop may change the key without an MVCC record. Name it for the whole handler; an EXEC child can
+    // safely hold this scope a second time beside its transaction entry.
     auto foreign_read_scope = shard.store().foreign_read_key_guard(key.hash);
     bool plain_active = false;
     if (!state.multi_child && shard.store().atomic_needs_version(key.hash, op.arg(key.arg))) {
@@ -152,30 +154,24 @@ ScatterTaskResult execute_live_pop(const Task& task, Shard& shard, Op& op) {
                                                        key.hash, UINT64_MAX, state.origin_conn_id);
         if (prepared != WorkError::None) {
             state.status[pos] = static_cast<uint8_t>(prepared);
-            return ScatterTaskResult::Complete;
+            return XshardPopResult::Oom;
         }
         plain_active = true;
     }
     ResultHeap* result = ensure_result(state);
-    if (!result) {
-        state.status[pos] = static_cast<uint8_t>(WorkError::Oom);
-        if (plain_active) shard.store().atomic_finish_plain();
-        return ScatterTaskResult::Complete;
-    }
-    const XshardPopResult popped =
-        state.kind == Kind::Lmpop
-            ? xshard_pop_list(shard, op.arg(key.arg), key.hash, !state.pop_edge, state.pop_count,
-                              result->members)
-            : xshard_pop_zset(shard, op.arg(key.arg), key.hash, state.pop_edge, state.pop_count,
-                              result->members, result->scores);
+    XshardPopResult popped = XshardPopResult::Oom;
+    if (result)
+        popped = state.kind == Kind::Lmpop
+                     ? xshard_pop_list(shard, op.arg(key.arg), key.hash, !state.pop_edge,
+                                       state.pop_count, result->members)
+                     : xshard_pop_zset(shard, op.arg(key.arg), key.hash, state.pop_edge,
+                                       state.pop_count, result->members, result->scores);
     if (popped == XshardPopResult::WrongType)
         state.status[pos] = static_cast<uint8_t>(WorkError::WrongType);
     else if (popped == XshardPopResult::Oom)
         state.status[pos] = static_cast<uint8_t>(WorkError::Oom);
-    else if (popped == XshardPopResult::Missing)
-        state.pop_missed = true;
     if (plain_active) shard.store().atomic_finish_plain();
-    return ScatterTaskResult::Complete;
+    return popped;
 }
 
 }  // namespace

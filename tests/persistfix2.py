@@ -60,9 +60,7 @@ def boot(args, name, extra=(), fsize=None, existing_data=None):
             '--auto-aof-rewrite-percentage', '0', '--databases', '1']
     if not args.oracle:
         argv += ['--thread-mode', args.mode, '--net-io', args.engine, '--shards', '16',
-                 '--read-local', '0', '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0']
-        if args.mode == '2s':
-            argv += ['--ratio', args.ratio]
+                 '--read-local', '0', '--key-lb', '0', '--client-lb', '0']
     argv += list(extra)
     (directory / 'argv.json').write_text(json.dumps(argv) + '\n')
 
@@ -515,11 +513,11 @@ def commands(args):
 def errors(args):
     failures = []
     expected = RespError('MISCONF Errors writing to the AOF file: File too large')
-    for policy, reorder in ((p, r) for p in ('no', 'everysec') for r in ((0, 1) if args.mode == '1s' else (0,))):
+    for policy, reorder in ((p, r) for p in ('no', 'everysec') for r in ((0, 1))):
         try:
             extra = ['--appendonly', 'yes', '--appendfsync', policy]
             if not args.oracle:
-                extra += ['--reorder', str(reorder), '--read-local', str(reorder if args.mode == '1s' else 0)]
+                extra += ['--reorder', str(reorder), '--read-local', str(reorder)]
             with boot(args, f'write-error-{policy}-{reorder}', extra, fsize=131072) as (process, conn, data):
                 library = """#!lua name=persistfix2
 redis.register_function{function_name='persistfix2_read', flags={'no-writes'},
@@ -614,10 +612,9 @@ def main():
     parser.add_argument('--case', choices=('lastsave', 'shutdown', 'commands', 'errors'), required=True)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--oracle', action='store_true')
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--engine', choices=('epoll', 'uring'), required=True)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()

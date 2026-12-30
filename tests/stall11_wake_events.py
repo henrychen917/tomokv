@@ -7,7 +7,7 @@ tests/wave14_order.py shapes (MULTI LPUSH L; SET K; EXEC and EVAL LPUSH L; SET K
 same shard, another shard of the same owner, or another owner. Every frame is collected for 1 s.
 Pass: B receives the item and the observer gets every event Redis 7.4.10 publishes for that
 shape (lpush L, set K, then the woken pop's lpop L and del L), each exactly once. The order is
-recorded, not asserted (Redis: lpush, set, lpop, del; an order difference is the owner's call).
+recorded, not asserted (Redis: lpush, set, lpop, del; order differences are reported separately).
 Before the fix the woken pop's lpop/del were dropped after any MULTI/EXEC and after a script
 whose keys span owners, in v1.0 and 1.1, split and fused.
 """
@@ -67,8 +67,6 @@ def leg(args, mode):
            '--dir', str(data), '--save', '', '--appendonly', 'no', '--enable-debug-command', 'yes',
            '--notify-keyspace-events', 'KEA', '--shards', '16', '--key-lb', '0', '--client-lb', '0',
            '--thread-mode', mode]
-    if mode == '2s':
-        cmd += ['--ratio', args.ratio]
     log = open(args.output / ('server-' + mode + '.log'), 'w')
     server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C'))
     failures = []
@@ -141,13 +139,12 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     os.environ['LC_ALL'] = 'C'
     args.output.mkdir(parents=True, exist_ok=True)
     failed = []
-    for mode in ('2s', '1s'):
+    for mode in ('1s',):
         try:
             leg(args, mode)
             print('PASS stall11 S6 %s' % mode, flush=True)

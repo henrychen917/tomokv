@@ -3,19 +3,25 @@
 // Small streams are a header record plus packed records in the KvObj tail. Expanded streams are
 // Compact macro nodes indexed by a sorted {base ID,node} vector. There is one record codec and one
 // range emitter for XRANGE/XREVRANGE/XREAD; neither representation leaks into command semantics.
+#include "long_reply.h"
 #include "command.h"
 #include "blocking.h"
 #include "notify.h"
 #include "t_stream.h"
 #include "../core/shard.h"
+#include "../core/signal.h"
 #include "../exec/op.h"
 #include "../net/resp.h"
 #include "../snapshot/format.h"
 #include "../store/kvobj.h"
 
+#include <map>
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -32,7 +38,6 @@ namespace {
 constexpr uint8_t kDeleted = 1u << 0;
 constexpr uint8_t kSameFields = 1u << 1;
 constexpr uint32_t kHeaderBytes = sizeof(StreamHeader);
-constexpr uint32_t kMaxIdText = 128;
 
 int id_compare(const StreamID& a, const StreamID& b) {
     if (a.ms != b.ms) return a.ms < b.ms ? -1 : 1;
@@ -64,16 +69,8 @@ bool id_decrement(StreamID& id) {
     return true;
 }
 
-bool parse_u64_exact(Slice input, uint64_t& value) {
-    if (!input.n) return false;
-    const char* end = input.p + input.n;
-    const auto result = std::from_chars(input.p, end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
-// Stream IDs are parsed with string2ull semantics on redis too, so "0005-1" really is 5-1 and
-// parse_u64_exact above must stay permissive. Numeric OPTIONS (COUNT, MAXLEN, LIMIT, BLOCK) go
-// through string2ll instead, which accepts only the canonical spelling.
+// Numeric OPTIONS (COUNT, MAXLEN, LIMIT, BLOCK) take string2ll's canonical spelling: no blanks, no
+// plus sign, no leading zeros, no "-0". Stream IDs have a grammar of their own: stream_parse_id.
 bool parse_i64_option(Slice input, int64_t& value) {
     if (!input.n || input.n > 20) return false;
     uint32_t i = 0;
@@ -102,29 +99,6 @@ bool parse_i64_option(Slice input, int64_t& value) {
                 ? (magnitude == (uint64_t{1} << 63) ? INT64_MIN : -static_cast<int64_t>(magnitude))
                 : static_cast<int64_t>(magnitude);
     return true;
-}
-
-bool parse_id_numeric(Slice input, StreamID& id, uint64_t missing_seq, bool allow_sentinels) {
-    if (!input.n || input.n > kMaxIdText) return false;
-    if (allow_sentinels && input.n == 1 && input.p[0] == '-') {
-        id = {};
-        return true;
-    }
-    if (allow_sentinels && input.n == 1 && input.p[0] == '+') {
-        id = {UINT64_MAX, UINT64_MAX};
-        return true;
-    }
-    const char* dash = static_cast<const char*>(std::memchr(input.p, '-', input.n));
-    if (!dash) {
-        if (!parse_u64_exact(input, id.ms)) return false;
-        id.seq = missing_seq;
-        return true;
-    }
-    const uint32_t first = static_cast<uint32_t>(dash - input.p);
-    if (!first || first + 1 >= input.n || std::memchr(dash + 1, '-', input.n - first - 1))
-        return false;
-    return parse_u64_exact(Slice(input.p, first), id.ms) &&
-           parse_u64_exact(Slice(dash + 1, input.n - first - 1), id.seq);
 }
 
 void reply_invalid_stream_id(Op& op) {
@@ -179,10 +153,10 @@ struct OwnedRecord {
     std::vector<std::string> values;
 };
 
-bool decode_record(Slice payload, const StreamID& previous_id,
-                   const std::vector<Slice>& previous_fields, RecordView& out) {
-    uint32_t pos = 0;
-    uint64_t ms_delta = 0, seq_delta = 0, nfields = 0;
+// A tail deletion needs only the ID and tombstone flag. It must not
+// allocate a field dictionary after the deletion has already taken effect.
+bool decode_prefix(Slice payload, const StreamID& previous_id, RecordView& out, uint32_t& pos) {
+    uint64_t ms_delta = 0, seq_delta = 0;
     if (!decode_uleb(payload, pos, ms_delta) || !decode_uleb(payload, pos, seq_delta) ||
         pos >= payload.n)
         return false;
@@ -196,7 +170,14 @@ bool decode_record(Slice payload, const StreamID& previous_id,
     }
     out.flags_offset = pos;
     out.flags = static_cast<uint8_t>(payload.p[pos++]);
-    if (out.flags & ~(kDeleted | kSameFields)) return false;
+    return !(out.flags & ~(kDeleted | kSameFields));
+}
+
+bool decode_record(Slice payload, const StreamID& previous_id,
+                   const std::vector<Slice>& previous_fields, RecordView& out) {
+    uint32_t pos = 0;
+    uint64_t nfields = 0;
+    if (!decode_prefix(payload, previous_id, out, pos)) return false;
     if (!decode_uleb(payload, pos, nfields) || nfields > UINT32_MAX) return false;
     out.fields.clear();
     out.values.clear();
@@ -285,8 +266,8 @@ bool encode_owned_record(const OwnedRecord& record, const StreamID& previous_id,
     return out.size() <= UINT32_MAX;
 }
 
-std::string header_bytes(const StreamHeader& header) {
-    std::string bytes(sizeof(StreamHeader), '\0');
+auto header_bytes(const StreamHeader& header) {
+    std::array<char, kHeaderBytes> bytes{};
     auto* out = reinterpret_cast<uint8_t*>(bytes.data());
     snapshot_put_u64(out, header.base_id.ms);
     snapshot_put_u64(out + 8, header.base_id.seq);
@@ -327,7 +308,7 @@ bool update_object_header(KvObj* object, const StreamHeader& header) {
         if (stream.encoding() == CollectionEncoding::Compact) {
             Compact::Entry entry;
             if (!stream.compact().at(0, entry)) return false;
-            const std::string bytes = header_bytes(header);
+            const auto bytes = header_bytes(header);
             if (!stream.replace(entry, Slice(bytes.data(), static_cast<uint32_t>(bytes.size()))))
                 return false;
         }
@@ -335,36 +316,36 @@ bool update_object_header(KvObj* object, const StreamHeader& header) {
     }
     Compact::Entry entry;
     if (!stream.compact().at(0, entry)) return false;
-    const std::string bytes = header_bytes(header);
+    const auto bytes = header_bytes(header);
     if (!stream.replace(entry, Slice(bytes.data(), static_cast<uint32_t>(bytes.size()))))
         return false;
-    stream.set_aux0(header.last_id.ms);
-    stream.set_aux1(header.last_id.seq);
     return true;
 }
 
 template <typename Fn>
 bool scan_compact(CompactView compact, const StreamID& base, Fn&& fn,
                   const std::vector<std::string>* base_fields = nullptr) {
-    std::vector<Slice> previous_fields;
+    // The entry, and the one before it that it is encoded against. They change places: to copy the ID and the
+    // field names from one to the other costs more than to decode an entry.
+    RecordView views[2];
+    RecordView *record = &views[0], *previous = &views[1];
+    previous->id = base;
     if (base_fields) {
         try {
-            previous_fields.reserve(base_fields->size());
+            previous->fields.reserve(base_fields->size());
             for (const std::string& field : *base_fields)
-                previous_fields.emplace_back(field.data(), static_cast<uint32_t>(field.size()));
+                previous->fields.emplace_back(field.data(), static_cast<uint32_t>(field.size()));
         } catch (const std::bad_alloc&) {
             return false;
         }
     }
-    RecordView record;
-    StreamID previous = base;
     for (uint32_t i = 1; i < compact.size(); i++) {
         Compact::Entry raw;
-        if (!compact.at(i, raw) || !decode_record(raw.value, previous, previous_fields, record))
+        if (!compact.at(i, raw) ||
+            !decode_record(raw.value, previous->id, previous->fields, *record))
             return false;
-        if (!fn(raw, record)) return true;
-        previous = record.id;
-        previous_fields = record.fields;
+        if (!fn(raw, *record)) return true;
+        std::swap(record, previous);
     }
     return true;
 }
@@ -501,42 +482,6 @@ bool scan_object(KvObj* object, Fn&& fn) {
     return true;
 }
 
-// Expanded streams seek through the sorted macro-node index, then decode at most one node's
-// prefix before reaching start. Embedded streams are deliberately bounded and scan directly.
-template <typename Fn>
-bool scan_object_from(KvObj* object, const StreamID& start, Fn&& fn) {
-    CollectionRef stream(object);
-    if (stream.encoding() == CollectionEncoding::Compact) {
-        StreamHeader header;
-        if (!compact_header(stream.compact(), header)) return false;
-        return scan_compact(
-            stream.compact(), header.base_id,
-            [&](const Compact::Entry&, const RecordView& record) { return fn(record); });
-    }
-    StreamVal* value = stream.external_as<StreamVal>();
-    if (value->index.empty()) return value->nodes.empty();
-    auto it = std::upper_bound(value->index.begin(), value->index.end(), start,
-                               [](const StreamID& id, const StreamNodeIndex& index) {
-                                   return id_compare(id, index.base_id) < 0;
-                               });
-    uint32_t first_node = 0;
-    if (it != value->index.begin()) first_node = (--it)->node;
-    bool keep_scanning = true;
-    for (uint32_t i = first_node; i < value->nodes.size(); i++) {
-        StreamNode& node = value->nodes[i];
-        if (!scan_compact(
-                CompactView(&node.log), node.base_id,
-                [&](const Compact::Entry&, const RecordView& record) {
-                    keep_scanning = fn(record);
-                    return keep_scanning;
-                },
-                i == 0 && !value->head_fields.empty() ? &value->head_fields : nullptr))
-            return false;
-        if (!keep_scanning) break;
-    }
-    return true;
-}
-
 bool own_record(const RecordView& view, OwnedRecord& out) {
     try {
         out = OwnedRecord{};
@@ -576,43 +521,348 @@ bool collect_compact(CompactView compact, const StreamID& base, std::vector<Owne
     return ok && !oom;
 }
 
-template <typename Fn>
-bool scan_object_reverse(KvObj* object, const StreamID& end, Fn&& fn) {
-    CollectionRef stream(object);
-    std::vector<OwnedRecord> records;
-    if (stream.encoding() == CollectionEncoding::Compact) {
-        StreamHeader header;
-        if (!compact_header(stream.compact(), header) ||
-            !collect_compact(stream.compact(), header.base_id, records))
-            return false;
-        for (auto it = records.rbegin(); it != records.rend(); ++it)
-            if (!fn(*it)) break;
-        return true;
-    }
-    StreamVal* value = stream.external_as<StreamVal>();
-    if (value->index.empty()) return value->nodes.empty();
-    auto at = std::upper_bound(value->index.begin(), value->index.end(), end,
-                               [](const StreamID& id, const StreamNodeIndex& index) {
-                                   return id_compare(id, index.base_id) < 0;
-                               });
-    if (at == value->index.begin()) return true;
-    uint32_t node_index = (--at)->node;
+// The nodes of an expanded stream from the one that can hold `start` on. `after_node` is asked behind
+// every node whether to go on; it is told where the next one begins, null behind the last.
+template <typename Fn, typename After>
+bool scan_nodes_from(StreamVal& value, const StreamID& start, Fn&& fn, After&& after_node) {
+    if (value.index.empty()) return value.nodes.empty();
+    const size_t at = value.index.after(start);
+    uint32_t first_node = at ? static_cast<uint32_t>(at - 1) : 0;
+    if (id_compare(value.nodes[first_node].last_id, start) < 0)
+        ++first_node;  // it lies behind that node
     bool keep_scanning = true;
-    for (;;) {
-        StreamNode& node = value->nodes[node_index];
-        if (!collect_compact(
-                CompactView(&node.log), node.base_id, records,
-                node_index == 0 && !value->head_fields.empty() ? &value->head_fields : nullptr))
+    for (uint32_t i = first_node; i < value.nodes.size(); i++) {
+        StreamNode& node = value.nodes[i];
+        if (!scan_compact(
+                CompactView(&node.log), node.base_id,
+                [&](const Compact::Entry&, const RecordView& record) {
+                    keep_scanning = fn(record);
+                    return keep_scanning;
+                },
+                i == 0 && !value.head_fields.empty() ? &value.head_fields : nullptr))
             return false;
-        for (auto it = records.rbegin(); it != records.rend(); ++it) {
-            keep_scanning = fn(*it);
-            if (!keep_scanning) break;
-        }
-        if (!keep_scanning || node_index == 0) break;
-        node_index--;
+        if (!keep_scanning || !after_node(node)) break;
     }
     return true;
 }
+
+// Expanded streams seek through the sorted macro-node index, then decode at most one node's
+// prefix before reaching start. Embedded streams are deliberately bounded and scan directly.
+template <typename Fn>
+bool scan_object_from(KvObj* object, const StreamID& start, Fn&& fn) {
+    CollectionRef stream(object);
+    if (stream.encoding() == CollectionEncoding::Compact) {
+        StreamHeader header;
+        if (!compact_header(stream.compact(), header)) return false;
+        return scan_compact(
+            stream.compact(), header.base_id,
+            [&](const Compact::Entry&, const RecordView& record) { return fn(record); });
+    }
+    return scan_nodes_from(*stream.external_as<StreamVal>(), start, fn,
+                           [](const StreamNode&) { return true; });
+}
+
+// The same downwards, from the node that can hold `end`.
+// The entries of a log from its last to its first. Each is encoded against the one before it, so all of them
+// are decoded first: as views, for nobody changes the log meanwhile. Their vectors keep their room for the
+// next log.
+class BackwardLog {
+    std::vector<RecordView> views_;
+
+public:
+    template <typename Fn>
+    bool scan(CompactView log, const StreamID& base, const std::vector<std::string>* base_fields,
+              bool& more, Fn&& fn) {
+        size_t n = 0;
+        if (!scan_compact(
+                log, base,
+                [&](const Compact::Entry&, const RecordView& record) {
+                    if (n == views_.size()) views_.emplace_back();
+                    RecordView& view = views_[n++];
+                    view.fields = record.fields;
+                    view.values = record.values;
+                    view.flags = record.flags;
+                    view.flags_offset = record.flags_offset;
+                    view.id = record.id;  // last: it has just been written in two parts
+                    return true;
+                },
+                base_fields))
+            return false;
+        for (more = true; more && n;) more = fn(views_[--n]);
+        return true;
+    }
+};
+
+template <typename Fn, typename After>
+bool scan_nodes_reverse(StreamVal& value, const StreamID& end, BackwardLog& log, Fn&& fn,
+                        After&& after_node) {
+    if (value.index.empty()) return value.nodes.empty();
+    const size_t at = value.index.after(end);
+    if (!at) return true;
+    uint32_t node_index = static_cast<uint32_t>(at - 1);
+    for (;;) {
+        StreamNode& node = value.nodes[node_index];
+        bool more;
+        if (!log.scan(CompactView(&node.log), node.base_id,
+                      node_index == 0 && !value.head_fields.empty() ? &value.head_fields : nullptr,
+                      more, fn))
+            return false;
+        if (!more || !after_node(node) || node_index == 0) return true;
+        node_index--;
+    }
+}
+
+template <typename Fn>
+bool scan_object_reverse(KvObj* object, const StreamID& end, Fn&& fn) {
+    CollectionRef stream(object);
+    BackwardLog log;
+    if (stream.encoding() == CollectionEncoding::Compact) {
+        StreamHeader header;
+        bool more;
+        return compact_header(stream.compact(), header) &&
+               log.scan(stream.compact(), header.base_id, nullptr, more, fn);
+    }
+    return scan_nodes_reverse(*stream.external_as<StreamVal>(), end, log, fn,
+                              [](const StreamNode&) { return true; });
+}
+
+RecordView view_record(const OwnedRecord& record) {
+    RecordView view;
+    view.id = record.id;
+    view.fields.reserve(record.fields.size());
+    view.values.reserve(record.values.size());
+    for (const std::string& field : record.fields)
+        view.fields.emplace_back(field.data(), static_cast<uint32_t>(field.size()));
+    for (const std::string& value : record.values)
+        view.values.emplace_back(value.data(), static_cast<uint32_t>(value.size()));
+    return view;
+}
+
+struct IdLess {
+    bool operator()(const StreamID& a, const StreamID& b) const { return id_compare(a, b) < 0; }
+};
+
+}  // namespace
+
+// The readers of an expanded stream that go on in slices. Each knows how far it is. What leaves the stream
+// in front of one of them stays: a node that is trimmed away is handed over as it is (`left`), and an entry
+// that is taken out of a node is copied (`removed`, in order). Owner thread only.
+struct StreamCursor {
+    StreamID at,
+        end;  // still to be read, both included; a reversed reader goes down from `end` to `at`
+    bool reverse = false;
+    bool over = false;
+    bool failed = false;  // an entry that it needs could not be kept
+    std::map<StreamID, std::shared_ptr<const OwnedRecord>, IdLess> removed;
+};
+struct StreamPins {
+    StreamVal* value = nullptr;
+    std::unique_ptr<StreamVal> own;  // the entries of a value that is gone
+    std::vector<StreamCursor*> readers;
+    // Nodes leave a stream at its front, so in the order of the IDs all of these stand before the value's.
+    StreamVal left;
+
+    // The IDs from the first to the last that a reader still comes to.
+    struct Span {
+        StreamID low{UINT64_MAX, UINT64_MAX}, high{};
+    };
+    Span span() const {
+        Span all;
+        for (const StreamCursor* reader : readers) {
+            if (reader->over) continue;
+            if (id_compare(reader->at, all.low) < 0) all.low = reader->at;
+            if (id_compare(reader->end, all.high) > 0) all.high = reader->end;
+        }
+        return all;
+    }
+    void take(std::unique_ptr<StreamNode> node) noexcept {
+        try {
+            if (left.index.full()) {
+                auto bigger = left.index.grown();
+                left.index.adopt(bigger);
+            }
+            const StreamID base = node->base_id;
+            left.nodes.append(std::move(node), [](size_t) { return true; });
+            left.index.push_back(base);
+        } catch (const std::bad_alloc&) {
+            for (StreamCursor* reader : readers) reader->failed = true;
+        }
+    }
+    // The nodes in `left` that nobody comes to any more go back. A reader leaves them behind one after the
+    // other, so that a stream that is trimmed all the time beside readers piles nothing up.
+    void let_go() {
+        if (left.nodes.empty()) return;
+        const Span need = span();
+        while (!left.nodes.empty() && id_compare(left.nodes.front().last_id, need.low) < 0) {
+            left.nodes.pop_front();
+            left.index.pop_front(1);
+        }
+        while (!left.nodes.empty() && id_compare(left.nodes.back().base_id, need.high) > 0) {
+            left.nodes.pop_back();
+            left.index.erase(left.index.size() - 1);
+        }
+    }
+};
+
+namespace {
+
+// A writer is about to remove this entry.
+void stream_keep(StreamVal& value, const RecordView& record) noexcept {
+    std::shared_ptr<OwnedRecord> copy;
+    for (StreamCursor* reader : value.pins->readers) {
+        if (reader->over || id_compare(record.id, reader->at) < 0 ||
+            id_compare(record.id, reader->end) > 0)
+            continue;
+        try {
+            if (!copy) {
+                auto fresh = std::make_shared<OwnedRecord>();
+                if (!own_record(record, *fresh)) throw std::bad_alloc();
+                copy = std::move(fresh);
+            }
+            reader->removed.emplace(record.id, copy);
+        } catch (...) {
+            reader->failed = true;
+        }
+    }
+}
+// The first nodes leave. For a paused reader they change hands, so trimming costs the same beside one.
+void stream_drop_heads(StreamVal& value, size_t count) {
+    const auto need = value.pins ? value.pins->span() : StreamPins::Span{};
+    for (size_t i = 0; i < count; ++i) {
+        auto node = value.nodes.take_front();
+        if (__builtin_expect(value.pins != nullptr, false) &&
+            id_compare(node->last_id, need.low) >= 0 && id_compare(node->base_id, need.high) <= 0)
+            value.pins->take(std::move(node));
+    }
+    value.index.pop_front(count);
+}
+// A writer is about to take everything in front of `first` out of the first node (all if that is zero).
+void stream_keep_before(StreamVal& value, const StreamID& first) noexcept {
+    if (__builtin_expect(value.pins == nullptr, true)) return;
+    bool ok = false;
+    try {
+        ok = scan_nodes_from(
+            value, value.pins->span().low,
+            [&](const RecordView& record) {
+                if (!id_zero(first) && id_compare(record.id, first) >= 0) return false;
+                if (!(record.flags & kDeleted)) stream_keep(value, record);
+                return true;
+            },
+            [](const StreamNode&) { return true; });
+    } catch (...) {
+    }
+    if (!ok)
+        for (StreamCursor* reader : value.pins->readers) reader->failed = true;
+}
+
+// One paused reader: the entries of the stream at its start, whatever is removed or appended meanwhile.
+class StreamRead {
+    StreamPins* pins_;
+    StreamCursor cursor_;
+    BackwardLog log_;
+
+public:
+    // Entries that come later have higher IDs than the last one now, and those that left before this reader
+    // came have lower ones than the first node now: the range ends there.
+    StreamRead(StreamVal& value, StreamID start, StreamID end, bool reverse) {
+        cursor_.at = start;
+        cursor_.end = id_compare(end, value.header.last_id) > 0 ? value.header.last_id : end;
+        if (!value.nodes.empty() && id_compare(value.nodes.front().base_id, start) > 0)
+            cursor_.at = value.nodes.front().base_id;
+        cursor_.reverse = reverse;
+        cursor_.over = value.nodes.empty() || id_compare(cursor_.at, cursor_.end) > 0;
+        std::unique_ptr<StreamPins> fresh;
+        if (!value.pins) {
+            fresh = std::make_unique<StreamPins>();
+            fresh->value = &value;
+        }
+        pins_ = fresh ? fresh.get() : value.pins;
+        pins_->readers.push_back(&cursor_);
+        if (fresh) value.pins = fresh.release();
+    }
+    StreamRead(const StreamRead&) = delete;
+    ~StreamRead() {
+        std::erase(pins_->readers, &cursor_);
+        if (!pins_->readers.empty()) {
+            pins_->let_go();
+            return;
+        }
+        pins_->value->pins = nullptr;
+        delete pins_;
+    }
+    bool more() const { return !cursor_.over; }
+
+    // About `limit` entries more, those that have left included in their place; answers how many it looked
+    // at. It stops behind a node: to begin in the middle of one means to decode it from its start again.
+    template <class Fn>
+    uint64_t next(uint64_t limit, Fn&& fn) {
+        if (cursor_.failed) throw std::bad_alloc();
+        const bool reverse = cursor_.reverse;
+        uint64_t seen = 0;
+        enum {
+            Going,
+            Behind,
+            Full,
+            Enough
+        } state = Going;  // behind the range; the slice; fn has all it wants
+        const auto resume = [&](const StreamID& id) {
+            (reverse ? cursor_.end : cursor_.at) = id;
+            state = Full;
+        };
+        // The entries that were taken out on this side of the next one. False: nothing more in this slice.
+        const auto removed = [&](const StreamID* until) {
+            while (!cursor_.removed.empty()) {
+                const auto it =
+                    reverse ? std::prev(cursor_.removed.end()) : cursor_.removed.begin();
+                if (until && (reverse ? id_compare(it->first, *until) < 0
+                                      : id_compare(it->first, *until) > 0))
+                    break;
+                if (seen >= limit) return resume(it->first), false;
+                const bool more = fn(view_record(*it->second));
+                cursor_.removed.erase(it);
+                ++seen;
+                if (!more) return state = Enough, false;
+            }
+            return true;
+        };
+        // The ID of a record is read word by word: decode_record has just written it so, and a copy of the
+        // whole would have to wait for both writes (27 cycles an entry). Where to go on, the node tells.
+        const auto visit = [&](const RecordView& record) {
+            const bool low = id_compare(record.id, cursor_.at) < 0;
+            if (low || id_compare(record.id, cursor_.end) > 0) {
+                if (low != reverse) return true;  // not there yet
+                state = Behind;
+                return false;
+            }
+            if (__builtin_expect(!cursor_.removed.empty(), false) && !removed(&record.id))
+                return false;
+            ++seen;
+            if ((record.flags & kDeleted) || fn(record)) return true;
+            state = Enough;
+            return false;
+        };
+        const auto after = [&](const StreamNode& node) {
+            if (seen < limit) return true;
+            StreamID on = reverse ? node.base_id : node.last_id;
+            if (reverse ? id_decrement(on) : id_increment(on))
+                resume(on);
+            else
+                state = Behind;
+            return false;
+        };
+        const auto scan = [&](StreamVal& part) {
+            return reverse ? scan_nodes_reverse(part, cursor_.end, log_, visit, after)
+                           : scan_nodes_from(part, cursor_.at, visit, after);
+        };
+        if (!scan(reverse ? *pins_->value : pins_->left) ||
+            (state == Going && !scan(reverse ? pins_->left : *pins_->value)))
+            throw std::bad_alloc();
+        if ((state == Going || state == Behind) && removed(nullptr)) state = Enough;
+        cursor_.over = state == Enough || id_compare(cursor_.at, cursor_.end) > 0;
+        pins_->let_go();
+        return seen;
+    }
+};
 
 uint64_t stream_live_length(KvObj* object) {
     CollectionRef stream(object);
@@ -642,34 +892,69 @@ bool first_live_id(KvObj* object, StreamID& id) {
     return true;
 }
 
-bool last_live_id(KvObj* object, StreamID& id) {
-    bool found = false;
-    if (!scan_object(object, [&](const RecordView& record) {
-            if (!(record.flags & kDeleted)) {
-                id = record.id;
-                found = true;
-            }
-            return true;
-        }))
-        return false;
-    if (!found) id = {};
+bool last_live_id(const KvObj* object, StreamID& id) {
+    if (!object || static_cast<Type>(object->type) != Type::Stream) return false;
+    if (object->encoding() == Enc::Compact) {
+        const auto* meta = embedded_compact(object);
+        id = {meta->aux0(), meta->aux1()};
+    } else {
+        id = static_cast<const StreamVal*>(object->external_ptr())->last_live;
+    }
+    return true;
+}
+
+void set_last_live(CollectionRef stream, StreamID id) {
+    if (stream.is_embedded()) {
+        stream.set_aux0(id.ms);
+        stream.set_aux1(id.seq);
+    } else {
+        stream.external_as<StreamVal>()->last_live = id;
+    }
+}
+
+bool refresh_last_live(CollectionRef stream, StreamID base) {
+    StreamID last{};
+    auto tail = [&](CompactView log, StreamID previous) {
+        RecordView record;
+        for (uint32_t i = 1; i < log.size(); ++i) {
+            Compact::Entry raw;
+            uint32_t pos = 0;
+            if (!log.at(i, raw) || !decode_prefix(raw.value, previous, record, pos)) return false;
+            if (!(record.flags & kDeleted)) last = record.id;
+            previous = record.id;
+        }
+        return true;
+    };
+    if (stream.encoding() == CollectionEncoding::Compact) {
+        if (!tail(stream.compact(), base)) return false;
+    } else {
+        // Normal deletion drops empty nodes. Restore can also supply a suffix
+        // of tombstone-only nodes, which have no surviving ID to contribute.
+        auto& nodes = stream.external_as<StreamVal>()->nodes;
+        for (size_t n = nodes.size(); n && id_zero(last); --n) {
+            auto& node = nodes[n - 1];
+            if (node.physical_entries != node.deleted_entries &&
+                !tail(CompactView(&node.log), node.base_id))
+                return false;
+        }
+    }
+    set_last_live(stream, last);
     return true;
 }
 
 uint64_t tail_field_bytes(const StreamVal& value) {
-    uint64_t bytes =
-        static_cast<uint64_t>(value.head_fields.capacity() + value.tail_fields.capacity()) *
-        sizeof(std::string);
-    for (const std::string& field : value.head_fields) bytes += field.capacity();
-    for (const std::string& field : value.tail_fields) bytes += field.capacity();
+    uint64_t bytes = good_size(value.head_fields.capacity() * sizeof(std::string)) +
+                     good_size(value.tail_fields.capacity() * sizeof(std::string));
+    for (const std::string& field : value.head_fields) bytes += string_heap_bytes(field);
+    for (const std::string& field : value.tail_fields) bytes += string_heap_bytes(field);
     return bytes;
 }
 
 uint64_t measure_node_allocation(const StreamVal& value) {
-    uint64_t bytes = static_cast<uint64_t>(value.nodes.size()) * sizeof(StreamNode) +
-                     static_cast<uint64_t>(value.index.capacity()) * sizeof(StreamNodeIndex) +
+    uint64_t bytes = value.nodes.allocation_bytes() +
+                     good_size(value.index.capacity() * sizeof(StreamNodeIndex)) +
                      tail_field_bytes(value);
-    for (const StreamNode& node : value.nodes) bytes += node.log.capacity_bytes();
+    for (size_t i = 0; i < value.nodes.size(); ++i) bytes += value.nodes[i].log.capacity_bytes();
     return bytes;
 }
 
@@ -685,11 +970,32 @@ bool write_node_header(StreamNode& node, const StreamHeader& outer) {
     local.entries_added = node.physical_entries;
     Compact::Entry entry;
     if (!node.log.at(0, entry)) return false;
-    const std::string bytes = header_bytes(local);
+    const auto bytes = header_bytes(local);
     return node.log.replace(entry, Slice(bytes.data(), static_cast<uint32_t>(bytes.size())));
 }
 
-bool start_node(StreamVal& value, const OwnedRecord& record) {
+struct StreamAppend {
+    FlatStore& store;
+    KvObj* object;
+    size_t released = 0;
+    size_t acquired = 0;
+    bool refused = false;
+    static size_t fields(const std::vector<std::string>& names) {
+        size_t bytes = good_size(names.capacity() * sizeof(std::string));
+        for (const auto& s : names) bytes += string_heap_bytes(s);
+        return bytes;
+    }
+    bool admit(const StreamVal& value, const std::vector<std::string>& names, uint64_t before,
+               uint64_t after) {
+        if (!object || !store.maxmemory_enabled()) return true;
+        refused =
+            !store.admit_collection_resize(object, released + before + fields(value.tail_fields),
+                                           acquired + after + fields(names));
+        return !refused;
+    }
+};
+
+bool start_node(StreamVal& value, const OwnedRecord& record, StreamAppend* plan = nullptr) {
     StreamNode node;
     node.base_id = node.last_id = record.id;
     node.physical_entries = 1;
@@ -703,21 +1009,29 @@ bool start_node(StreamVal& value, const OwnedRecord& record) {
     StreamHeader local = value.header;
     local.base_id = local.last_id = record.id;
     local.entries_added = 1;
-    const std::string hdr = header_bytes(local);
+    const auto hdr = header_bytes(local);
     std::string encoded;
     if (!node.log.append(Slice(hdr.data(), hdr.size())) ||
         !encode_owned_record(record, record.id, {}, true, encoded) ||
         !node.log.append(Slice(encoded.data(), encoded.size())))
         return false;
     try {
-        value.nodes.push_back(std::move(node));
-        value.index.push_back(
-            StreamNodeIndex{record.id, static_cast<uint32_t>(value.nodes.size() - 1)});
-        value.tail_fields = record.fields;
+        auto fields = record.fields;
+        std::vector<StreamNodeIndex> bigger;
+        uint64_t extra = node.log.capacity_bytes();
+        if (value.index.full()) {
+            bigger = value.index.grown();
+            extra += good_size(bigger.capacity() * sizeof(StreamNodeIndex)) -
+                     good_size(value.index.capacity() * sizeof(StreamNodeIndex));
+        }
+        if (!value.nodes.append(std::make_unique<StreamNode>(std::move(node)), [&](size_t delta) {
+                return !plan || plan->admit(value, fields, 0, extra + delta);
+            }))
+            return false;
+        if (bigger.capacity()) value.index.adopt(bigger);
+        value.index.push_back(record.id);
+        value.tail_fields.swap(fields);
     } catch (const std::bad_alloc&) {
-        if (!value.nodes.empty() && value.nodes.back().base_id.ms == record.id.ms &&
-            value.nodes.back().base_id.seq == record.id.seq)
-            value.nodes.pop_back();
         return false;
     }
     return true;
@@ -756,11 +1070,15 @@ bool append_owned_external(StreamVal& value, const OwnedRecord& record,
 bool build_external(StreamVal& destination, const StreamHeader& header,
                     const std::vector<OwnedRecord>& records, const StreamLimits& limits) {
     destination.header = header;
+    destination.last_live = {};
     uint32_t live = 0;
     uint64_t payload = 0;
     for (const OwnedRecord& record : records) {
         if (!append_owned_external(destination, record, limits)) return false;
-        if (!record.deleted) live++;
+        if (!record.deleted) {
+            ++live;
+            destination.last_live = record.id;
+        }
         for (const std::string& field : record.fields) payload += field.size();
         for (const std::string& value : record.values) payload += value.size();
     }
@@ -777,7 +1095,7 @@ bool build_external(StreamVal& destination, const StreamHeader& header,
 }
 
 template <bool kNotify>
-bool externalize_stream(Shard& shard, Op& op, KvObj*& object) {
+bool externalize_stream(Shard& shard, Op& op, KvObj*& object, bool stage = false) {
     CollectionRef source(object);
     if (!source.is_embedded()) return true;
     StreamHeader header;
@@ -787,22 +1105,26 @@ bool externalize_stream(Shard& shard, Op& op, KvObj*& object) {
         reply_err(op.sink(), "ERR out of memory");
         return false;
     }
-    auto* value = new (std::nothrow) StreamVal;
+    auto value = std::make_unique<StreamVal>();
     // Embedded storage is one existing macro node. A CONFIG change affects the
     // next append, not the boundaries of records that are already present.
     if (!value || !build_external(*value, header, records, StreamLimits{0, 0})) {
-        delete value;
         reply_err(op.sink(), "ERR out of memory");
         return false;
     }
-    KvObj* replacement = kvobj_new_stream(
-        object->key(), value, shard.store().deadline(op.hash, object), object->has_ttl_slot());
+    KvObj* replacement =
+        kvobj_new_stream(object->key(), value.get(), shard.store().deadline(op.hash, object),
+                         object->has_ttl_slot());
     if (!replacement) {
-        delete value;
         reply_err(op.sink(), "ERR out of memory");
         return false;
     }
-    replacement->set_eviction_meta(object->eviction_meta());
+    replacement->set_eviction_meta(shard.store().eviction_score(object));
+    value.release();
+    if (stage) {
+        object = replacement;
+        return true;
+    }
     const FlatStore::InsertResult inserted = shard.store_insert<kNotify>(op.hash, replacement);
     if (inserted != FlatStore::InsertResult::Inserted) {
         kvobj_free(replacement);
@@ -816,18 +1138,8 @@ bool externalize_stream(Shard& shard, Op& op, KvObj*& object) {
     return true;
 }
 
-void update_tail_fields_from_op(StreamVal& value, Op& op, uint32_t first_field) {
-    value.tail_fields.clear();
-    const uint32_t nfields = (op.argc() - first_field) / 2;
-    value.tail_fields.reserve(nfields);
-    for (uint32_t i = 0; i < nfields; i++) {
-        const Slice field = op.arg(first_field + i * 2);
-        value.tail_fields.emplace_back(field.p, field.n);
-    }
-}
-
 bool append_op_external(StreamVal& value, const StreamID& id, Op& op, uint32_t first_field,
-                        const StreamLimits& limits) {
+                        const StreamLimits& limits, StreamAppend& plan) {
     if (value.nodes.empty()) {
         OwnedRecord owned;
         owned.id = id;
@@ -842,7 +1154,7 @@ bool append_op_external(StreamVal& value, const StreamID& id, Op& op, uint32_t f
         } catch (const std::bad_alloc&) {
             return false;
         }
-        return start_node(value, owned);
+        return start_node(value, owned, &plan);
     }
     StreamNode& tail = value.nodes.back();
     std::string encoded;
@@ -863,7 +1175,7 @@ bool append_op_external(StreamVal& value, const StreamID& id, Op& op, uint32_t f
         } catch (const std::bad_alloc&) {
             return false;
         }
-        return start_node(value, owned);
+        return start_node(value, owned, &plan);
     }
     Compact::Entry first;
     RecordView master;
@@ -873,13 +1185,24 @@ bool append_op_external(StreamVal& value, const StreamID& id, Op& op, uint32_t f
         id, master.id, master.fields, (op.argc() - first_field) / 2,
         [&](size_t i) { return op.arg(first_field + i * 2); },
         [&](size_t i) { return op.arg(first_field + i * 2 + 1); });
-    if (!tail.log.append(Slice(encoded.data(), encoded.size()))) return false;
-    const uint64_t live = tail.physical_entries - tail.deleted_entries;
-    tail.wire_bytes += extra + stream_lp_integer_bytes(live + 1) - stream_lp_integer_bytes(live);
-    tail.last_id = id;
-    tail.physical_entries++;
-    update_tail_fields_from_op(value, op, first_field);
-    return write_node_header(tail, value.header);
+    // An offset-vector failure can follow a successful log buffer
+    // expansion. Keep both capacities, the dictionary and metadata private.
+    std::vector<std::string> fields;
+    fields.reserve((op.argc() - first_field) / 2);
+    for (uint32_t i = first_field; i < op.argc(); i += 2)
+        fields.emplace_back(op.arg(i).p, op.arg(i).n);
+    StreamNode next = tail;
+    if (!next.log.append(Slice(encoded))) return false;
+    const uint64_t live = next.physical_entries - next.deleted_entries;
+    next.wire_bytes += extra + stream_lp_integer_bytes(live + 1) - stream_lp_integer_bytes(live);
+    next.last_id = id;
+    next.physical_entries++;
+    if (!write_node_header(next, value.header)) return false;
+    if (!plan.admit(value, fields, tail.log.capacity_bytes(), next.log.capacity_bytes()))
+        return false;
+    tail = std::move(next);
+    value.tail_fields.swap(fields);
+    return true;
 }
 
 enum class AddIdKind : uint8_t { Auto, MillisAuto, Explicit };
@@ -887,19 +1210,6 @@ struct AddId {
     AddIdKind kind = AddIdKind::Explicit;
     StreamID id{};
 };
-
-bool parse_add_id(Slice input, AddId& parsed) {
-    if (input.n == 1 && input.p[0] == '*') {
-        parsed.kind = AddIdKind::Auto;
-        return true;
-    }
-    if (input.n >= 3 && input.p[input.n - 2] == '-' && input.p[input.n - 1] == '*') {
-        parsed.kind = AddIdKind::MillisAuto;
-        return parse_u64_exact(Slice(input.p, input.n - 2), parsed.id.ms);
-    }
-    parsed.kind = AddIdKind::Explicit;
-    return parse_id_numeric(input, parsed.id, 0, false);
-}
 
 bool resolve_add_id(Shard& shard, const StreamHeader& header, const AddId& requested,
                     StreamID& result, Op& op) {
@@ -963,67 +1273,6 @@ struct TrimSpec {
     uint64_t limit = 0;
 };
 
-bool parse_trim_threshold(Op& op, uint32_t& pos, TrimSpec& trim) {
-    if (pos >= op.argc()) {
-        reply_syntax(op.sink());
-        return false;
-    }
-    if (op.arg(pos).eq_icase("maxlen"))
-        trim.kind = TrimKind::MaxLen;
-    else if (op.arg(pos).eq_icase("minid"))
-        trim.kind = TrimKind::MinId;
-    else {
-        reply_syntax(op.sink());
-        return false;
-    }
-    pos++;
-    if (pos < op.argc() && (op.arg(pos).eq_icase("~") || op.arg(pos).eq_icase("="))) {
-        trim.approximate = op.arg(pos).eq_icase("~");
-        pos++;
-    }
-    if (pos >= op.argc()) {
-        reply_syntax(op.sink());
-        return false;
-    }
-    if (trim.kind == TrimKind::MaxLen) {
-        // Redis parses the threshold as a signed canonical integer and reports the two failures
-        // apart: an unparseable one is an integer error, a well-formed negative one names MAXLEN.
-        int64_t parsed = 0;
-        if (!parse_i64_option(op.arg(pos++), parsed)) {
-            reply_err(op.sink(), "ERR value is not an integer or out of range");
-            return false;
-        }
-        if (parsed < 0) {
-            reply_err(op.sink(), "ERR The MAXLEN argument must be >= 0.");
-            return false;
-        }
-        trim.maxlen = static_cast<uint64_t>(parsed);
-    } else if (!parse_id_numeric(op.arg(pos++), trim.minid, 0, false)) {
-        reply_invalid_stream_id(op);
-        return false;
-    }
-    if (pos < op.argc() && op.arg(pos).eq_icase("limit")) {
-        if (!trim.approximate) {
-            reply_err(op.sink(),
-                      "ERR syntax error, LIMIT cannot be used without the special ~ option");
-            return false;
-        }
-        int64_t parsed = 0;
-        if (pos + 1 >= op.argc() || !parse_i64_option(op.arg(pos + 1), parsed)) {
-            reply_syntax(op.sink());
-            return false;
-        }
-        if (parsed < 0) {
-            reply_err(op.sink(), "ERR The LIMIT argument must be >= 0.");
-            return false;
-        }
-        trim.limit = static_cast<uint64_t>(parsed);
-        trim.limit_given = true;
-        pos += 2;
-    }
-    return true;
-}
-
 bool rebuild_compact(Compact& compact, StreamHeader header,
                      const std::vector<OwnedRecord>& records) {
     Compact replacement;
@@ -1031,7 +1280,7 @@ bool rebuild_compact(Compact& compact, StreamHeader header,
         header.base_id = records.front().id;
     else
         header.base_id = {};
-    const std::string hdr = header_bytes(header);
+    const auto hdr = header_bytes(header);
     if (!replacement.append(Slice(hdr.data(), hdr.size()))) return false;
     StreamID previous = header.base_id;
     std::vector<std::string> fields;
@@ -1076,6 +1325,23 @@ TrimCut trim_cut(const std::vector<OwnedRecord>& records, const TrimSpec& trim, 
     return cut;
 }
 
+// What trim_cut decides about a node as a whole, from the node's own counters and last ID: nothing
+// of it goes, all of it goes, or the cut falls inside it. Only an exact trim cuts inside, and only
+// that needs the records. An XADD with MAXLEN ~ or MINID ~ on a stream at its cap asks this on
+// every call, and the answer is "nothing" for all but one call in a node's worth of them.
+enum class NodeCut : uint8_t { None, Whole, Inside };
+NodeCut node_cut(const StreamNode& node, const TrimSpec& trim, uint64_t live) {
+    if (!node.physical_entries || (trim.kind == TrimKind::MaxLen && live <= trim.maxlen))
+        return NodeCut::None;
+    const uint64_t node_live = node.physical_entries - node.deleted_entries;
+    // LIMIT counts surviving entries, not tombstones, and never splits a macro node.
+    if (trim.limit && node_live > trim.limit) return NodeCut::None;
+    const bool whole = trim.kind == TrimKind::MaxLen ? live - node_live >= trim.maxlen
+                                                     : id_compare(node.last_id, trim.minid) < 0;
+    if (whole) return NodeCut::Whole;
+    return trim.approximate ? NodeCut::None : NodeCut::Inside;
+}
+
 void apply_trim_cut(std::vector<OwnedRecord>& records, const TrimCut& cut) {
     if (cut.physical == records.size())
         records.clear();
@@ -1084,6 +1350,114 @@ void apply_trim_cut(std::vector<OwnedRecord>& records, const TrimCut& cut) {
     // A partial exact trim leaves tombstones in its macro node. Physically dropping the
     // prefix would change the next append's rollover and a later approximate trim's result.
 }
+
+// Construct the cut on the old stream. For XADD, live includes the
+// proposed record. A cut entirely before the old tail can be combined
+// with the independently staged append without copying intervening nodes.
+struct StreamCut {
+    size_t heads = 0;
+    Compact replacement;
+    uint64_t partial = 0;
+    StreamID first{};
+    uint64_t removed = 0;
+    size_t released = 0;
+    size_t acquired = 0;
+
+    bool before_tail(const StreamVal& value) const {
+        return !id_zero(first) && heads + !replacement.empty() < value.nodes.size();
+    }
+
+    bool prepare(StreamVal* value, TrimSpec trim, const StreamLimits& limits, uint64_t live) {
+        if (trim.approximate && !trim.limit_given)
+            trim.limit = limits.node_max_entries
+                             ? std::min<uint64_t>(1000000, uint64_t{100} * limits.node_max_entries)
+                             : 10000;
+        for (size_t i = 0; i < value->nodes.size(); ++i) {
+            StreamNode& node = value->nodes[i];
+            const std::vector<std::string>* fields =
+                i || value->head_fields.empty() ? nullptr : &value->head_fields;
+            NodeCut verdict = NodeCut::None;
+            TrimSpec remaining = trim;
+            if (i == heads && (!trim.limit || removed < trim.limit)) {
+                if (trim.limit) remaining.limit -= removed;
+                verdict = node_cut(node, remaining, live - removed);
+            }
+            if (verdict == NodeCut::Whole) {
+                removed += node.physical_entries - node.deleted_entries;
+                ++heads;
+                continue;
+            }
+            if (verdict == NodeCut::Inside) {
+                // The one node an exact trim reads: the cut is placed record by record.
+                StreamHeader local;
+                std::vector<OwnedRecord> records;
+                if (!compact_header(CompactView(&node.log), local) ||
+                    !collect_compact(CompactView(&node.log), node.base_id, records, fields))
+                    return false;
+                const TrimCut cut = trim_cut(records, remaining, live - removed);
+                removed += cut.live;
+                if (cut.physical && cut.physical == records.size()) {
+                    ++heads;
+                    continue;
+                }
+                if (cut.physical) {
+                    apply_trim_cut(records, cut);
+                    if (!rebuild_compact(replacement, local, records)) return false;
+                    partial = cut.live;
+                }
+                for (const auto& record : records)
+                    if (!record.deleted) {
+                        first = record.id;
+                        break;
+                    }
+            } else if (!i && !heads) {
+                // Nothing is cut: the first entry of the stream stays the first.
+                first = value->first_id;
+                break;
+            } else if (!scan_compact(
+                           CompactView(&node.log), node.base_id,
+                           [&](const Compact::Entry&, const RecordView& record) {
+                               if (record.flags & kDeleted) return true;
+                               first = record.id;
+                               return false;
+                           },
+                           fields)) {
+                return false;
+            }
+            if (!id_zero(first)) break;
+        }
+        if (!heads && replacement.empty()) return true;
+        for (size_t i = 0; i < heads; ++i)
+            released += good_size(sizeof(StreamNode)) + value->nodes[i].log.capacity_bytes();
+        for (const auto& field : value->head_fields) released += string_heap_bytes(field);
+        if (!replacement.empty()) {
+            released += value->nodes[heads].log.capacity_bytes();
+            acquired = replacement.capacity_bytes();
+        }
+        if (heads == value->nodes.size())
+            for (const auto& field : value->tail_fields) released += string_heap_bytes(field);
+        return true;
+    }
+
+    void apply(StreamVal* value) {
+        if (!heads && replacement.empty()) return;
+        stream_drop_heads(*value, heads);
+        if (!replacement.empty()) {
+            stream_keep_before(*value, first);
+            StreamNode& node = value->nodes.front();
+            node.log = std::move(replacement);
+            stream_node_delete_count(node, partial);
+        }
+        value->node_allocation_bytes = value->node_allocation_bytes - released + acquired;
+        value->head_fields.clear();
+        if (value->nodes.empty()) value->tail_fields.clear();
+        value->note_expanded_delete_many(static_cast<uint32_t>(removed), 0,
+                                         value->node_allocation_bytes);
+        value->header.base_id = value->nodes.empty() ? StreamID{} : value->nodes.front().base_id;
+        value->first_id = first;
+        if (!value->entries()) value->last_live = {};
+    }
+};
 
 bool trim_stream(KvObj* object, TrimSpec trim, const StreamLimits& limits, uint64_t& removed) {
     removed = 0;
@@ -1115,78 +1489,55 @@ bool trim_stream(KvObj* object, TrimSpec trim, const StreamLimits& limits, uint6
             header.base_id = records.front().id;
         else
             header.base_id = {};
+        if (removed == live) set_last_live(stream, {});
         return update_object_header(object, header);
     }
 
     StreamVal* value = stream.external_as<StreamVal>();
-    uint64_t remaining_live = live;
-    while (!value->nodes.empty()) {
-        StreamNode& node = value->nodes.front();
-        StreamHeader local;
-        std::vector<OwnedRecord> records;
-        if (!compact_header(CompactView(&node.log), local) ||
-            !collect_compact(CompactView(&node.log), node.base_id, records,
-                             value->head_fields.empty() ? nullptr : &value->head_fields))
-            return false;
-        TrimSpec remaining = trim;
-        if (trim.limit) {
-            if (removed >= trim.limit) break;
-            remaining.limit -= removed;
-        }
-        const TrimCut cut = trim_cut(records, remaining, remaining_live);
-        if (!cut.physical) break;
-        removed += cut.live;
-        remaining_live -= cut.live;
-        if (cut.physical == records.size()) {
-            value->nodes.pop_front();
-            value->index.erase(value->index.begin());
-            for (uint32_t i = 0; i < value->index.size(); i++) value->index[i].node = i;
-            value->head_fields.clear();
-            continue;
-        }
-        apply_trim_cut(records, cut);
-        // Re-encode the same physical entries so node and master-field boundaries survive.
-        if (!rebuild_compact(node.log, local, records)) return false;
-        stream_node_delete_count(node, cut.live);
-        node.base_id = records.front().id;
-        value->index.front().base_id = node.base_id;
-        value->head_fields.clear();
-        break;
-    }
-    value->note_expanded_delete_many(static_cast<uint32_t>(removed), 0,
-                                     value->node_allocation_bytes);
-    if (!value->nodes.empty())
-        header.base_id = value->nodes.front().base_id;
-    else
-        header.base_id = {};
-    value->header = header;
-    first_live_id(object, value->first_id);
-    if (!value->nodes.empty()) {
-        std::vector<OwnedRecord> tail;
-        StreamNode& node = value->nodes.back();
-        if (!collect_compact(CompactView(&node.log), node.base_id, tail,
-                             value->nodes.size() == 1 && !value->head_fields.empty()
-                                 ? &value->head_fields
-                                 : nullptr))
-            return false;
-        value->tail_fields = tail.empty() ? std::vector<std::string>{} : tail.back().fields;
-    } else {
-        value->head_fields.clear();
-        value->tail_fields.clear();
-    }
-    refresh_allocation(*value);
+    StreamCut cut;
+    if (!cut.prepare(value, trim, limits, live)) return false;
+    removed = cut.removed;
+    cut.apply(value);
     return true;
 }
 
+// Room for the whole entry is taken once, rather more than it needs: the parts of an entry asked for theirs
+// one by one, and that was half of the work of a range. What was written just before in small parts is read
+// in the same parts (the slices of the record), and nothing is written aside and copied (the ID): a larger
+// read has to wait until all those writes are done.
 template <typename Buf>
 void reply_record_to(Buf& sink, const RecordView& record) {
-    reply_array_header(sink, 2);
-    reply_id_to(sink, record.id);
-    reply_array_header(sink, static_cast<uint64_t>(record.fields.size()) * 2);
-    for (size_t i = 0; i < record.fields.size(); i++) {
-        reply_bulk(sink, record.fields[i]);
-        reply_bulk(sink, record.values[i]);
+    constexpr size_t kHeader = 24,
+                     kId = 41;  // a mark, a 64-bit number and the line end; two numbers
+    const size_t count = record.fields.size();
+    const Slice* const fields = record.fields.data();
+    const Slice* const values = record.values.data();
+    size_t room = 3 * kHeader + kId + 2;
+    for (size_t i = 0; i < count; i++) room += 2 * (kHeader + 2) + fields[i].n + values[i].n;
+    char* const start = sink.reserve(room);
+    if (!start) [[unlikely]]
+        return;
+    char* out = put_header(start, '*', 2);
+    // Its length stands in front of the ID, with one digit or with two. Which, is seen behind it: an ID that
+    // the clock has given always has more than nine characters.
+    uint32_t length;
+    size_t digits = record.id.ms < 100000000 ? 1 : 2;
+    for (;; digits = 3 - digits) {
+        char* const text = out + 3 + digits;
+        length = u64_to_dec(text, record.id.ms);
+        text[length++] = '-';
+        length += u64_to_dec(text + length, record.id.seq);
+        if ((length < 10) == (digits == 1)) break;
     }
+    out = put_header(out, '$', length) + length;
+    *out++ = '\r';
+    *out++ = '\n';
+    out = put_header(out, '*', static_cast<uint64_t>(count) * 2);
+    for (size_t i = 0; i < count; i++) {
+        out = put_bulk(out, fields[i].p, fields[i].n);
+        out = put_bulk(out, values[i].p, values[i].n);
+    }
+    sink.advance(static_cast<size_t>(out - start));
 }
 
 class VectorReplyBuf {
@@ -1213,14 +1564,12 @@ private:
 bool emit_range_payload(KvObj* object, StreamID start, StreamID end, uint64_t count, bool reverse,
                         std::vector<uint8_t>& payload) {
     payload.clear();
-    if (count) {
-        const uint64_t hint = std::min<uint64_t>(count, 4096) * 64 + 4;
-        payload.reserve(static_cast<size_t>(hint));
-    }
-    payload.resize(4);
-    VectorReplyBuf body(payload);
+    // COUNT is a ceiling, even for an empty range. Grow with encoded
+    // records and keep the count header inside the same failure boundary.
     uint32_t emitted = 0;
     try {
+        payload.resize(sizeof(emitted));
+        VectorReplyBuf body(payload);
         if (!reverse) {
             if (!scan_object_from(object, start, [&](const RecordView& record) {
                     if (record.flags & kDeleted) return true;
@@ -1229,24 +1578,22 @@ bool emit_range_payload(KvObj* object, StreamID start, StreamID end, uint64_t co
                     reply_record_to(body, record);
                     emitted++;
                     return true;
-                }))
+                })) {
+                payload.clear();
                 return false;
+            }
         } else {
-            if (!scan_object_reverse(object, end, [&](const OwnedRecord& record) {
-                    if (record.deleted || id_compare(record.id, end) > 0) return true;
+            if (!scan_object_reverse(object, end, [&](const RecordView& record) {
+                    if ((record.flags & kDeleted) || id_compare(record.id, end) > 0) return true;
                     if (id_compare(record.id, start) < 0 || (count && emitted >= count))
                         return false;
-                    RecordView view;
-                    view.id = record.id;
-                    for (const std::string& field : record.fields)
-                        view.fields.emplace_back(field.data(), static_cast<uint32_t>(field.size()));
-                    for (const std::string& value : record.values)
-                        view.values.emplace_back(value.data(), static_cast<uint32_t>(value.size()));
-                    reply_record_to(body, view);
+                    reply_record_to(body, record);
                     emitted++;
                     return true;
-                }))
+                })) {
+                payload.clear();
                 return false;
+            }
         }
     } catch (const std::bad_alloc&) {
         payload.clear();
@@ -1272,19 +1619,11 @@ bool emit_range_reply(Op& op, KvObj* object, StreamID start, StreamID end, uint6
                 }))
                 return false;
         } else {
-            if (!scan_object_reverse(object, end, [&](const OwnedRecord& record) {
-                    if (record.deleted || id_compare(record.id, end) > 0) return true;
+            if (!scan_object_reverse(object, end, [&](const RecordView& record) {
+                    if ((record.flags & kDeleted) || id_compare(record.id, end) > 0) return true;
                     if (id_compare(record.id, start) < 0 || (count && emitted >= count))
                         return false;
-                    RecordView view;
-                    view.id = record.id;
-                    view.fields.reserve(record.fields.size());
-                    view.values.reserve(record.values.size());
-                    for (const std::string& field : record.fields)
-                        view.fields.emplace_back(field.data(), static_cast<uint32_t>(field.size()));
-                    for (const std::string& value : record.values)
-                        view.values.emplace_back(value.data(), static_cast<uint32_t>(value.size()));
-                    reply_record_to(body, view);
+                    reply_record_to(body, record);
                     emitted++;
                     return true;
                 }))
@@ -1293,6 +1632,7 @@ bool emit_range_reply(Op& op, KvObj* object, StreamID start, StreamID end, uint6
     } catch (const std::bad_alloc&) {
         return false;
     }
+    if (body.failed()) return false;
     auto sink = op.sink();
     reply_array_header(sink, emitted);
     sink.append(body.data(), body.size());
@@ -1313,7 +1653,7 @@ bool parse_range_bound(Op& op, Slice input, bool start, StreamID& id) {
         input.p++;
         input.n--;
     }
-    if (!parse_id_numeric(input, id, start ? 0 : UINT64_MAX, !exclusive)) {
+    if (!stream_parse_id(input, id, start ? 0 : UINT64_MAX, !exclusive)) {
         reply_invalid_stream_id(op);
         return false;
     }
@@ -1325,39 +1665,70 @@ bool parse_range_bound(Op& op, Slice input, bool start, StreamID& id) {
     return true;
 }
 
+// A range of a large stream, in slices. The header counts the entries, so they are built first.
+LongWork long_range(Op& op, std::shared_ptr<StreamRead> read, uint64_t count, slices::Kind kind) {
+    // One piece per slice: what is written does not move when more comes.
+    std::list<SmallBuf<256>> pieces;
+    uint64_t emitted = 0, bytes = 0;
+    uint64_t left = co_await kind;
+    while (read->more()) {
+        auto& piece = pieces.emplace_back();
+        piece.expect(bytes / pieces.size());
+        const uint64_t n = read->next(left, [&](const RecordView& record) {
+            reply_record_to(piece, record);
+            return ++emitted != count;  // no COUNT: 0
+        });
+        if (piece.failed()) throw std::bad_alloc();
+        bytes += piece.size();
+        left = co_await Units{n};
+    }
+    read.reset();
+    reply_array_header(op.sink(), emitted);
+    op.sink().expect(bytes);
+    left = co_await slices::sized(slices::ReplyRow, slices::kLine, 1);
+    for (; !pieces.empty() && !op.reply.failed(); pieces.pop_front()) {
+        const auto& piece = pieces.front();
+        append_lines(op, piece.data(), piece.size());
+        left = co_await Units{slices::lines(piece.size())};
+    }
+}
+bool range_in_slices(Op& op, KvObj* object, StreamID start, StreamID end, uint64_t count,
+                     bool reverse) try {
+    const CollectionRef stream(object);
+    if (stream.encoding() == CollectionEncoding::Compact) return false;
+    // How many entries lie between two IDs is not known without a walk: at most as many as there are.
+    const uint64_t most = count ? std::min<uint64_t>(count, stream.entries()) : stream.entries();
+    auto& value = *stream.external_as<StreamVal>();
+    const auto kind =
+        slices::sized(slices::StreamRow, value.node_allocation_bytes, stream.entries());
+    if (!collection_yielding(op, kind, most)) return false;
+    yield_work(
+        op, kind,
+        long_range(op, std::make_shared<StreamRead>(value, start, end, reverse), count, kind));
+    return true;
+} catch (const std::bad_alloc&) {
+    return false;
+}
+
 template <bool kNotify>
 void range_generic(Shard& shard, Op& op, bool reverse) {
-    uint64_t count = 0;
-    if (op.argc() != 4 && op.argc() != 6) {
-        reply_syntax(op.sink());
-        return;
-    }
-    if (op.argc() == 6) {
-        int64_t parsed = 0;
-        if (!op.arg(4).eq_icase("count") || !parse_i64_option(op.arg(5), parsed)) {
-            if (op.arg(4).eq_icase("count"))
-                reply_err(op.sink(), "ERR value is not an integer or out of range");
-            else
-                reply_syntax(op.sink());
-            return;
-        }
-        // A COUNT that asks for nothing -- zero or negative -- is a null array on redis, not an
-        // error and not an empty array.
-        if (parsed <= 0) {
-            reply_null_array(op.sink(), op.resp3());
-            return;
-        }
-        count = static_cast<uint64_t>(parsed);
-    }
     StreamID start, end;
-    if (!reverse) {
-        if (!parse_range_bound(op, op.arg(2), true, start) ||
-            !parse_range_bound(op, op.arg(3), false, end))
+    if (!stream_parse_range_start(op, op.arg(reverse ? 3 : 2), start) ||
+        !parse_range_bound(op, op.arg(reverse ? 2 : 3), false, end))
+        return;
+
+    uint64_t count = 0;
+    for (uint32_t i = 4; i < op.argc(); i += 2) {
+        if (!op.arg(i).eq_icase("count") || op.argc() - i < 2) {
+            reply_syntax(op.sink());
             return;
-    } else {
-        if (!parse_range_bound(op, op.arg(3), true, start) ||
-            !parse_range_bound(op, op.arg(2), false, end))
+        }
+        int64_t parsed;
+        if (!parse_i64_option(op.arg(i + 1), parsed)) {
+            reply_err(op.sink(), "ERR value is not an integer or out of range");
             return;
+        }
+        count = parsed > 0 ? static_cast<uint64_t>(parsed) : 0;
     }
     KvObj* object = shard.store_find_read<kNotify>(op.hash, op.key());
     if (!object) {
@@ -1365,6 +1736,13 @@ void range_generic(Shard& shard, Op& op, bool reverse) {
         return;
     }
     if (!obj_type_check(object, Type::Stream, op.sink())) return;
+    // Omitted COUNT is unlimited. An explicit nonpositive count gives a null
+    // array only after both bounds, the option list and the key have passed.
+    if (op.argc() > 4 && !count) {
+        reply_null_array(op.sink(), op.resp3());
+        return;
+    }
+    if (range_in_slices(op, object, start, end, count, reverse)) return;
     if (!emit_range_reply(op, object, start, end, count, reverse))
         reply_err(op.sink(), "ERR corrupt stream encoding");
 }
@@ -1376,47 +1754,87 @@ struct AddOptions {
     AddId id;
 };
 
-bool parse_add_options(Op& op, AddOptions& options) {
+// The options of XADD and XTRIM, by the rules of Redis (streamParseAddOrTrimArgsOrReply): in any
+// order, up to the ID for XADD and to the end for XTRIM. False after an error reply. id_arg is the
+// place of the ID, or argc() when the command has none.
+bool parse_add_or_trim(Op& op, bool xadd, AddOptions& options) {
+    const auto refuse = [&](const char* error) {
+        reply_err(op.sink(), error);
+        return false;
+    };
+    TrimSpec& trim = options.trim;
     uint32_t pos = 2;
-    bool trim_seen = false;
-    while (pos < op.argc()) {
-        if (op.arg(pos).eq_icase("nomkstream")) {
-            if (options.nomkstream) {
-                reply_syntax(op.sink());
-                return false;
+    for (; pos < op.argc(); ++pos) {
+        const Slice option = op.arg(pos);
+        const uint32_t more = op.argc() - 1 - pos;
+        if (xadd && option.sv() == "*") {
+            options.id.kind = AddIdKind::Auto;
+            break;
+        }
+        const bool maxlen = option.eq_icase("maxlen");
+        int64_t number = 0;
+        if (more && (maxlen || option.eq_icase("minid"))) {
+            if (trim.kind != TrimKind::None)
+                return refuse(
+                    "ERR syntax error, MAXLEN and MINID options at the same time are not "
+                    "compatible");
+            const Slice mark = op.arg(pos + 1);
+            trim.approximate = more >= 2 && mark.sv() == "~";
+            pos += trim.approximate || (more >= 2 && mark.sv() == "=") ? 2 : 1;
+            if (!maxlen) {
+                if (!stream_parse_id(op.arg(pos), trim.minid)) {
+                    reply_invalid_stream_id(op);
+                    return false;
+                }
+                trim.kind = TrimKind::MinId;
+                continue;
             }
+            if (!parse_i64_option(op.arg(pos), number))
+                return refuse("ERR value is not an integer or out of range");
+            if (number < 0) return refuse("ERR The MAXLEN argument must be >= 0.");
+            trim.maxlen = static_cast<uint64_t>(number);
+            trim.kind = TrimKind::MaxLen;
+        } else if (more && option.eq_icase("limit")) {
+            if (!parse_i64_option(op.arg(++pos), number))
+                return refuse("ERR value is not an integer or out of range");
+            if (number < 0) return refuse("ERR The LIMIT argument must be >= 0.");
+            trim.limit = static_cast<uint64_t>(number);
+            trim.limit_given = true;
+        } else if (xadd && option.eq_icase("nomkstream")) {
             options.nomkstream = true;
-            pos++;
-            continue;
-        }
-        if (op.arg(pos).eq_icase("maxlen") || op.arg(pos).eq_icase("minid")) {
-            if (trim_seen) {
-                reply_syntax(op.sink());
+        } else if (xadd) {
+            bool next_seq = false;
+            if (!stream_parse_id(option, options.id.id, 0, false, &next_seq)) {
+                reply_invalid_stream_id(op);
                 return false;
             }
-            trim_seen = true;
-            if (!parse_trim_threshold(op, pos, options.trim)) return false;
-            continue;
+            options.id.kind = next_seq ? AddIdKind::MillisAuto : AddIdKind::Explicit;
+            break;
+        } else {
+            reply_syntax(op.sink());
+            return false;
         }
-        break;
     }
     options.id_arg = pos;
-    if (pos >= op.argc() || !parse_add_id(op.arg(pos), options.id)) {
-        reply_invalid_stream_id(op);
-        return false;
-    }
-    pos++;
-    if (op.argc() - pos < 2 || ((op.argc() - pos) & 1u)) {
-        reply_err(op.sink(), "ERR wrong number of arguments for 'xadd' command");
-        return false;
-    }
+    if (trim.limit && trim.kind == TrimKind::None)
+        return refuse(
+            "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy");
+    if (!xadd && trim.kind == TrimKind::None)
+        return refuse("ERR syntax error, XTRIM must be called with a trimming strategy");
+    if (trim.limit_given && !trim.approximate)
+        return refuse("ERR syntax error, LIMIT cannot be used without the special ~ option");
     return true;
 }
 
 template <bool kNotify>
-void cmd_xadd(Shard& shard, Op& op) {
+void cmd_xadd(Shard& shard, Op& op) try {
     AddOptions options;
-    if (!parse_add_options(op, options)) return;
+    if (!parse_add_or_trim(op, true, options)) return;
+    const uint32_t first_field = options.id_arg + 1;
+    if (op.argc() < first_field + 2 || ((op.argc() - first_field) & 1u)) {
+        reply_err(op.sink(), "ERR wrong number of arguments for 'xadd' command");
+        return;
+    }
     if (options.id.kind == AddIdKind::Explicit && id_zero(options.id.id)) {
         reply_err(op.sink(), "ERR The ID specified in XADD must be greater than 0-0");
         return;
@@ -1435,23 +1853,25 @@ void cmd_xadd(Shard& shard, Op& op) {
     }
     StreamID id;
     if (!resolve_add_id(shard, header, options.id, id, op)) return;
-    const uint32_t first_field = options.id_arg + 1;
 
+    KvObj* original = object;
+    std::unique_ptr<KvObj, decltype(&kvobj_free)> candidate(nullptr, kvobj_free);
+    StreamCut cut;
+    bool planned = false;
+    const bool trimming = options.trim.kind != TrimKind::None &&
+                          !(options.trim.kind == TrimKind::MaxLen &&
+                            (object ? stream_live_length(object) : 0) < options.trim.maxlen);
     if (!object) {
-        auto* value = new (std::nothrow) StreamVal;
-        if (!value) {
-            reply_err(op.sink(), "ERR out of memory");
-            return;
-        }
+        auto owned = std::make_unique<StreamVal>();
+        auto* value = owned.get();
         value->header.base_id = value->header.last_id = id;
         value->header.entries_added = 1;
-        value->first_id = id;
-        const std::string hdr = header_bytes(value->header);
+        value->first_id = value->last_live = id;
+        const auto hdr = header_bytes(value->header);
         std::string encoded;
         if (!value->append(Slice(hdr.data(), hdr.size())) ||
             !encode_record_from_op(id, id, op, first_field, {}, true, encoded) ||
             !value->append(Slice(encoded.data(), encoded.size()))) {
-            delete value;
             reply_err(op.sink(), "ERR out of memory");
             return;
         }
@@ -1462,28 +1882,51 @@ void cmd_xadd(Shard& shard, Op& op) {
             if (!collect_compact(CompactView(&value->mutable_compact()), value->header.base_id,
                                  records) ||
                 !build_external(*value, value->header, records, shard.stream_limits())) {
-                delete value;
                 reply_err(op.sink(), "ERR out of memory");
                 return;
             }
         }
         KvObj* fresh = kvobj_adopt_stream(op.key(), value);
         if (!fresh) {
-            delete value;
             reply_err(op.sink(), "ERR out of memory");
             return;
         }
-        const FlatStore::InsertResult inserted = shard.store_insert<kNotify>(op.hash, fresh);
-        if (inserted != FlatStore::InsertResult::Inserted) {
-            kvobj_free(fresh);
-            if (inserted == FlatStore::InsertResult::MaxmemoryOom)
-                reply_maxmemory_oom(op);
-            else
-                reply_err(op.sink(), "ERR keyspace insert failed");
-            return;
-        }
+        owned.release();
+        candidate.reset(fresh);
         object = fresh;
     } else {
+        // An inline trim can still fail after the append. Keep the combined
+        // log private until both operations and the quota check succeed.
+        // Group/PEL state stays on the live object throughout.
+        if (object->encoding() == Enc::Extern) {
+            auto& src = *CollectionRef(object).external_as<StreamVal>();
+            // An approximate trim is decided by counters, so a stream of one node asks too: it
+            // then needs no private copy to learn that nothing is cut. An exact trim of one node
+            // cuts inside the tail, which the copy below handles.
+            if (trimming &&
+                (src.nodes.size() > 1 || (options.trim.approximate && !src.nodes.empty()))) {
+                if (!cut.prepare(&src, options.trim, shard.stream_limits(),
+                                 stream_live_length(object) + 1))
+                    throw std::bad_alloc();
+                planned = cut.before_tail(src);
+            }
+            if ((trimming && !planned) || src.encoding() == CollectionEncoding::Compact) {
+                auto copy = std::make_unique<StreamVal>();
+                static_cast<CompactValue&>(*copy) = src;
+                copy->header = src.header;
+                copy->first_id = src.first_id;
+                copy->nodes = src.nodes;
+                copy->index = src.index;
+                copy->head_fields = src.head_fields;
+                copy->tail_fields = src.tail_fields;
+                refresh_allocation(*copy);
+                candidate.reset(kvobj_new_stream(op.key(), copy.get(), object->expire_at_ms(),
+                                                 object->has_ttl_slot()));
+                if (!candidate) throw std::bad_alloc();
+                copy.release();
+                object = candidate.get();
+            }
+        }
         CollectionRef before(object);
         std::vector<std::string> previous_fields;
         StreamID previous = header.base_id;
@@ -1519,7 +1962,16 @@ void cmd_xadd(Shard& shard, Op& op) {
                 return;
             }
             if (before.is_embedded() && (rollover || !before.embedded_bytes_fit(next))) {
-                if (!externalize_stream<kNotify>(shard, op, object)) return;
+                if (!externalize_stream<kNotify>(shard, op, object, true)) return;
+                candidate.reset(object);
+            } else if (before.is_embedded() && trimming) {
+                candidate.reset(kvobj_reheader(object, object->expire_at_ms()));
+                if (!candidate) throw std::bad_alloc();
+                object = candidate.get();
+                if (!CollectionRef(object).embedded_bytes_fit(next)) {
+                    if (!externalize_stream<kNotify>(shard, op, object, true)) return;
+                    candidate.reset(object);
+                }
             } else if (!before.is_embedded()) {
                 // Old MKSTREAM snapshots carry groups on an external Compact
                 // value. Promote in place through a temporary so allocation
@@ -1531,7 +1983,6 @@ void cmd_xadd(Shard& shard, Op& op) {
                     reply_err(op.sink(), "ERR out of memory");
                     return;
                 }
-                ObjectSizeTracker tracker(shard.store(), object);
                 StreamVal* value = before.external_as<StreamVal>();
                 value->nodes.swap(replacement.nodes);
                 value->index.swap(replacement.index);
@@ -1545,7 +1996,7 @@ void cmd_xadd(Shard& shard, Op& op) {
         }
 
         CollectionRef stream(object);
-        ObjectSizeTracker tracker(shard.store(), object);
+        ObjectSizeTracker tracker(shard.store(), candidate ? nullptr : object);
         header.last_id = id;
         header.entries_added++;
         if (stream.encoding() == CollectionEncoding::Compact) {
@@ -1560,37 +2011,84 @@ void cmd_xadd(Shard& shard, Op& op) {
         } else {
             StreamVal* value = stream.external_as<StreamVal>();
             if (value->nodes.empty()) header.base_id = id;
-            value->header = header;
             const size_t old_nodes = value->nodes.size();
             const uint64_t old_tail_capacity =
                 value->nodes.empty() ? 0 : value->nodes.back().log.capacity_bytes();
             const uint64_t old_field_bytes = tail_field_bytes(*value);
-            if (!append_op_external(*value, id, op, first_field, shard.stream_limits())) {
-                reply_err(op.sink(), "ERR out of memory");
+            const auto directory = [&] {
+                return value->nodes.allocation_bytes() +
+                       good_size(value->index.capacity() * sizeof(StreamNodeIndex));
+            };
+            const auto old_directory = directory();
+            StreamAppend plan{shard.store(), candidate ? nullptr : object, cut.released,
+                              cut.acquired};
+            if (!append_op_external(*value, id, op, first_field, shard.stream_limits(), plan)) {
+                if (plan.refused)
+                    reply_maxmemory_oom(op);
+                else
+                    reply_err(op.sink(), "ERR out of memory");
                 return;
             }
+            value->header = header;
             if (value->nodes.size() == old_nodes) {
                 value->node_allocation_bytes =
                     value->node_allocation_bytes - old_tail_capacity - old_field_bytes +
                     value->nodes.back().log.capacity_bytes() + tail_field_bytes(*value);
             } else {
-                value->node_allocation_bytes = measure_node_allocation(*value);
+                value->node_allocation_bytes += directory() - old_directory +
+                                                value->nodes.back().log.capacity_bytes() +
+                                                tail_field_bytes(*value) - old_field_bytes;
             }
             value->note_expanded_insert(0, value->node_allocation_bytes);
             if (id_zero(value->first_id)) value->first_id = id;
+            if (planned) cut.apply(value);
         }
+        set_last_live(stream, id);
     }
 
-    uint64_t trimmed = 0;
-    {
-        // The append bracket above accounts the transient tail/node growth. Inline trimming can
-        // immediately release a head node, so bracket that second mutation as well.
-        ObjectSizeTracker trim_tracker(shard.store(), object);
-        if (options.trim.kind != TrimKind::None &&
-            !trim_stream(object, options.trim, shard.stream_limits(), trimmed)) {
-            reply_err(op.sink(), "ERR out of memory");
+    uint64_t trimmed = planned ? cut.removed : 0;
+    if (trimming && !planned && !trim_stream(object, options.trim, shard.stream_limits(), trimmed))
+        throw std::bad_alloc();
+    if (candidate && original && original->encoding() == Enc::Extern) {
+        auto& old = *CollectionRef(original).external_as<StreamVal>();
+        auto& next = *CollectionRef(object).external_as<StreamVal>();
+        if (!shard.store().admit_collection_resize(original, old.allocation_bytes(),
+                                                   next.allocation_bytes())) {
+            reply_maxmemory_oom(op);
             return;
         }
+        ObjectSizeTracker tracker(shard.store(), original);
+        // The staged log has lost what was trimmed: readers of the old one keep that. A node that is cut
+        // inside is in both of them; nothing but its entries is missing in the new one.
+        if (old.pins) {
+            size_t heads = 0;
+            while (heads < old.nodes.size() &&
+                   (next.nodes.empty() ||
+                    id_compare(old.nodes[heads].last_id, next.nodes.front().base_id) < 0))
+                ++heads;
+            stream_drop_heads(old, heads);
+            stream_keep_before(old, next.first_id);
+        }
+        static_cast<CompactValue&>(old) = std::move(static_cast<CompactValue&>(next));
+        old.nodes.swap(next.nodes);
+        old.index.swap(next.index);
+        old.head_fields.swap(next.head_fields);
+        old.tail_fields.swap(next.tail_fields);
+        old.node_allocation_bytes = next.node_allocation_bytes;
+        old.first_id = next.first_id;
+        old.last_live = next.last_live;
+        old.header = next.header;
+    } else if (candidate) {
+        if (original) object->set_eviction_meta(original->eviction_meta());
+        const auto result = shard.store_insert<kNotify>(op.hash, object);
+        if (result != FlatStore::InsertResult::Inserted) {
+            if (result == FlatStore::InsertResult::MaxmemoryOom)
+                reply_maxmemory_oom(op);
+            else
+                reply_err(op.sink(), "ERR keyspace insert failed");
+            return;
+        }
+        candidate.release();
     }
     if constexpr (kNotify) {
         notify_record(shard, op, NOTIFY_STREAM, NotifyEventId::Xadd, op.key());
@@ -1601,6 +2099,8 @@ void cmd_xadd(Shard& shard, Op& op) {
     if (shard.has_blocking_waiters())
         blocking_publish_key(shard, op.hash, op.key().p, op.key().n,
                              kSingleDatabase ? 0 : op.physical_db);
+} catch (const std::bad_alloc&) {
+    reply_err(op.sink(), "ERR out of memory");
 }
 
 template <bool kNotify>
@@ -1653,12 +2153,9 @@ bool delete_one(KvObj* object, const StreamID& wanted) {
     }
     StreamVal* value = stream.external_as<StreamVal>();
     if (value->index.empty()) return false;
-    auto it = std::upper_bound(value->index.begin(), value->index.end(), wanted,
-                               [](const StreamID& id, const StreamNodeIndex& index) {
-                                   return id_compare(id, index.base_id) < 0;
-                               });
-    if (it == value->index.begin()) return false;
-    const uint32_t node_index = (--it)->node;
+    const size_t at = value->index.after(wanted);
+    if (!at) return false;
+    const uint32_t node_index = static_cast<uint32_t>(at - 1);
     StreamNode& node = value->nodes[node_index];
     std::vector<Slice> previous_fields;
     if (node_index == 0 && !value->head_fields.empty()) {
@@ -1701,16 +2198,15 @@ bool delete_one(KvObj* object, const StreamID& wanted) {
                     return false;
                 }
             }
+            if (__builtin_expect(value->pins != nullptr, false)) stream_keep(*value, record);
             std::string replacement(raw.value.p, raw.value.n);
             replacement[record.flags_offset] = static_cast<char>(record.flags | kDeleted);
             if (!node.log.replace(raw, Slice(replacement.data(), replacement.size()))) return false;
             stream_node_delete_count(node, 1);
             value->note_expanded_delete(0, value->node_allocation_bytes);
             if (remove_node) {
-                value->nodes.erase(value->nodes.begin() + node_index);
-                value->index.erase(value->index.begin() + node_index);
-                for (uint32_t n = node_index; n < value->index.size(); n++)
-                    value->index[n].node = n;
+                value->nodes.erase(node_index);
+                value->index.erase(node_index);
                 if (!node_index) value->head_fields.clear();
                 if (tail_removed) value->tail_fields.swap(new_tail_fields);
                 refresh_allocation(*value);
@@ -1733,26 +2229,31 @@ void cmd_xdel(Shard& shard, Op& op) {
         reply_err(op.sink(), "ERR out of memory");
         return;
     }
-    for (uint32_t i = 2; i < op.argc(); i++)
-        if (!parse_id_numeric(op.arg(i), ids[i - 2], 0, false)) {
-            reply_invalid_stream_id(op);
-            return;
-        }
+    // The key comes first, as in Redis: a missing one answers 0 and the IDs are not looked at.
     KvObj* object = shard.store_find<kNotify>(op.hash, op.key());
     if (!object) {
         reply_int(op.sink(), 0);
         return;
     }
     if (!obj_type_check(object, Type::Stream, op.sink())) return;
+    for (uint32_t i = 2; i < op.argc(); i++)
+        if (!stream_parse_id(op.arg(i), ids[i - 2])) {
+            reply_invalid_stream_id(op);
+            return;
+        }
     ObjectSizeTracker tracker(shard.store(), object);
     StreamHeader header;
     if (!object_header(object, header)) {
         reply_err(op.sink(), "ERR corrupt stream encoding");
         return;
     }
+    StreamID last{};
+    last_live_id(object, last);
+    bool lost_tail = false;
     uint64_t removed = 0;
     for (const StreamID& id : ids)
         if (delete_one(object, id)) {
+            lost_tail |= id_equal(id, last);
             removed++;
             if (id_compare(id, header.max_deleted_entry_id) > 0) header.max_deleted_entry_id = id;
         }
@@ -1762,9 +2263,10 @@ void cmd_xdel(Shard& shard, Op& op) {
             if (current.compact().size() == 1) header.base_id = {};
         } else {
             const auto& nodes = current.external_as<StreamVal>()->nodes;
-            header.base_id = nodes.empty() ? StreamID{} : nodes.front().base_id;
+            header.base_id = nodes.empty() ? StreamID{} : nodes[0].base_id;
         }
-        if (!update_object_header(object, header)) {
+        if ((lost_tail && !refresh_last_live(current, header.base_id)) ||
+            !update_object_header(object, header)) {
             reply_err(op.sink(), "ERR corrupt stream encoding");
             return;
         }
@@ -1778,13 +2280,9 @@ void cmd_xdel(Shard& shard, Op& op) {
 }
 
 template <bool kNotify>
-void cmd_xtrim(Shard& shard, Op& op) {
-    TrimSpec trim;
-    uint32_t pos = 2;
-    if (!parse_trim_threshold(op, pos, trim) || pos != op.argc()) {
-        if (!op.replied()) reply_syntax(op.sink());
-        return;
-    }
+void cmd_xtrim(Shard& shard, Op& op) try {
+    AddOptions options;
+    if (!parse_add_or_trim(op, false, options)) return;
     KvObj* object = shard.store_find<kNotify>(op.hash, op.key());
     if (!object) {
         reply_int(op.sink(), 0);
@@ -1793,13 +2291,15 @@ void cmd_xtrim(Shard& shard, Op& op) {
     if (!obj_type_check(object, Type::Stream, op.sink())) return;
     ObjectSizeTracker tracker(shard.store(), object);
     uint64_t removed = 0;
-    if (!trim_stream(object, trim, shard.stream_limits(), removed)) {
+    if (!trim_stream(object, options.trim, shard.stream_limits(), removed)) {
         reply_err(op.sink(), "ERR out of memory");
         return;
     }
     if constexpr (kNotify)
         if (removed) notify_record(shard, op, NOTIFY_STREAM, NotifyEventId::Xtrim, op.key());
     reply_int(op.sink(), static_cast<long long>(removed));
+} catch (const std::bad_alloc&) {
+    reply_err(op.sink(), "ERR out of memory");
 }
 
 #define TOMO_HANDLER_PAIR(fn) fn<false>, 1, 1, 1, notify_handler<fn<true>>
@@ -1807,8 +2307,8 @@ void cmd_xtrim(Shard& shard, Op& op) {
 static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"XADD", 5, -1, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_xadd)},
     {"XLEN", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_xlen)},
-    {"XRANGE", 4, 6, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_xrange)},
-    {"XREVRANGE", 4, 6, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_xrevrange)},
+    {"XRANGE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_xrange)},
+    {"XREVRANGE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_xrevrange)},
     {"XDEL", 3, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_xdel)},
     {"XTRIM", 4, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_xtrim)},
     {"XREAD", 4, -1,
@@ -1820,6 +2320,23 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
 #undef TOMO_HANDLER_PAIR
 
 }  // namespace
+
+void stream_pins_keep(StreamVal& value) {
+    auto& pins = *value.pins;
+    try {
+        pins.own = std::make_unique<StreamVal>();
+        pins.own->nodes.swap(value.nodes);
+        pins.own->index.swap(value.index);
+        pins.own->head_fields.swap(value.head_fields);
+        pins.own->pins = &pins;
+        pins.value = pins.own.get();
+    } catch (...) {
+        static StreamVal nothing;  // never written: the readers fail before they look at it
+        pins.value = &nothing;
+        for (StreamCursor* reader : pins.readers) reader->failed = true;
+    }
+    value.pins = nullptr;
+}
 
 bool stream_object_header(KvObj* object, StreamHeader& header) {
     return object_header(object, header);
@@ -1924,22 +2441,14 @@ bool stream_object_merge_scan(KvObj* object, void* context, StreamMergeNext next
         if (value->index.empty()) {
             if (!value->nodes.empty()) return false;
         } else {
-            auto position = std::upper_bound(value->index.begin(), value->index.end(), target,
-                                             [](const StreamID& id, const StreamNodeIndex& index) {
-                                                 return id_compare(id, index.base_id) < 0;
-                                             });
-            uint32_t node_index = 0;
-            if (position != value->index.begin()) node_index = (--position)->node;
+            const size_t position = value->index.after(target);
+            uint32_t node_index = position ? static_cast<uint32_t>(position - 1) : 0;
             while (have_target && node_index < value->nodes.size()) {
                 StreamNode& node = value->nodes[node_index];
                 if (id_compare(target, node.last_id) > 0) {
-                    const auto begin = value->index.begin() + node_index + 1;
-                    position =
-                        std::upper_bound(begin, value->index.end(), target,
-                                         [](const StreamID& id, const StreamNodeIndex& index) {
-                                             return id_compare(id, index.base_id) < 0;
-                                         });
-                    node_index = position == begin ? node_index + 1 : (--position)->node;
+                    // The next node that can hold the target; never the same node again.
+                    const size_t found = value->index.after(target, node_index + 1);
+                    node_index = std::max(static_cast<uint32_t>(found - 1), node_index + 1);
                     continue;
                 }
                 if (!scan_compact(
@@ -1997,6 +2506,50 @@ bool stream_create_empty_external(Shard& shard, Op& op, bool notify, KvObj*& obj
     return true;
 }
 
+bool stream_parse_id(Slice input, StreamID& id, uint64_t missing_seq, bool ends, bool* next_seq) {
+    // Redis reads a C string. So does this, which cuts an ID at a zero byte as Redis does.
+    char text[128];
+    if (input.n >= sizeof(text)) return false;
+    std::memcpy(text, input.p, input.n);
+    text[input.n] = '\0';
+    const auto number = [](const char* digits, uint64_t& value) {
+        int64_t canonical = 0;
+        if (parse_i64_option(Slice(digits, static_cast<uint32_t>(std::strlen(digits))),
+                             canonical)) {
+            value = static_cast<uint64_t>(canonical);
+            return canonical >= 0;
+        }
+        char* end = nullptr;
+        errno = 0;
+        value = std::strtoull(digits, &end, 10);
+        return !errno && end != digits && !*end;
+    };
+    if ((text[0] == '-' || text[0] == '+') && !text[1]) {
+        if (ends) id = text[0] == '-' ? StreamID{} : StreamID{UINT64_MAX, UINT64_MAX};
+        return ends;
+    }
+    char* const dash = std::strchr(text, '-');
+    if (dash) *dash = '\0';
+    StreamID parsed{0, missing_seq};
+    if (!number(text, parsed.ms)) return false;
+    if (dash && next_seq && dash[1] == '*' && !dash[2]) {
+        *next_seq = true;
+        parsed.seq = 0;
+    } else if (dash && !number(dash + 1, parsed.seq)) {
+        return false;
+    }
+    id = parsed;
+    return true;
+}
+
+bool stream_parse_range_start(Op& op, Slice input, StreamID& id) {
+    return parse_range_bound(op, input, true, id);
+}
+
+bool stream_parse_range_end(Op& op, Slice input, StreamID& id) {
+    return parse_range_bound(op, input, false, id);
+}
+
 bool stream_parse_xread_id(Slice input, StreamID& id, bool& latest) {
     latest = input.n == 1 && (input.p[0] == '$' || input.p[0] == '+');
     if (latest) {
@@ -2004,53 +2557,118 @@ bool stream_parse_xread_id(Slice input, StreamID& id, bool& latest) {
         id = input.p[0] == '+' ? StreamID{UINT64_MAX, UINT64_MAX} : StreamID{};
         return true;
     }
-    return parse_id_numeric(input, id, 0, false);
+    return stream_parse_id(input, id);
+}
+
+namespace {
+
+// Walk option operands in the same order for dispatch, metadata, and execution.
+// Routing only needs positions. It must skip binary group/consumer names even if
+// they spell STREAMS or BLOCK, without reporting errors or sampling the clock.
+struct ReadOptions {
+    uint32_t first_key = 0;
+    uint32_t group = 0;
+    uint64_t count = 0;
+    int64_t deadline_ms = 0;
+    bool block = false;
+    bool noack = false;
+};
+
+template <bool validate>
+const char* read_options(const Op& op, uint32_t command, bool grouped, ReadOptions& out) {
+    for (uint32_t i = command + 1; i < op.argc();) {
+        const Slice word = op.arg(i++);
+        if (word.eq_icase("streams") && i < op.argc()) {
+            out.first_key = i;
+            return nullptr;
+        }
+        if (word.eq_icase("group") && op.argc() - i >= 2) {
+            if (!grouped)
+                return "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.";
+            out.group = i;
+            i += 2;
+        } else if (word.eq_icase("noack")) {
+            if (!grouped)
+                return "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.";
+            out.noack = true;
+        } else if (word.eq_icase("count") && i < op.argc()) {
+            if constexpr (validate) {
+                int64_t n;
+                if (!parse_i64_option(op.arg(i), n))
+                    return "ERR value is not an integer or out of range";
+                out.count = n > 0 ? static_cast<uint64_t>(n) : 0;
+            }
+            ++i;
+        } else if (word.eq_icase("block") && i < op.argc()) {
+            out.block = true;
+            if constexpr (validate) {
+                // Every BLOCK must be legal, even if another follows or EXEC
+                // suppresses the wait. Only the final deadline is installed.
+                int64_t ms;
+                if (!parse_i64_option(op.arg(i), ms))
+                    return "ERR timeout is not an integer or out of range";
+                if (ms < 0) return "ERR timeout is negative";
+                const int64_t now = ms ? now_realtime_ms() : 0;
+                if (now > INT64_MAX - ms) return "ERR timeout is out of range";
+                out.deadline_ms = now + ms;
+            }
+            ++i;
+        } else {
+            return "ERR syntax error";
+        }
+    }
+    return "ERR syntax error";
+}
+
+}  // namespace
+
+uint32_t stream_xreadgroup_first_key(const Op& op, uint32_t command) {
+    ReadOptions options;
+    read_options<false>(op, command, true, options);
+    return options.first_key;
+}
+
+bool stream_xread_has_block_option(const Op& op) {
+    const bool grouped = op.cmd_name().eq_icase("xreadgroup");
+    if (!grouped && !op.cmd_name().eq_icase("xread")) return false;
+    ReadOptions options;
+    if (read_options<false>(op, 0, grouped, options) || !options.block) return false;
+    // Only a new-entry read can wait. Historical delivery stays with the owner.
+    return !grouped ||
+           (op.argc() - options.first_key == 2 && op.arg(options.first_key + 1).sv() == ">");
 }
 
 bool stream_parse_xread(Op& op, StreamXreadArgs& parsed) {
     parsed = {};
-    uint32_t pos = 1;
-    bool count_seen = false, block_seen = false;
-    while (pos < op.argc() && !op.arg(pos).eq_icase("streams")) {
-        if (op.arg(pos).eq_icase("count") && !count_seen && pos + 1 < op.argc()) {
-            if (!parse_u64_exact(op.arg(pos + 1), parsed.count)) {
-                reply_err(op.sink(), "ERR value is not an integer or out of range");
-                return false;
-            }
-            count_seen = true;
-            pos += 2;
-        } else if (op.arg(pos).eq_icase("block") && !block_seen && pos + 1 < op.argc()) {
-            if (!parse_u64_exact(op.arg(pos + 1), parsed.block_ms)) {
-                reply_err(op.sink(), "ERR timeout is not an integer or out of range");
-                return false;
-            }
-            parsed.block = true;
-            block_seen = true;
-            pos += 2;
-        } else {
-            reply_syntax(op.sink());
-            return false;
-        }
-    }
-    if (pos >= op.argc()) {
-        reply_syntax(op.sink());
+    ReadOptions options;
+    if (const char* error = read_options<true>(op, 0, false, options)) {
+        reply_err(op.sink(), error);
         return false;
     }
-    parsed.first_key = ++pos;
-    const uint32_t remaining = op.argc() - pos;
-    if (!remaining || (remaining & 1u)) {
-        // Redis quotes the command name in lower case and ends the sentence with a period.
+    parsed.block = options.block;
+    parsed.deadline_ms = options.deadline_ms;
+    parsed.count = options.count;
+    parsed.first_key = options.first_key;
+    const uint32_t remaining = op.argc() - parsed.first_key;
+    if (remaining & 1u) {
         reply_err(op.sink(),
-                  "ERR Unbalanced 'xread' list of streams: for each stream key an ID "
-                  "or '$' must be specified.");
+                  "ERR Unbalanced 'xread' list of streams: for each stream key an ID, "
+                  "'+', or '$' must be specified.");
         return false;
     }
     parsed.key_count = remaining / 2;
     parsed.first_id = parsed.first_key + parsed.key_count;
     for (uint32_t i = 0; i < parsed.key_count; i++) {
+        const Slice word = op.arg(parsed.first_id + i);
+        if (word.sv() == ">") {
+            reply_err(op.sink(),
+                      "ERR The > ID can be specified only when calling XREADGROUP "
+                      "using the GROUP <group> <consumer> option.");
+            return false;
+        }
         StreamID id;
         bool latest;
-        if (!stream_parse_xread_id(op.arg(parsed.first_id + i), id, latest)) {
+        if (!stream_parse_xread_id(word, id, latest)) {
             reply_invalid_stream_id(op);
             return false;
         }
@@ -2058,26 +2676,50 @@ bool stream_parse_xread(Op& op, StreamXreadArgs& parsed) {
     return true;
 }
 
-bool stream_xread_has_block_option(const Op& op) {
-    if (op.cmd_name().eq_icase("xreadgroup")) {
-        bool block = false;
-        uint32_t streams = 4;
-        for (; streams < op.argc() && !op.arg(streams).eq_icase("streams"); streams++)
-            block |= op.arg(streams).eq_icase("block");
-        return block && streams + 2 < op.argc() && op.argc() - streams == 3 &&
-               op.arg(streams + 2).n == 1 && op.arg(streams + 2).p[0] == '>';
+bool stream_parse_xreadgroup(Op& op, StreamXreadGroupArgs& parsed) {
+    parsed = {};
+    ReadOptions options;
+    if (const char* error = read_options<true>(op, 0, true, options)) {
+        reply_err(op.sink(), error);
+        return false;
     }
-    if (!op.cmd_name().eq_icase("xread")) return false;
-    for (uint32_t i = 1; i < op.argc() && !op.arg(i).eq_icase("streams"); i++)
-        if (op.arg(i).eq_icase("block")) return true;
-    return false;
+    // The group waiter and delivery path support one stream. Redis, which takes several, answers
+    // with this error for an odd number of arguments, and then asks for the group.
+    const uint32_t streams = op.argc() - options.first_key;
+    if (streams != 2 && (options.group || streams % 2)) {
+        reply_err(op.sink(),
+                  "ERR Unbalanced 'xreadgroup' list of streams: for each stream key "
+                  "an ID or '>' must be specified.");
+        return false;
+    }
+    if (!options.group) {
+        reply_err(op.sink(), "ERR Missing GROUP option for XREADGROUP");
+        return false;
+    }
+    parsed.group_arg = options.group;
+    parsed.consumer_arg = options.group + 1;
+    parsed.key_arg = options.first_key;
+    parsed.id_arg = options.first_key + 1;
+    parsed.noack = options.noack;
+    parsed.count = options.count;
+    parsed.block = options.block;
+    parsed.deadline_ms = options.deadline_ms;
+    const Slice cursor = op.arg(parsed.id_arg);
+    // `>` is the largest ID in Redis, and the largest ID written out is `>`. Whether the text is
+    // an ID at all is for the owner to say, after it has looked for the key and the group.
+    StreamID id;
+    parsed.new_entries = cursor.sv() == ">" || (stream_parse_id(cursor, id) &&
+                                                id.ms == UINT64_MAX && id.seq == UINT64_MAX);
+    return true;
 }
 
 bool stream_object_last_id(const KvObj* object, StreamID& id) {
     if (!object || static_cast<Type>(object->type) != Type::Stream) return false;
     if (static_cast<Enc>(object->enc) == Enc::Compact) {
-        const EmbeddedCompact* embedded = embedded_compact(object);
-        id = {embedded->aux0(), embedded->aux1()};
+        StreamHeader header;
+        if (!compact_header(CollectionRef(const_cast<KvObj*>(object)).compact(), header))
+            return false;
+        id = header.last_id;
         return true;
     }
     id = static_cast<const StreamVal*>(object->external_ptr())->header.last_id;
@@ -2089,7 +2731,7 @@ bool stream_resolve_xread_id(const KvObj* object, StreamID& cursor) {
         return stream_object_last_id(object, cursor);  // $
     // + starts immediately before the last surviving entry, including when XDEL removed
     // the generated last ID. An empty stream resolves to 0-0 before it registers a waiter.
-    if (!last_live_id(const_cast<KvObj*>(object), cursor)) return false;
+    if (!last_live_id(object, cursor)) return false;
     if (!id_zero(cursor)) id_decrement(cursor);
     return true;
 }
@@ -2097,15 +2739,21 @@ bool stream_resolve_xread_id(const KvObj* object, StreamID& cursor) {
 bool stream_object_has_live_after(const KvObj* object, const StreamID& cursor) {
     if (!object || static_cast<Type>(object->type) != Type::Stream) return false;
     StreamID last;
-    if (!last_live_id(const_cast<KvObj*>(object), last) || id_zero(last)) return false;
+    if (!last_live_id(object, last) || id_zero(last)) return false;
     return id_compare(last, cursor) > 0;
 }
 
 StreamReadResult stream_xread_gather(Shard& shard, Slice key, uint64_t hash, const StreamID& cursor,
                                      bool latest, uint64_t count, std::vector<uint8_t>& payload,
                                      const StreamID* upper_bound) {
-    KvObj* object = shard.notify_carrier() ? shard.store_find_read<true>(hash, key)
-                                           : shard.store_find_read<false>(hash, key);
+    return stream_xread_collect(shard.notify_carrier() ? shard.store_find_read<true>(hash, key)
+                                                       : shard.store_find_read<false>(hash, key),
+                                cursor, latest, count, payload, upper_bound);
+}
+
+StreamReadResult stream_xread_collect(KvObj* object, const StreamID& cursor, bool latest,
+                                      uint64_t count, std::vector<uint8_t>& payload,
+                                      const StreamID* upper_bound) {
     if (!object) {
         payload.clear();
         return StreamReadResult::Missing;
@@ -2139,118 +2787,148 @@ namespace {
 // Snapshot format v2: the v1 record sequence followed by the cold consumer-group blob. Load keeps
 // accepting v1. Group serialization lives in t_stream_groups.cc so ordinary streams do not pull
 // map machinery into this translation unit.
-uint64_t stream_snapshot_size(KvObj* object, uint32_t& physical) {
-    uint64_t total = 4 + sizeof(StreamHeader) + 4;
-    physical = 0;
-    if (!scan_object(object, [&](const RecordView& record) {
-            total += 16 + 1 + 4;
-            for (size_t i = 0; i < record.fields.size(); i++)
-                total += 8ull + record.fields[i].n + record.values[i].n;
-            physical++;
+// The owner write gate keeps the source stable through the last byte of this
+// record. Hold slices into it, never a copy of a field's payload. A partial
+// head trim can leave the first record referring to the old field dictionary.
+struct StreamSave final : SnapshotSaveCursor::State {
+    uint32_t node = 0, index = 0, logical = 0;
+    StreamID previous{};
+    std::vector<Slice> fields;
+    RecordView record;
+    bool ready = false;
+    size_t part = 0;  // fixed prefix, then one field/value pair per part
+
+    bool advance(const CollectionRef& stream) {
+        auto* value = stream.encoding() == CollectionEncoding::Compact
+                          ? nullptr
+                          : stream.external_as<StreamVal>();
+        while (node < (value ? value->nodes.size() : 1)) {
+            const auto pack = value ? CompactView(&value->nodes[node].log) : stream.compact();
+            Compact::Entry raw;
+            if (!index) {
+                if (!pack.first(raw)) return false;
+                logical = raw.span;
+                index = 1;
+                fields.clear();
+                if (value) {
+                    previous = value->nodes[node].base_id;
+                    if (!node)
+                        for (const auto& field : value->head_fields) fields.emplace_back(field);
+                } else {
+                    StreamHeader header;
+                    if (!compact_header(pack, header)) return false;
+                    previous = header.base_id;
+                }
+            }
+            if (index == pack.size()) {
+                ++node;
+                index = 0;
+                continue;
+            }
+            if (!pack.at_known_offset(logical, index, raw) ||
+                !decode_record(raw.value, previous, fields, record))
+                return false;
+            logical += raw.span;
+            ++index;
+            previous = record.id;
+            fields.swap(record.fields);
+            ready = true;
+            part = 0;
             return true;
-        }))
-        return UINT64_MAX;
-    return total;
-}
+        }
+        return false;
+    }
+
+    bool emit(SnapshotElementEmitter& e) {
+        if (!part) {
+            const uint8_t deleted = (record.flags & kDeleted) != 0;
+            if (!e.put_u64(record.id.ms) || !e.put_u64(record.id.seq) || !e.put(&deleted, 1) ||
+                !e.put_u32(fields.size()))
+                return false;
+            ++part;
+            e.next(0);
+        }
+        while (part <= fields.size()) {
+            const auto field = fields[part - 1], value = record.values[part - 1];
+            if (!e.put_u32(field.n) || !e.put(field.p, field.n) || !e.put_u32(value.n) ||
+                !e.put(value.p, value.n))
+                return false;
+            ++part;
+            e.next(0);
+        }
+        ready = false;
+        return true;
+    }
+};
 
 SnapshotHookStatus stream_snapshot_begin(const KvObj& object, SnapshotSaveCursor& cursor,
-                                         uint8_t& encoding) {
+                                         uint8_t& encoding) try {
     if (static_cast<Type>(object.type) != Type::Stream) return SnapshotHookStatus::Corrupt;
     cursor = {};
     cursor.object = &object;
-    encoding = CollectionRef(const_cast<KvObj*>(&object)).encoding() == CollectionEncoding::Compact
-                   ? 1
-                   : 2;
-    uint32_t physical = 0;
-    const uint64_t records = stream_snapshot_size(const_cast<KvObj*>(&object), physical);
     const CollectionRef stream(const_cast<KvObj*>(&object));
-    const void* groups = stream.is_embedded() ? nullptr : stream.external_as<StreamVal>()->groups;
-    const uint64_t group_bytes = stream_groups_snapshot_size(groups);
-    cursor.total = records == UINT64_MAX || group_bytes > UINT64_MAX - records
-                       ? UINT64_MAX
-                       : records + group_bytes;
-    cursor.lane[2] = physical;
-    cursor.lane[3] = records;
-    return cursor.total == UINT64_MAX ? SnapshotHookStatus::Corrupt : SnapshotHookStatus::Ok;
+    encoding = stream.encoding() == CollectionEncoding::Compact ? 1 : 2;
+    const auto* value = stream.is_embedded() ? nullptr : stream.external_as<StreamVal>();
+    cursor.node = value ? value->groups : nullptr;
+    cursor.total = 64 + stream_groups_snapshot_size(cursor.node);
+    // Count physical records, including tombstones. Reuse the same sequential
+    // decoder for sizing and output, even for an unindexed compact pack.
+    if (encoding == 1) {
+        if (stream.compact().empty()) return SnapshotHookStatus::Corrupt;
+        cursor.index = stream.compact().size() - 1;
+    } else {
+        for (size_t i = 0; i < value->nodes.size(); ++i) {
+            const auto& node = value->nodes[i];
+            if (node.log.empty() || node.log.size() - 1 > UINT32_MAX - cursor.index)
+                return SnapshotHookStatus::Corrupt;
+            cursor.index += node.log.size() - 1;
+        }
+    }
+    StreamSave size;
+    for (uint32_t i = 0; i < cursor.index; ++i) {
+        if (!size.advance(stream)) return SnapshotHookStatus::Corrupt;
+        cursor.total += 21;
+        for (size_t j = 0; j < size.fields.size(); ++j)
+            cursor.total += 8ull + size.fields[j].n + size.record.values[j].n;
+    }
+    if (cursor.index) cursor.state = std::make_unique<StreamSave>();
+    return SnapshotHookStatus::Ok;
+} catch (const std::bad_alloc&) {
+    return SnapshotHookStatus::Oom;
 }
 
 SnapshotHookStatus stream_snapshot_read(SnapshotSaveCursor& cursor, uint8_t* destination,
-                                        size_t capacity, size_t& written) {
+                                        size_t capacity, size_t& written) try {
     written = 0;
     if (!cursor.object) return SnapshotHookStatus::Corrupt;
-    KvObj* object = const_cast<KvObj*>(cursor.object);
-    SnapshotElementEmitter emitter{destination, capacity};
-    uint64_t index = cursor.lane[0];
-    if (index == 0) {
-        uint8_t meta[64]{};
-        snapshot_put_u32(meta, 2);
+    auto* object = const_cast<KvObj*>(cursor.object);
+    SnapshotElementEmitter e{destination, capacity};
+    e.next(cursor.resume);
+    if (cursor.offset < 64) {
         StreamHeader header;
         if (!object_header(object, header)) return SnapshotHookStatus::Corrupt;
-        const std::string encoded_header = header_bytes(header);
-        std::memcpy(meta + 4, encoded_header.data(), encoded_header.size());
-        snapshot_put_u32(meta + 60, static_cast<uint32_t>(cursor.lane[2]));
-        emitter.resume = cursor.lane[1];
-        if (!emitter.put(meta, sizeof(meta))) {
-            cursor.lane[1] = emitter.pos;
-            cursor.offset += emitter.out;
-            written = emitter.out;
-            return SnapshotHookStatus::Ok;
-        }
-        index = 1;
-        cursor.lane[1] = 0;
+        const auto bytes = header_bytes(header);
+        if (!e.put_u32(2) || !e.put(bytes.data(), bytes.size()) || !e.put_u32(cursor.index))
+            return e.finish(cursor, written);
+        e.next(0);
     }
-    uint64_t physical = 0;
-    bool stopped = false, corrupt = false;
-    if (!scan_object(object, [&](const RecordView& record) {
-            physical++;
-            if (physical + 0 < index) return true;
-            emitter.pos = 0;
-            emitter.resume = physical + 0 == index ? cursor.lane[1] : 0;
-            uint8_t fixed[21];
-            snapshot_put_u64(fixed, record.id.ms);
-            snapshot_put_u64(fixed + 8, record.id.seq);
-            fixed[16] = (record.flags & kDeleted) != 0;
-            snapshot_put_u32(fixed + 17, static_cast<uint32_t>(record.fields.size()));
-            if (!emitter.put(fixed, sizeof(fixed))) {
-                stopped = true;
-                return false;
-            }
-            for (size_t i = 0; i < record.fields.size(); i++) {
-                if (!emitter.put_u32(record.fields[i].n) ||
-                    !emitter.put(record.fields[i].p, record.fields[i].n) ||
-                    !emitter.put_u32(record.values[i].n) ||
-                    !emitter.put(record.values[i].p, record.values[i].n)) {
-                    stopped = true;
-                    return false;
-                }
-            }
-            index = physical + 1;
-            cursor.lane[1] = 0;
-            return true;
-        }))
-        corrupt = true;
-    if (corrupt) return SnapshotHookStatus::Corrupt;
-    cursor.lane[0] = stopped ? physical : static_cast<uint64_t>(cursor.lane[2]) + 1;
-    cursor.lane[1] = stopped ? emitter.pos : 0;
-    cursor.offset += emitter.out;
-    written = emitter.out;
-    if (!stopped && written < capacity && cursor.offset >= cursor.lane[3] &&
-        cursor.offset < cursor.total) {
-        CollectionRef stream(object);
-        const void* groups =
-            stream.is_embedded() ? nullptr : stream.external_as<StreamVal>()->groups;
-        size_t group_written = 0;
-        if (!stream_groups_snapshot_read(groups, cursor.offset - cursor.lane[3],
-                                         destination + written, capacity - written, group_written))
-            return SnapshotHookStatus::Corrupt;
-        cursor.offset += group_written;
-        written += group_written;
+    while (cursor.index && e.out < capacity) {
+        auto& pos = static_cast<StreamSave&>(*cursor.state);
+        if (!pos.ready && !pos.advance(CollectionRef(object))) return SnapshotHookStatus::Corrupt;
+        if (!pos.emit(e)) return e.finish(cursor, written);
+        if (!--cursor.index) cursor.state.reset();  // switch to the cold group iterator
     }
-    return SnapshotHookStatus::Ok;
+    if (e.out < capacity && cursor.offset + e.out < cursor.total &&
+        !stream_groups_snapshot_emit(cursor.node, cursor, e))
+        return SnapshotHookStatus::Corrupt;
+    return e.finish(cursor, written);
+} catch (const std::bad_alloc&) {
+    return SnapshotHookStatus::Oom;
 }
 
 SnapshotHookStatus stream_snapshot_load(Slice key, uint8_t encoding, int64_t expire_at_ms,
-                                        Slice payload, const TypeLimits&, KvObj*& result) {
+                                        Slice payload, const TypeLimits&, int64_t,
+                                        KvObj*& result) {
     result = nullptr;
     if ((encoding != 1 && encoding != 2) || payload.n < 64) return SnapshotHookStatus::Corrupt;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.p);
@@ -2316,6 +2994,11 @@ SnapshotHookStatus stream_snapshot_load(Slice key, uint8_t encoding, int64_t exp
     }
     if (encoding == 1 && compact.encoded_bytes() <= kCollectionEmbedMax) {
         value->replace_compact(std::move(compact));
+        for (auto it = records.rbegin(); it != records.rend(); ++it)
+            if (!it->deleted) {
+                value->last_live = it->id;
+                break;
+            }
     } else if (!build_external(*value, header, records, StreamLimits{})) {
         delete value;
         return SnapshotHookStatus::Oom;

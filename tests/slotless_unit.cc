@@ -27,15 +27,15 @@ struct CoreConcurrencyTest {
             }
         require(count == 8 && server->topo_.declare(domain.c_str()), "eight fixture CPUs");
         require(Fused ? server->placement_.build_fused(server->topo_, nullptr)
-                      : server->placement_.build_even(server->topo_, 6, 2),
+                      : server->placement_.build_fused(server->topo_, nullptr),
                 "placement");
         Config cfg;
         cfg.shards = 16;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.key_lb = cfg.client_lb = 0;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.save.clear();
         require(server->init(cfg), "server init");
-        ExLoopT<Fused> loop;
+        ExLoop loop;
         loop.srv_ = server.get();
         loop.self_ = &server->thread(6);
         loop.notify_batch_open_ = false;

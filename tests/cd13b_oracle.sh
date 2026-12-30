@@ -12,8 +12,8 @@ BOOT_PID=0
 ORACLE_PORT=${CD13B_ORACLE_PORT:-8197}
 ORACLE_CORES=120-127
 LOAD_CORES=112-127
-ORACLE_BIN=${GATE_DIFFER_ORACLE_BIN:-/home/user/Projects/redis74/src/redis-server}
-REDIS_CLI=${GATE_DIFFER_REDIS_CLI:-/home/user/Projects/redis74/src/redis-cli}
+ORACLE_BIN=${GATE_DIFFER_ORACLE_BIN:-/opt/redis74/src/redis-server}
+REDIS_CLI=${GATE_DIFFER_REDIS_CLI:-/opt/redis74/src/redis-cli}
 ORACLE_ALIGNMENT=()
 # Reuse the harness verbatim. Extraction deliberately fails if its boundaries change.
 python3 - "$OUT" <<'PY'

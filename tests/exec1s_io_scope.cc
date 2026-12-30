@@ -11,9 +11,11 @@
 #define EXEC1S_NSM "4tomo"
 #endif
 // Call the body selected by the production link, never an inlined fixture copy.
-extern "C" bool production_wb_defer(tomo::Client&, const tomo::wb_rule::Settings&,
-                                     tomo::wb_rule::Reason*, const tomo::wb_rule::PassClock&) asm(
-    "_ZN" EXEC1S_NSM "7wb_rule5deferINS_6ClientEEEbRT_RKNS0_8SettingsEPNS0_6ReasonERKNS0_9PassClockE");
+extern "C" bool production_wb_defer(
+    tomo::Client&, const tomo::wb_rule::Settings&, tomo::wb_rule::Reason*,
+    const tomo::wb_rule::
+        PassClock&) asm("_ZN" EXEC1S_NSM
+                        "7wb_rule5deferINS_6ClientEEEbRT_RKNS0_8SettingsEPNS0_6ReasonERKNS0_9PassClockE");
 [[gnu::noinline]] void scope_begin() { asm volatile("" ::: "memory"); }
 [[gnu::noinline]] void scope_end() { asm volatile("" ::: "memory"); }
 namespace tomo {
@@ -29,10 +31,9 @@ struct CoreConcurrencyTest {
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = nshards;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.key_lb = cfg.client_lb = 0;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = 0;
         cfg.save.clear();
         Server server;
@@ -52,8 +53,8 @@ struct CoreConcurrencyTest {
             }
         need(count == 8 && server.topo_.declare(domain.c_str()));
         need(fused ? server.placement_.build_fused(server.topo_, place.c_str())
-                   : server.placement_.build_even(server.topo_, 6, 2));
-        need(server.placement_.reserve_runtime_roles(8));
+                   : server.placement_.build_fused(server.topo_, nullptr));
+        need(server.placement_.total_threads() == 8);
         need(server.init(cfg));
         command_bind_server(&server);
         std::string error;
@@ -111,7 +112,8 @@ struct CoreConcurrencyTest {
             scope_begin();
             const bool held = production_wb_defer(client, settings, nullptr, clock);
             scope_end();
-            need(held == expect_hold && client.rob().at(client.rob().flush_id()).wb_dispatch_us == 1);
+            need(held == expect_hold &&
+                 client.rob().at(client.rob().flush_id()).wb_dispatch_us == 1);
         }
         auto* state = static_cast<MultiExecState*>(op->multi_state());
         need(multi_dispatch_count(state) == 2);

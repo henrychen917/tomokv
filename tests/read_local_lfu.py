@@ -80,6 +80,9 @@ def main():
                 else:
                     reader.raw(b''.join(encode('GET', k) for k in keys))
                     assert [reader.read() for _ in keys] == [b'v']*WIDTH
+                if not oracle:
+                    # Visit every owner to drain LFU reports before a full log routes reads to owners.
+                    ctl.must('DBSIZE', 'NOW')
             after = info(ctl, 'stats')
             if not oracle:
                 gets = int(after['read_local_keyspace_hits'])-int(before['read_local_keyspace_hits'])

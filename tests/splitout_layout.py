@@ -26,7 +26,15 @@ ADDED = {'IoLoop': [(15992, 80, 'capacity_waiters_'), (16072, 8, 'capacity_refus
 # 814bd2d906 appends one worker-state pointer in existing Server tail padding.
 # The single-database Server omits database-specific state earlier in the class.
 DRAIN_POINTER = {'tomo': 743368, 'tomo_db0': 743048}
+# 2e58af2b62 appends one cache-aligned flag per physical shard. Both the
+# DWARF check here and the independent sizeof check require these exact sizes.
+SERVER_SIZES = {'tomo': (743424, 743680), 'tomo_db0': (743104, 743360)}
 SIZE_DELTAS = {'IoLoop': (15992, 16080)}
+# 82059a9f63 (rel123tix): Op's read cut is a full 64-bit stamp. Its high word reuses the bytes of
+# the frame-offset word, which no reader needs any more (CLIENT LIST keeps that offset with the
+# command identity in ClientMeta). Same offset, same size, new name; nothing else in Op moves.
+RENAMED = {'Op': {'rbuf_off': 'read_cut_hi'}}
+RENAMED_COMMIT = '82059a9f63'
 # Members compiled out of the default build (replaced by same-size padding), by type.
 REMOVED = {
     'ThreadCtx': {'flip_fingerprint_'},
@@ -94,8 +102,19 @@ def compare(type_name, pre, post, namespace=None):
     (pre_members, pre_total), (post_members, post_total) = pre, post
     post_by_name = {name: (off, size) for off, size, name in post_members}
     removed = REMOVED.get(type_name.split('<')[0] if type_name.startswith('Rob') else type_name, set())
-    problems, removed_rows = [], []
+    renamed = RENAMED.get(type_name, {})
+    problems, removed_rows, renamed_rows = [], [], []
     for off, size, name in pre_members:
+        if name in renamed:
+            new_name = renamed[name]
+            if name in post_by_name:
+                problems.append(f'{name}: documented as renamed to {new_name} but still present')
+            elif post_by_name.get(new_name) != (off, size):
+                problems.append(f'{name} @{off}+{size}: documented rename {new_name} is at '
+                                f'{post_by_name.get(new_name)}')
+            renamed_rows.append(dict(member=name, renamed=new_name, offset=off, size=size,
+                                     commit=RENAMED_COMMIT))
+            continue
         if name in removed:
             covering = [(o, s, n) for o, s, n in post_members if n.endswith('_storage_') and o <= off and
                         off + size <= o + s]
@@ -111,12 +130,16 @@ def compare(type_name, pre, post, namespace=None):
         elif post_by_name[name] != (off, size):
             problems.append(f'{name}: PRE @{off}+{size}, POST @{post_by_name[name][0]}+{post_by_name[name][1]}')
     pre_names = {name for _, _, name in pre_members}
+    pre_names |= {renamed[name] for name in renamed if name in pre_names}
     added = [dict(member=n, offset=o, size=s) for o, s, n in post_members if n not in pre_names]
     intentional = ADDED.get(type_name, [])
     commit = '6a7196c488' if intentional else None
+    sizes = SIZE_DELTAS.get(type_name)
     if type_name == 'Server':
-        intentional = [(DRAIN_POINTER[namespace], 8, 'fused_drain_budgets_')]
-        commit = '814bd2d906'
+        sizes = SERVER_SIZES[namespace]
+        intentional = [(DRAIN_POINTER[namespace], 8, 'fused_drain_budgets_'),
+                       (sizes[0], 256, 'pending_pressure_')]
+        commit = '814bd2d906,2e58af2b62'
     unexpected_added = [a for a in added if not a['member'].endswith('_storage_') and
                         (a['offset'], a['size'], a['member']) not in intentional]
     for entry in intentional:
@@ -124,12 +147,12 @@ def compare(type_name, pre, post, namespace=None):
             problems.append(f'missing documented {commit} addition: {entry}')
     if unexpected_added:
         problems.append(f'unexpected POST members: {unexpected_added}')
-    if ((pre_total != post_total or type_name in SIZE_DELTAS) and
-            SIZE_DELTAS.get(type_name) != (pre_total, post_total)):
+    if (pre_total != post_total or sizes) and sizes != (pre_total, post_total):
         problems.append(f'total size PRE {pre_total} POST {post_total}')
     return dict(type=type_name, status='PASS' if not problems else 'FAIL', pre_size=pre_total,
                 post_size=post_total, members=len(pre_members), compiled_out=removed_rows,
-                padding_added=added, approved_additions_commit=commit, problems=problems)
+                renamed=renamed_rows, padding_added=added, approved_additions_commit=commit,
+                problems=problems)
 
 
 def exception_controls():
@@ -154,14 +177,32 @@ def exception_controls():
     for namespace, offset in DRAIN_POINTER.items():
         total = offset + 56
         before = ([(offset - 8, 8, 'strict_order_counters_')], total)
-        member = 'fused_drain_budgets_'
-        good = (before[0] + [(offset, 8, member)], total)
-        assert compare('Server', before, good, namespace)['status'] == 'PASS'
-        for changed in (before, (good[0], total + 64),
-                        (before[0] + [(offset + 8, 8, member)], total),
-                        (before[0] + [(offset, 16, member)], total)):
+        drain = (offset, 8, 'fused_drain_budgets_')
+        pressure = (total, 256, 'pending_pressure_')
+        after = before[0] + [drain, pressure]
+        size = total + 256
+        assert compare('Server', before, (after, size), namespace)['status'] == 'PASS'
+        for changed in ((before[0] + [pressure], size), (after, size + 64),
+                        (before[0] + [(offset + 8, 8, drain[2]), pressure], size),
+                        (before[0] + [(offset, 16, drain[2]), pressure], size),
+                        (after[:-1], size), (after, total),
+                        (after[:-1] + [(total - 1, 256, pressure[2])], size),
+                        (after[:-1] + [(total, 255, pressure[2])], size),
+                        (after + [(total, 1, 'undocumented_')], size)):
             assert compare('Server', before, changed, namespace)['status'] == 'FAIL', changed
-    print('PASS I-2 approved-addition controls: sixteen undocumented layout mutations rejected')
+    # The documented Op rename authorizes exactly one name at exactly the old bytes.
+    op_pre = ([(16, 8, 'hash'), (24, 4, 'rbuf_off')], 384)
+    op_good = ([(16, 8, 'hash'), (24, 4, 'read_cut_hi')], 384)
+    assert compare('Op', op_pre, op_good)['status'] == 'PASS'
+    for changed in (([(16, 8, 'hash'), (28, 4, 'read_cut_hi')], 384),      # moved
+                    ([(16, 8, 'hash'), (24, 8, 'read_cut_hi')], 384),      # widened
+                    ([(16, 8, 'hash'), (24, 4, 'rbuf_off'), (28, 4, 'read_cut_hi')], 384),
+                    ([(16, 8, 'hash')], 384),                              # dropped
+                    ([(16, 8, 'hash'), (24, 4, 'read_cut_hi')], 392)):     # Op grew
+        assert compare('Op', op_pre, changed)['status'] == 'FAIL', changed
+    assert compare('Client', ([(24, 4, 'rbuf_off')], 64),
+                   ([(24, 4, 'read_cut_hi')], 64))['status'] == 'FAIL'  # other types: no rename
+    print('PASS I-2 approved-addition controls: 32 undocumented layout mutations rejected')
 
 
 def main():

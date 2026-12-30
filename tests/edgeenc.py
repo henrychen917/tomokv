@@ -23,7 +23,7 @@ run on different paths.  An arm that cannot show its mechanism says so out loud 
 passing quietly.
 
 Deliberate deviations from vanilla redis that this battery encodes rather than fights
-(both documented in-tree, see NOTES-SERVERTAIL.md section 5 and NOTES-HEXPIRE.md):
+as follows.
   * initial SET uses the selected fit policy (legacy mode: 192), rather than redis's 44;
   * a hash carrying field TTLs reports listpack/hashtable, never redis 7.4's listpackex.
 """
@@ -203,7 +203,7 @@ for name, knob, small, big, add, count in TYPES:
               [b"e%05d" % i for i in range(maxent + 1)])
 
     # Redis keeps hash/set/zset encodings; lists demote at half the live limit.
-    # CD4.5 oracle boundary receipts: `git show v1.0:docs/datafix1/oracle-lists/`.
+    # CD4.5 oracle boundary receipts.
     for i in range(maxent):
         if name == "hash":
             c.cmd("HDEL", k, "f%05d" % i)
@@ -307,7 +307,7 @@ for n in (0, 1, 191, 192, 193, 200, 232, 233, 256, 257, 512, 1024, 1025):
 
 # Redis's dbUnshareStringValue materialises raw storage before APPEND and
 # non-empty SETRANGE, including results below the initial SET embed threshold.
-# Exact changed replies: `git show v1.0:docs/datafix2/edgeenc-oracle.jsonl`.
+# Exact changed replies.
 for start in (EMBED - 2, EMBED - 1, EMBED):
     grown_len = start + 2
     expect = b"raw"
@@ -514,7 +514,7 @@ c.cmd("DEL", "seg:big", "seg:small")
 
 # ---------------------------------------------------------------------------------------------
 print("== 7. integer encoding and the INT64 edges")
-# NOTES-STRING.md pins these: only a canonical decimal in range is Enc::Int; '+1', '-0' and
+# Only a canonical decimal in range is Enc::Int; '+1', '-0' and
 # leading zeros stay raw; APPEND and non-empty SETRANGE materialise an integer to raw.
 INT_CASES = [
     ("0", b"int"), ("1", b"int"), ("-1", b"int"), ("123456789", b"int"),

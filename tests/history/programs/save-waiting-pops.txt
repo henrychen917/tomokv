@@ -1,0 +1,12 @@
+# Waiting pops that are served beside a save, after the push that woke them.
+# modes: default strict
+# tries: 300
+place 0:0 1:0
+scale 24000
+side +100 bgsave
+side +300 bgsave
+start RPUSH k1 11
+c1 +0 BLPOP k0 5 ; BLPOP k0 5 ; BLPOP k0 5
+c2 +0 BLPOP k0 5 ; BLPOP k0 5 ; BLPOP k0 5
+c3 +60 EVAL @push 2 k0 k1 14 ; EVAL @push 2 k0 k1 15 ; EVAL @push 2 k0 k1 16 ; EVAL @push 2 k0 k1 17
+c4 +60 EVAL @push 2 k0 k1 24 ; EVAL @push 2 k0 k1 25 ; EVAL @push 2 k0 k1 26

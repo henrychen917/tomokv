@@ -49,7 +49,8 @@ static void require(bool ok, const char* reason) {
 static unsigned registry_ranges() {
     unsigned failures = 0;
     const auto count = command_registry_size();
-    require(count == 245, "registry inventory changed; review every new row");
+    require(count == 244 && command_ordinal_extent() == 245,
+            "registry inventory changed; review every new row");
     for (unsigned i = 0; i < count; ++i) {
         const auto& spec = *command_registry_at(i);
         const auto* metadata = command_metadata_for(spec);
@@ -88,7 +89,7 @@ static void retired_reply(uint32_t user, const std::vector<std::string>& argv,
     op.spec = command_lookup(op.cmd_name());
     require(op.spec, "retained command registered");
     op.state.store(OpState::Done, std::memory_order_release);
-    op.reply.append(reply);
+    op.sink().append(reply);
     acl_recheck_blocking(client, op, thread);
     require(std::string(op.reply.data(), op.reply.size()) == reply,
             "admitted retirement must preserve the completed reply");
@@ -105,7 +106,7 @@ static void retired_reply(uint32_t user, const std::vector<std::string>& argv,
         const Slice original = op.arg(index);
         op.replace_arg(index, Slice("outside:denied", 14));
         op.clear_reply();
-        op.reply.append(reply);
+        op.sink().append(reply);
         acl_recheck_blocking(client, op, thread);
         require(std::string(op.reply.data(), op.reply.size()) ==
                     "-NOPERM No permissions to access a key\r\n",

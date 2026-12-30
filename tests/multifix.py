@@ -56,11 +56,17 @@ def watch(a, b, oracle):
     print(json.dumps({'topologies':pairs}))
 
 def linear(a, b, oracle):
-    counts=[]
+    if not oracle:
+        # This single-owner EXEC needs a private version only while local readers are armed.
+        local = int(info(a, 'SERVER')['read_local'])
+        assert local in (0, 1), local
+        expected = (1, 0) if local else (0, 1)
+        counters = ('atomic_entries', 'exec_in_place')
     for count in (128, 512, 4000):
         key='multifix:stream:'+str(count)
         a.cmd('DEL',key)
-        before=0 if oracle else int(info(a,'STATS')['atomic_entries'])
+        if not oracle:
+            before = info(a, 'STATS')
         expect(a.cmd('MULTI'),OK)
         for i in range(1,count+1):a.send('XADD',key,str(i)+'-0','f','v')
         for i in range(count):expect(a.read(),QUEUED)
@@ -69,10 +75,10 @@ def linear(a, b, oracle):
         expect(a.cmd('XRANGE',key,'1-0','1-0'),[[b'1-0',[b'f',b'v']]])
         expect(a.cmd('XREVRANGE',key,'+','-','COUNT',1),[[str(count).encode()+b'-0',[b'f',b'v']]])
         if not oracle:
-            installed=int(info(a,'STATS')['atomic_entries'])-before
-            print(json.dumps({'xadds':count,'installed_records':installed}),flush=True)
-            counts.append((count,installed))
-    assert all(installed == 1 for count,installed in counts), ('one private version per repeated-key transaction',counts)
+            after = info(a, 'STATS')
+            moved = tuple(int(after[k]) - int(before[k]) for k in counters)
+            print(json.dumps(dict(xadds=count, read_local=local, **dict(zip(counters, moved)))), flush=True)
+            assert moved == expected, ('repeated-key EXEC', count, counters, moved, expected)
 
 def slowlog(a, b, oracle):
     expect(a.cmd('CONFIG','SET','slowlog-log-slower-than',100000),OK)

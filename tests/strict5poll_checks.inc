@@ -183,7 +183,53 @@ static void strict5poll_progress_monotone() {
     s.run(w3); require(s.done(w3) && s.retire(p) == 2, "w3 passes on the published progress");
     std::puts("ARMED strict5poll a late completer leaves the progress word at the younger write PASS");
 }
+// A read claim on another key makes a neighbour's SET retry. The tail of that
+// batch has not reached the gate yet when an older write becomes runnable.
+static void strict5poll_retry_suffix() {
+    Strict3 s;
+    auto& p = s.client();
+    auto& neighbour = s.client();
+    auto& reader = s.client();
+    const auto first = s.write(p, 0), write = s.write(p, 1, "new"), get = s.read(p, 1);
+    auto& loop = s.f.loops[s.owner(write)];
+    s.run(write);
+    require(s.owner(first) != s.owner(write) && loop.strict_has_gated() && !s.done(write),
+            "own SET waits for the unscheduled first write");
+
+    const auto& shards = s.f.server.thread(s.owner(write)).shards();
+    const auto other = s.f.key(shards.back()->id());
+    const auto retry = s.post(neighbour, {Slice("SET"), slice(other), Slice("x")});
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<bool> aborted{false};
+    std::atomic<uint32_t> refs{0};
+    require(other != s.keys[1] && s.owner(retry) == s.owner(write) &&
+                shards.back()->watch_validate_and_reserve(slice(other), &reader,
+                    reader.watch_generation(), &epoch, &epoch, &aborted, &refs, false) &&
+                refs.load() == 1, "unrelated owner-local read claim");
+    Task batch[] = {retry, get};
+    loop.exec_batch(batch, 2);
+    require(!loop.xshard_retries_.empty() && loop.ordered_deferred_.size() == 1 &&
+                loop.ordered_deferred_.front().client == &p &&
+                loop.ordered_deferred_.front().op_id == get.op_id && !s.done(get),
+            "retry split the batch immediately before GET");
+    s.run(first);
+    require(loop.strict_gate_ready(write), "SET ready before the retry drains");
+    std::puts("ARMED witness strict gate release with GET in the unexecuted suffix");
+    std::fflush(stdout);
+    // The real owner-pass order. The reservation may finish after the gate poll.
+    loop.service_atomic_deferred();
+    epoch.store(s.f.server.atomic_commit());
+    loop.service_xshard_retries();
+    require(s.done(retry) && !refs.load(), "neighbour finished on retry");
+    loop.service_ordered_deferred();
+    require(s.done(write) && s.done(get), "gate makes progress before the next inbox batch");
+    require(s.reply(get) == "$3\r\nnew\r\n", "GET ran past its own SET at a retry boundary");
+    require(s.retire(p) == 3 && s.retire(neighbour) == 1, "both pipelines retire");
+    std::puts("ARMED strict5poll retry suffix preserves read-your-writes PASS");
+}
+
 static void strict5poll_positive() {
+    strict5poll_retry_suffix();
     strict5poll_head_only();
     strict5poll_fifo_order();
     strict5poll_sorted_insert();

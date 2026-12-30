@@ -138,7 +138,16 @@ public:
         return retired_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire);
     }
 
-    // Approximate — for stats and the flip controller's pressure signal, never for control flow.
+    // A finite prefix, for a wait that later pushes must not extend: everything posted so far,
+    // and whether the consumer has finished with it. Compare within 2^31 items.
+    uint32_t posted() const { return tail_.load(std::memory_order_acquire); }
+    bool finished(uint32_t position) const {
+        return static_cast<int32_t>(retired_.load(std::memory_order_acquire) - position) >= 0;
+    }
+
+    // A relaxed observation, not a reservation or lifetime fence. An owner
+    // may use it to veto sleep after arm_blocked's SC fence, paired with
+    // producer publication and the SC parked check. Pop still acquires tail.
     uint32_t depth() const {
         return tail_.load(std::memory_order_relaxed) - head_.load(std::memory_order_relaxed);
     }

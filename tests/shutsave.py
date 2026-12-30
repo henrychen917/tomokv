@@ -25,8 +25,6 @@ def boot(args, directory, label, appendonly):
             '--appendonly', appendonly, '--appendfsync', 'no',
             '--auto-aof-rewrite-percentage', '0', '--enable-debug-command', 'yes',
             '--client-lb', '0']
-    if args.mode == '2s':
-        argv += ['--ratio', '6:2']
     path = directory / (label + '.log')
     (directory / (label + '.argv.json')).write_text(json.dumps(argv) + '\n')
     with path.open('wb') as log:
@@ -133,7 +131,7 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--cores', default='112-119')
     parser.add_argument('--port', type=int, default=18340)
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--net-io', choices=('uring', 'epoll'), default='uring')
     parser.add_argument('--operation', choices=('SAVE', 'BGSAVE'), default='SAVE')
     parser.add_argument('--action', choices=('sigterm', 'nosave', 'shutdown'), required=True)

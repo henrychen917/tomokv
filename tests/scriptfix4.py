@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Promoted round-5 T1/T8b, T5/T6, T31b, T6-T9 and T19-T21 witnesses.
 
-Raw RESP probes and persistence window assertions from round5-read/tests;
+Raw RESP probes and persistence window assertions.
 resource selection is parameterized and every defect is a failing assertion.
 No performance verdict. All subprocesses inherit LC_ALL=C.
 """
@@ -99,10 +99,9 @@ def server(engine, mode='1s', extra=(), port=None):
     cmd=['taskset','-c',ARGS.cores, TOMO if engine=='tomo' else REDIS,
          '--bind','127.0.0.1','--port',str(port),'--save','','--appendonly','no','--dir',str(directory)]
     if engine=='tomo':
-        cmd += ['--shards','16','--net-io',ARGS.engine,'--thread-mode',mode,'--read-local','0','--flip-auto','0','--databases','16','--enable-debug-command','yes']
+        cmd += ['--shards','16','--net-io',ARGS.engine,'--thread-mode',mode,'--read-local','0', '--databases','16','--enable-debug-command','yes']
         # Function-library upvalues are per executor; keep each key on one owner.
         cmd += ['--key-lb','0','--client-lb','0']
-        if mode=='2s': cmd += ['--ratio',ARGS.ratio]
     cmd+=list(extra)
     with (directory/'server.log').open('w') as log:
         p=subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT)
@@ -320,9 +319,7 @@ class Server:
         argv=['taskset','-c',CPUS,binary,'--bind','127.0.0.1','--port',str(self.port),'--save','','--appendonly','no','--dir',str(self.data),'--enable-debug-command','yes']
         if not self.oracle:
             argv+=['--thread-mode',ARGS.mode,'--shards','16','--net-io',ARGS.engine,
-                   '--read-local','0','--reorder','0','--key-lb','0','--client-lb','0',
-                   '--flip-auto','0','--databases','16']
-            if ARGS.mode == '2s': argv += ['--ratio', ARGS.ratio]
+                   '--read-local','0','--reorder','0','--key-lb','0','--client-lb','0', '--databases','16']
         argv+=list(extra)
         self.tracepath=OUT/f'trace-{Server.serial}'
         if trace: argv=['strace','-f','-yy','-o',str(self.tracepath),'-e','trace=fsync,fdatasync,rename,unlink,openat,close','-e',trace]+argv
@@ -332,8 +329,6 @@ class Server:
             if fsize:
                 resource.setrlimit(resource.RLIMIT_FSIZE,(fsize,fsize)); signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
         env=dict(os.environ,LC_ALL='C'); env.pop('TOMO_AOF_ACK_WINDOW',None)
-        from splitroute import route
-        argv = route(argv)
         self.p=subprocess.Popen(argv,stdout=self.log,stderr=subprocess.STDOUT,env=env,preexec_fn=limits)
         self.pid=self.p.pid; self.c=None; self.ready=False; self.stopped=False
         ACTIVE.append(self)
@@ -551,7 +546,8 @@ def function_cron():
         final = polls[-1]
         emit('function_cron_observation', before=before, after=after, final=final, polls=len(polls))
         if not ARGS.oracle:
-            assert int(final['rdb_save_cron_checks']) - int(before['rdb_save_cron_checks']) >= 3
+            # The schedule is looked at when there are changes, not every second (docs/design/sleep-and-wakeup.md, "Times").
+            assert int(final['rdb_save_cron_checks']) - int(before['rdb_save_cron_checks']) >= 1
         assert int(after['rdb_changes_since_last_save']) >= 1, after
         assert int(final['rdb_saves']) > int(before['rdb_saves']), final
         s.stop(signal.SIGKILL)
@@ -680,9 +676,8 @@ if __name__=='__main__':
     p.add_argument('case',choices=['cap','tracking','blocked','shutdown','dirty'])
     p.add_argument('--binary',required=True); p.add_argument('--redis',required=True)
     p.add_argument('--cores',required=True); p.add_argument('--port',type=int,required=True)
-    p.add_argument('--mode',choices=['1s','2s'],required=True)
+    p.add_argument('--mode',choices=['1s'],required=True)
     p.add_argument('--engine',choices=['uring','epoll'],required=True)
-    p.add_argument('--ratio',default='6:2')
     p.add_argument('--no-oracle',action='store_true',help='TomoKV leg only (diagnostics)')
     p.add_argument('--output',type=Path,required=True)
     ARGS=p.parse_args(); ARGS.oracle=False; ROOT=OUT=ARGS.output.resolve(); OUT.mkdir(parents=True,exist_ok=True)

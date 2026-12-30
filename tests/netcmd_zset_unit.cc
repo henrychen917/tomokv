@@ -4,6 +4,32 @@
 #include "src/cmd/t_zset.cc"
 #pragma GCC diagnostic pop
 
+// Enumerate every ordered pair of live ranks, repeats and exhausted probes.
+// The fast arm must neither keep a partial sample nor redraw a duplicate.
+static void distinct_rank_model() {
+    using namespace tomo;
+    ZsetNode ranks[3]{};
+    ShortSample sample;
+    unsigned accepted = 0;
+    for (int a = -1; a < 3; ++a)
+        for (int b = -1; b < 3; ++b) {
+            unsigned calls = 0;
+            bool fast = try_distinct_ranks(sample, 3, 2, [&](unsigned budget) {
+                check(budget == 2 && calls < 2, "one bounded slot search per rank");
+                const int rank = calls++ ? b : a;
+                return rank < 0 ? nullptr : ranks + rank;
+            });
+            check(fast == (a >= 0 && b >= 0 && a != b), "all and only distinct ranks accepted");
+            if (fast) {
+                check(sample[0] == ranks + a && sample[1] == ranks + b, "keep rank order");
+                ++accepted;
+            }
+        }
+    check(accepted == 6, "each ordered pair exactly once");
+    check(!try_distinct_ranks(sample, 3, 3, [](unsigned) -> ZsetNode* { std::abort(); }),
+          "long samples go straight to the rank shuffle");
+}
+
 void test_zpop_faults() {
     for (bool maximum : {false, true})
         for (long fail_at : {0L, 1L}) {
@@ -53,7 +79,7 @@ void test_empty_collection_loads() {
         for (Slice payload : {Slice{}, Slice("", 0)}) {
             KvObj sentinel{};
             KvObj* object = &sentinel;
-            const auto status = hooks.load(key, row.encoding, -1, payload, TypeLimits{}, object);
+            const auto status = hooks.load(key, row.encoding, -1, payload, TypeLimits{}, 0, object);
             const bool rejected = status == SnapshotHookStatus::Corrupt && object == nullptr;
             std::printf("%s: empty snapshot %s encoding=%u rejected=%u result_null=%u\n",
                         rejected ? "ok" : "FAIL", row.name, row.encoding,
@@ -67,7 +93,7 @@ void test_empty_collection_loads() {
         KvObj* object = nullptr;
         check(hooks.load(key, row.encoding, -1,
                          Slice(reinterpret_cast<const char*>(bytes), row.one_entry_bytes),
-                         TypeLimits{}, object) == SnapshotHookStatus::Ok &&
+                         TypeLimits{}, 0, object) == SnapshotHookStatus::Ok &&
                   object && CollectionRef(object).entries() == 1,
               "one empty-valued entry remains loadable");
         kvobj_free(object);
@@ -79,7 +105,7 @@ void test_empty_collection_loads() {
     KvObj* object = nullptr;
     check(hash_snapshot_hooks().load(key, 1, -1,
                                      Slice(reinterpret_cast<const char*>(expired), sizeof(expired)),
-                                     TypeLimits{}, object) == SnapshotHookStatus::Ok &&
+                                     TypeLimits{}, 0, object) == SnapshotHookStatus::Ok &&
               object && object->expire_at_ms() == 1 && CollectionRef(object).entries() == 0,
           "all-expired hash retains recovery semantics");
     kvobj_free(object);
@@ -103,7 +129,7 @@ tomo::KvObj* empty_random_object(tomo::Type type, EmptyShape shape, tomo::Slice 
         if (shape == EmptyShape::Expanded) {
             CollectionRef ref(value);
             check(promote_zset(ref), "construct empty expanded zset");
-            check(value->expanded->by_member.random_node() == nullptr,
+            check(value->expanded->by_member.random_node(1) == nullptr,
                   "empty expanded zset has no random node");
         }
         object = shape == EmptyShape::Embedded ? kvobj_adopt_zset(key, value)
@@ -121,6 +147,7 @@ tomo::KvObj* empty_random_object(tomo::Type type, EmptyShape shape, tomo::Slice 
 
 void test_empty_collection_random() {
     using namespace tomo;
+    distinct_rank_model();
     unsigned calls = 0;
     // Redis 7.4.10 t_set.c:750/959/1019/1218 and t_zset.c:4222/4445 define the
     // absent-key replies. SPOP count uses RESP3's empty set; random count uses an array.

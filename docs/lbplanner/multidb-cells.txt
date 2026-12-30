@@ -1,1 +1,0 @@
-../../tests/fixtures/lb-multidb-cells.txt

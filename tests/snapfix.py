@@ -88,10 +88,7 @@ class Boot:
             flags += ['--shards', '16', '--thread-mode', mode, '--net-io', engine,
                       '--atomic', str(atomic), '--read-local',
                       str(getattr(args, 'read_local', int(mode == '1s'))),
-                      '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0',
-                      '--databases', str(getattr(args, 'databases', 16))]
-            if mode == '2s':
-                flags += ['--ratio', '6:2']
+                      '--key-lb', '0', '--client-lb', '0', '--databases', str(getattr(args, 'databases', 16))]
         self.argv = ['taskset', '-c', args.cores, str(binary), *flags]
         directory.mkdir(parents=True, exist_ok=True)
         self.log = directory / f'{name}.log'
@@ -213,22 +210,22 @@ def claim_first_held(now, before):
             now['atomic_inflight'] >= 1 and now['atomic_txn_intents_live'] > 0)
 
 
-def claim_first_storm_held(c, before, settle=0.1):
+def claim_first_storm_held(c, before, outstanding, settle=0.1):
     """The storm form of claim_first_held, where retirements of earlier activations keep moving the
     counters: since `before` a claim-first activation ran, later ones wait on its claims
-    (atomic_txn_place_waits) and at least two are in flight (starts - commits), and NO claim-first
+    (atomic_txn_place_waits) and at least two calls remain uncommitted, and NO claim-first
     activation retires across `settle` seconds although the storm keeps sending: the held APPLY
     window is what every other activation waits behind."""
     first = stats(c)
     if not (first['script_run_attempts'] > before['script_run_attempts'] and
             first['atomic_txn_place_waits'] > before['atomic_txn_place_waits'] and
-            first['script_claim_first_starts'] - first['script_claim_first_commits'] >= 2 and
+            outstanding(first) >= 2 and
             first['atomic_inflight'] >= 1 and first['atomic_txn_intents_live'] > 0):
         return None
     time.sleep(settle)
     second = stats(c)
     if (second['script_claim_first_commits'] != first['script_claim_first_commits'] or
-            second['atomic_inflight'] < 1 or second['atomic_txn_intents_live'] <= 0):
+            outstanding(second) < 2 or second['atomic_inflight'] < 1 or second['atomic_txn_intents_live'] <= 0):
         return None
     return second
 
@@ -296,6 +293,14 @@ def case_shutdown(args, directory, mode, engine, atomic, oracle):
         keys, owners = keys_for(c, 'snapfix:shut', oracle, 2)
         c.must('MSET', keys[0], 0, keys[1], 0)
         stop = threading.Event()
+        initial_commits = 0 if oracle else stats(c)['script_claim_first_commits']
+
+        def outstanding(snapshot):
+            # A cold EVAL can start twice while publishing its source. Each
+            # issued request can still commit only once.
+            with lock:
+                return sent[0] - (snapshot['script_claim_first_commits'] - initial_commits)
+
         storm_conns = [Conn('127.0.0.1', first.port, timeout=args.stall) for _ in range(6)]
 
         def storm(conn):
@@ -330,16 +335,15 @@ def case_shutdown(args, directory, mode, engine, atomic, oracle):
                 x.send('EVAL', WRITE, 2, *keys)
             # Vacuity guard: SHUTDOWN must meet a claim-first activation that has claimed its keys
             # and run but not applied, with further activations parked on its claims (they place
-            # behind it: atomic_txn_place_waits) and in flight (claim-first starts - commits >= 2).
+            # behind it: atomic_txn_place_waits) with at least two calls outstanding.
             witnessed = []
-            wait(lambda: witnessed.append(claim_first_storm_held(c, before)) or witnessed[-1],
+            wait(lambda: witnessed.append(claim_first_storm_held(c, before, outstanding)) or witnessed[-1],
                  'no cross-owner activation was parked in flight before SHUTDOWN')
             snapshot = witnessed[-1]
             held = {name: snapshot[name] - before[name] for name in (
                 'script_claim_first_starts', 'script_claim_first_commits', 'script_run_attempts',
                 'atomic_txn_place_waits')}
-            held.update(in_flight=snapshot['script_claim_first_starts'] -
-                        snapshot['script_claim_first_commits'],
+            held.update(in_flight=outstanding(snapshot),
                         intents_live=snapshot['atomic_txn_intents_live'])
         shutdown_requested.set()
         c.send('SHUTDOWN', 'NOSAVE')
@@ -475,16 +479,19 @@ def bgsave_queued(args, directory, mode, engine, atomic, oracle):
             if not oracle:
                 wait(lambda: claim_first_held(stats(c), before),
                      'first activation never opened its APPLY window')
+                leader = stats(c)
+                assert claim_first_held(leader, before)
+                assert leader['script_claim_first_starts'] - before['script_claim_first_starts'] == 1
                 c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)  # later activations only
             second.send('EVAL', WRITE, 2, *keys)
             if not oracle:
-                wait(lambda: stats(c)['atomic_txn_place_waits'] > before['atomic_txn_place_waits'],
+                wait(lambda: stats(c)['atomic_txn_place_waits'] > leader['atomic_txn_place_waits'],
                      "second activation never waited on the first one's claims")
                 now = stats(c)
                 result['queued'] = {name: now[name] - before[name] for name in (
                     'script_claim_first_starts', 'script_run_attempts', 'script_claim_first_commits',
                     'atomic_txn_place_waits')}
-                assert result['queued']['script_claim_first_starts'] == 2 and \
+                assert now['script_claim_first_starts'] == leader['script_claim_first_starts'] + 1 and \
                     result['queued']['script_run_attempts'] == 1 and \
                     result['queued']['script_claim_first_commits'] == 0, \
                     ('expected A held after its RUN and B admitted but not run', result['queued'])
@@ -756,7 +763,7 @@ def main():
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--modes', nargs='+', default=['1s', '2s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     p.add_argument('--no-oracle', action='store_true')

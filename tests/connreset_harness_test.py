@@ -76,7 +76,7 @@ class HarnessCleanup(unittest.TestCase):
                     "envelope": lambda *a: {"test": True},
                 }.items():
                     mocks.enter_context(patch.object(episodes, name, replacement))
-                result = episodes.run_episode(args, "PRE", "2s", "balanced", 1,
+                result = episodes.run_episode(args, "PRE", "1s", "balanced", 1,
                                               Path(tmp) / "seed", seed)
             return result, events, samplers[0]
 

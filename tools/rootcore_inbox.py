@@ -25,7 +25,7 @@ if a.revision:
 else:
     shutil.copytree('src',source/'src',dirs_exist_ok=True)
 h=source/'src/core/thread.h'
-h.write_text(cpp.read(h).replace('private:', 'public:', 1))
+h.write_text(str(cpp.read(h)).replace('private:', 'public:'))
 if a.prepare_only:
     print('inbox source prepared:', source)
     raise SystemExit(0)

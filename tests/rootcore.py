@@ -92,12 +92,27 @@ def segments(a):
     (folder / 'appendonly.aof.manifest').unlink()
     evidence = {p: p.read_bytes() for p in folder.glob('*.tomo')}
     emit('risky moment', case='missing manifest', hits=1, files=len(evidence))
-    with boot(a, 'no-manifest', opts, existing_data=data):
-        for p, content in evidence.items():
-            assert any(q.read_bytes() == content for q in folder.rglob('*') if q.is_file()), p
+    # Since 1.3 the server does not start here (README, "Differences from Redis"). It used to start
+    # empty and move the segments into a quarantine directory. Not one byte may change.
+    booted = False
+    try:
+        with boot(a, 'no-manifest', opts, existing_data=data):
+            booted = True
+    except RuntimeError as refusal:
+        assert 'exited during boot (status 1)' in str(refusal), refusal
+    assert not booted, 'booted without the manifest of its data files'
+    for p, content in evidence.items():
+        assert p.read_bytes() == content, p
 
 
 def waitaof(a):
+    refusal = b'ERR WAITAOF cannot be used when appendfsync is no: local sync is disabled.'
+
+    def under_no(conn, redis, *words):
+        """appendfsync no: Redis reports its last sync, TomoKV refuses, because none will follow."""
+        got = conn.cmd('WAITAOF', *words)
+        assert got == redis if a.oracle else isinstance(got, RespError) and got.message == refusal, got
+
     opts = ['--appendonly', 'yes', '--appendfsync', a.fsync, '--databases', str(a.databases)]
     if not a.oracle:
         opts += ['--atomic', str(a.atomic)]
@@ -113,15 +128,20 @@ def waitaof(a):
         try:
             assert c.must('CONFIG', 'SET', 'appendfsync', 'no') == b'OK'
             assert c.must('SET', 'rootcore:unsynced', 'pending') == b'OK'
-            assert c.must('WAITAOF', 0, 0, 1) == [0, 0]
-            assert observer.must('WAITAOF', 0, 0, 1) == [1, 0]
-            assert c.must('WAITAOF', 1, 0, 5) == [0, 0]
+            under_no(c, [0, 0], 0, 0, 1)
+            under_no(observer, [1, 0], 0, 0, 1)
+            under_no(c, [0, 0], 1, 0, 5)
             c.send('WAITAOF', 1, 0, 0)
-            wait(lambda: int(info(observer, 'clients')['blocked_clients']) == 1,
-                 'local fsync waiter parked')
-            emit('risky moment', case='unsynced connection parked; untouched connection acknowledged', hits=1)
+            if a.oracle:
+                wait(lambda: int(info(observer, 'clients')['blocked_clients']) == 1,
+                     'local fsync waiter parked')
+                emit('risky moment', case='unsynced connection parked; untouched connection acknowledged', hits=1)
+            else:
+                refused = c.read()
+                assert isinstance(refused, RespError) and refused.message == refusal, refused
+                assert int(info(observer, 'clients')['blocked_clients']) == 0, 'no waiter under appendfsync no'
             assert observer.must('CONFIG', 'SET', 'appendfsync', 'always') == b'OK'
-            assert c.read() == [1, 0]
+            assert (c.read() if a.oracle else c.must('WAITAOF', 1, 0, 3000)) == [1, 0]
             assert c.must('MULTI') == b'OK'
             assert c.must('WAITAOF', 1, 1, 0) == b'QUEUED'
             assert c.must('EXEC') == [[1, 0]]
@@ -137,8 +157,8 @@ def waitaof(a):
             for name, words in writes:
                 observer.must('CONFIG', 'SET', 'appendfsync', 'no')
                 c.must(*words)
-                assert c.must('WAITAOF', 0, 0, 1) == [0, 0], name
-                assert observer.must('WAITAOF', 0, 0, 1) == [1, 0], name
+                under_no(c, [0, 0], 0, 0, 1)
+                under_no(observer, [1, 0], 0, 0, 1)
                 observer.must('CONFIG', 'SET', 'appendfsync', 'always')
                 assert c.must('WAITAOF', 1, 0, 3000) == [1, 0], name
                 emit('risky moment', case='connection receipt for ' + name, hits=1)
@@ -146,14 +166,14 @@ def waitaof(a):
             assert c.must('MULTI') == b'OK'
             assert c.must('SET', 'rootcore:exec', 'value') == b'QUEUED'
             assert c.must('EXEC') == [b'OK']
-            assert c.must('WAITAOF', 0, 0, 1) == [0, 0]
+            under_no(c, [0, 0], 0, 0, 1)
             observer.must('CONFIG', 'SET', 'appendfsync', 'always')
             assert c.must('WAITAOF', 1, 0, 3000) == [1, 0]
             emit('risky moment', case='connection receipt for EXEC', hits=1)
             observer.must('CONFIG', 'SET', 'appendfsync', 'no')
             observer.must('SET', 'rootcore:other-client', 'pending')
-            assert c.must('WAITAOF', 0, 0, 1) == [1, 0]
-            assert observer.must('WAITAOF', 0, 0, 1) == [0, 0]
+            under_no(c, [1, 0], 0, 0, 1)
+            under_no(observer, [0, 0], 0, 0, 1)
             emit('risky moment', case='unrelated later write does not revoke own fsync', hits=1)
             observer.must('CONFIG', 'SET', 'appendfsync', 'always')
             assert c.must('SET', 'rootcore:noop', 'existing') == b'OK'
@@ -161,11 +181,11 @@ def waitaof(a):
             observer.must('CONFIG', 'SET', 'appendfsync', 'no')
             assert c.must('SET', 'rootcore:noop', 'ignored', 'NX') is None
             emit('risky moment', case='non-mutating SET NX after own fsync', hits=1)
-            result = c.must('WAITAOF', 0, 0, 1)
+            result = c.cmd('WAITAOF', 0, 0, 1)
             if a.oracle:
                 assert result == [1, 0], ('non-mutating SET NX changed local ack', result)
             else:
-                expect(result, [1, 0], root='WAITAOF-NOOP-RECEIPT', known=[0, 0])
+                expect(getattr(result, 'message', result), [1, 0], root='WAITAOF-NOOP-RECEIPT', known=refusal)
             assert c.must('GET', 'rootcore:noop') == b'existing'
             observer.must('CONFIG', 'SET', 'appendfsync', 'always')
             assert c.must('WAITAOF', 1, 0, 3000) == [1, 0]
@@ -259,14 +279,13 @@ def main():
     p.add_argument('--oracle-binary', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     args.output.mkdir(parents=True, exist_ok=True)
     failures = []
     # The oracle has no native segment format. All other rows run it first.
-    endpoints = [(False, mode, engine) for mode in ('1s', '2s') for engine in ('uring', 'epoll')]
+    endpoints = [(False, mode, engine) for mode in ('1s',) for engine in ('uring', 'epoll')]
     if args.case != 'segments':
         endpoints.insert(0, (True, 'oracle', 'normal'))
     for oracle, mode, engine in endpoints:
@@ -284,7 +303,7 @@ def main():
                     a.output = args.output / label
                     a.output.mkdir()
                     emit('geometry', case=args.case, leg=label, cores=args.cores,
-                         shards=16, ratio=args.ratio)
+                         shards=16)
                     try:
                         globals()[args.case if args.case != 'eval' else 'eval_oom'](a)
                         emit('pass', leg=label)

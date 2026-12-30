@@ -1,0 +1,10 @@
+# The same with INCRBY as the write, and a group DEL that holds the prefix.
+# modes: strict strict-reorder
+# tries: 3000
+place 0:0 1:0 2:1 3:2
+hook ATOMIC-COMMIT-DELAY 346
+start SET k0 529 ; SET k1 538
+c1 +0 INCRBY k1 1
+c2 +0 MGET k1 k0
+c3 +0 EVAL @some 2 k1 k0 39
+c4 +0 DEL k2 k3 ; MSET k2 13 k3 14

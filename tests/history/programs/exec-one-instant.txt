@@ -1,0 +1,12 @@
+# Strict order: a key with a lifetime was there for the first command of an EXEC and gone for a later one.
+# modes: strict default
+# tries: 250
+place 0:0 1:0 2:0 1:1
+start SET k1 5 ; SET k0 7 PX 2
+c1 +1700 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC
+c1 +0 MULTI ; EXISTS k0 k1 ; SET k2 1 ; EXISTS k1 k0 ; SET k3 2 ; EXISTS k0 k1 ; EXEC

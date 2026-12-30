@@ -44,9 +44,8 @@ struct Fixture {
         Config cfg;
         cfg.databases = 1;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
+
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.atomic = atomic;
         cpu_set_t allowed;
         require(sched_getaffinity(0, sizeof(allowed), &allowed) == 0, "read permitted cores");
@@ -139,7 +138,7 @@ struct Fixture {
             r.op.shard = server.router().shard_of(hash);
             r.op.hash = hash;
             auto& shard = server.shard(r.op.shard);
-            shard.set_cached_now_ms(now_realtime_ms(), 0);
+            shard.set_cached_now_ms(now_realtime_ms());
             PlainForeignReadScope scope;
             require(xshard_plain_prepare(server, shard, r.op, client.id(), scope), "plain prepare");
             r.op.spec->handler(shard, r.op);

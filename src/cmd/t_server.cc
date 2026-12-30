@@ -3,7 +3,9 @@
 // Connection-local handlers use a thread-local context bound for the duration of the synchronous
 // IO-thread call. Client metadata lives in a cold, locked catalog here rather than enlarging the
 // 1984-byte Client. Store handlers still receive only (Shard&, Op&) and never touch a socket.
+#include "../base/test_point.h"
 #include "command.h"
+#include "../core/descriptor_table.h"
 #include "../core/scan_spread.h"
 #include "long_yield.h"
 #include "blocking.h"
@@ -40,6 +42,7 @@
 #include "../net/query_limit_stats.h"
 #include "../net/recv_multishot.h"
 #include "../net/recv_ring_control.h"
+#include "../net/uring_boot.h"
 #include "../core/pass_requests.h"
 #include "../store/kvobj.h"
 #include "../store/eviction.h"
@@ -57,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -204,20 +208,27 @@ struct ClientMeta {
     uint32_t pattern_subscriptions = 0;
     uint32_t shard_subscriptions = 0;
     bool unix_socket = false;
-    bool no_evict = false;
     bool no_touch = false;
     bool pause_blocked = false;
     bool disconnected = false;
     const CommandMetadata* last_command = nullptr;
     uint64_t last_command_id = UINT64_MAX;
-    // Mirrored from the io loop's tracking state purely so CLIENT INFO/LIST can report the
-    // redis field names. Nothing reads these except the info-line formatter.
-    bool tracking = false;
+    // Only changed by the IO owner. A redirect of -1 means tracking is off.
+    bool monitor = false;
+    bool tracking_bcast = false;
+    bool tracking_broken = false;
+    uint32_t last_command_bytes = 0;  // survives a receive-block switch
     int64_t tracking_redirect = -1;
+    // IO-owned components travel with the existing catalog node.
+    Client* client = nullptr;
+    ClientBudget<kMaxThreads>* budget = nullptr;
+    ClientBudget<kMaxThreads>::Balance balance;
+    bool eligible = true;
+    uint64_t io_storage = 0;
 };
 
-// Registration is per IO, not per client. Only cold metadata mutation and
-// slowlog's armed snapshot take this mutex; ordinary commands never touch it.
+// Registration is per IO. Cold metadata, allocation deltas and slowlog
+// snapshots share this lock. An unchanged balance takes no lock.
 using ClientCatalog = std::unordered_map<uint64_t, ClientMeta>;
 std::mutex g_client_meta_mu;
 // INFO counts connections at disconnect, independently of the ownership count
@@ -236,6 +247,13 @@ struct RegisteredClientCatalog final : ClientCatalog {
     }
     ~RegisteredClientCatalog() {
         std::lock_guard<std::mutex> lock(g_client_meta_mu);
+        // Issuer exit precedes post-join Client destruction. The catalog
+        // is relinquishing its nodes here, including kernel-fenced closes.
+        if (g_server) {
+            for (auto& [id, m] : *this)
+                if (m.budget == &g_server->client_budget)
+                    m.budget->publish(m.balance, 0, m.balance.owner, true);
+        }
         for (auto& slot : g_client_catalogs)
             if (slot == this) {
                 slot = nullptr;
@@ -254,18 +272,16 @@ void register_client_catalog() {
 }
 
 // `unordered_map::node_type` retains its allocation when it moves between the source and target
-// thread-local maps. A destination reserves buckets during flip preflight, so installing this node
 // after the connection-owner edge has no ordinary allocation/failure point.
 struct ClientMigrationCatalog {
     decltype(g_client_meta)::node_type node;
 };
 
 bool valid_client_text(Slice value) {
-    for (uint32_t i = 0; i < value.n; i++) {
+    // Redis validates the printable prefix. SETNAME and GETNAME still retain all bytes.
+    for (uint32_t i = 0; i < value.n && value.p[i]; i++) {
         const unsigned char ch = static_cast<unsigned char>(value.p[i]);
-        // Redis strings are length-delimited, so an embedded NUL is data rather than a line/text
-        // delimiter. Other ASCII controls, space, and DEL are rejected by CLIENT SETNAME/SETINFO.
-        if ((ch != 0 && ch <= ' ') || ch == 127) return false;
+        if (ch < '!' || ch > '~') return false;
     }
     return true;
 }
@@ -280,15 +296,38 @@ const ClientMeta* client_meta(const Client* client) {
     return client_meta(const_cast<Client*>(client));
 }
 
+// Included by t_server.cc. Only the IO owner reads private allocations.
+// g_client_meta_mu protects the published balances, exemption, global
+// selection and ownership edge. No foreign Client or container is inspected.
+uint64_t client_allocation(const Client& c, const ClientMeta& meta) {
+    using namespace client_storage;
+    const uint64_t catalog = meta.client
+                                 ? node(g_client_meta) + heap(meta.addr) + heap(meta.laddr) +
+                                       heap(meta.name) + heap(meta.lib_name) + heap(meta.lib_ver)
+                                 : 0;
+    return c.allocated_bytes() + catalog + c.arena_bytes() + meta.io_storage +
+           multi_session_allocation(c);
+}
+
+void client_balance_forget(ClientMeta& m) {
+    if (m.budget) m.budget->publish(m.balance, 0, m.balance.owner, true);
+    m.budget = nullptr;
+}
+
 std::string client_info_line_impl(const Client& client, const ClientMeta& meta, uint64_t now_ms) {
     char flags[16];
     char* flag = flags;
+    if (meta.monitor) *flag++ = 'O';
     if (client.subscriber_mode()) *flag++ = 'P';
     if (multi_session_active(client)) *flag++ = 'x';
     if (client.blocked() || meta.pause_blocked) *flag++ = 'b';
+    if (meta.tracking_redirect >= 0) *flag++ = 't';
+    if (meta.tracking_broken) *flag++ = 'R';
+    if (meta.tracking_bcast) *flag++ = 'B';
+    if (client.watch_dirty()) *flag++ = 'd';
     if (client.closing()) *flag++ = 'c';
     if (meta.unix_socket) *flag++ = 'U';
-    if (meta.no_evict) *flag++ = 'e';
+    if (meta.balance.exempt) *flag++ = 'e';
     if (meta.no_touch) *flag++ = 'T';
     if (flag == flags) *flag++ = 'N';
     *flag = '\0';
@@ -303,24 +342,29 @@ std::string client_info_line_impl(const Client& client, const ClientMeta& meta, 
     const uint64_t now_s = now_ms / 1000;
     const uint64_t idle =
         now_s >= client.last_interaction_s() ? now_s - client.last_interaction_s() : 0;
-    uint64_t qbuf = client.rlen() - client.rpos();
+    uint64_t qbuf = uint64_t(client.rlen() - client.rpos()) + client.frame_size();
     const uint64_t qbuf_free = client.rcap() >= client.rlen() ? client.rcap() - client.rlen() : 0;
-    const uint64_t omem = client.buffered_output_bytes();
-    const uint64_t total_mem = sizeof(Client) + client.rcap() + omem + multi_session_memory(client);
+    // The arguments of every command that has begun and not ended, up to 64 (Redis has one at a
+    // time). Their bytes lie in the receive blocks and are a part of tot-mem already.
+    const uint64_t argv_mem = client.argument_bytes(
+        meta.last_command && !client.has_frame() ? meta.last_command_id : UINT64_MAX);
+    const uint64_t omem = client.pending_output_bytes();
+    const uint64_t total_mem = client_allocation(client, meta);
     const int64_t multi =
         multi_session_active(client) ? static_cast<int64_t>(multi_session_queue_size(client)) : -1;
     const char* username = acl_username(client.acl_user_idx());
     std::string last_cmd = "NULL";
-    const uint64_t dispatched = client.rob().dispatch_id();
-    if (meta.last_command &&
-        (meta.last_command_id == dispatched || meta.last_command_id + 1 == dispatched)) {
+    const uint64_t dispatched = client.last_command_end();
+    if (meta.last_command && (meta.last_command_id == client.rob().dispatch_id() ||
+                              meta.last_command_id + 1 == dispatched)) {
         const Slice name = command_metadata_name(*meta.last_command);
         last_cmd.assign(name.p, name.n);
-        const Op& current = client.rob().at(meta.last_command_id);
-        // CLIENT LIST publishes its async ROB slot before it becomes Done;
-        // that slot can still carry Free. The retirement cursor owns lifetime.
-        if (meta.last_command_id >= client.rob().flush_id())
-            qbuf = client.rlen() - current.rbuf_off;
+        // INFO runs after advance_parse and before publish. LIST may
+        // already have published its slot. Count a consumed frame once
+        // until retirement, leaving a paused, still pinned head above.
+        if (meta.last_command_id >= client.rob().flush_id() &&
+            (meta.last_command_id < dispatched || !client.has_frame()))
+            qbuf += meta.last_command_bytes;
     } else if (dispatched) {
         const Op& last = client.rob().at(dispatched - 1);
         if (last.spec) {
@@ -334,7 +378,7 @@ std::string client_info_line_impl(const Client& client, const ClientMeta& meta, 
     appendf(out,
             "id=%llu addr=%s laddr=%s fd=%d name=%s age=%llu idle=%llu flags=%s db=%u "
             "sub=%u psub=%u ssub=%u multi=%lld watch=%u qbuf=%llu qbuf-free=%llu "
-            "argv-mem=0 multi-mem=%llu rbs=%llu rbp=%llu obl=0 oll=%u omem=%llu "
+            "argv-mem=%llu multi-mem=%llu rbs=%llu rbp=%llu obl=0 oll=%u omem=%llu "
             "tot-mem=%llu events=%s cmd=%s user=%s redir=%lld resp=%u lib-name=%s lib-ver=%s\n",
             static_cast<unsigned long long>(client.id()), meta.addr.c_str(), meta.laddr.c_str(),
             client.fd(), meta.name.c_str(), static_cast<unsigned long long>(age),
@@ -342,12 +386,12 @@ std::string client_info_line_impl(const Client& client, const ClientMeta& meta, 
             meta.subscriptions, meta.pattern_subscriptions, meta.shard_subscriptions,
             static_cast<long long>(multi), multi_session_watch_size(client),
             static_cast<unsigned long long>(qbuf), static_cast<unsigned long long>(qbuf_free),
+            static_cast<unsigned long long>(argv_mem),
             static_cast<unsigned long long>(multi_session_memory(client)),
             static_cast<unsigned long long>(client.rcap()),
             static_cast<unsigned long long>(client.rcap()), client.output_list_length(),
             static_cast<unsigned long long>(omem), static_cast<unsigned long long>(total_mem),
-            events, last_cmd.c_str(), username,
-            static_cast<long long>(meta.tracking ? meta.tracking_redirect : -1),
+            events, last_cmd.c_str(), username, static_cast<long long>(meta.tracking_redirect),
             client.resp3() ? 3u : 2u, meta.lib_name.c_str(), meta.lib_ver.c_str());
     return out;
 }
@@ -381,23 +425,40 @@ struct ConfigValue {
     bool hidden = false;
 };
 
+// The table of settings and the verdicts of the SETs under way. Held for moments: whoever has this lock
+// waits for no other worker, so nobody who wants it is kept from the top of its loop.
 std::mutex g_config_mu;
+struct ConfigLock : std::unique_lock<std::mutex> {
+    ConfigLock() : unique_lock(g_config_mu) {}
+};
 thread_local uint32_t g_config_worker = UINT32_MAX;
-struct ConfigLock {
-    ConfigLock() {
-        while (!g_config_mu.try_lock()) {
-            const auto context = snapshot_io_context();
-            const uint32_t tid = g_config_worker != UINT32_MAX ? g_config_worker
-                                 : g_thread                    ? g_thread->id()
-                                 : context.thread              ? context.thread->id()
-                                                               : UINT32_MAX;
-            if (g_server && tid < g_server->nthreads()) g_server->debug_sleep_poll(tid);
+// One SET at a time changes the server. A change of the listeners or of the log brings all workers to a
+// rendezvous, so whoever waits here for its turn arrives there. Only a fragment on its owner waits here:
+// what a worker holds in other places (a reply that it is sending) would not outlive the change.
+std::mutex g_config_change_mu;
+struct ConfigChange {
+    ConfigChange() {
+        while (!g_config_change_mu.try_lock()) {
+            if (g_server) g_server->debug_sleep_poll();
             std::this_thread::yield();
         }
     }
-    ~ConfigLock() { g_config_mu.unlock(); }
+    ~ConfigChange() { g_config_change_mu.unlock(); }
 };
 std::vector<ConfigValue> g_config;
+// Single command registry per engine. All fields are protected by ConfigLock.
+// A draining SET keeps its original scatter alive until every physical owner
+// has stopped granting loans and returned its final reference.
+struct LoanControl {
+    zc::Receipt active;
+    uint64_t generation = 1;
+    // The CONFIG SET that turns loans off, while its owners report: how many have not yet, and
+    // how many still had a loan out when they did.
+    const Op* drain = nullptr;
+    uint32_t remaining = 0, lent = 0;
+    // Loans are off, and what serves the return of those that are still out is still there.
+    bool kept = false;
+} loan_control;
 // An implicit default needs no vector allocation. Preserve unrounded doubles
 // separately from CONFIG GET/REWRITE's six-decimal serialization.
 std::vector<double> g_latency_percentiles;
@@ -414,7 +475,12 @@ uint64_t g_redis_ignored_options = 0;  // Cold, protected by ConfigLock.
 void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     ConfigLock lock;
     g_config.clear();
-    g_redis_ignored_options = cfg.process_config_id ? process_config_values.at(cfg.process_config_id - 1).ignored_options : 0;
+    loan_control = {zc::boot_generation && zc::boot.request == cfg.zc_min
+                        ? zc::boot
+                        : zc::requested(cfg.zc_min)};
+    g_redis_ignored_options =
+        cfg.process_config_id ? process_config_values.at(cfg.process_config_id - 1).ignored_options
+                              : 0;
     for (size_t i = 0; i < kProcessConfigCount; ++i) {
         const auto& spec = process_configs[i];
         g_config.push_back({spec.name, ConfigKind::Process, cfg_process_value(cfg, i),
@@ -448,38 +514,26 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     g_config.push_back({"appendfsync", ConfigKind::Enum, appendfsync});
     // Boot-only configured choice. INFO reports the effective engine and fallback;
     // rewriting a transient boot fallback must preserve the next boot's choice.
-    g_config.push_back(
-        {"net-io", ConfigKind::Enum,
+    g_config.push_back({"net-io", ConfigKind::Enum,
 #ifdef TOMO_FIXPACK_ENGINE_CONTROL
-         cfg.net_io == NetIoEngine::Epoll ? "epoll" : "uring",
+                        cfg.net_io == NetIoEngine::Epoll ? "epoll" : "uring",
 #else
-         (cfg.net_io == NetIoEngine::Epoll &&
-          !(cfg.process_config_id && process_config_values.at(cfg.process_config_id - 1).configured_uring_fallback))
-             ? "epoll" : "uring",
+                        (cfg.net_io == NetIoEngine::Epoll &&
+                         !(cfg.process_config_id &&
+                           process_config_values.at(cfg.process_config_id - 1)
+                               .configured_uring_fallback))
+                            ? "epoll"
+                            : "uring",
 #endif
-         true});
-    g_config.push_back({"thread-mode", ConfigKind::Enum,
-                        thread_mode_split(cfg.thread_mode) ? "2s" : "1s", true});
+                        true});
+    g_config.push_back({"thread-mode", ConfigKind::Enum, "1s", true});
     g_config.push_back({"read-local", ConfigKind::Unsigned, std::to_string(cfg.read_local), true});
-    g_config.push_back({"strict-order", ConfigKind::Unsigned, std::to_string(cfg.strict_order), true});
+    g_config.push_back(
+        {"strict-order", ConfigKind::Unsigned, std::to_string(cfg.strict_order), true});
     g_config.push_back(
         {"reorder", ConfigKind::Signed, std::to_string(static_cast<int32_t>(cfg.reorder)), true});
-    g_config.push_back({"wb-policy", ConfigKind::Signed, std::to_string(cfg.wb_policy), true});
-    g_config.push_back(
-        {"wb-small-pipe", ConfigKind::Unsigned, std::to_string(cfg.wb_small_pipe), true});
-    g_config.push_back(
-        {"wb-complete-visits", ConfigKind::Unsigned, std::to_string(cfg.wb_complete_visits), true});
-    g_config.push_back(
-        {"wb-complete-wait-us", ConfigKind::Signed, std::to_string(cfg.wb_complete_wait_us), true});
     g_config.push_back({"key-lb", ConfigKind::Unsigned, std::to_string(cfg.key_lb), true});
-    g_config.push_back(
-        {"key-lb-damping", ConfigKind::Signed, std::to_string(cfg.key_lb_damping), true});
     g_config.push_back({"client-lb", ConfigKind::Unsigned, std::to_string(cfg.client_lb), true});
-    g_config.push_back({"accept-balance", ConfigKind::Unsigned, std::to_string(cfg.accept_balance), true});
-    g_config.push_back({"net-incoming-cpu", ConfigKind::Unsigned, std::to_string(cfg.net_incoming_cpu), true});
-    g_config.push_back({"net-busy-poll-us", ConfigKind::Unsigned, std::to_string(cfg.net_busy_poll_us), true});
-    g_config.push_back({"net-prefer-busy-poll", ConfigKind::Unsigned, std::to_string(cfg.net_prefer_busy_poll), true});
-    g_config.push_back({"flip-auto", ConfigKind::Unsigned, std::to_string(cfg.flip_auto), true});
     g_config.push_back({"appendfilename", ConfigKind::String, cfg.appendfilename, true});
     g_config.push_back({"appenddirname", ConfigKind::String, cfg.appenddirname, true});
     add_config("auto-aof-rewrite-percentage", ConfigKind::Unsigned,
@@ -533,13 +587,13 @@ void /* TOMO_TOOL_BIND init_config */ init_config(const Config& cfg) {
     g_config.push_back({"databases", ConfigKind::Unsigned, std::to_string(cfg.databases), true});
     add_config("proto-max-bulk-len", ConfigKind::Bytes, cfg.proto_max_bulk_len);
     add_config("client-query-buffer-limit", ConfigKind::Bytes, cfg.client_query_buffer_limit);
-    add_config("zc-min", ConfigKind::Unsigned, cfg.zc_min);
-    add_config("embed-budget", ConfigKind::Unsigned, unsigned(cfg.embed_budget));
+    g_config.push_back({"zc-min", ConfigKind::Signed, std::to_string(cfg.zc_min)});
     // Capability, not a second tuning knob: a lane capture is protected only
     // through its QSBR rotation, not through a potentially delayed socket send.
     // Owner fallbacks still obey zc-min, so reporting that value as zero would
     // misdescribe those GETs. Expose the lane's effective threshold separately.
     g_config.push_back({"zc-min-read-local", ConfigKind::Unsigned, "0", true});
+    add_config("embed-max", ConfigKind::Uint32Bytes, cfg.embed_max);
     add_config("atomic", ConfigKind::Unsigned, cfg.atomic);
     for (uint32_t i = 0; i < EncodingConfig::Count; i++)
         g_config.push_back({EncodingConfig::settings[i].name, ConfigKind::Encoding,
@@ -596,8 +650,7 @@ bool authenticate_acl_user(Slice username, Slice password) {
 void note_acl_auth_denial(Op& op, Slice username) {
     if (!g_thread || !g_client) return;
     g_thread->sig().acl_access_denied_auth++;
-    acl_log_denial(*g_thread, *g_client, AclDeniedReason::Auth, AclLogContext::Toplevel,
-                   op.cmd_name(), username);
+    acl_log_denial(*g_thread, *g_client, AclDeniedReason::Auth, op.cmd_name(), username);
 }
 
 bool parse_bytes(Slice input, uint64_t& value) { return cfg_parse_memory(input.p, input.n, value); }
@@ -659,8 +712,14 @@ bool normalize_config(const ConfigValue& entry, Slice input, std::string& out, c
         case ConfigKind::Uint32:
         case ConfigKind::Uint32Bytes: {
             uint32_t value = 0;
-            if (!cfg_parse_u32_limit(input, entry.kind == ConfigKind::Uint32Bytes, value, error))
+            if (!cfg_parse_u32_limit(input, entry.kind == ConfigKind::Uint32Bytes, value, error)) {
+                // Redis's own range for it, wherever that range excludes the value too.
+                int64_t integer = 0;
+                if (!std::strcmp(entry.name, "latency-monitor-threshold") &&
+                    cfg_parse_i64(std::string(input.p, input.n).c_str(), integer) && integer < 0)
+                    error = "argument must be between 0 and 9223372036854775807 inclusive";
                 return false;
+            }
             out = std::to_string(value);
             return true;
         }
@@ -716,8 +775,6 @@ bool normalize_config(const ConfigValue& entry, Slice input, std::string& out, c
                 return false;
             }
             int64_t low = 0, high = LONG_MAX;
-            if (!std::strcmp(entry.name, "zc-min")) high = UINT32_MAX;
-            if (!std::strcmp(entry.name, "embed-budget")) high = 100;
             if (!std::strcmp(entry.name, "port")) high = 65535;
             if (!std::strcmp(entry.name, "maxmemory-samples")) {
                 low = 1;
@@ -849,6 +906,17 @@ bool normalize_config(const ConfigValue& entry, Slice input, std::string& out, c
                 error = "argument couldn't be parsed into an integer";
                 return false;
             }
+            if (!std::strcmp(entry.name, "zc-min") && value == -1) {
+                error =
+                    "the crossover is measured at boot only (--zc-min -1); "
+                    "a running server takes 0 or a number of bytes";
+                return false;
+            }
+            if (!std::strcmp(entry.name, "zc-min") && (value < 0 || value > UINT32_MAX)) {
+                out = config_range_error(0, UINT32_MAX);
+                error = out.c_str();
+                return false;
+            }
             if (!std::strcmp(entry.name, "slowlog-log-slower-than") && value < -1) {
                 out = config_range_error(-1, INT64_MAX);
                 error = out.c_str();
@@ -895,11 +963,9 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
         // Tomo-only boot controls have no Redis counterpart. Preserve their
         // established rejection; the standard config surface uses Redis text.
         if (item->immutable) {
-            static constexpr const char* native[] = {
-                "net-io",         "thread-mode",   "read-local", "reorder", "strict-order",
-                "wb-policy",      "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us", "key-lb",
-                "key-lb-damping", "client-lb",     "flip-auto",          "accept-balance",
-                "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll"};
+            static constexpr const char* native[] = {"net-io",   "thread-mode",  "read-local",
+                                                     "reorder",  "strict-order", "key-lb",
+                                                     "client-lb"};
             for (const char* name : native)
                 if (!std::strcmp(item->name, name)) {
                     reply_err(op.sink(), "ERR parameter is immutable at runtime");
@@ -1003,18 +1069,34 @@ bool collect_config_updates(Op& op, std::vector<std::pair<ConfigValue*, std::str
             return false;
         }
 #endif
-        if (environment && g_server && !std::strcmp(item->name, "maxclients")) {
-            uint64_t requested = 0;
-            parse_u64(Slice(value.data(), value.size()), requested);
-            std::string error;
-            if (!g_server->validate_maxclients(static_cast<uint32_t>(requested), error)) {
-                const std::string message =
-                    "ERR CONFIG SET failed (possibly related to argument 'maxclients') - " + error;
-                reply_err(op.sink(), message.c_str());
+        updates.emplace_back(item, std::move(value));
+    }
+    if (environment && g_server) {
+        // Price the complete candidate. The old admission cap remains in force
+        // during socket staging, so that peak is checked separately at rebind.
+        uint16_t port = g_server->cfg().port;
+        uint32_t requested = 0;
+        for (auto& [item, value] : updates) {
+            if (!std::strcmp(item->name, "port")) port = std::stoul(value);
+            if (!std::strcmp(item->name, "maxclients")) requested = std::stoul(value);
+            if (!std::strcmp(item->name, "tls-auth-clients") &&
+                !cfg_tls_auth_valid(g_server->cfg(), value == "no"    ? TlsAuthClients::No
+                                                     : value == "yes" ? TlsAuthClients::Yes
+                                                                      : TlsAuthClients::Optional)) {
+                reply_err(op.sink(),
+                          "ERR CONFIG SET failed (possibly related to argument "
+                          "'tls-auth-clients') - tls-auth-clients yes or optional requires "
+                          "tls-ca-cert-file or tls-ca-cert-dir");
                 return false;
             }
         }
-        updates.emplace_back(item, std::move(value));
+        std::string error;
+        if (requested && !g_server->validate_maxclients(requested, error, port)) {
+            const std::string message =
+                "ERR CONFIG SET failed (possibly related to argument 'maxclients') - " + error;
+            reply_err(op.sink(), message.c_str());
+            return false;
+        }
     }
     return true;
 }
@@ -1032,7 +1114,13 @@ void snapshot_command(Op& op, bool blocking) {
     std::string error;
     const SnapshotManager::StartResult result =
         g_server->snapshot().start(*g_server, *context.thread, *context.ring, blocking, error);
-    if (result == SnapshotManager::StartResult::Busy) {
+    if (result == SnapshotManager::StartResult::Busy && !blocking &&
+        !g_server->snapshot().in_progress()) {
+        // No save is running: a client move or another control change is finishing. Keep the
+        // request, as Redis does inside EXEC. The elected IO starts it.
+        g_server->schedule_bgsave();
+        reply_simple(op.sink(), "Background saving scheduled");
+    } else if (result == SnapshotManager::StartResult::Busy) {
         reply_err(op.sink(), "ERR Background save already in progress");
     } else if (result == SnapshotManager::StartResult::Failed) {
         std::fprintf(stderr, "Snapshot error: %s\n", error.c_str());
@@ -1048,6 +1136,13 @@ void cmd_save(Shard&, Op& op) { snapshot_command(op, true); }
 void cmd_bgsave(Shard&, Op& op) {
     if (op.argc() > 1 && (op.argc() != 2 || !eq_icase(op.arg(1), "SCHEDULE"))) {
         reply_syntax(op.sink());
+        return;
+    }
+    // An EXEC child runs on the IO retry walk. Snapshot capture drains
+    // IO work itself, so leave it to the elected persistence worker.
+    if (g_server && g_client && g_client->barrier_held_by(BarrierOwner::Exec)) {
+        g_server->schedule_bgsave();
+        reply_simple(op.sink(), "Background saving scheduled");
         return;
     }
     if (g_server && g_server->aof().rewrite_in_progress()) {
@@ -1130,51 +1225,17 @@ void cmd_auth(Shard&, Op& op) {
 }
 
 void cmd_hello(Shard&, Op& op) {
-    uint32_t next = 1;
-    const bool has_version = op.argc() >= 2;
-    int64_t version = g_client && g_client->resp3() ? 3 : 2;
-    if (has_version) {
-        if (!cfg_parse_integer(op.arg(next++), version)) {
-            reply_err(op.sink(), "ERR Protocol version is not an integer or out of range");
-            return;
-        }
-        if (version < 2 || version > 3) {
-            reply_err(op.sink(), "NOPROTO unsupported protocol version");
-            return;
-        }
+    HelloCall call;
+    std::string error;
+    if (!auth_parse_hello(op, call, error)) {
+        reply_err(op.sink(), error.c_str());
+        return;
     }
-
-    Slice username, password, client_name;
-    bool has_auth = false, has_name = false;
-    while (next < op.argc()) {
-        const Slice option = op.arg(next);
-        if (eq_icase(option, "auth") && next + 2 < op.argc()) {
-            username = op.arg(next + 1);
-            password = op.arg(next + 2);
-            has_auth = true;
-            next += 3;
-        } else if (eq_icase(option, "setname") && next + 1 < op.argc()) {
-            client_name = op.arg(next + 1);
-            if (!valid_client_text(client_name)) {
-                reply_err(
-                    op.sink(),
-                    "ERR Client names cannot contain spaces, newlines or special characters.");
-                return;
-            }
-            has_name = true;
-            next += 2;
-        } else {
-            std::string message = "ERR Syntax error in HELLO option '";
-            message.append(option.p, option.n);
-            message.push_back('\'');
-            reply_err(op.sink(), message.c_str());
-            return;
-        }
-    }
-    if (has_auth) {
-        if (!authenticate_acl_user(username, password)) {
+    const int64_t version = call.has_version ? call.version : g_client && g_client->resp3() ? 3 : 2;
+    if (call.has_auth) {
+        if (!authenticate_acl_user(call.username, call.password)) {
             if (g_server) g_server->note_auth_failure();
-            note_acl_auth_denial(op, username);
+            note_acl_auth_denial(op, call.username);
             reply_err(op.sink(), "WRONGPASS invalid username-password pair or user is disabled.");
             return;
         }
@@ -1186,8 +1247,8 @@ void cmd_hello(Shard&, Op& op) {
             "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
         return;
     }
-    if (has_name) command_client_set_name(g_client, client_name);
-    if (has_version && g_client) g_client->set_resp3(version == 3);
+    if (call.has_name) command_client_set_name(g_client, call.client_name);
+    if (call.has_version && g_client) g_client->set_resp3(version == 3);
     const bool resp3 = version == 3;
     auto sink = op.sink();
     reply_map_header(sink, 7, resp3);
@@ -1240,7 +1301,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         auto sink = op.sink();
         reply_array_header(sink, 7);
         reply_int(sink, shard.id());
-        reply_int(sink, shard.stats().rehashes);
+        reply_int(sink, owner_load(shard.stats().rehashes));
         reply_int(sink, progress.current_capacity);
         reply_int(sink, progress.old_capacity);
         reply_int(sink, progress.cursor);
@@ -1249,8 +1310,8 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         return;
     }
     // Directed transport tests use this cold hook to prove that their retained sockets cover every
-    // live IO producer before a 63:1 -> 1:63 flip. Returning the connection owner is observational;
-    // it does not alter placement and is available only behind the existing DEBUG permission gate.
+    // live IO producer. Returning the connection owner is observational and
+    // does not alter placement and is available only behind the existing DEBUG permission gate.
     if (eq_icase(subcommand, "io-thread") && op.argc() == 2) {
         if (!g_client) {
             reply_err(op.sink(), "ERR no client context");
@@ -1259,94 +1320,46 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_int(op.sink(), static_cast<long long>(g_client->ifid_thread()));
         return;
     }
-#if TOMO_SPLIT_BUILD  // FLIP controller diagnostics: tomokv-split only
-    if (eq_icase(subcommand, "flipctl") && op.argc() == 2) {
-        if (!g_server) {
+    // DEBUG HANDOFF <shard> <worker>   start one forced transfer (core/handoff.h)
+    // DEBUG HANDOFF                    where the last one stands
+    // +OK means that it has started. It can still be lifted; the second form tells. The
+    // balancer starts the same transfers.
+    if (eq_icase(subcommand, "handoff")) {
+        if (!g_server || !g_server->nthreads()) {
             reply_err(op.sink(), "ERR no server context");
             return;
         }
-        const std::string out = g_server->flipctl_debug_dump();
-        reply_verbatim(op.sink(), Slice(out.data(), out.size()), "txt", op.resp3());
-        return;
-    }
-    if (eq_icase(subcommand, "flipctl") && op.argc() == 3 && eq_icase(op.arg(2), "trigger")) {
-        if (!g_server) {
-            reply_err(op.sink(), "ERR no server context");
+        if (op.argc() == 2) {
+            const auto word = g_server->handoff_word();
+            const auto& stats = g_server->handoff_board().stats;
+            char text[256];
+            const int used = std::snprintf(
+                text, sizeof(text),
+                "stage=%s epoch=%llu shard=%u from=%u to=%u owner=%u moved=%llu lifted=%llu",
+                shard_seal::name(word.stage()), static_cast<unsigned long long>(word.epoch()),
+                word.shard(), word.from(), word.to(),
+                g_server->worker_of_shard(static_cast<int32_t>(
+                    std::min<uint32_t>(word.shard(), g_server->nshards() - 1))),
+                static_cast<unsigned long long>(stats.moved.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(stats.lifts()));
+            reply_bulk(op.sink(), Slice(text, static_cast<uint32_t>(used)));
             return;
         }
-        if (!g_server->flipctl_available()) {
-            reply_err(
-                op.sink(),
-                "ERR flip controller is unavailable with --thread-mode 1s: threads are fused");
-            return;
-        }
-        if (!g_server->flipctl_enabled()) {
-            reply_err(op.sink(), "ERR flip controller is disabled; boot with --flip-auto 1");
-            return;
-        }
-        g_server->flipctl_force_trigger();
-        reply_ok(op.sink());
-        return;
-    }
-    // DEBUG FLIPCTL SEEK <io> [FORCE] and DEBUG FLIPCTL COST <commands-per-client>: the directed
-    // tests of the cost gate and the outcome loop (flip_policy.h). SEEK proposes a split as the
-    // next maneuver's hypothesis -- judged by the model's projection, the noise bar and the cost
-    // gate, or with FORCE by the outcome loop alone. COST types the measured per-client transfer
-    // cost (negative restores the measurement). Cold, behind the DEBUG permission gate.
-    if (eq_icase(subcommand, "flipctl") && (op.argc() == 4 || op.argc() == 5) &&
-        eq_icase(op.arg(2), "seek")) {
-        if (!g_server) {
-            reply_err(op.sink(), "ERR no server context");
-            return;
-        }
-        if (!g_server->flipctl_available()) {
-            reply_err(
-                op.sink(),
-                "ERR flip controller is unavailable with --thread-mode 1s: threads are fused");
-            return;
-        }
-        uint64_t target = 0;
-        if (!parse_u64(op.arg(3), target) || !target || target >= g_server->nthreads()) {
-            reply_err(op.sink(), "ERR SEEK wants an io thread count between 1 and threads-1");
-            return;
-        }
-        const bool force = op.argc() == 5 && eq_icase(op.arg(4), "force");
-        if (op.argc() == 5 && !force) {
-            reply_err(op.sink(), "ERR syntax: DEBUG FLIPCTL SEEK <io> [FORCE]");
+        uint64_t shard_id = 0, worker = 0;
+        if (op.argc() != 4 || !parse_u64(op.arg(2), shard_id) || !parse_u64(op.arg(3), worker)) {
+            reply_err(op.sink(), "ERR DEBUG HANDOFF wants a shard and a worker");
             return;
         }
         std::string error;
-        if (!g_server->flipctl_debug_seek(static_cast<uint32_t>(target), force, error)) {
+        if (g_server->handoff_install(shard_id, worker, error))
+            reply_ok(op.sink());
+        else
             reply_err(op.sink(), error.c_str());
-            return;
-        }
-        reply_ok(op.sink());
         return;
     }
-    if (eq_icase(subcommand, "flipctl") && op.argc() == 4 && eq_icase(op.arg(2), "cost")) {
-        if (!g_server) {
-            reply_err(op.sink(), "ERR no server context");
-            return;
-        }
-        if (!g_server->flipctl_available()) {
-            reply_err(
-                op.sink(),
-                "ERR flip controller is unavailable with --thread-mode 1s: threads are fused");
-            return;
-        }
-        double per_client = 0;
-        if (!parse_double_lenient(op.arg(3), per_client)) {
-            reply_err(op.sink(),
-                      "ERR COST wants commands per transferred client (negative = measured)");
-            return;
-        }
-        g_server->flipctl_debug_cost(per_client);
-        reply_ok(op.sink());
-        return;
-    }
-#endif
     // The requesting connection's IO is the destination. Its own callback reserves
     // capacity; the source's ordinary LB tail retains every readiness/lifetime fence.
+#ifdef TOMO_TEST_CLIENT_MOVE
     if (eq_icase(subcommand, "client-lb") && op.argc() == 3) {
         uint64_t id = 0;
         if (!parse_u64(op.arg(2), id) || !id) {
@@ -1365,6 +1378,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
+#endif
     if (eq_icase(subcommand, "lbsignals") && op.argc() == 2) {
         // Raw monotonic dump; windowing is the reader's job (two calls, subtract). See lbsignals.h.
         if (!g_server) {
@@ -1429,14 +1443,15 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         return;
     }
     // LANE CAP for the armed local-read lane-admission battery. Lowers only the ADMISSION
-    // threshold of the fused local-read lane (the ring keeps its kInboxSlots entries), so a single
+    // threshold of the fused local-read lane (the ring keeps its physical size), so a single
     // connection pipelining more than the cap in one parse pass oversubscribes the lane inside
     // that pass. That is what makes the battery's anti-vacuity checks deterministic at gate scale
     // instead of a rate race against the drain that only a saturated rig can win. 0 restores the
     // derived value, which is what production always runs.
     if (eq_icase(subcommand, "read-local-lane-cap") && op.argc() == 3) {
         uint64_t cap = 0;
-        if (!parse_u64(op.arg(2), cap) || cap > kInboxSlots) {
+        if (!parse_u64(op.arg(2), cap) ||
+            (g_server && cap > g_server->thread(0).task_capacity(0))) {
             reply_err(op.sink(), "ERR value is not an integer or out of range");
             return;
         }
@@ -1529,7 +1544,6 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
     }
     // Batched geometry oracle. Each pair is truthful at the point it is read and preserves the
     // caller's key order. Deliberately do not take the placement transition lock: DEBUG remains a
-    // non-obstructing observer, so a reply concurrent with FLIP may contain rows from both the old
     // and new placements rather than pretending to be one coherent placement snapshot.
     if (eq_icase(subcommand, "shards") && op.argc() >= 3) {
         if (!g_server) {
@@ -1669,7 +1683,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
-    // F6c positive control: a one-shot microsecond stall between the next blocking registration's
+    // Positive control: a one-shot microsecond stall between the next blocking registration's
     // empty probe and its registry add. A cross-owner push issued during that window is the race
     // the probe-then-add hole lost a wake into.
     if (eq_icase(subcommand, "blocking-register-defer") && op.argc() == 3) {
@@ -1694,6 +1708,27 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
 #endif
     if (eq_icase(subcommand, "txn-last-attempts") && op.argc() == 2) {
         reply_int(op.sink(), g_client ? multi_last_attempts(*g_client) : 0);
+        return;
+    }
+    // What the kernel has left for this server (ExLoop::version_room), or: from here on as in a container
+    // whose limit leaves so many bytes. -1 ends that. ASKED: how often the server has asked so far.
+    if (eq_icase(subcommand, "version-room") && op.argc() == 2 && g_server) {
+        reply_int(op.sink(),
+                  static_cast<int64_t>(std::min<uint64_t>(g_server->memory_left()(), INT64_MAX)));
+        return;
+    }
+    if (eq_icase(subcommand, "version-room") && op.argc() == 3 && g_server && op.arg(2).eq_icase("asked")) {
+        reply_int(op.sink(), static_cast<int64_t>(g_server->memory_left().asked()));
+        return;
+    }
+    if (eq_icase(subcommand, "version-room") && op.argc() == 3) {
+        uint64_t bytes = UINT64_MAX;
+        if (!g_server || (!op.arg(2).eq_icase("-1") && !parse_u64(op.arg(2), bytes))) {
+            reply_err(op.sink(), "ERR value is not an integer or out of range");
+            return;
+        }
+        g_server->memory_left().pretend(bytes);
+        reply_ok(op.sink());
         return;
     }
     if (eq_icase(subcommand, "atomic-fanout-defer") && op.argc() == 3) {
@@ -1728,51 +1763,11 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         reply_ok(op.sink());
         return;
     }
-#if TOMO_SPLIT_BUILD  // FLIP stage diagnostics: tomokv-split only
-    // flipfix5 window widener: hold an executor that already acknowledged ExInstall, before its
-    // owed test, until the next FLIP is admitted (bounded). Production 0.
-    if (eq_icase(subcommand, "flip-stage-hold") && op.argc() == 3) {
-        uint64_t microseconds = 0;
-        if (!parse_u64(op.arg(2), microseconds) || microseconds > UINT16_MAX) {
-            reply_err(op.sink(), "ERR value is not an integer or out of range");
-            return;
-        }
-        if (!g_server) {
-            reply_err(op.sink(), "ERR no server context");
-            return;
-        }
-        g_server->set_debug_flip_stage_hold(static_cast<uint16_t>(microseconds));
-        reply_ok(op.sink());
-        return;
-    }
-#endif
     // Window widener for the cross-owner script reservation regression. Parks every declared key's
     // GATHER task except the coordinator's own for N microseconds AFTER the reservation sub-wave
     // has armed every key and the cut has been chosen. A plain write landing in that park must be
     // forced through MVCC by the reservation; if it is not, the activation reads one key from
     // before the write and another from after it and never notices. Production 0.
-    // 1 selects all levels; explicit mask bits 2/4/8 select Client/Op/key+slot.
-    if (eq_icase(subcommand, "ex-weave-state") && op.argc() == 2) {
-        if (!g_server) { reply_err(op.sink(), "ERR no server context"); return; }
-        std::string body;
-        for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
-            const auto& stat = g_server->ex_weave_stats(worker);
-            appendf(body, "owner=%u", worker);
-            const unsigned indices[] = {2, 8, 9};
-            const char* counts[] = {"batches", "batch_tasks", "keys"};
-            for (unsigned i = 0; i < 3; ++i)
-                appendf(body, " %s=%llu", counts[i], static_cast<unsigned long long>(
-                    stat.counts[indices[i]].load(std::memory_order_relaxed)));
-            const char* names[] = {"mode", "switches_on", "switches_off", "probes",
-                                   "cost_off", "cost_on", "outliers"};
-            for (unsigned i = 0; i < 7; ++i)
-                appendf(body, " %s=%llu", names[i], static_cast<unsigned long long>(
-                    stat.feedback[i].load(std::memory_order_relaxed)));
-            body += "\r\n";
-        }
-        reply_bulk(op.sink(), Slice(body.data(), body.size()));
-        return;
-    }
     if (eq_icase(subcommand, "script-stage-defer") && op.argc() == 3) {
         uint64_t microseconds = 0;
         if (!parse_u64(op.arg(2), microseconds) || microseconds > 10000000) {
@@ -1828,7 +1823,8 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
             for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
                 body += "owner=" + std::to_string(worker);
                 for (unsigned i = 0; i < r7::HeldCounters; ++i)
-                    body += std::string(" ") + r7::held_fields[i] + "=" +
+                    body +=
+                        std::string(" ") + r7::held_fields[i] + "=" +
                         std::to_string(owners[worker].snapshot[i].load(std::memory_order_relaxed));
                 body += "\r\n";
             }
@@ -1838,14 +1834,19 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
     }
     if (eq_icase(subcommand, "long-yield-diagnostics") && (op.argc() == 2 || op.argc() == 3)) {
         uint64_t diagnostic_shard = 0;
-        if (!g_server || (op.argc() == 3 && (!command_parse_scan_cursor(op.arg(2), diagnostic_shard) ||
-                                           diagnostic_shard >= g_server->nshards()))) {
-            reply_err(op.sink(), "ERR invalid diagnostic shard"); return;
+        if (!g_server ||
+            (op.argc() == 3 && (!command_parse_scan_cursor(op.arg(2), diagnostic_shard) ||
+                                diagnostic_shard >= g_server->nshards()))) {
+            reply_err(op.sink(), "ERR invalid diagnostic shard");
+            return;
         }
         const auto& d = long_yield_diagnostics;
         std::string out;
         auto field = [&](const char* name, uint64_t value) {
-            out += name; out += ':'; out += std::to_string(value); out += "\r\n";
+            out += name;
+            out += ':';
+            out += std::to_string(value);
+            out += "\r\n";
         };
         field("owner", g_server->worker_of_shard(shard.id()));
         field("rotations_pending", d.rotations);
@@ -1868,6 +1869,11 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         field("batch_refused", d.refused);
         field("park_pending", d.park_pending);
         field("gave_way", d.gave_way);
+        field("gather_ns", d.gather_ns);
+        field("piece_ns", d.piece_ns);
+        field("look_ns", d.look_ns);
+        field("slice_max_ns", d.slice_max_ns);
+        field("slice_max_kind", d.slice_max_kind);
         field("gap_max_ns", d.gap_max_ns);
         field("gap_max_rotations", d.gap_max_rotations);
         for (unsigned i = 0; i < 6; ++i) {
@@ -1875,13 +1881,6 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
             field(name.c_str(), d.gap_hist[i]);
         }
         reply_bulk(op.sink(), Slice(out.data(), out.size()));
-        return;
-    }
-    if (eq_icase(subcommand, "scan-spread-drains") && op.argc() == 2 && g_server) {
-        uint64_t total = 0;
-        for (uint32_t t = 0; t < g_server->nthreads(); ++t)
-            total += g_server->scan_spread_stats(t).split_drains.load(std::memory_order_relaxed);
-        reply_int(op.sink(), total);
         return;
     }
     if (eq_icase(subcommand, "scan-spread-starts") && op.argc() == 2 && g_server) {
@@ -1914,17 +1913,20 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
                     for (unsigned advanced = 0; advanced < 2; ++advanced)
                         for (unsigned wait = 0; wait < static_cast<unsigned>(ExecPollWait::Count);
                              ++wait) {
-                            out += std::to_string(owner) + " " + (resumed ? "resume " : "initial ") +
+                            out += std::to_string(owner) + " " +
+                                   (resumed ? "resume " : "initial ") +
                                    (advanced ? "advanced " : "wait ") + exec_poll_wait_names[wait] +
-                                   " " + std::to_string(g_server->exec_poll_counters(owner)
-                                                           .values[resumed][advanced][wait].load(
-                                                               std::memory_order_relaxed)) + "\n";
+                                   " " +
+                                   std::to_string(g_server->exec_poll_counters(owner)
+                                                      .values[resumed][advanced][wait]
+                                                      .load(std::memory_order_relaxed)) +
+                                   "\n";
                         }
             for (uint32_t owner = 0; owner < g_server->nthreads(); ++owner) {
                 const auto& c = g_server->exec_poll_counters(owner);
                 out += std::to_string(owner) + " skips " + std::to_string(c.wait_skips.load()) +
-                       " releases " + std::to_string(c.wait_releases.load()) +
-                       " backstops " + std::to_string(c.wait_backstops.load()) + "\n";
+                       " releases " + std::to_string(c.wait_releases.load()) + " backstops " +
+                       std::to_string(c.wait_backstops.load()) + "\n";
             }
             reply_bulk(op.sink(), Slice(out.data(), out.size()));
             return;
@@ -1940,16 +1942,13 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
             for (uint32_t tid = 0; tid < g_server->nthreads(); ++tid) {
                 const auto& c = g_server->rl_drain_counters(tid);
                 out += std::to_string(tid);
-                out += " turns " +
-                       std::to_string(c.turns.load(std::memory_order_relaxed));
-                out += " carry " +
-                       std::to_string(c.carry.load(std::memory_order_relaxed));
-                out += " carry_max " +
-                       std::to_string(c.carry_max.load(std::memory_order_relaxed));
+                out += " turns " + std::to_string(c.turns.load(std::memory_order_relaxed));
+                out += " carry " + std::to_string(c.carry.load(std::memory_order_relaxed));
+                out += " carry_max " + std::to_string(c.carry_max.load(std::memory_order_relaxed));
                 out += " pressure_episodes " +
                        std::to_string(c.pressure_episodes.load(std::memory_order_relaxed));
-                out += " boundaries " +
-                       std::to_string(c.boundaries.load(std::memory_order_relaxed));
+                out +=
+                    " boundaries " + std::to_string(c.boundaries.load(std::memory_order_relaxed));
                 out += " boundary_entries " +
                        std::to_string(c.boundary_entries.load(std::memory_order_relaxed));
                 out += " boundary_max " +
@@ -1959,8 +1958,10 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
                 out += " parser_entries " +
                        std::to_string(c.parser_entries.load(std::memory_order_relaxed));
                 if (g_server->read_local_enabled()) {
-                    out += " key_admits " + std::to_string(c.key_admits.load(std::memory_order_relaxed));
-                    out += " key_kept " + std::to_string(c.key_kept.load(std::memory_order_relaxed));
+                    out += " key_admits " +
+                           std::to_string(c.key_admits.load(std::memory_order_relaxed));
+                    out +=
+                        " key_kept " + std::to_string(c.key_kept.load(std::memory_order_relaxed));
                     out += " key_drain_admits " +
                            std::to_string(c.key_drain_admits.load(std::memory_order_relaxed));
                 }
@@ -1985,10 +1986,10 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
             for (uint32_t sid = 0; sid < g_server->nshards(); ++sid) {
                 const auto& state = g_server->shard(sid).store().embed_fit_stats();
                 out += "shard " + std::to_string(sid);
-                out += " budget_percent " + std::to_string(state.embed_budget_published.load(std::memory_order_relaxed));
-                out += " external " + std::to_string(state.extern_built.load(std::memory_order_relaxed));
-                out += " embedded_free " + std::to_string(state.embed_free.load(std::memory_order_relaxed));
-                out += " embedded_budget " + std::to_string(state.embed_budget.load(std::memory_order_relaxed));
+                out += " external " +
+                       std::to_string(state.extern_built.load(std::memory_order_relaxed));
+                out += " embedded_free " +
+                       std::to_string(state.embed_free.load(std::memory_order_relaxed));
                 out += "\n";
             }
             reply_bulk(op.sink(), Slice(out.data(), out.size()));
@@ -2078,11 +2079,7 @@ void /* TOMO_TOOL_BIND cmd_debug_impl */ cmd_debug_impl(Shard& shard, Op& op) {
         debug_xread_registration_command(op);
         return;
     }
-    if (eq_icase(subcommand, "xread-registration-hold")) {
-        debug_xread_registration_command(op);
-        return;
-    }
-    reply_err(op.sink(), "ERR unknown subcommand or wrong number of arguments for 'debug' command");
+    debug_xread_registration_command(op);  // answers an unknown subcommand too
 }
 
 void cmd_quit(Shard&, Op& op) {
@@ -2156,6 +2153,18 @@ void cmd_client(Shard&, Op& op) {
             return;
         }
         reply_ok(op.sink());
+    } else if (eq_icase(sub, "REPLY")) {
+        // Only EXEC gets here. The switch belongs to the connection's worker and counts whole
+        // replies; the replies of one EXEC are one.
+        if (op.argc() != 3)
+            climon_wrong_args(op, "reply");
+        else if (eq_icase(op.arg(2), "ON"))
+            reply_ok(op.sink());
+        else if (eq_icase(op.arg(2), "OFF") || eq_icase(op.arg(2), "SKIP"))
+            reply_err(op.sink(),
+                      "ERR CLIENT REPLY OFF and SKIP are not supported in a transaction");
+        else
+            reply_syntax(op.sink());
     } else if (eq_icase(sub, "INFO") && op.argc() == 2) {
         const std::string body = command_client_info_line(*g_client, now_ns() / 1000000ull);
         reply_verbatim(op.sink(), Slice(body.data(), body.size()), "txt", op.resp3());
@@ -2163,10 +2172,7 @@ void cmd_client(Shard&, Op& op) {
         reply_err(op.sink(), "ERR CLIENT scatter is unavailable in this execution context");
     } else if (eq_icase(sub, "NO-EVICT") && op.argc() == 3 &&
                (eq_icase(op.arg(2), "ON") || eq_icase(op.arg(2), "OFF"))) {
-        // Compatibility facade: Redis uses this bit to exempt a connection from
-        // maxmemory-clients output-buffer eviction. TomoKV has neither maxmemory-clients nor a
-        // client-output-buffer eviction path, so retain/report the bit but deliberately do not
-        // present it as protection from FlatStore's key eviction.
+        // Exempts this connection only from aggregate memory eviction.
         command_client_set_no_evict(g_client, eq_icase(op.arg(2), "ON"));
         reply_ok(op.sink());
     } else if (eq_icase(sub, "NO-EVICT")) {
@@ -2237,7 +2243,7 @@ struct ConfigApplyResult {
     const Op* op;
     std::string error;
 };
-std::vector<ConfigApplyResult> g_config_apply_results;  // g_config_mu; retired at reply assembly
+std::list<ConfigApplyResult> g_config_apply_results;  // g_config_mu; retired at reply assembly
 
 // The one reservation site for both owner-side verdicts of a scattered SET.
 [[gnu::noinline]] ConfigApplyResult& config_reserve_result(const Op& op) {
@@ -2272,21 +2278,131 @@ std::vector<ConfigApplyResult> g_config_apply_results;  // g_config_mu; retired 
     return false;
 }
 
-bool config_apply_listeners(Shard& sh, Op& op, const ConfigUpdates& updates) {
+AppendFsyncPolicy config_fsync_policy(const std::string& value) {
+    return value == "always" ? AppendFsyncPolicy::Always
+           : value == "no"   ? AppendFsyncPolicy::No
+                             : AppendFsyncPolicy::Everysec;
+}
+
+bool config_aof_transition(const ConfigValue& item) {
+    return !std::strcmp(item.name, "appendonly") || !std::strcmp(item.name, "appendfsync");
+}
+
+bool config_listener_parameter(const ConfigValue& item) {
+    return !std::strcmp(item.name, "port") || !std::strcmp(item.name, "bind") ||
+           !std::strcmp(item.name, "maxclients") || !std::strcmp(item.name, "tls-auth-clients");
+}
+
+// One CONFIG owns control across the cut. All fragments see the same Op under
+// ConfigChange. A fragment can yield to the very group its worker still has to
+// finish. The first one back after the drain either applies or refuses the SET.
+// The barrier is that of a save, with the same duties for him who raises it. Every
+// worker hears of it, because one that sleeps can hold what an open group waits
+// for (multi_release_idle_reads). And the wait has an end: if no group has finished
+// for as long as a save would wait, the rendezvous refuses this SET, and everybody
+// behind the barrier goes on.
+struct ConfigCut {
+    static inline const Op* draining = nullptr;
+    static inline std::atomic<uint64_t> waited{0};
+    static inline uint64_t open = 0,
+                           since = 0;  // the groups that are left, and when the last one went
+    const Op& op;
+    bool parked = false;
+    bool refused = false;  // a save, a move or another change has control: that is the answer
+
+    bool held() const { return draining == &op; }
+    bool ready(const ConfigUpdates& updates) {
+        const bool resume = held();
+        if (!resume) {
+            for (const auto& result : g_config_apply_results)
+                if (result.op == &op) return true;  // an earlier fragment already applied it
+            for (const auto& [item, value] : updates) {
+                if (std::strcmp(item->name, "appendonly") ||
+                    (value == "yes") == g_server->aof().configured())
+                    continue;
+                if (draining) return false;
+                if (!cfgfix_control_begin(*g_server)) return refused = true;
+                draining = &op;
+                g_server->set_snapshot_atomic_barrier(true);
+                g_server->wake_peers_from(g_config_worker, true);
+                break;
+            }
+        }
+        if (!held()) return true;
+        const uint64_t left = g_server->atomic_apply_inflight(), now = now_ns();
+        if (!resume || left != open) {
+            open = left;
+            since = now;
+        }
+        parked = left && now - since < Server::kShutdownSaveWaitNs;
+        if (parked && !resume) waited.fetch_add(1, std::memory_order_relaxed);
+        return !parked;
+    }
+    ~ConfigCut() {
+        if (parked || !held()) return;
+        draining = nullptr;
+        g_server->set_snapshot_atomic_barrier(false);
+        g_server->atomic_ring_credit_waiters(g_config_worker);
+        cfgfix_control_end(*g_server);
+        // The elected writer may have left the rendezvous before the request
+        // was published. Only now can its snapshot take control.
+        if (g_server->aof().initial_rewrite_pending())
+            g_server->thread(g_server->aof().writer_tid())
+                .raise<Door::Owner>(g_server->thread(g_config_worker));
+    }
+};
+
+bool config_apply_listeners(Shard& sh, Op& op, ConfigUpdates& updates, const ConfigCut& cut,
+                            ConfigLock& lock) {
+    std::pair<ConfigValue*, std::string>* loan = nullptr;
+    for (auto& update : updates)
+        if (!std::strcmp(update.first->name, "zc-min")) loan = &update;
     bool listeners = false, locale = false, aof = false;
+    std::optional<AppendFsyncPolicy> fsync;
     for (const auto& update : updates) {
-        listeners |=
-            !std::strcmp(update.first->name, "port") || !std::strcmp(update.first->name, "bind");
+        listeners |= config_listener_parameter(*update.first);
         locale |= !std::strcmp(update.first->name, "locale-collate");
         aof |= !std::strcmp(update.first->name, "appendonly");
+        if (g_server && !std::strcmp(update.first->name, "appendfsync"))
+            fsync = config_fsync_policy(update.second);
     }
-    if ((!(listeners || aof) || !g_server) && !locale) return true;
+    if ((!(listeners || aof) || !g_server) && !locale && !fsync && !loan) return true;
     for (const auto& result : g_config_apply_results)
         if (result.op == &op) return result.error.empty();
     // Reserve the shared verdict before any apply action. All fragments see
     // this verdict before publishing scalar settings from the same SET.
     ConfigApplyResult standalone{&op, {}};
     auto& result = op.has_scatter_state() ? config_reserve_result(op) : standalone;
+    zc::Receipt next;
+    std::vector<LazyArray<ReleaseChan>> channels;
+    if (loan) {
+        auto refuse = [&](const char* reason) {
+            result.error = std::string("ERR CONFIG SET failed (zc-min) - ") + reason;
+            if (!op.has_scatter_state()) reply_err(op.sink(), result.error.c_str());
+            return false;
+        };
+        if (loan_control.drain) return refuse("another change is being applied");
+        if (loan_control.generation == UINT64_MAX) return refuse("generation exhausted");
+        next = zc::requested(std::stoll(loan->second));
+        if (g_server && !loan_control.active.effective && next.effective && !loan_control.kept) {
+            try {
+                const auto count = g_server->nthreads();
+                channels.reserve(count);
+                for (unsigned t = 0; t < count; ++t)
+                    channels.push_back(make_lazy_array<ReleaseChan>(count));
+            } catch (const std::bad_alloc&) {
+                return refuse("return channel allocation");
+            }
+        }
+    }
+    if (const char* fsync_conflict =
+            fsync ? g_server->aof().fsync_policy_conflict(*fsync) : nullptr) {
+        result.error =
+            std::string("ERR CONFIG SET failed (possibly related to argument 'appendfsync') - ") +
+            fsync_conflict;
+        if (!op.has_scatter_state()) reply_err(op.sink(), result.error.c_str());
+        return false;
+    }
     uint16_t port = g_server ? g_server->cfg().port : 0;
     std::string bind = g_server ? g_server->cfg().bind_addr : "";
     const char* parameter = "port";
@@ -2315,29 +2431,88 @@ bool config_apply_listeners(Shard& sh, Op& op, const ConfigUpdates& updates) {
         }
     }
     std::string reason;
-    if (!(listeners || aof) || !g_server ||
-        cfgfix_rebind(*g_server, g_server->worker_of_shard(sh.id()), port, bind, reason,
-                      appendonly)) {
-        // No allocation or fallible apply remains after installing listeners.
+    const bool enabling = g_server && appendonly == 1 && !g_server->aof().configured();
+    const auto rebind = [&] {
+        if (cut.refused) {
+            reason = kCfgfixBusy;
+            return false;
+        }
+        lock.unlock();  // the others want it on their way to the rendezvous; ConfigChange stays with us
+        const bool done = cfgfix_rebind(*g_server, g_server->worker_of_shard(sh.id()), port, bind,
+                                        reason, appendonly, fsync, cut.held());
+        lock.lock();
+        return done;
+    };
+    if (!(listeners || aof) || !g_server || rebind()) {
+        // Publish once under the same lock as validation. A live enable already did this in
+        // its rendezvous. A delayed shard-zero fragment must never create a new hold.
+        if (fsync && !enabling) g_server->aof().set_fsync_policy(*fsync);
+        // Keep CONFIG GET in the same order even if two SETs reach shard zero in reverse.
+        if (g_server && (fsync || aof))
+            for (const auto& update : updates)
+                if (config_aof_transition(*update.first)) update.first->value = update.second;
+        // Commit these scalars with the first fragment's listener verdict.
+        // A later shard-zero fragment must not replay an old cap over a new binding.
+        if (listeners && g_server) {
+            for (auto& [item, value] : updates) {
+                if (!config_listener_parameter(*item)) continue;
+                if (!std::strcmp(item->name, "maxclients")) {
+                    const uint32_t clients = std::stoul(value);
+                    if (clients > g_server->maxclients())
+                        descriptor_table_grow(g_server->descriptors_for(clients));
+                    g_server->set_maxclients(clients);
+                }
+                if (!std::strcmp(item->name, "tls-auth-clients")) {
+                    auto& auth = const_cast<Config&>(g_server->cfg()).tls_auth_clients;
+                    std::atomic_ref<TlsAuthClients>(auth).store(value == "no" ? TlsAuthClients::No
+                                                                : value == "yes"
+                                                                    ? TlsAuthClients::Yes
+                                                                    : TlsAuthClients::Optional,
+                                                                std::memory_order_relaxed);
+                }
+                item->value.swap(value);
+            }
+        }
         if (prepared.value) sort_locale_install(std::exchange(prepared.value, nullptr));
+        if (loan) {
+            for (unsigned t = 0; t < channels.size(); ++t)
+                g_server->thread(t).install_release_mapping(std::move(channels[t]));
+            // Off, or off again while storage of earlier loans is still there: every owner
+            // says what it still has out (command_config_loans_settle).
+            if (g_server && op.has_scatter_state() && !next.effective &&
+                (loan_control.active.effective || loan_control.kept)) {
+                loan_control.drain = &op;
+                loan_control.remaining = g_server->nshards();
+                loan_control.lent = 0;
+            }
+            if (next.effective) loan_control.kept = false;  // in use again, as it is
+            loan->first->value.swap(loan->second);
+            loan_control.active = next;
+            ++loan_control.generation;
+            if (g_server) g_server->publish_zc_min(next.effective);
+        }
         return true;
     }
     if (aof && (!listeners || reason.starts_with("appendonly:"))) parameter = "appendonly";
     std::fprintf(stderr, "CONFIG %s: %s\n", parameter, reason.c_str());
     result.error =
         std::string("ERR CONFIG SET failed (possibly related to argument '") + parameter + "') - " +
-        (!std::strcmp(parameter, "appendonly") ? "Unable to turn on AOF. Check server logs."
-         : !std::strcmp(parameter, "port")     ? "Unable to listen on this port. Check server logs."
-                                               : "Failed to bind to specified addresses.");
+        (reason == kCfgfixBusy ? "A save, a rewrite or another change of the server is under way. Try again."
+         : !std::strcmp(parameter, "appendonly")
+             ? appendonly == 1 ? "Unable to turn on AOF. Check server logs." : "Unable to turn off AOF. Check server logs."
+         : !std::strcmp(parameter, "port") ? "Unable to listen on this port. Check server logs."
+                                           : "Failed to bind to specified addresses.");
     if (!op.has_scatter_state()) reply_err(op.sink(), result.error.c_str());
     return false;
 }
 
-// maxmemory, maxmemory-policy and maxmemory-samples decide admission and eviction on every shard
+// The client percentage and its maxmemory base must be published together.
+// Maxmemory policy and samples also decide admission and eviction on every shard
 // owner. CONFIG SET publishes them exactly once and then has every owner apply them inside its own
-// fragment, so the barrier's +OK follows each owner's switch (ExLoopT::apply_memory_config).
+// fragment, so the barrier's +OK follows each owner's switch (ExLoop::apply_memory_config).
 bool config_memory_parameter(const ConfigValue& item) {
-    return !std::strcmp(item.name, "maxmemory") || !std::strcmp(item.name, "maxmemory-policy") ||
+    return !std::strcmp(item.name, "maxmemory") || !std::strcmp(item.name, "maxmemory-clients") ||
+           !std::strcmp(item.name, "maxmemory-policy") ||
            !std::strcmp(item.name, "maxmemory-samples");
 }
 
@@ -2384,11 +2559,14 @@ void config_publish_memory(Shard& sh, ConfigUpdates& updates) {
     // values, under the lock held here, so the committed copy is the right base for the rest.
     LiveConfigSnapshot desired = g_server->live_config_snapshot(g_server->worker_of_shard(sh.id()));
     bool set_memory = false, set_policy = false, set_samples = false;
+    std::optional<int64_t> clients;
     for (const auto& update : updates) {
         const Slice text(update.second.data(), static_cast<uint32_t>(update.second.size()));
         if (!std::strcmp(update.first->name, "maxmemory")) {
             parse_u64(text, desired.maxmemory);
             set_memory = true;
+        } else if (!std::strcmp(update.first->name, "maxmemory-clients")) {
+            clients = client_budget_setting(text.sv());
         } else if (!std::strcmp(update.first->name, "maxmemory-policy")) {
             parse_maxmemory_policy(text.sv(), desired.policy);
             set_policy = true;
@@ -2400,13 +2578,14 @@ void config_publish_memory(Shard& sh, ConfigUpdates& updates) {
         }
     }
     g_server->set_maxmemory_config(desired.maxmemory, desired.policy, desired.samples, set_memory,
-                                   set_policy, set_samples);
+                                   set_policy, set_samples, clients);
 }
 
-void cmd_config(Shard& sh, Op& op) {
+// `users`: also what belongs to the users (command_config_set_users).
+bool config_step(Shard& sh, Op& op, bool can_park, bool users = true) {
     if (!command_validate_subcommand(op, "CONFIG", kConfigSubcommands,
                                      sizeof(kConfigSubcommands) / sizeof(kConfigSubcommands[0])))
-        return;
+        return true;
     if (eq_icase(op.arg(1), "GET") && op.argc() >= 3) {
         std::vector<std::pair<std::string, std::string>> matches;
         {
@@ -2451,7 +2630,7 @@ void cmd_config(Shard& sh, Op& op) {
             reply_bulk(sink, Slice(item.first.data(), item.first.size()));
             reply_bulk(sink, Slice(item.second.data(), item.second.size()));
         }
-        return;
+        return true;
     }
     if (eq_icase(op.arg(1), "SET")) {
         struct ConfigWorker {
@@ -2461,16 +2640,38 @@ void cmd_config(Shard& sh, Op& op) {
         } worker(g_server ? g_server->worker_of_shard(sh.id()) : UINT32_MAX);
         uint64_t latency_enable_start = 0;
         ConfigUpdates updates;
-        bool memory_update = false;
+        bool memory_update = false, notify_update = false;
         {
+            ConfigChange change;
             ConfigLock lock;
             // Loading and OS limits may change after IO validation; assembly owns the reply.
-            if (!config_collect_owner(op, updates)) return;
-            if (!config_apply_listeners(sh, op, updates)) return;
-            for (const auto& update : updates)
+            ConfigCut cut{op};
+            if (!config_collect_owner(op, updates)) return true;
+            if (can_park && g_server && !cut.ready(updates)) return false;
+            if (!config_apply_listeners(sh, op, updates, cut, lock)) return true;
+            for (const auto& update : updates) {
+                // A later claimant may already have published another value.
+                // Never replay a delayed fragment's original argument.
+                if (!std::strcmp(update.first->name, "zc-min"))
+                    sh.set_zc_min(loan_control.active.effective);
                 memory_update |= config_memory_parameter(*update.first);
-            if (memory_update && config_claim_memory_publication(op))
-                config_publish_memory(sh, updates);
+                notify_update |= update.first->kind == ConfigKind::NotifyFlags;
+            }
+            // One claim per public Op, including a SET changing both families.
+            // The first arriving fragment publishes before any owner switches.
+            if ((memory_update || notify_update) && config_claim_memory_publication(op)) {
+                if (memory_update) config_publish_memory(sh, updates);
+                if (notify_update)
+                    for (auto& update : updates) {
+                        if (update.first->kind != ConfigKind::NotifyFlags) continue;
+                        uint32_t flags = 0;
+                        if (!parse_notify_flags(Slice(update.second.data(), update.second.size()),
+                                                flags))
+                            std::abort();
+                        update.first->value = serialize_notify_flags(flags);
+                        if (g_server) g_server->set_notify_events(flags);
+                    }
+            }
             if (sh.id() == 0) {
                 // Redis samples an enabling CONFIG SET itself. Record this
                 // transition on shard 0; other fragments exclude this command
@@ -2496,32 +2697,33 @@ void cmd_config(Shard& sh, Op& op) {
                                 break;
                             }
                     }
-                    // The maxmemory family's entries belong to its single publication above.
-                    if (!config_memory_parameter(*update.first)) {
-                        if (update.first->kind == ConfigKind::NotifyFlags) {
-                            uint32_t flags = 0;
-                            if (!parse_notify_flags(
-                                    Slice(update.second.data(), update.second.size()), flags))
-                                std::abort();
-                            update.first->value = serialize_notify_flags(flags);
-                        } else
-                            update.first->value = update.second;
-                    }
+                    if ((!g_server || !config_listener_parameter(*update.first)) &&
+                        std::strcmp(update.first->name, "zc-min") &&
+                        !config_memory_parameter(*update.first) &&
+                        !(g_server && config_aof_transition(*update.first)) &&
+                        update.first->kind != ConfigKind::NotifyFlags)
+                        update.first->value = update.second;
                     if (!std::strcmp(update.first->name, "busy-reply-threshold") ||
                         !std::strcmp(update.first->name, "lua-time-limit")) {
                         if (g_server) g_server->set_script_time_limit(std::stoll(update.second));
                         for (auto& alias : g_config)
                             if (!std::strcmp(alias.name, "busy-reply-threshold") ||
-                                !std::strcmp(alias.name, "lua-time-limit")) alias.value = update.second;
+                                !std::strcmp(alias.name, "lua-time-limit"))
+                                alias.value = update.second;
                     }
                     if (!std::strcmp(update.first->name, "shutdown-timeout") && g_server)
-                        g_server->set_shutdown_timeout(static_cast<uint32_t>(std::stoul(update.second)));
+                        g_server->set_shutdown_timeout(
+                            static_cast<uint32_t>(std::stoul(update.second)));
                     if (update.first->kind == ConfigKind::Process) {
-                        const int index = cfg_process_find(Slice(update.first->name, std::strlen(update.first->name)));
+                        const int index = cfg_process_find(
+                            Slice(update.first->name, std::strlen(update.first->name)));
                         const auto& spec = process_configs[index];
-                        if (spec.compatibility && std::strcmp(spec.name, "shutdown-timeout") && update.second != spec.value) {
+                        if (cfg_process_ignored(spec) && update.second != spec.value) {
                             ++g_redis_ignored_options;
-                            std::fprintf(stderr, "WARNING: ignored Redis option %s has a non-default value\n", spec.name);
+                            std::fprintf(
+                                stderr,
+                                "WARNING: ignored Redis option %s has a non-default value\n",
+                                spec.name);
                         }
                     }
                     if (!std::strcmp(update.first->name, "client-output-buffer-limit")) {
@@ -2545,23 +2747,12 @@ void cmd_config(Shard& sh, Op& op) {
             if (hook.apply) hook.apply(hook.owner);
         }
 
-        // CONFIG is already a barrier over every shard owner. Apply the notification sink on
-        // each owner task before that barrier replies, then publish the same mask through the
-        // live seqlock for subsequent per-pass snapshots. This closes the SET-then-command seam.
-        for (const auto& update : updates) {
-            if (std::strcmp(update.first->name, "notify-keyspace-events")) continue;
-            uint32_t flags = 0;
-            if (!parse_notify_flags(
-                    Slice(update.second.data(), static_cast<uint32_t>(update.second.size())),
-                    flags))
-                std::abort();
-            // Preserve the tracking arm across a notify-config barrier: the CONFIG task publishes
-            // the configured classes, the tracking bit is owned by CLIENT TRACKING.
-            const bool tracking =
-                g_server && (g_server->climon_armed() & Server::kClimonTracking) != 0;
-            const bool save_armed = g_server && g_server->save_schedule_armed();
-            sh.set_notify_mask(flags | (tracking ? NOTIFY_TRACKING : 0u) |
-                               (save_armed ? NOTIFY_SAVE : 0u));
+        // A delayed fragment observes any intervening publication as well.
+        if (notify_update && g_server) {
+            const auto flags = g_server->configured_notify_events();
+            sh.set_notify_mask(flags |
+                               (g_server->climon_tracking_clients() ? NOTIFY_TRACKING : 0u) |
+                               (g_server->save_schedule_armed() ? NOTIFY_SAVE : 0u));
         }
 
         // The remaining process-global knobs (committed mailbox copies read each pass) are
@@ -2573,13 +2764,6 @@ void cmd_config(Shard& sh, Op& op) {
                     cfgfix_loglevel(update.second.c_str());
                 } else if (!std::strcmp(update.first->name, "key-load-delay")) {
                     cfgfix_key_load_delay(std::strtol(update.second.c_str(), nullptr, 10));
-                } else if (!std::strcmp(update.first->name, "tls-auth-clients")) {
-                    auto& auth = const_cast<Config&>(g_server->cfg()).tls_auth_clients;
-                    std::atomic_ref<TlsAuthClients>(auth).store(
-                        update.second == "no"         ? TlsAuthClients::No
-                        : update.second == "optional" ? TlsAuthClients::Optional
-                                                      : TlsAuthClients::Yes,
-                        std::memory_order_relaxed);
                 } else if (!std::strcmp(update.first->name, "save")) {
                     std::vector<SaveClause> clauses;
                     if (!cfg_parse_save_schedule(update.second.data(), update.second.size(),
@@ -2611,19 +2795,11 @@ void cmd_config(Shard& sh, Op& op) {
             uint64_t auto_min_size = g_server->aof().auto_rewrite_min_size();
             bool set_auto_rewrite = false;
             for (const auto& update : updates) {
-                if (std::strcmp(update.first->name, "notify-keyspace-events")) continue;
-                uint32_t flags = 0;
-                if (!parse_notify_flags(
-                        Slice(update.second.data(), static_cast<uint32_t>(update.second.size())),
-                        flags))
-                    std::abort();
-                g_server->set_notify_events(flags);
-            }
-            for (const auto& update : updates) {
                 uint64_t value = 0;
                 if (!std::strcmp(update.first->name, "requirepass")) {
-                    auth_publish_requirepass(*g_server,
-                                             Slice(update.second.data(), update.second.size()));
+                    if (users)
+                        auth_publish_requirepass(*g_server,
+                                                 Slice(update.second.data(), update.second.size()));
                     continue;
                 }
                 if (!std::strcmp(update.first->name, "latency-tracking")) {
@@ -2636,7 +2812,7 @@ void cmd_config(Shard& sh, Op& op) {
                     continue;
                 }
                 if (!std::strcmp(update.first->name, "acl-pubsub-default")) {
-                    acl_set_pubsub_default(update.second == "allchannels");
+                    if (users) acl_set_pubsub_default(update.second == "allchannels");
                 }
                 if (!std::strcmp(update.first->name, "aof-timestamp-enabled")) {
                     g_server->aof().set_timestamp_enabled(update.second == "yes");
@@ -2644,14 +2820,6 @@ void cmd_config(Shard& sh, Op& op) {
                 }
                 if (!std::strcmp(update.first->name, "dynamic-hz")) {
                     g_server->set_dynamic_hz(update.second == "yes");
-                    continue;
-                }
-                if (!std::strcmp(update.first->name, "appendfsync")) {
-                    const AppendFsyncPolicy policy =
-                        update.second == "always" ? AppendFsyncPolicy::Always
-                        : update.second == "no"   ? AppendFsyncPolicy::No
-                                                  : AppendFsyncPolicy::Everysec;
-                    g_server->aof().set_fsync_policy(policy);
                     continue;
                 }
                 if (!parse_u64(Slice(update.second.data(), update.second.size()), value)) continue;
@@ -2663,8 +2831,9 @@ void cmd_config(Shard& sh, Op& op) {
                     set_auto_rewrite = true;
                 } else if (!std::strcmp(update.first->name, "atomic"))
                     g_server->set_atomic_enabled(value != 0);
-                else if (!std::strcmp(update.first->name, "maxclients"))
-                    g_server->set_maxclients(static_cast<uint32_t>(value));
+                else if (!std::strcmp(update.first->name, "embed-max"))  // for the values to come
+                    g_embed_max.bytes.store(static_cast<uint32_t>(value),
+                                            std::memory_order_relaxed);
                 else if (!std::strcmp(update.first->name, "timeout"))
                     g_server->set_timeout(static_cast<uint32_t>(value));
                 else if (!std::strcmp(update.first->name, "hz"))
@@ -2728,25 +2897,27 @@ void cmd_config(Shard& sh, Op& op) {
             uint64_t value = 0;
             if (!parse_u64(Slice(update.second.data(), update.second.size()), value)) continue;
             const uint32_t v = static_cast<uint32_t>(value);
-            if (!std::strcmp(update.first->name, "zc-min"))
-                sh.set_zc_min(v);
-            else if (!std::strcmp(update.first->name, "embed-budget"))
-                sh.store().set_embed_budget(v);
-            else if (!std::strcmp(update.first->name, "stream-node-max-bytes"))
+            if (!std::strcmp(update.first->name, "stream-node-max-bytes"))
                 stream_limits.node_max_bytes = v;
             else if (!std::strcmp(update.first->name, "stream-node-max-entries"))
                 stream_limits.node_max_entries = v;
         }
         sh.set_type_limits(limits);
         sh.set_stream_limits(stream_limits);
+        // Encoding and stream limits are owner-local. A parked plan must
+        // also miss if the last applying owner was not shard zero.
+        if (g_server) g_server->invalidate_dispatch();
         if (latency_enable_start)
             latency_tracking_record(g_server->worker_of_shard(sh.id()), op,
                                     now_ns() - latency_enable_start);
-        return;
+        return true;
     }
     // REWRITE / RESETSTAT / HELP live in the server-tail feature file. They are IO-local, like GET.
-    if (server_tail_config_subcommand(op)) return;
+    server_tail_config_subcommand(op);
+    return true;
 }
+
+void cmd_config(Shard& sh, Op& op) { (void)config_step(sh, op, false); }
 
 // Only armed boots expose these fields. New monitoring values are atomic snapshots.
 struct HashViewInfo {
@@ -2782,9 +2953,10 @@ struct StatBaseline {
     uint64_t total_ops = 0;
     uint64_t sampled_ops = 0;
     uint64_t connections = 0;
-    uint64_t hits = 0, misses = 0, expired = 0, evicted = 0;
+    uint64_t hits = 0, misses = 0, expired = 0, evicted = 0, evicted_clients = 0;
     uint64_t expired_subkeys = 0;
     uint64_t rejected = 0, auth_failures = 0;
+    uint64_t evicted_scripts = 0;
     uint64_t net_input_bytes = 0, net_output_bytes = 0;
     uint64_t keys = 0;
     uint64_t object_bytes = 0;
@@ -2821,10 +2993,7 @@ void add_read_local_stats(ReadLocalStats& total, const ReadLocalStats& local) {
     total.fallback_expired += local.fallback_expired;
     total.fallback_seq_churn += local.fallback_seq_churn;
     total.fallback_generation += local.fallback_generation;
-    total.fallback_order_fence += local.fallback_order_fence;
-    total.order_fence_opens += local.order_fence_opens;
     total.defer_lane_full += local.defer_lane_full;
-    total.defer_quota += local.defer_quota;
     total.mget_local_hits += local.mget_local_hits;
     total.mget_fallback_multi += local.mget_fallback_multi;
     total.mget_fallback_watch += local.mget_fallback_watch;
@@ -2845,28 +3014,30 @@ void add_read_local_stats(ReadLocalStats& total, const ReadLocalStats& local) {
 void collect_stat_totals(StatBaseline& out) {
     out = StatBaseline{};
     if (!g_server) return;
+    out.evicted_clients = g_server->client_budget.evicted();
     for (uint32_t i = 0; i < g_server->nshards(); i++) {
         const Shard& sh = g_server->shard(static_cast<int32_t>(i));
         out.hits += sh.stats().hits;
         out.misses += sh.stats().misses;
-        out.expired += sh.stats().expired;
+        out.expired += owner_load(sh.stats().expired);
         out.expired_subkeys += sh.store().field_expired();
         out.evicted += sh.published_evicted();
         out.keys += sh.published_size();
-        out.object_bytes += sh.published_obj_bytes();
+        out.object_bytes += sh.published_dataset_bytes();
     }
-    out.command_calls.assign(command_registry_size(), 0);
-    out.rejected_calls.assign(command_registry_size(), 0);
-    out.failed_calls.assign(command_registry_size(), 0);
+    out.command_calls.assign(command_ordinal_extent(), 0);
+    out.rejected_calls.assign(command_ordinal_extent(), 0);
+    out.failed_calls.assign(command_ordinal_extent(), 0);
     for (uint32_t t = 0; t < g_server->nthreads(); t++) {
         ThreadCtx& thread = g_server->thread(t);
-        for (uint32_t id = 0; id < command_registry_size(); id++) {
+        for (uint32_t index = 0; index < command_registry_size(); index++) {
+            const uint32_t id = command_registry_at(index)->id;
             const uint64_t calls = thread.command_calls(id);
             out.command_calls[id] += calls;
             out.rejected_calls[id] += thread.command_rejected_calls(id);
             out.failed_calls[id] += thread.command_failed_calls(id);
             out.total_ops += calls;
-            if (std::strcmp(command_registry_at(id)->name, "INFO")) out.sampled_ops += calls;
+            if (std::strcmp(command_registry_at(index)->name, "INFO")) out.sampled_ops += calls;
         }
         const LoopSignals& sig = thread.sig();
         out.connections += sig.accepts;
@@ -2885,6 +3056,7 @@ void collect_stat_totals(StatBaseline& out) {
     }
     out.rejected = g_server->rejected_conns() + g_server->rejected_connections();
     out.auth_failures = g_server->auth_failures();
+    out.evicted_scripts = script_stats().evicted_scripts;
 }
 
 // Saturating: a baseline can only ever be <= the live counter, but a counter that wrapped or a
@@ -2895,7 +3067,7 @@ inline uint64_t minus_baseline(uint64_t live, uint64_t base) {
 
 // Hash and key-order telemetry does no work unless the local lane is armed.
 [[gnu::cold, gnu::noinline]] void append_read_local_extra_info(std::string& body,
-                                                           const Server& server) {
+                                                               const Server& server) {
     uint64_t admits = 0, kept = 0, drain_admits = 0;
     for (uint32_t tid = 0; tid < server.nthreads(); ++tid) {
         const auto& c = server.rl_drain_counters(tid);
@@ -2903,11 +3075,11 @@ inline uint64_t minus_baseline(uint64_t live, uint64_t base) {
         kept += c.key_kept.load(std::memory_order_relaxed);
         drain_admits += c.key_drain_admits.load(std::memory_order_relaxed);
     }
-    appendf(body, "read_local_order_key_admits:%llu\r\n"
-                  "read_local_order_key_kept:%llu\r\n"
-                  "read_local_order_key_drain_admits:%llu\r\n",
-            static_cast<unsigned long long>(admits),
-            static_cast<unsigned long long>(kept),
+    appendf(body,
+            "read_local_order_key_admits:%llu\r\n"
+            "read_local_order_key_kept:%llu\r\n"
+            "read_local_order_key_drain_admits:%llu\r\n",
+            static_cast<unsigned long long>(admits), static_cast<unsigned long long>(kept),
             static_cast<unsigned long long>(drain_admits));
     const auto view = hash_view_info(server);
     HashViewInfo base;
@@ -2917,34 +3089,36 @@ inline uint64_t minus_baseline(uint64_t live, uint64_t base) {
     }
     appendf(body, "read_local_hash_hits:%llu\r\n",
             static_cast<unsigned long long>(minus_baseline(view.hits, base.hits)));
-    static constexpr const char* reasons[] = {
-        "view", "typed", "expired", "atomic_pending", "seq_churn", "order_fence",
-        "inflight_write", "other"};
+    static constexpr const char* reasons[] = {"view",           "typed",     "expired",
+                                              "atomic_pending", "seq_churn", "order_fence",
+                                              "inflight_write", "other"};
     uint64_t fallbacks = 0;
     for (unsigned i = 0; i < ReadLocalHashStats::Count; ++i) {
+        if (i == ReadLocalHashStats::OrderFence) continue;
         const uint64_t value = minus_baseline(view.fallback[i], base.fallback[i]);
         fallbacks += value;
         appendf(body, "read_local_hash_fallback_%s:%llu\r\n", reasons[i],
                 static_cast<unsigned long long>(value));
     }
-    appendf(body, "read_local_hash_fallbacks:%llu\r\n",
-            static_cast<unsigned long long>(fallbacks));
+    appendf(body, "read_local_hash_fallbacks:%llu\r\n", static_cast<unsigned long long>(fallbacks));
     static constexpr const char* counters[] = {
-        "views_built", "views_rebuilt", "dropped_write", "dropped_retire", "dropped_atomic",
-        "evicted_clock", "refused_cap", "refused_budget", "refused_unsafe", "refused_ttl", "refused_oom"};
+        "views_built", "dropped_write",  "dropped_retire", "dropped_atomic", "evicted_clock",
+        "refused_cap", "refused_budget", "refused_unsafe", "refused_ttl",    "refused_oom"};
     static_assert(std::size(counters) == static_cast<unsigned>(HashViewCounter::Count));
     for (unsigned i = 0; i < std::size(counters); ++i)
         appendf(body, "read_local_hash_%s:%llu\r\n", counters[i],
                 static_cast<unsigned long long>(minus_baseline(view.owner[i], base.owner[i])));
     appendf(body, "read_local_hash_view_count:%llu\r\nread_local_hash_view_bytes:%llu\r\n",
-            static_cast<unsigned long long>(view.live), static_cast<unsigned long long>(view.bytes));
+            static_cast<unsigned long long>(view.live),
+            static_cast<unsigned long long>(view.bytes));
 }
 
-uint64_t accounted_memory_bytes(uint64_t object_bytes, uint64_t keys) {
+uint64_t accounted_memory_bytes(uint64_t object_bytes, uint64_t keys, uint64_t extra) {
     constexpr uint64_t overhead = FlatStore::kSlotOverheadPerKey;
     if (keys > (std::numeric_limits<uint64_t>::max() - object_bytes) / overhead)
         return std::numeric_limits<uint64_t>::max();
-    return object_bytes + keys * overhead;
+    const auto base = object_bytes + keys * overhead;
+    return base + std::min(UINT64_MAX - base, extra);
 }
 
 bool info_section(Op& op, const char* wanted, bool included_by_default = true) {
@@ -2960,58 +3134,19 @@ bool info_section(Op& op, const char* wanted, bool included_by_default = true) {
     return false;
 }
 
-#if TOMO_SPLIT_BUILD
-void cmd_flip(Shard&, Op& op) {
-    if (!g_server) {
-        reply_err(op.sink(), "ERR server is not initialized");
-        return;
-    }
-    if (op.argc() != 1) {
-        // The three-argument mutation form is intercepted by IoLoop and completed asynchronously.
-        // Reaching the ordinary local handler means the grammar was neither report nor mutation.
-        reply_err(op.sink(), "ERR wrong number of arguments for 'flip' command");
-        return;
-    }
-    const FlipReport report = g_server->flip_report();
-    auto sink = op.sink();
-    reply_map_header(sink, 12, op.resp3());
-    reply_bulk(sink, Slice("live_io", 7));
-    reply_int(sink, report.live_io);
-    reply_bulk(sink, Slice("live_ex", 7));
-    reply_int(sink, report.live_ex);
-    reply_bulk(sink, Slice("target_io", 9));
-    reply_int(sink, report.target_io);
-    reply_bulk(sink, Slice("target_ex", 9));
-    reply_int(sink, report.target_ex);
-    reply_bulk(sink, Slice("smt_mode", 8));
-    reply_int(sink, report.smt_mode);
-    reply_bulk(sink, Slice("unit_threads", 12));
-    reply_int(sink, report.unit_threads);
-    reply_bulk(sink, Slice("bucket_min", 10));
-    reply_int(sink, report.bucket_min);
-    reply_bulk(sink, Slice("bucket_max", 10));
-    reply_int(sink, report.bucket_max);
-    reply_bulk(sink, Slice("client_min", 10));
-    reply_int(sink, report.client_min);
-    reply_bulk(sink, Slice("client_max", 10));
-    reply_int(sink, report.client_max);
-    reply_bulk(sink, Slice("last_transfers", 14));
-    reply_int(sink, report.last_transfers);
-    reply_bulk(sink, Slice("moving", 6));
-    reply_bool(sink, report.moving, op.resp3());
-}
-#endif
-
 void cmd_info(Shard&, Op& op) {
     // Match Redis's union of requested sections, including DEFAULT/ALL/EVERYTHING.
-    // Selection precedes collection: INFO SERVER must not touch store statistics.
+    // Use one sample for SERVER pressure fields and MEMORY's used_memory.
+    const bool want_server = info_section(op, "SERVER");
     const bool want_stats = info_section(op, "STATS");
     const bool want_memory = info_section(op, "MEMORY");
     const bool want_keyspace = info_section(op, "KEYSPACE");
     const bool want_commands = info_section(op, "COMMANDSTATS", false);
     std::string body;
-    uint64_t keys = 0, expires = 0, obj_bytes = 0, hits = 0, misses = 0, expired = 0, evicted = 0,
-             keyspace_rehashes = 0, active_expire_reap_lag_ms_max = 0;
+    const auto pressure = g_server && (want_server || want_memory) ? g_server->pressure_totals()
+                                                                   : Server::PressureTotals{};
+    uint64_t hits = 0, misses = 0, expired = 0, evicted = 0, keyspace_rehashes = 0,
+             active_expire_reap_lag_ms_max = 0;
     uint64_t total_ops = 0, sampled_ops = 0, connections = 0, rejected = 0;
     uint64_t net_input_bytes = 0, net_output_bytes = 0, auth_failures = 0;
     uint64_t sends_submitted = 0, short_writes = 0, bytes_sent = 0, peer_aborts = 0,
@@ -3033,38 +3168,36 @@ void cmd_info(Shard&, Op& op) {
     uint64_t plain_accepts = 0, tls_accepts = 0, tls_handshakes_started = 0,
              tls_handshakes_completed = 0, tls_handshakes_failed = 0, tls_connections_freed = 0,
              tls_want_read = 0, tls_want_write = 0, tls_ciphertext_input = 0,
-             tls_plaintext_input = 0, tls_input_drains = 0, tls_ciphertext_output = 0, tls_plaintext_output = 0,
-             tls_zc_suppressed = 0, tls_ktls_active = 0, tls_ktls_fallback = 0;
+             tls_plaintext_input = 0, tls_input_drains = 0, tls_ciphertext_output = 0,
+             tls_plaintext_output = 0, tls_zc_suppressed = 0, tls_ktls_active = 0,
+             tls_ktls_fallback = 0;
     // --net-io epoll only. Both stay zero on the io_uring engine, which is what makes them usable
     // as a live FIRED-MECHANISM proof: a test that claims to be running on epoll and sees
     // net_io_epoll_events at 0 is not running on epoll, and its other assertions prove nothing.
     uint64_t epoll_events = 0, epoll_recvs = 0;
     ReadLocalStats read_local;
     if (g_server) {
-        if (want_stats || want_memory || (kSingleDatabase && want_keyspace))
+        if (want_stats)
             for (uint32_t i = 0; i < g_server->nshards(); i++) {
                 const Shard& sh = g_server->shard(static_cast<int32_t>(i));
-                if (want_memory || (kSingleDatabase && want_keyspace)) keys += sh.published_size();
-                if (kSingleDatabase && want_keyspace) expires += sh.published_expires();
-                if (want_memory) obj_bytes += sh.published_obj_bytes();
-                if (!want_stats) continue;
                 hash_field_expires += sh.store().field_expire_count();
                 expired_hash_fields += sh.store().field_expired();
                 external_inplace += sh.store().external_inplace_overwrites();
                 hits += sh.stats().hits;
                 misses += sh.stats().misses;
-                expired += sh.stats().expired;
+                expired += owner_load(sh.stats().expired);
                 evicted += sh.published_evicted();
-                keyspace_rehashes += sh.stats().rehashes;
+                keyspace_rehashes += owner_load(sh.stats().rehashes);
                 active_expire_reap_lag_ms_max =
                     std::max(active_expire_reap_lag_ms_max,
                              static_cast<uint64_t>(sh.published_active_expire_reap_lag_ms_max()));
-                atomic_predecessor_reads += sh.stats().atomic_predecessor_reads;
-                atomic_chain_max = std::max(atomic_chain_max, sh.stats().atomic_chain_max);
-                atomic_promotions += sh.stats().atomic_promotions;
-                atomic_records_freed += sh.stats().atomic_records_freed;
-                atomic_entries += sh.stats().atomic_entries;
-                atomic_gauge_underflows += sh.stats().atomic_gauge_underflows;
+                atomic_predecessor_reads += owner_load(sh.stats().atomic_predecessor_reads);
+                atomic_chain_max =
+                    std::max(atomic_chain_max, owner_load(sh.stats().atomic_chain_max));
+                atomic_promotions += owner_load(sh.stats().atomic_promotions);
+                atomic_records_freed += owner_load(sh.stats().atomic_records_freed);
+                atomic_entries += owner_load(sh.stats().atomic_entries);
+                atomic_gauge_underflows += owner_load(sh.stats().atomic_gauge_underflows);
                 atomic_exec_order_holds += sh.stats().atomic_exec_order_holds;
                 watch_reservation_waits += sh.stats().watch_reservation_waits;
                 watch_reservation_coexist += sh.stats().watch_reservation_coexist;
@@ -3083,7 +3216,8 @@ void cmd_info(Shard&, Op& op) {
             }
         if (want_stats) {
             for (uint32_t t = 0; t < g_server->nthreads(); t++) {
-                for (uint32_t id = 0; id < command_registry_size(); id++) {
+                for (uint32_t index = 0; index < command_registry_size(); index++) {
+                    const uint32_t id = command_registry_at(index)->id;
                     const uint64_t calls = g_server->thread(t).command_calls(id);
                     total_ops += calls;
                     if (!op.spec || id != op.spec->id) sampled_ops += calls;
@@ -3116,10 +3250,10 @@ void cmd_info(Shard&, Op& op) {
                 epoll_recvs += sig.epoll_recvs;
                 const auto& deferred = g_server->thread(t).atomic_admission_state();
                 atomic_deferred_examined += deferred.deferred_examined;
-                atomic_deferred_examined_max = std::max(atomic_deferred_examined_max,
-                                                        deferred.deferred_examined_max);
-                atomic_deferred_waiting_hwm = std::max(atomic_deferred_waiting_hwm,
-                                                      deferred.deferred_waiting_hwm);
+                atomic_deferred_examined_max =
+                    std::max(atomic_deferred_examined_max, deferred.deferred_examined_max.load());
+                atomic_deferred_waiting_hwm =
+                    std::max(atomic_deferred_waiting_hwm, deferred.deferred_waiting_hwm.load());
                 net_input_bytes += sig.net_input_bytes.load(std::memory_order_relaxed);
                 net_output_bytes += sig.net_output_bytes.load(std::memory_order_relaxed);
                 if (const WbEngine* wb = g_server->thread(t).wb_engine()) {
@@ -3217,14 +3351,8 @@ void cmd_info(Shard&, Op& op) {
                                                            baseline.read_local.fallback_seq_churn);
             read_local.fallback_generation = minus_baseline(
                 read_local.fallback_generation, baseline.read_local.fallback_generation);
-            read_local.fallback_order_fence = minus_baseline(
-                read_local.fallback_order_fence, baseline.read_local.fallback_order_fence);
-            read_local.order_fence_opens = minus_baseline(
-                read_local.order_fence_opens, baseline.read_local.order_fence_opens);
             read_local.defer_lane_full =
                 minus_baseline(read_local.defer_lane_full, baseline.read_local.defer_lane_full);
-            read_local.defer_quota =
-                minus_baseline(read_local.defer_quota, baseline.read_local.defer_quota);
             read_local.mget_local_hits =
                 minus_baseline(read_local.mget_local_hits, baseline.read_local.mget_local_hits);
             read_local.mget_fallback_multi = minus_baseline(
@@ -3265,14 +3393,16 @@ void cmd_info(Shard&, Op& op) {
         }
     }
 
-    if (info_section(op, "SERVER")) {
+    if (want_server) {
         const uint64_t uptime =
             g_started_monotonic_ns ? (now_ns() - g_started_monotonic_ns) / 1000000000ull : 0;
         // zc-min is live: cfg() is only the boot request. Read the same synchronized value as
         // CONFIG GET, after which a benchmark can verify a completed CONFIG SET of either arm.
         std::string zc_min;
+        LoanControl loans;
         {
             ConfigLock lock;
+            loans = loan_control;
             for (const ConfigValue& item : g_config)
                 if (!std::strcmp(item.name, "zc-min")) {
                     zc_min = item.value;
@@ -3285,30 +3415,29 @@ void cmd_info(Shard&, Op& op) {
         // opaque "boot/cell FAIL" long before any measurement was taken.
         // read_local is the effective boot state. Actual loop entry and successful completions
         // are separate observations: a configured but unreachable lane must be visible in INFO.
-        appendf(
-            body,
-            "# Server\r\nredis_version:%s\r\ntomokv_version:%s\r\nredis_mode:standalone\r\n"
-            "thread_mode:%s\r\nshards:%u\r\nreorder:%d\r\nreorder_retired:%u\r\nread_local:%u\r\natomic:%u\r\n"
-            "arch_bits:%zu\r\nmultiplexing_api:%s\r\nprocess_id:%lld\r\n"
-            "run_id:%s\r\ntcp_port:%u\r\nuptime_in_seconds:%llu\r\nuptime_in_days:%llu\r\n"
-            "executable:%s\r\nconfig_file:%s\r\nio_threads_active:1\r\n",
-            kRedisCompatVersion, kTomoVersion, g_server ? g_server->thread_mode_name() : "2s",
-            g_server ? g_server->nshards() : 0u,
-            g_server ? static_cast<int32_t>(g_server->cfg().reorder) : 0,
-            reorder_available() && g_server && reorder_for_mode(1, g_server->thread_mode()) ? 0u
-                                                                                            : 1u,
-            g_server && g_server->read_local_enabled() ? 1u : 0u,
-            g_server && g_server->atomic_enabled() ? 1u : 0u, sizeof(void*) * 8,
-            g_ring_epoll_mode ? "epoll" : "io_uring", static_cast<long long>(::getpid()),
-            info_run_id(), static_cast<unsigned>(g_server ? g_server->cfg().port : 0),
-            static_cast<unsigned long long>(uptime),
-            static_cast<unsigned long long>(uptime / 86400), info_executable(), info_config_file());
+        appendf(body,
+                "# Server\r\nredis_version:%s\r\ntomokv_version:%s\r\nredis_mode:standalone\r\n"
+                "thread_mode:%s\r\nshards:%u\r\nreorder:%d\r\nread_local:%u\r\natomic:%u\r\n"
+                "arch_bits:%zu\r\nmultiplexing_api:%s\r\nprocess_id:%lld\r\n"
+                "run_id:%s\r\ntcp_port:%u\r\nuptime_in_seconds:%llu\r\nuptime_in_days:%llu\r\n"
+                "executable:%s\r\nconfig_file:%s\r\n",
+                kRedisCompatVersion, kTomoVersion, g_server ? g_server->thread_mode_name() : "1s",
+                g_server ? g_server->nshards() : 0u,
+                g_server ? static_cast<int32_t>(g_server->cfg().reorder) : 0,
+                g_server && g_server->read_local_enabled() ? 1u : 0u,
+                g_server && g_server->atomic_enabled() ? 1u : 0u, sizeof(void*) * 8,
+                g_ring_epoll_mode ? "epoll" : "io_uring", static_cast<long long>(::getpid()),
+                info_run_id(), static_cast<unsigned>(g_server ? g_server->cfg().port : 0),
+                static_cast<unsigned long long>(uptime),
+                static_cast<unsigned long long>(uptime / 86400), info_executable(),
+                info_config_file());
 #if TOMO_STRICT_BUILD
         body += "tomokv_engine:strict\r\n";
         if (g_server) append_strict_iop_info(body, *g_server);
 #endif
         if (g_server && g_server->cfg().strict_order) append_strict_order_info(body, *g_server);
-        appendf(body, "uring_boot_fallback:%u\r\nuring_boot_errno:%d\r\n"
+        appendf(body,
+                "uring_boot_fallback:%u\r\nuring_boot_errno:%d\r\n"
                 "uring_boot_reduced_rings:%u\r\n",
                 g_ring_boot_fallback ? 1u : 0u, g_ring_boot_errno, g_ring_boot_reduced_rings);
         appendf(body, "config_rewrite_normalized_values:%llu\r\n",
@@ -3324,48 +3453,29 @@ void cmd_info(Shard&, Op& op) {
                     static_cast<unsigned long long>(wall.tv_sec) * 1000000ull + wall.tv_usec);
         {
             ConfigLock lock;
-            appendf(body, "redis_ignored_config_options:%llu\r\n", static_cast<unsigned long long>(g_redis_ignored_options));
+            appendf(body, "redis_ignored_config_options:%llu\r\n",
+                    static_cast<unsigned long long>(g_redis_ignored_options));
         }
         const uint32_t config_id = g_server ? g_server->cfg().process_config_id : 0;
         appendf(body, "bind_ipv6_addresses_skipped:%llu\r\n",
-                static_cast<unsigned long long>(config_id ? process_config_values.at(config_id - 1).skipped_ipv6_binds : 0));
+                static_cast<unsigned long long>(
+                    config_id ? process_config_values.at(config_id - 1).skipped_ipv6_binds : 0));
         info_stats_build_fields(body);
-        if (g_server) {
-            for (uint32_t sid = 0; sid < g_server->nshards(); ++sid)
-                appendf(body, "embed_budget_shard_%u:%u\r\n", sid,
-                        g_server->shard(sid).store().embed_fit_stats().embed_budget_published.load(std::memory_order_relaxed));
-        }
+#include "info_counters.inc"
         appendf(body, "hz:%u\r\nconfigured_hz:%u\r\n",
                 g_server ? g_server->client_hz() : ClientHz::kDefault,
                 g_server ? g_server->configured_hz() : ClientHz::kDefault);
-#if TOMO_SPLIT_BUILD
         appendf(body,
-                "key_lb:%u\r\nclient_lb:%u\r\nflip_auto:%u\r\n"
-                "flip_fingerprint_window:%u\r\nnet_io:%s\r\nhash:%s\r\nzc_min:%s\r\n"
-                "pin_threads:%u\r\n",
-                g_server && g_server->key_lb_signals_enabled() ? 1u : 0u,
-                g_server && g_server->client_lb_signals_enabled() ? 1u : 0u,
-                g_server && g_server->flipctl_enabled() ? 1u : 0u,
-                flip_fingerprint_window(g_server && g_server->flipctl_enabled()),
-                g_ring_epoll_mode ? "epoll" : "uring",
-                g_hash_kind == HashKind::SipHash12 ? "siphash" : "mix64", zc_min.c_str(),
-                g_server && g_server->cfg().pin_threads ? 1u : 0u);
-#else
-        // FLIP is compiled out of tomokv: flip_auto and flip_fingerprint_window keep reporting the
-        // accepted no-op knob's effective value, exactly as every fused boot reported them (the
-        // benchmark harness and the gate's geometry witnesses read them).
-        appendf(body,
-                "key_lb:%u\r\nclient_lb:%u\r\nflip_auto:0\r\n"
-                "flip_fingerprint_window:0\r\nnet_io:%s\r\nhash:%s\r\nzc_min:%s\r\n"
+                "key_lb:%u\r\nclient_lb:%u\r\n"
+                "net_io:%s\r\nhash:%s\r\nzc_min:%s\r\n"
                 "pin_threads:%u\r\n",
                 g_server && g_server->key_lb_signals_enabled() ? 1u : 0u,
                 g_server && g_server->client_lb_signals_enabled() ? 1u : 0u,
                 g_ring_epoll_mode ? "epoll" : "uring",
                 g_hash_kind == HashKind::SipHash12 ? "siphash" : "mix64", zc_min.c_str(),
                 g_server && g_server->cfg().pin_threads ? 1u : 0u);
-#endif
         if (g_server) {
-            // Boot homes stay immutable through FLIP/LB. Current owners come from dispatch's
+            // Boot homes stay immutable through LB. Current owners come from dispatch's
             // authoritative acquire loads, so INFO never echoes a requested but unused map.
             // Append each entry separately: a full 256-shard map exceeds appendf's scratch buffer.
             body += "shard_home:";
@@ -3390,98 +3500,12 @@ void cmd_info(Shard&, Op& op) {
             append_mode_schedule_info(body, g_server->mode_schedule_stats(), g_server->nthreads());
         if (g_server && g_server->cfg().reorder)
             append_reorder_info(body, g_server->mode_schedule_stats(), g_server->nthreads(),
-                                g_server->held_owners());
-#if TOMO_SPLIT_BUILD
-        if (g_server && g_server->thread_mode() == ThreadMode::Fused) {
-            appendf(body,
-                    "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n"
-                    "flip_available:0\r\nflip_unavailable_reason:threads_are_fused\r\n",
-                    g_server->nthreads(), g_server->client_serving_thread_count(),
-                    g_server->shard_owner_count());
-        } else {
-            const FlipReport flip = g_server ? g_server->flip_report() : FlipReport{};
-            appendf(body,
-                    "io_threads:%u\r\nex_threads:%u\r\nflip_target_io:%u\r\n"
-                    "flip_target_ex:%u\r\n"
-                    "flip_unit_threads:%u\r\nflip_bucket_min:%u\r\nflip_bucket_max:%u\r\n"
-                    "flip_client_min:%u\r\nflip_client_max:%u\r\n"
-                    "flip_last_transfers:%llu\r\nflip_in_progress:%u\r\n",
-                    flip.live_io, flip.live_ex, flip.target_io, flip.target_ex, flip.unit_threads,
-                    flip.bucket_min, flip.bucket_max, flip.client_min, flip.client_max,
-                    static_cast<unsigned long long>(flip.last_transfers), flip.moving ? 1u : 0u);
-        }
-#else
-        // Fused is the only mode: the unavailable-FLIP witnesses keep the fused boot's values.
+                                g_server->held_owners(), g_server->time_share());
         if (g_server)
-            appendf(body,
-                    "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n"
-                    "flip_available:0\r\nflip_unavailable_reason:threads_are_fused\r\n",
+            appendf(body, "fused_threads:%u\r\nclient_threads:%u\r\nowner_threads:%u\r\n",
                     g_server->nthreads(), g_server->client_serving_thread_count(),
                     g_server->shard_owner_count());
-#endif
     }
-#if !TOMO_SPLIT_BUILD
-    // tomokv has no FLIP controller: the section keeps the fused boot's "unavailable" form.
-    if (info_section(op, "FLIPCTL") && g_server)
-        appendf(body,
-                "# Flipctl\r\nflipctl_state:unavailable\r\nflipctl_phase:fused\r\n"
-                "flipctl_available:0\r\nflipctl_thread_mode:1s\r\n"
-                "flipctl_reason:threads_are_fused\r\nflipctl_fused_threads:%u\r\n"
-                "flipctl_client_threads:%u\r\nflipctl_owner_threads:%u\r\n",
-                g_server->nthreads(), g_server->client_serving_thread_count(),
-                g_server->shard_owner_count());
-#else  // The live Flipctl report exists only in tomokv-split.
-    if (info_section(op, "FLIPCTL")) {
-        if (g_server && !g_server->flipctl_available()) {
-            appendf(body,
-                    "# Flipctl\r\nflipctl_state:unavailable\r\nflipctl_phase:fused\r\n"
-                    "flipctl_available:0\r\nflipctl_thread_mode:1s\r\n"
-                    "flipctl_reason:threads_are_fused\r\nflipctl_fused_threads:%u\r\n"
-                    "flipctl_client_threads:%u\r\nflipctl_owner_threads:%u\r\n",
-                    g_server->nthreads(), g_server->client_serving_thread_count(),
-                    g_server->shard_owner_count());
-        } else {
-            const FlipctlReport ctl = g_server ? g_server->flipctl_report() : FlipctlReport{};
-            appendf(body,
-                    "# Flipctl\r\nflipctl_state:%s\r\nflipctl_phase:%s\r\n"
-                    "flipctl_anchor_io:%u\r\nflipctl_anchor_ex:%u\r\n"
-                    "flipctl_anchor_rate:%.3f\r\nflipctl_signature_band:%.9f\r\n"
-                    "flipctl_rate_band:%.9f\r\nflipctl_triggers:%llu\r\n"
-                    "flipctl_boot_triggers:%llu\r\nflipctl_fingerprint_triggers:%llu\r\n"
-                    "flipctl_rate_surge_triggers:%llu\r\n"
-                    "flipctl_rate_collapse_triggers:%llu\r\n"
-                    "flipctl_forced_triggers:%llu\r\n"
-                    "flipctl_null_maneuvers:%llu\r\nflipctl_model_holds:%llu\r\n"
-                    "flipctl_shift_confirmations:%u\r\n"
-                    "flipctl_rate_confirmations:%u\r\n"
-                    "flipctl_round_trips:%llu\r\nflipctl_model_margin:%u\r\n"
-                    "flipctl_last_trigger:%s\r\n"
-                    "flipctl_model_last_decision:%s\r\nflipctl_model_kappa:%.4f\r\n"
-                    "flipctl_model_moves:%u\r\nflipctl_model_misses:%u\r\n"
-                    "flipctl_invalidated_maneuvers:%llu\r\nflipctl_cost_holds:%llu\r\n"
-                    "flipctl_client_cost:%.2f\r\nflipctl_last_flip_lost:%.1f\r\n"
-                    "flipctl_last_flip_moved:%llu\r\nflipctl_flip_ticks:%.2f\r\n"
-                    "flipctl_refine_decision:%s\r\nflipctl_refine_steps:%u\r\n",
-                    ctl.state.c_str(), ctl.phase.c_str(), ctl.anchor_io, ctl.anchor_ex,
-                    ctl.anchor_rate, ctl.signature_band, ctl.rate_band,
-                    static_cast<unsigned long long>(ctl.triggers),
-                    static_cast<unsigned long long>(ctl.boot_triggers),
-                    static_cast<unsigned long long>(ctl.fingerprint_triggers),
-                    static_cast<unsigned long long>(ctl.rate_surge_triggers),
-                    static_cast<unsigned long long>(ctl.rate_collapse_triggers),
-                    static_cast<unsigned long long>(ctl.forced_triggers),
-                    static_cast<unsigned long long>(ctl.null_maneuvers),
-                    static_cast<unsigned long long>(ctl.model_holds), ctl.shift_confirmations,
-                    ctl.rate_confirmations, static_cast<unsigned long long>(ctl.round_trips),
-                    ctl.model_margin, ctl.last_trigger.c_str(), ctl.model_last_decision.c_str(),
-                    ctl.model_kappa, ctl.model_moves, ctl.model_misses,
-                    static_cast<unsigned long long>(ctl.invalidated_maneuvers),
-                    static_cast<unsigned long long>(ctl.cost_holds), ctl.client_cost,
-                    ctl.last_flip_lost, static_cast<unsigned long long>(ctl.last_flip_moved),
-                    ctl.flip_ticks, ctl.refine_decision.c_str(), ctl.refine_steps);
-        }
-    }
-#endif
     if (info_section(op, "CLIENTS")) {
         uint64_t blocking_keys = 0, blocking_on_nokey = 0;
         if (g_server) blocking_key_counts(*g_server, blocking_keys, blocking_on_nokey);
@@ -3500,10 +3524,10 @@ void cmd_info(Shard&, Op& op) {
         appendf(body, "maxclients:%u\r\n", g_server ? g_server->maxclients() : 0u);
     }
     if (want_memory) {
-        // used_memory follows the same accounted basis that admits/evicts writes and that MEMORY
-        // STATS uses: objects plus the stable per-key slot cost. Redis's dataset excludes keyspace
-        // table overhead, so used_memory_dataset remains the object allocation portion here.
-        const uint64_t used_memory = accounted_memory_bytes(obj_bytes, keys);
+        // The dataset excludes slot overhead, retained metadata and view storage.
+        const auto obj_bytes = pressure.objects;
+        const uint64_t used_memory =
+            accounted_memory_bytes(obj_bytes, pressure.keys, pressure.extra());
         const uint64_t used_memory_peak = info_stats_observe_memory(used_memory);
         size_t allocated = 0, resident = 0;
 #if defined(TOMO_JEMALLOC)
@@ -3528,12 +3552,18 @@ void cmd_info(Shard&, Op& op) {
             "# Memory\r\nused_memory:%llu\r\nused_memory_dataset:%llu\r\n"
             "used_memory_rss:%llu\r\nused_memory_peak:%llu\r\n"
             "mem_allocator:%s\r\nallocator_allocated:%llu\r\nallocator_resident:%llu\r\n"
-            "mem_block_cache:%llu\r\n",
+            "mem_block_cache:%llu\r\nmem_client_replies:%llu\r\nmem_client_replies_limit:%llu\r\n",
             static_cast<unsigned long long>(used_memory),
             static_cast<unsigned long long>(obj_bytes), static_cast<unsigned long long>(resident),
             static_cast<unsigned long long>(used_memory_peak), alloc_backend(),
             static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(resident),
-            static_cast<unsigned long long>(block_cache));
+            static_cast<unsigned long long>(block_cache),
+            static_cast<unsigned long long>(
+                output_limit::storage.used.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                output_limit::storage.capacity.load(std::memory_order_relaxed)));
+        appendf(body, "mem_clients_normal:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->client_budget.bytes() : 0));
         uint64_t mesh_reserved = 0, mesh_touched = 0;
         if (g_server)
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
@@ -3543,9 +3573,23 @@ void cmd_info(Shard&, Op& op) {
         appendf(body, "mesh_reserved_bytes:%llu\r\nmesh_touched_bytes:%llu\r\n",
                 static_cast<unsigned long long>(mesh_reserved),
                 static_cast<unsigned long long>(mesh_touched));
-        appendf(body, "used_memory_human:%s\r\nused_memory_peak_human:%s\r\nused_memory_overhead:%llu\r\n",
-                info_memory_human(used_memory).c_str(), info_memory_human(used_memory_peak).c_str(),
-                static_cast<unsigned long long>(used_memory - obj_bytes));
+        appendf(
+            body,
+            "used_memory_human:%s\r\nused_memory_peak_human:%s\r\nused_memory_overhead:%llu\r\n",
+            info_memory_human(used_memory).c_str(), info_memory_human(used_memory_peak).c_str(),
+            static_cast<unsigned long long>(used_memory - obj_bytes));
+        info_stats_script_memory(body);
+        appendf(body, "used_memory_pubsub:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->pubsub_name_bytes() : 0));
+        const auto percent = [](uint64_t part, uint64_t whole) {
+            return whole ? 100.0 * double(part) / double(whole) : 0.0;
+        };
+        appendf(body,
+                "used_memory_rss_human:%s\r\nused_memory_peak_perc:%.2f%%\r\n"
+                "used_memory_dataset_perc:%.2f%%\r\nmem_fragmentation_bytes:%lld\r\n",
+                info_memory_human(resident).c_str(), percent(used_memory, used_memory_peak),
+                percent(obj_bytes, used_memory),
+                static_cast<long long>(resident) - static_cast<long long>(allocated));
 #if TOMO_SINGLE_DATABASE
         // Keep each compiler variant's ordinary inlining decisions: the db0
         // renderer remains here; the multi-DB renderer is in info_stats.cc.
@@ -3558,13 +3602,21 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(functions.functions),
                 static_cast<unsigned long long>(functions.libraries));
 #endif
-        info_stats_memory_fields(body, allocated, resident);
+        info_stats_memory_fields(body, allocated, resident,
+                                 g_server ? g_server->physical_memory() : 0);
+        if (g_server) info_stats_budget_fields(body, *g_server);
     }
     if (info_section(op, "PERSISTENCE")) {
         body += "# Persistence\r\n";
-        appendf(body, "rdb_last_bgsave_time_sec:%lld\r\n", static_cast<long long>(g_server ? g_server->snapshot().last_bgsave_duration_sec.load(std::memory_order_relaxed) : -1));
-        appendf(body, "shutdown_unlimited_saves:%llu\r\n",
-                static_cast<unsigned long long>(g_server ? g_server->shutdown_unlimited_saves.load(std::memory_order_relaxed) : 0));
+        appendf(
+            body, "rdb_last_bgsave_time_sec:%lld\r\n",
+            static_cast<long long>(g_server ? g_server->snapshot().last_bgsave_duration_sec.load(
+                                                  std::memory_order_relaxed)
+                                            : -1));
+        appendf(
+            body, "shutdown_unlimited_saves:%llu\r\n",
+            static_cast<unsigned long long>(
+                g_server ? g_server->shutdown_unlimited_saves.load(std::memory_order_relaxed) : 0));
         uint64_t preimages = 0;
         if (g_server)
             for (uint32_t i = 0; i < g_server->nshards(); i++)
@@ -3580,6 +3632,7 @@ void cmd_info(Shard&, Op& op) {
             "snapshot_cuts_armed:%llu\r\nsnapshot_cuts_waited:%llu\r\n"
             "snapshot_groups_drained:%llu\r\n"
             "snapshot_cut_ticket:%llu\r\n"
+            "aof_switch_waits:%llu\r\n"
             "aof_enabled:%u\r\naof_rewrite_in_progress:%u\r\n"
             "aof_rewrite_scheduled:%u\r\naof_last_bgrewrite_status:%s\r\n"
             "aof_rewrites:%llu\r\naof_rewrites_consecutive_failures:%u\r\n"
@@ -3593,7 +3646,8 @@ void cmd_info(Shard&, Op& op) {
             "aof_rewrite_requests:%llu\r\n"
             "aof_auto_rewrite_triggers:%llu\r\naof_history_unlinks:%llu\r\n"
             "aof_rewrite_failures:%llu\r\n"
-            "aof_auto_rewrite_backoff_skips:%llu\r\n",
+            "aof_auto_rewrite_backoff_skips:%llu\r\n"
+            "aof_holds_memory:%llu\r\naof_holds_late:%llu\r\n",
             g_server && g_server->loading() ? 1u : 0u,
             static_cast<unsigned long long>(g_server ? g_server->save_changes_since_last_save()
                                                      : 0),
@@ -3610,6 +3664,7 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(g_server ? g_server->snapshot().cuts_waited() : 0),
             static_cast<unsigned long long>(g_server ? g_server->snapshot().drained_groups() : 0),
             static_cast<unsigned long long>(g_server ? g_server->snapshot().cut_ticket() : 0),
+            static_cast<unsigned long long>(ConfigCut::waited.load(std::memory_order_relaxed)),
             g_server && g_server->aof().configured() ? 1u : 0u,
             g_server && g_server->aof().rewrite_in_progress() ? 1u : 0u,
             g_server && g_server->aof().rewrite_scheduled() ? 1u : 0u,
@@ -3633,7 +3688,9 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(g_server ? g_server->aof().history_unlinks() : 0),
             static_cast<unsigned long long>(g_server ? g_server->aof().rewrite_failures() : 0),
             static_cast<unsigned long long>(g_server ? g_server->aof().auto_rewrite_backoff_skips()
-                                                     : 0));
+                                                     : 0),
+            static_cast<unsigned long long>(g_server ? g_server->aof().holds(false) : 0),
+            static_cast<unsigned long long>(g_server ? g_server->aof().holds(true) : 0));
     }
     if (want_stats) {
         const ScriptStats scripting = script_stats();
@@ -3649,14 +3706,20 @@ void cmd_info(Shard&, Op& op) {
                 word_unaligned += store.word_publish_unaligned();
             }
         }
-        appendf(body, "# Stats\r\nword_publish_incr:%llu\r\nword_publish_ttl:%llu\r\n"
-                      "word_publish_unaligned:%llu\r\n",
+        appendf(body,
+                "# Stats\r\nword_publish_incr:%llu\r\nword_publish_ttl:%llu\r\n"
+                "word_publish_unaligned:%llu\r\n",
                 static_cast<unsigned long long>(word_incr),
                 static_cast<unsigned long long>(word_ttl),
                 static_cast<unsigned long long>(word_unaligned));
+        appendf(body, "evicted_clients:%llu\r\n",
+                static_cast<unsigned long long>(
+                    g_server ? minus_baseline(g_server->client_budget.evicted(),
+                                              baseline.evicted_clients)
+                             : 0));
         if (g_server) {
             uint64_t drain_hits = 0, drain_max = 0, drain_batches = 0, drain_capped = 0;
-            if (g_server->thread_mode() == ThreadMode::Fused) {
+            {
                 for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
                     const auto& stats = g_server->fused_drain_budget(t);
                     drain_hits += stats.hits.load(std::memory_order_relaxed);
@@ -3665,22 +3728,13 @@ void cmd_info(Shard&, Op& op) {
                     drain_capped += stats.capped_batches.load(std::memory_order_relaxed);
                 }
             }
-            appendf(body, "fused_drain_budget_hits:%llu\r\nfused_drain_max_us:%llu\r\n"
-                          "fused_drain_batches:%llu\r\nfused_drain_capped_batches:%llu\r\n",
+            appendf(body,
+                    "fused_drain_budget_hits:%llu\r\nfused_drain_max_us:%llu\r\n"
+                    "fused_drain_batches:%llu\r\nfused_drain_capped_batches:%llu\r\n",
                     static_cast<unsigned long long>(drain_hits),
                     static_cast<unsigned long long>(drain_max),
                     static_cast<unsigned long long>(drain_batches),
                     static_cast<unsigned long long>(drain_capped));
-#if TOMO_SPLIT_BUILD  // split executors' capped-drain fields (tomokv-split)
-            uint64_t bounded = 0, max_tasks = 0;
-            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
-                auto& stats = g_server->split_drain_stats(t);
-                bounded += stats.bounded.load(std::memory_order_relaxed);
-                max_tasks = std::max(max_tasks, stats.max_tasks.load(std::memory_order_relaxed));
-            }
-            appendf(body, "split_drains_bounded:%llu\r\nsplit_drain_max_tasks:%llu\r\n",
-                    (unsigned long long)bounded, (unsigned long long)max_tasks);
-#endif
             uint64_t walks = 0, spread = 0;
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
                 auto& stats = g_server->scan_spread_stats(t);
@@ -3692,24 +3746,22 @@ void cmd_info(Shard&, Op& op) {
         }
         if (g_server) {
             uint64_t slices = 0, timed = 0, drained = 0, max_ns = 0;
-            uint64_t rules[3]{};
+            uint64_t rule_slices = 0;
             for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
                 auto& stats = g_server->long_yield_service_stats(t);
-                for (unsigned r = 0; r < 3; ++r) rules[r] += stats.rule_slices[r].load(std::memory_order_relaxed);
+                rule_slices += stats.rule_slices[kLongYieldRule].load(std::memory_order_relaxed);
                 slices += stats.slices.load(std::memory_order_relaxed);
                 timed += stats.timed.load(std::memory_order_relaxed);
                 drained += stats.drained.load(std::memory_order_relaxed);
                 max_ns = std::max(max_ns, stats.max_ns.load(std::memory_order_relaxed));
             }
-            for (unsigned r = 0; r < 3; ++r)
-                appendf(body, "long_yield_rule_%u_slices:%llu\r\n", r, (unsigned long long)rules[r]);
-            appendf(body, "long_yield_rule:%u\r\n", kLongYieldRule);
-            appendf(body, "long_yield_quantum_slices:%llu\r\nlong_yield_quanta_timed:%llu\r\n"
-                          "long_yield_quanta_drained:%llu\r\nlong_yield_quantum_max_ns:%llu\r\n"
-                          "long_yield_quantum_ns:%llu\r\n",
+            appendf(body, "long_yield_rule_%u_slices:%llu\r\n", kLongYieldRule,
+                    static_cast<unsigned long long>(rule_slices));
+            appendf(body,
+                    "long_yield_quantum_slices:%llu\r\nlong_yield_quanta_timed:%llu\r\n"
+                    "long_yield_quanta_drained:%llu\r\nlong_yield_quantum_max_ns:%llu\r\n",
                     (unsigned long long)slices, (unsigned long long)timed,
-                    (unsigned long long)drained, (unsigned long long)max_ns,
-                    (unsigned long long)kLongYieldQuantumNs);
+                    (unsigned long long)drained, (unsigned long long)max_ns);
         }
         if (g_server) {
             uint64_t commands = 0, slices = 0, resumptions = 0, bounded = 0;
@@ -3720,8 +3772,9 @@ void cmd_info(Shard&, Op& op) {
                 slices += stats.slices.load(std::memory_order_relaxed);
                 resumptions += stats.resumptions.load(std::memory_order_relaxed);
             }
-            appendf(body, "long_yield_scan_commands:%llu\r\nlong_yield_scan_slices:%llu\r\n"
-                          "long_yield_scan_resumptions:%llu\r\nlong_yield_scan_bounded:%llu\r\n",
+            appendf(body,
+                    "long_yield_scan_commands:%llu\r\nlong_yield_scan_slices:%llu\r\n"
+                    "long_yield_scan_resumptions:%llu\r\nlong_yield_scan_bounded:%llu\r\n",
                     (unsigned long long)commands, (unsigned long long)slices,
                     (unsigned long long)resumptions, (unsigned long long)bounded);
         }
@@ -3734,15 +3787,16 @@ void cmd_info(Shard&, Op& op) {
                 resumptions += stats.resumptions.load(std::memory_order_relaxed);
                 pins += stats.pins.load(std::memory_order_relaxed);
             }
-            appendf(body, "long_yield_commands:%llu\r\nlong_yield_slices:%llu\r\n"
-                          "long_yield_resumptions:%llu\r\nlong_yield_pins:%llu\r\n",
+            appendf(body,
+                    "long_yield_commands:%llu\r\nlong_yield_slices:%llu\r\n"
+                    "long_yield_resumptions:%llu\r\nlong_yield_pins:%llu\r\n",
                     (unsigned long long)commands, (unsigned long long)slices,
                     (unsigned long long)resumptions, (unsigned long long)pins);
         }
         static constexpr const char* cache_names[] = {
-            "rlalloc_alloc_object", "rlalloc_alloc_external", "rlalloc_cache_takes",
-            "rlalloc_cache_puts", "rlalloc_put_bound_rejects", "rlalloc_allocator_frees",
-            "rlwrite_block_hints", "rlwrite_string_reclaims", "rlwrite_key_hints"};
+            "rlalloc_alloc_object", "rlalloc_alloc_external",    "rlalloc_cache_takes",
+            "rlalloc_cache_puts",   "rlalloc_put_bound_rejects", "rlalloc_allocator_frees",
+            "rlwrite_block_hints",  "rlwrite_string_reclaims",   "rlwrite_key_hints"};
         for (unsigned c = 0; c < KvBlockCache::Count; ++c) {
             uint64_t total = 0;
             if (g_server)
@@ -3761,7 +3815,6 @@ void cmd_info(Shard&, Op& op) {
             "expired_keys:%llu\r\nactive_expire_reap_lag_ms_max:%llu\r\n"
             "evicted_keys:%llu\r\ninstantaneous_ops_per_sec:%llu\r\n"
             "instantaneous_input_kbps:%.2f\r\ninstantaneous_output_kbps:%.2f\r\n"
-            "latest_fork_usec:0\r\n"
             "expired_subkeys:%llu\r\nexpired_hash_fields:%llu\r\nhash_field_expires:%llu\r\n"
             "external_inplace_overwrites:%llu\r\nkeyspace_rehashes:%llu\r\n"
             "total_net_input_bytes:%llu\r\ntotal_net_output_bytes:%llu\r\n"
@@ -3779,7 +3832,7 @@ void cmd_info(Shard&, Op& op) {
             "atomic_deferred_waiting_hwm:%llu\r\n"
             "atomic_cleanup_fast:%llu\r\natomic_cleanup_slow:%llu\r\n"
             "atomic_promotions:%llu\r\natomic_window_stalls:%llu\r\n"
-            "atomic_window_over:%llu\r\nio_capacity_waits:%llu\r\n"
+            "io_capacity_waits:%llu\r\n"
             "atomic_cut_window_refusals:%llu\r\n"
             "atomic_records_freed:%llu\r\natomic_entries:%llu\r\n"
             "atomic_gauge_underflows:%llu\r\n"
@@ -3803,10 +3856,9 @@ void cmd_info(Shard&, Op& op) {
             "atomic_tripwire_excluded_conn_mismatch:%llu\r\n"
             "atomic_tripwire_collapse_undelete:%llu\r\n"
             "atomic_tripwire_collapse_write_other:%llu\r\n"
-            "atomic_credit_pool:%u\r\natomic_credit_debt:%u\r\n"
             "exec_onewave_invocations:%llu\r\n"
             "exec_onewave_blind_restarts:%llu\r\nexec_onewave_wounds:%llu\r\n"
-            "script_onewave_place_invocations:%llu\r\nscript_onewave_arrival_parks:%llu\r\n"
+            "script_onewave_place_invocations:%llu\r\n"
             "script_onewave_wait_polls:%llu\r\nscript_onewave_blind_restarts:%llu\r\n"
             "script_onewave_wounds:%llu\r\n"
             "script_stage_owner_tasks:%llu\r\nscript_run_attempts:%llu\r\n"
@@ -3816,14 +3868,14 @@ void cmd_info(Shard&, Op& op) {
             "script_staged_bytes_total:%llu\r\nscript_crossshard_window_refusals:%llu\r\n"
             "script_crossshard_window_waits:%llu\r\n"
             "script_claim_first_starts:%llu\r\nscript_claim_first_commits:%llu\r\n"
-            "script_readonly_hint_uses:%llu\r\nscript_front_runs:%llu\r\n"
-            "script_wave_inline_runs:%llu\r\nscript_wave_claim_arenas:%llu\r\n"
+            "script_readonly_hint_uses:%llu\r\n"
+            "script_wave_claim_arenas:%llu\r\n"
             "script_escalations:%llu\r\nscript_escalated_commits:%llu\r\n"
             "script_group_aborts_oom:%llu\r\n"
             "script_keys_armed:%llu\r\nscript_keys_released:%llu\r\n"
             "script_intents_live:%llu\r\nscript_write_tickets_forced:%llu\r\n"
-            "sort_deref_lookups:%llu\r\nsort_deref_refusals:%llu\r\n"
-            "sort_scatter_general:%llu\r\nsort_deref_escapes:%llu\r\n"
+            "sort_deref_lookups:%llu\r\n"
+            "sort_scatter_general:%llu\r\n"
             "pubsub_channels:%llu\r\npubsub_subscriptions:%llu\r\n"
             "pubsubshard_channels:%llu\r\npubsubshard_subscriptions:%llu\r\n"
             "pubsub_patterns:%llu\r\npubsub_home_entries:%llu\r\n"
@@ -3832,6 +3884,7 @@ void cmd_info(Shard&, Op& op) {
             "pubsub_delivery_batches:%llu\r\npubsub_forwarded_stale:%llu\r\n"
             "client_query_buffer_limit_disconnections:%llu\r\n"
             "client_output_buffer_limit_disconnections:%llu\r\n"
+            "client_reply_memory_disconnections:%llu\r\naccounting_errors:%llu\r\n"
             "client_close_fence_waits:%llu\r\nclient_close_fence_wait_max_us:%llu\r\n"
             "notify_events_fired:%llu\r\nnotify_events_dropped:%llu\r\n"
             "client_scatter_requests:%llu\r\nclient_scatter_io_responses:%llu\r\n"
@@ -3905,7 +3958,6 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(atomic_cleanup_slow),
             static_cast<unsigned long long>(atomic_promotions),
             static_cast<unsigned long long>(g_server ? g_server->atomic_window_stalls() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->atomic_window_over() : 0),
             static_cast<unsigned long long>(g_server ? g_server->io_capacity_waits() : 0),
             static_cast<unsigned long long>(g_server ? g_server->atomic_cut_window_refusals() : 0),
             static_cast<unsigned long long>(atomic_records_freed),
@@ -3935,16 +3987,25 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(tripwire.excluded_conn_mismatch),
             static_cast<unsigned long long>(tripwire.collapse_undelete),
             static_cast<unsigned long long>(tripwire.collapse_write_other),
-            g_server ? g_server->atomic_credit_pool() : 0,
-            g_server ? g_server->atomic_credit_debt() : 0,
-            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Invocations) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::BlindRestarts) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Wounds) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Place) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::ArrivalParks) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::WaitPolls) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::BlindRestarts) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Wounds) : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Invocations)
+                         : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::BlindRestarts)
+                         : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->exec_onewave_stat(Server::ExecOnewaveCounter::Wounds) : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Place) : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::WaitPolls)
+                         : 0),
+            static_cast<unsigned long long>(
+                g_server
+                    ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::BlindRestarts)
+                    : 0),
+            static_cast<unsigned long long>(
+                g_server ? g_server->script_onewave_stat(Server::ScriptOnewaveCounter::Wounds) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_stage_owner_tasks() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_run_attempts() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_validate_owner_tasks() : 0),
@@ -3962,8 +4023,6 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(0) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(1) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_claim_first_stat(2) : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_front_runs() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->script_wave_stat(false) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_wave_stat(true) : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_escalations() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_escalated_commits() : 0),
@@ -3973,9 +4032,7 @@ void cmd_info(Shard&, Op& op) {
             static_cast<unsigned long long>(g_server ? g_server->script_intents_live() : 0),
             static_cast<unsigned long long>(g_server ? g_server->script_write_tickets_forced() : 0),
             static_cast<unsigned long long>(g_server ? g_server->sort_deref_lookups() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->sort_deref_refusals() : 0),
             static_cast<unsigned long long>(g_server ? g_server->sort_scatter_general() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->sort_deref_escapes() : 0),
             static_cast<unsigned long long>(g_server ? g_server->pubsub_active_channels() : 0),
             static_cast<unsigned long long>(g_server ? g_server->pubsub_subscriptions() : 0),
             static_cast<unsigned long long>(g_server ? g_server->pubsub_shard_channels() : 0),
@@ -3993,6 +4050,10 @@ void cmd_info(Shard&, Op& op) {
                 query_limit_disconnections.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(
                 g_server ? g_server->client_output_buffer_limit_disconnections() : 0),
+            static_cast<unsigned long long>(
+                output_limit::storage.closes.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                tomokv_accounting::errors.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_server ? g_server->close_fence_waits() : 0),
             static_cast<unsigned long long>(g_server ? g_server->close_fence_wait_max_us() : 0),
             static_cast<unsigned long long>(g_server ? g_server->notify_events_fired() : 0),
@@ -4088,23 +4149,24 @@ void cmd_info(Shard&, Op& op) {
                 total.held_hwm = std::max(total.held_hwm, s.held_hwm);
                 total.cancels += s.cancels;
             }
-            appendf(body,
-                    "net_io_recv_multishot_threads:%u\r\nnet_io_recv_multishot_arms:%llu\r\n"
-                    "net_io_recv_multishot_rearms:%llu\r\nnet_io_recv_multishot_completions:%llu\r\n"
-                    "net_io_recv_multishot_bytes:%llu\r\nnet_io_recv_multishot_ends:%llu\r\n"
-                    "net_io_recv_multishot_enobufs:%llu\r\nnet_io_recv_multishot_holds:%llu\r\n"
-                    "net_io_recv_multishot_held:%llu\r\nnet_io_recv_multishot_held_hwm:%llu\r\n"
-                    "net_io_recv_multishot_cancels:%llu\r\n",
-                    threads, static_cast<unsigned long long>(total.arms),
-                    static_cast<unsigned long long>(total.rearms),
-                    static_cast<unsigned long long>(total.completions),
-                    static_cast<unsigned long long>(total.bytes),
-                    static_cast<unsigned long long>(total.ends),
-                    static_cast<unsigned long long>(total.enobufs),
-                    static_cast<unsigned long long>(total.holds),
-                    static_cast<unsigned long long>(total.held),
-                    static_cast<unsigned long long>(total.held_hwm),
-                    static_cast<unsigned long long>(total.cancels));
+            appendf(
+                body,
+                "net_io_recv_multishot_threads:%u\r\nnet_io_recv_multishot_arms:%llu\r\n"
+                "net_io_recv_multishot_rearms:%llu\r\nnet_io_recv_multishot_completions:%llu\r\n"
+                "net_io_recv_multishot_bytes:%llu\r\nnet_io_recv_multishot_ends:%llu\r\n"
+                "net_io_recv_multishot_enobufs:%llu\r\nnet_io_recv_multishot_holds:%llu\r\n"
+                "net_io_recv_multishot_held:%llu\r\nnet_io_recv_multishot_held_hwm:%llu\r\n"
+                "net_io_recv_multishot_cancels:%llu\r\n",
+                threads, static_cast<unsigned long long>(total.arms),
+                static_cast<unsigned long long>(total.rearms),
+                static_cast<unsigned long long>(total.completions),
+                static_cast<unsigned long long>(total.bytes),
+                static_cast<unsigned long long>(total.ends),
+                static_cast<unsigned long long>(total.enobufs),
+                static_cast<unsigned long long>(total.holds),
+                static_cast<unsigned long long>(total.held),
+                static_cast<unsigned long long>(total.held_hwm),
+                static_cast<unsigned long long>(total.cancels));
             for (uint32_t t = 0; t < n; ++t) {
                 const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
                 if (!s.enabled) continue;
@@ -4123,53 +4185,63 @@ void cmd_info(Shard&, Op& op) {
                         static_cast<unsigned long long>(s.held_hwm),
                         static_cast<unsigned long long>(s.cancels));
             }
-            // Adaptive switching: connections moving between multishot and single-shot receive.
-            // Zero unless a thread runs the adaptive receive; rows only for those threads.
-            uint32_t adaptive_threads = 0;
-            uint64_t to_single = 0, to_multishot = 0, single_recvs = 0;
-            for (uint32_t t = 0; t < n; ++t) {
-                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
-                adaptive_threads += s.adaptive ? 1u : 0u;
-                to_single += s.to_single;
-                to_multishot += s.to_multishot;
-                single_recvs += s.single_recvs;
-            }
-            appendf(body,
-                    "net_io_recv_adaptive_threads:%u\r\nnet_io_recv_adaptive_to_single:%llu\r\n"
-                    "net_io_recv_adaptive_to_multishot:%llu\r\n"
-                    "net_io_recv_adaptive_single_recvs:%llu\r\n",
-                    adaptive_threads, static_cast<unsigned long long>(to_single),
-                    static_cast<unsigned long long>(to_multishot),
-                    static_cast<unsigned long long>(single_recvs));
-            for (uint32_t t = 0; t < n; ++t) {
-                const RecvMultishotSnapshot s = recv_multishot_snapshot(t);
-                if (!s.adaptive) continue;
-                appendf(body,
-                        "recv_adaptive_thread_%u:to_single=%llu,to_multishot=%llu,"
-                        "single_recvs=%llu\r\n",
-                        t, static_cast<unsigned long long>(s.to_single),
-                        static_cast<unsigned long long>(s.to_multishot),
-                        static_cast<unsigned long long>(s.single_recvs));
-            }
         }
-        if (g_server) for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
-            appendf(body, "%s%s", recv_ring_report(t).c_str(), pass_requests_report(t).c_str());
-            const auto& idle = g_server->idle_stats(t);
-            const auto& sig = g_server->thread(t).sig();
-            appendf(body, "idle_thread_%u:parks=%llu,wakes_sent=%llu,wakes_recv=%llu,"
-                          "empty_passes=%llu,spin_passes=%llu,shortened=%llu\r\n",
-                    t, static_cast<unsigned long long>(idle.parks.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(sig.wakes_sent),
-                    static_cast<unsigned long long>(sig.wakes_recv),
-                    static_cast<unsigned long long>(idle.empty_passes.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(idle.spin_passes.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(idle.shortened.load(std::memory_order_relaxed)));
+        if (g_server)
+            for (uint32_t t = 0; t < g_server->nthreads(); ++t) {
+                appendf(body, "%s%s", recv_ring_report(t).c_str(), pass_requests_report(t).c_str());
+                const auto& idle = g_server->idle_stats(t);
+                const auto& sig = g_server->thread(t).sig();
+                appendf(body,
+                        "idle_thread_%u:parks=%llu,wakes_sent=%llu,wakes_recv=%llu,"
+                        "empty_passes=%llu,awake_passes=%llu,wake_ns=%llu\r\n",
+                        t,
+                        static_cast<unsigned long long>(idle.parks.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(sig.wakes_sent),
+                        static_cast<unsigned long long>(sig.wakes_recv),
+                        static_cast<unsigned long long>(
+                            idle.empty_passes.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(
+                            idle.spin_passes.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(
+                            idle.wake_ns.load(std::memory_order_relaxed)));
+                // How much multi-key work this worker has open, and what it may (atomic_admission.h).
+                const auto& io = g_server->thread(t);
+                const auto& window = io.atomic_admission_state();
+                const auto& patience = io.window_patience();
+                appendf(
+                    body,
+                    "multikey_window_thread_%u:limit_keys=%u,open_groups=%u,open_reads=%u,stalls=%llu,hung=%llu,"
+                    "took_us=%llu\r\n",
+                    t, g_server->window_climb().limit.load(std::memory_order_relaxed),
+                    window.active.load(std::memory_order_relaxed),
+                    window.reads.load(std::memory_order_relaxed),
+                    static_cast<unsigned long long>(
+                        window.window_stalls.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(io.window_hung()),
+                    static_cast<unsigned long long>(
+                        patience.took_ns.load(std::memory_order_relaxed) / 1000));
+            }
+        if (g_server) {
+            const auto& climb = g_server->window_climb();
+            appendf(
+                body,
+                "multikey_window:batches=%.2f,limit_keys=%u,raised=%llu,lowered=%llu,trying=%u,search_us=%llu\r\n",
+                climb.batches_now.load(std::memory_order_relaxed),
+                climb.limit.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(climb.raised.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(climb.lowered.load(std::memory_order_relaxed)),
+                climb.due_ns.load(std::memory_order_relaxed) != climb.never,
+                static_cast<unsigned long long>(climb.search_ns.load(std::memory_order_relaxed) / 1000));
         }
         for (unsigned i = 0; i < 1; ++i) {
             static constexpr const char* names[] = {"s1a_xread_cuts"};
             body += std::string(names[i]) + ":" +
-                std::to_string(g_server ? g_server->s1a_count(i) : 0) + "\r\n";
+                    std::to_string(g_server ? g_server->s1a_count(i) : 0) + "\r\n";
         }
+        body +=
+            "evicted_scripts:" +
+            std::to_string(minus_baseline(scripting.evicted_scripts, baseline.evicted_scripts)) +
+            "\r\n";
         const auto& f = atomic_flush_counters;
         body += "atomic_flush_units:" + std::to_string(f.units.load()) + "\r\n";
         body += "atomic_flush_range_reads:" + std::to_string(f.range_reads.load()) + "\r\n";
@@ -4179,31 +4251,15 @@ void cmd_info(Shard&, Op& op) {
         body += "atomic_flush_collapses:" + std::to_string(f.collapses.load()) + "\r\n";
         body += "atomic_flush_slow_collapses:" + std::to_string(f.slow_collapses.load()) + "\r\n";
         body += "atomic_flush_slow_work:" + std::to_string(f.slow_work.load()) + "\r\n";
-        for (unsigned i = 0; i < 12; ++i) {
-            const char* names[] = {"ex_weave_object_prefetches", "ex_weave_value_prefetches",
-                                   "ex_weave_batches", "ex_weave_tag_misses",
-                                   "ex_weave_write_prefetches", "ex_weave_fragments",
-                                   "ex_weave_fragment_keys", "ex_weave_gate_skips",
-                                   "ex_weave_batch_tasks", "ex_weave_keys",
-                                   "ex_weave_unit_tasks", "ex_weave_unit_keys"};
+        for (unsigned i = 0; i < 11; ++i) {
+            const char* names[] = {
+                "ex_weave_object_prefetches", "ex_weave_value_prefetches", "ex_weave_batches",
+                "ex_weave_tag_misses",        "ex_weave_write_prefetches", "ex_weave_fragments",
+                "ex_weave_fragment_keys",     "ex_weave_batch_tasks",      "ex_weave_keys",
+                "ex_weave_unit_tasks",        "ex_weave_unit_keys"};
             appendf(body, "%s:%llu\r\n", names[i],
                     static_cast<unsigned long long>(g_server ? g_server->ex_weave_total(i) : 0));
         }
-        uint64_t owners_on = 0, switches = 0, probes = 0;
-        if (g_server) for (uint32_t worker = 0; worker < g_server->nthreads(); ++worker) {
-            const auto& feedback = g_server->ex_weave_stats(worker).feedback;
-            owners_on += feedback[0].load(std::memory_order_relaxed) != 0;
-            switches += feedback[1].load(std::memory_order_relaxed) +
-                        feedback[2].load(std::memory_order_relaxed);
-            probes += feedback[3].load(std::memory_order_relaxed);
-        }
-        appendf(body, "ex_weave_owners_on:%llu\r\nex_weave_switches:%llu\r\nex_weave_probes:%llu\r\n",
-                static_cast<unsigned long long>(owners_on),
-                static_cast<unsigned long long>(switches),
-                static_cast<unsigned long long>(probes));
-        appendf(body, "ex_chain_prefetch_batches:%llu\r\nex_chain_prefetch_tasks:%llu\r\n",
-                static_cast<unsigned long long>(g_server ? g_server->ex_chain_total(false) : 0),
-                static_cast<unsigned long long>(g_server ? g_server->ex_chain_total(true) : 0));
         appendf(body, "script_waiters_peak:%llu\r\n",
                 static_cast<unsigned long long>(g_server ? g_server->script_waiters_peak() : 0));
         appendf(body, "script_stage_watch_tasks:%llu\r\n",
@@ -4247,53 +4303,18 @@ void cmd_info(Shard&, Op& op) {
                                                      "reply_retention_releases",
                                                      "tls_shutdown_drains",
                                                      "tls_forced_closes",
-                                                     "tls_empty_drain_guards"};
+                                                     "tls_empty_drain_guards",
+                                                     "atomic_group_claimed_writes",
+                                                     "exec_in_place",
+                                                     "exec_in_place_refused"};
         static_assert(std::size(txn_fields) == static_cast<unsigned>(TxnCounter::Count));
         for (unsigned i = 0; i < std::size(txn_fields); ++i)
             appendf(body, "%s:%llu\r\n", txn_fields[i],
                     static_cast<unsigned long long>(
                         g_server ? g_server->txn_counter(static_cast<TxnCounter>(i)) : 0));
-#if TOMO_SPLIT_BUILD  // FLIP maneuver counters (tomokv-split)
-        appendf(
-            body,
-            "flip_completed:%llu\r\nflip_refused:%llu\r\n"
-            "flip_clients_transferred:%llu\r\nflip_last_transfers:%llu\r\n"
-            "flip_conservation_checks:%llu\r\nflip_conservation_violations:%llu\r\n"
-            "flip_stale_stage_refusals:%llu\r\n",
-            static_cast<unsigned long long>(g_server ? g_server->flip_completed() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_refused() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_clients_transferred() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_last_transfers() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_conservation_checks() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_conservation_violations()
-                                                     : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_stale_stage_refusals() : 0));
-        for (unsigned kind = 0; kind < 3; ++kind) {
-            const char* name = kind == 0 ? "blocked" : kind == 1 ? "tls" : "output";
-            appendf(
-                body, "flip_skipped_%s:%llu\r\nflip_refused_%s:%llu\r\n", name,
-                static_cast<unsigned long long>(g_server ? g_server->flip_skipped_class(kind) : 0),
-                name,
-                static_cast<unsigned long long>(g_server ? g_server->flip_refused_class(kind) : 0));
-        }
-        appendf(
-            body, "flip_late_output:%llu\r\nflip_output_transferred:%llu\r\n",
-            static_cast<unsigned long long>(g_server ? g_server->flip_late_output() : 0),
-            static_cast<unsigned long long>(g_server ? g_server->flip_output_transferred() : 0));
-        appendf(body,
-                "flip_session_clients_transferred:%llu\r\n"
-                "flip_refused_s2:%llu\r\n"
-                "flip_refused_close:%llu\r\n",
-                static_cast<unsigned long long>(
-                    g_server ? g_server->flip_session_clients_transferred() : 0),
-                static_cast<unsigned long long>(g_server ? g_server->flip_refused_s2() : 0),
-                static_cast<unsigned long long>(g_server ? g_server->flip_refused_close() : 0));
-#else
-        // The FLIP counters are tomokv-split fields; the shared stage protocol's stale-sample
-        // counter (database boundaries) stays.
-        appendf(body, "flip_stale_stage_refusals:%llu\r\n",
-                static_cast<unsigned long long>(g_server ? g_server->flip_stale_stage_refusals() : 0));
-#endif
+        appendf(body, "boundary_stale_stage_refusals:%llu\r\n",
+                static_cast<unsigned long long>(g_server ? g_server->boundary_stale_stage_refusals()
+                                                         : 0));
         appendf(body,
                 "foreign_read_unsafe_refs:%llu\r\n"
                 "foreign_read_occupied_cells:%llu\r\n"
@@ -4330,10 +4351,7 @@ void cmd_info(Shard&, Op& op) {
                 "read_local_fallback_expired:%llu\r\n"
                 "read_local_fallback_seq_churn:%llu\r\n"
                 "read_local_fallback_generation:%llu\r\n"
-                "read_local_defer_lane_full:%llu\r\n"
-                "read_local_defer_quota:%llu\r\n"
-                "read_local_fallback_order_fence:%llu\r\n"
-                "read_local_order_fence_opens:%llu\r\n",
+                "read_local_defer_lane_full:%llu\r\n",
                 static_cast<unsigned long long>(read_local.hits),
                 static_cast<unsigned long long>(read_local.keyspace_hits),
                 static_cast<unsigned long long>(read_local.keyspace_misses),
@@ -4356,10 +4374,7 @@ void cmd_info(Shard&, Op& op) {
                 static_cast<unsigned long long>(read_local.fallback_expired),
                 static_cast<unsigned long long>(read_local.fallback_seq_churn),
                 static_cast<unsigned long long>(read_local.fallback_generation),
-                static_cast<unsigned long long>(read_local.defer_lane_full),
-                static_cast<unsigned long long>(read_local.defer_quota),
-                static_cast<unsigned long long>(read_local.fallback_order_fence),
-                static_cast<unsigned long long>(read_local.order_fence_opens));
+                static_cast<unsigned long long>(read_local.defer_lane_full));
         appendf(body,
                 "read_local_mget_local_hits:%llu\r\n"
                 "read_local_mget_fallbacks:%llu\r\n"
@@ -4398,17 +4413,11 @@ void cmd_info(Shard&, Op& op) {
     error_stats_info(body, want_stats, want_errors);
     if (info_section(op, "CPU")) info_stats_cpu_fields(body);
     if (info_section(op, "REPLICATION"))
-        appendf(body,
-                "# Replication\r\nrole:master\r\nconnected_slaves:0\r\n"
-                "master_failover_state:no-failover\r\nmaster_replid:%s\r\n"
-                "master_replid2:0000000000000000000000000000000000000000\r\n"
-                "master_repl_offset:0\r\nsecond_repl_offset:-1\r\n"
-                "repl_backlog_active:0\r\nrepl_backlog_size:1048576\r\n"
-                "repl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n",
-                info_run_id());
+        appendf(body, "# Replication\r\nrole:master\r\nmaster_replid:%s\r\n", info_run_id());
     if (want_commands) {
         body += "# Commandstats\r\n";
-        for (uint32_t id = 0; id < command_registry_size(); id++) {
+        for (uint32_t index = 0; index < command_registry_size(); index++) {
+            const uint32_t id = command_registry_at(index)->id;
             uint64_t calls = 0, rejected_calls = 0, failed_calls = 0;
             for (uint32_t t = 0; g_server && t < g_server->nthreads(); t++) {
                 calls += g_server->thread(t).command_calls(id);
@@ -4422,7 +4431,7 @@ void cmd_info(Shard&, Op& op) {
             if (id < baseline.failed_calls.size())
                 failed_calls = minus_baseline(failed_calls, baseline.failed_calls[id]);
             if (!calls && !rejected_calls && !failed_calls) continue;
-            const std::string name = lower_name(command_registry_at(id)->name);
+            const std::string name = lower_name(command_registry_at(index)->name);
             // Omit unmeasured timing and unimplemented failed_calls; never invent counters.
             appendf(body, "cmdstat_%s:calls=%llu,rejected_calls=%llu\r\n", name.c_str(),
                     static_cast<unsigned long long>(calls),
@@ -4433,7 +4442,7 @@ void cmd_info(Shard&, Op& op) {
         const bool enabled = g_server && g_server->latency_tracking();
         std::vector<double> percentiles;
         if (enabled) {
-            std::lock_guard lock(g_config_mu);
+            ConfigLock lock;
             percentiles = g_latency_percentiles_explicit ? g_latency_percentiles
                                                          : std::vector<double>{50, 99, 99.9};
         }
@@ -4442,74 +4451,43 @@ void cmd_info(Shard&, Op& op) {
     if (info_section(op, "CLUSTER")) body += "# Cluster\r\ncluster_enabled:0\r\n";
     if (want_keyspace) {
         body += "# Keyspace\r\n";
-        if (g_database_stats && g_server) {
+        if (g_server) {
+            const auto now = g_database_stats ? 0 : CommandClock::now();
             DatabaseMap::Read map(g_server->databases());
             for (uint32_t db = 0; db < g_server->cfg().databases; ++db) {
-                const auto& row = (*g_database_stats)[map[db]];
+                const auto physical = map[db];
+                DatabaseStats row{};
+                if (g_database_stats) {
+                    // Owner censuses already used the operation's pinned clock.
+                    row = (*g_database_stats)[physical];
+                } else {
+                    for (uint32_t i = 0; i < g_server->nshards(); ++i) {
+                        const auto part = g_server->shard(i).store().published_keyspace(physical);
+                        row.keys += part.keys;
+                        row.expires += part.expires;
+                        row.ttl += part.deadlines;
+                    }
+                    row.ttl -= static_cast<__int128>(now) * row.expires;
+                }
                 if (!row.keys) continue;
                 appendf(body, "db%u:keys=%llu,expires=%llu,avg_ttl=%llu,subexpiry=%llu\r\n", db,
                         static_cast<unsigned long long>(row.keys),
                         static_cast<unsigned long long>(row.expires),
-                        static_cast<unsigned long long>(row.expires ? row.ttl / row.expires : 0),
+                        static_cast<unsigned long long>(row.average_ttl()),
                         static_cast<unsigned long long>(row.subexpiry));
-            }
-        } else if (kSingleDatabase && g_server && keys) {
-            unsigned __int128 ttl_sum = 0;
-            const uint64_t now = now_realtime_ms();
-            for (uint32_t i = 0; i < g_server->nshards(); ++i) {
-                const Shard& shard = g_server->shard(static_cast<int32_t>(i));
-                const uint64_t deadline = shard.store().published_avg_deadline();
-                if (deadline > now)
-                    ttl_sum +=
-                        static_cast<unsigned __int128>(deadline - now) * shard.published_expires();
-            }
-            appendf(body, "db0:keys=%llu,expires=%llu,avg_ttl=%llu,subexpiry=0\r\n",
-                    static_cast<unsigned long long>(keys), static_cast<unsigned long long>(expires),
-                    static_cast<unsigned long long>(expires ? ttl_sum / expires : 0));
-        } else if (!kSingleDatabase && g_server) {
-            const uint64_t now = now_realtime_ms();
-            DatabaseMap::Read map(g_server->databases());
-            for (uint32_t db = 0; db < g_server->cfg().databases; ++db) {
-                uint64_t dbkeys = 0, dbexpires = 0;
-                unsigned __int128 ttl_sum = 0;
-                for (uint32_t i = 0; i < g_server->nshards(); ++i) {
-                    const Shard& shard = g_server->shard(static_cast<int32_t>(i));
-                    uint64_t count, expiring;
-                    if constexpr (kSingleDatabase) {
-                        count = shard.published_size();
-                        expiring = shard.published_expires();
-                    } else {
-                        const auto packed = shard.store().published_database_counts(map[db]);
-                        count = static_cast<uint32_t>(packed);
-                        expiring = packed >> 32;
-                    }
-                    dbkeys += count;
-                    dbexpires += expiring;
-                    const uint64_t deadline = shard.store().published_avg_deadline(map[db]);
-                    if (deadline > now)
-                        ttl_sum += static_cast<unsigned __int128>(deadline - now) * expiring;
-                }
-                if (!dbkeys) continue;
-                appendf(body, "db%u:keys=%llu,expires=%llu,avg_ttl=%llu,subexpiry=%llu\r\n", db,
-                        static_cast<unsigned long long>(dbkeys),
-                        static_cast<unsigned long long>(dbexpires),
-                        static_cast<unsigned long long>(dbexpires ? ttl_sum / dbexpires : 0), 0ULL);
             }
         }
     }
     if (g_server && info_section(op, "NAPI")) {
         body += "# NAPI\r\n";
-        appendf(body, "net_incoming_cpu:%u\r\nnet_busy_poll_us:%u\r\nnet_prefer_busy_poll:%u\r\n",
-                g_server->cfg().net_incoming_cpu, g_server->cfg().net_busy_poll_us,
-                g_server->cfg().net_prefer_busy_poll);
         napi_selector_info(body);
         for (uint32_t tid = 0; tid < g_server->nthreads(); ++tid)
             napi_info(body, tid, g_server->serves_clients(tid));
     }
 #if TOMO_HELD_INFO
     if (g_server && info_section(op, "HELD"))
-        r7::append_held_info(body, g_server->held_owners(), g_server->nthreads(),
-                             r7::held_fields, g_server->reorder_learning());
+        r7::append_held_info(body, g_server->held_owners(), g_server->nthreads(), r7::held_fields,
+                             g_server->reorder_learning());
 #endif
     if (g_server && info_section(op, "WRITEBACK")) g_server->wb_policy_info(body);
     if (g_server && info_section(op, "LB", false)) lbsignals_info_section(*g_server, body);
@@ -4538,9 +4516,11 @@ void cmd_dbsize(Shard&, Op& op) {
 // publish_size after clear: publications otherwise happen only at executor batch boundaries, so an
 // idle shard would advertise its pre-flush count forever (DBSIZE stuck at stale totals).
 void cmd_flush(Shard& sh, Op& op) {
-    const bool changed = sh.store().size() != 0;
     const bool flushdb = op.cmd_name().eq_icase("flushdb");
-    if (!kSingleDatabase && flushdb) {
+    const bool changed = sh.store().flush_removes(flushdb ? op.physical_db : -1);
+    if (op.argc() == 2 && op.arg(1).eq_icase("async") && !sh.store().flush_busy()) {
+        sh.store().detach_flush(flushdb ? op.physical_db : -1, false);
+    } else if (!kSingleDatabase && flushdb) {
         multidb_flush(sh, op.physical_db);
     } else if (sh.store().snapshot_active()) {
         // The scatter snapshot gate has serialized every frozen pre-image before this handler is
@@ -4573,41 +4553,53 @@ const char* object_type(const KvObj* obj) {
     return "none";
 }
 
-// Every elapsed key a SCAN step visits is deleted, as Redis's SCAN does (kScanExpiresVisited).
+// SCAN hides elapsed keys and deletes them when retirement credit is available.
+// COUNT is what it is in Redis: about that many keys EXAMINED per call, before MATCH and TYPE pick
+// among them. The visitor counts the keys of its database and ends the walk at the first home
+// boundary past COUNT (`full`, see FlatStore::scan), however many homes that takes: the tables of
+// the shards start with room for a thousand keys and keep their capacity through a flush, so
+// counting homes instead made a client ask thousands of times for a handful of keys.
 // STRICTFIX8: while the store has MVCC records (`versions`), a slot's key is reported only as the
 // command's read context resolves it, and TYPE tests that version (FlatStore::atomic_scan_visible);
 // scan_side_keys adds the visible keys that have no slot. Without records the walk is unchanged.
 struct ScanCommandVisitor {
     static constexpr bool kExpiresVisited = true;
     const Op& op;
-    const Slice& type;
+    uint32_t type_arg;
     const Slice& match;
     std::vector<Slice>& keys;
     FlatStore* versions = nullptr;
+    uint64_t& examined;
+    uint64_t wanted;
+    // No MATCH and MATCH * list every name, the empty one too: the matcher is not asked.
+    const bool all = command_glob_all(match);
+    bool full() const { return examined >= wanted; }
     void operator()(KvObj* obj) const {
         if (obj->key_namespace() != op.physical_db) return;
+        ++examined;
         const KvObj* visible = obj;
         if (__builtin_expect(versions != nullptr, false) &&
             !(visible = versions->atomic_scan_visible(obj)))
             return;
-        if (type.n && !eq_icase(type, object_type(visible))) return;
-        if (command_glob_match(match, obj->key())) keys.push_back(obj->key());
+        if (type_arg && !eq_icase(op.arg(type_arg), object_type(visible))) return;
+        if (all || command_glob_match(match, obj->key())) keys.push_back(obj->key());
     }
 };
 
 // STRICTFIX8: the record-only keys of the step that walked [from, to): see
 // FlatStore::atomic_scan_side_keys. Cold: only while the store has records.
 [[gnu::noinline]] void scan_side_keys(FlatStore& store, const Op& op, uint64_t from, uint64_t to,
-                                      const Slice& type, const Slice& match,
+                                      uint32_t type_arg, const Slice& match,
                                       std::vector<Slice>& keys) {
+    const bool all = command_glob_all(match);
     store.atomic_scan_side_keys(from, to, [&](Slice key) {
         if (key.ns != op.physical_db) return;
-        if (type.n) {
+        if (type_arg) {
             const KvObj* visible =
                 store.atomic_resolve(FlatStore::hash_key(key), key, store.atomic_read_epoch());
-            if (!visible || !eq_icase(type, object_type(visible))) return;
+            if (!visible || !eq_icase(op.arg(type_arg), object_type(visible))) return;
         }
-        if (command_glob_match(match, key)) keys.push_back(key);
+        if (all || command_glob_match(match, key)) keys.push_back(key);
     });
 }
 
@@ -4619,13 +4611,19 @@ bool long_yield_scan_step(Shard& sh, Op& op, ScanYieldState& state) {
     std::vector<Slice> keys;
     keys.reserve(std::min<uint32_t>(std::min(count, state.limit), 1024));
     const Slice match(state.match.data(), state.match.size());
-    const Slice type(state.type.data(), state.type.size());
     FlatStore* versions = sh.store().atomic_has_records() ? &sh.store() : nullptr;
-    const uint64_t inner = sh.store().scan(walk.position, count,
-                                          ScanCommandVisitor{op, type, match, keys, versions}, true,
-                                          state.progress, state.limit);
+    // One slice: `limit` homes and ten times as many slots, the pair of bounds that the learned
+    // size of a slice is measured under. Nothing bounds the homes of the whole call: the slices
+    // do, in time, and the end of the shard's table does.
+    uint64_t slice[2]{};
+    const uint64_t inner = sh.store().scan_database(
+        op.physical_db, walk.position, state.limit,
+        ScanCommandVisitor{op, state.type_arg, match, keys, versions, state.examined, count}, true,
+        slice);
+    state.progress[0] += slice[0];
+    state.progress[1] += slice[1];
     if (__builtin_expect(versions != nullptr, false))
-        scan_side_keys(sh.store(), op, walk.position, inner, type, match, keys);
+        scan_side_keys(sh.store(), op, walk.position, inner, state.type_arg, match, keys);
     // Copy before another owner task can replace, expire or delete these objects.
     for (Slice key : keys) state.keys.emplace_back(key.p, key.n);
     state.cursor = walk.next(inner, g_server->nshards());
@@ -4634,10 +4632,10 @@ bool long_yield_scan_step(Shard& sh, Op& op, ScanYieldState& state) {
     // huge COUNT. End only at a complete, client-valid sub-step cursor. Without
     // mutations this limit cannot fire: a shard traversal emits each live key once.
     const bool bounded = state.keys.size() > state.key_limit;
-    if (bounded) g_server->long_yield_scan_stats(g_server->worker_of_shard(sh.id())).bounded.fetch_add(
-        1, std::memory_order_relaxed);
-    return !inner || state.progress[0] >= count ||
-           state.progress[1] >= uint64_t(count) * 10 || bounded;
+    if (bounded)
+        g_server->long_yield_scan_stats(g_server->worker_of_shard(sh.id()))
+            .bounded.fetch_add(1, std::memory_order_relaxed);
+    return !inner || state.examined >= count || bounded;
 }
 void long_yield_scan_reply(Op& op, const ScanYieldState& state) {
     char cursor[24];
@@ -4667,7 +4665,8 @@ void cmd_scan(Shard& sh, Op& op) {
         reply_err(op.sink(), "ERR invalid cursor");
         return;
     }
-    Slice match("*", 1), type;
+    Slice match("*", 1);
+    uint32_t type_arg = 0;
     uint32_t count = 10;
     for (uint32_t i = 2; i < op.argc();) {
         if (eq_icase(op.arg(i), "MATCH") && i + 1 < op.argc()) {
@@ -4696,7 +4695,7 @@ void cmd_scan(Shard& sh, Op& op) {
                                                               : static_cast<uint32_t>(parsed);
             i += 2;
         } else if (eq_icase(op.arg(i), "TYPE") && i + 1 < op.argc()) {
-            type = op.arg(i + 1);
+            type_arg = i + 1;
             i += 2;
         } else if (eq_icase(op.arg(i), "NOVALUES")) {
             reply_err(op.sink(), "ERR NOVALUES option can only be used in HSCAN");
@@ -4707,13 +4706,28 @@ void cmd_scan(Shard& sh, Op& op) {
         }
     }
 
-    if (__builtin_expect(long_yield_hook.scan_op == &op &&
-                         count > long_yield_hook.scan_limit, false)) {
+    // Nothing of this database is in this shard, neither in its table nor as a record of a write
+    // in flight: its part of the walk is over, whatever capacity the table has.
+    if (!sh.store().owner_database_keys(op.physical_db) && !sh.store().atomic_has_records()) {
+        char cursor[24];
+        const uint32_t cursor_len = u64_to_dec(cursor, walk.next(0, g_server->nshards()));
+        auto sink = op.sink();
+        reply_array_header(sink, 2);
+        reply_bulk(sink, Slice(cursor, cursor_len));
+        reply_array_header(sink, 0);
+        return;
+    }
+
+    if (__builtin_expect(long_yield_hook.scan_op == &op && (long_yield_hook.scan_limit == 1 ||
+                                                            count > long_yield_hook.scan_limit),
+                         false)) {
         ScanYieldState state;
-        state.cursor = outer; state.remaining = count; state.limit = long_yield_hook.scan_limit;
+        state.cursor = outer;
+        state.remaining = count;
+        state.limit = long_yield_hook.scan_limit;
         state.key_limit = sh.store().size();
         state.match.assign(match.p, match.n);
-        state.type.assign(type.p ? type.p : "", type.n);
+        state.type_arg = type_arg;
         long_yield_hook.scan_start(long_yield_hook.context, sh, op, std::move(state));
         return;
     }
@@ -4722,9 +4736,32 @@ void cmd_scan(Shard& sh, Op& op) {
     keys.reserve(std::min<uint32_t>(count, 1024));
     FlatStore* versions = sh.store().atomic_has_records() ? &sh.store() : nullptr;
     const uint64_t from = inner;
-    inner = sh.store().scan(inner, count, ScanCommandVisitor{op, type, match, keys, versions});
+    // This call is one uninterrupted step (a child of EXEC, or the strict engine, whose scans do
+    // not pause). Its work needs a bound of its own, and it is Redis's: ten homes for every key
+    // asked for, then the page goes out as it is.
+    uint64_t examined = 0;
+    const uint32_t homes = count > UINT32_MAX / 10 ? UINT32_MAX : count * 10;
+#if TOMO_STRICT_BUILD
+    // The strict engine runs SCAN as a unit of a strict read, and an owner never holds such a unit: it cannot go
+    // on in slices as in the default engine, where the branch above takes it. With a COUNT of the whole
+    // keyspace it walked its shard in one step (CMDDATA2.8). Keep the strict keyspace bound
+    // (slice_target.h, Pace) in addition to the limit on homes.
+    slices::Pace pace(slices::Scan);
+    for (uint64_t left = homes;;) {
+        const uint64_t n = pace.slice(left);
+        inner = sh.store().scan_database(
+            op.physical_db, inner, static_cast<uint32_t>(n),
+            ScanCommandVisitor{op, type_arg, match, keys, versions, examined, count});
+        left -= n;
+        if (!inner || !left || examined >= count || !pace.more(n)) break;
+    }
+#else
+    inner = sh.store().scan_database(
+        op.physical_db, inner, homes,
+        ScanCommandVisitor{op, type_arg, match, keys, versions, examined, count});
+#endif
     if (__builtin_expect(versions != nullptr, false))
-        scan_side_keys(sh.store(), op, from, inner, type, match, keys);
+        scan_side_keys(sh.store(), op, from, inner, type_arg, match, keys);
     const uint64_t next = walk.next(inner, g_server->nshards());
 
     char cursor[24];
@@ -4740,22 +4777,17 @@ void cmd_transaction_control(Shard&, Op& op) {
     reply_err(op.sink(), "ERR internal transaction routing error");
 }
 
-#if TOMO_SPLIT_BUILD
-static constexpr uint32_t kFlipRowFlags = CmdFlags::FlipAsync;
-static constexpr auto kFlipRowHandler = cmd_flip;
-#else
-// tomokv keeps FLIP a known command (same name, arity and ACL categories) that replies with the
-// tomokv-split refusal; the FlipAsync IO arm and the report handler are compiled out.
-static constexpr uint32_t kFlipRowFlags = 0;
-static constexpr auto kFlipRowHandler = cmd_flip_unavailable;
-#endif
 static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     // name       min max flags                                                    handler        first last step
     {"PING", 1, 2, CmdFlags::ConnLocal, cmd_ping, 0, 0, 0},
     {"ACL", 2, -1, CmdFlags::ConnLocal, cmd_acl, 0, 0, 0},
-    {"SAVE", 1, 1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_save, 0, 0, 0},
-    {"BGSAVE", 1, -1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_bgsave, 0, 0, 0},
-    {"BGREWRITEAOF", 1, 1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_bgrewriteaof, 0, 0, 0},
+    // A save can start on the stack of its parse pass and wait there for every unit in flight.
+    {"SAVE", 1, 1, CmdFlags::ConnLocal | CmdFlags::OrderedLocal | CmdFlags::Admin, cmd_save, 0, 0,
+     0},
+    {"BGSAVE", 1, -1, CmdFlags::ConnLocal | CmdFlags::OrderedLocal | CmdFlags::Admin, cmd_bgsave, 0,
+     0, 0},
+    {"BGREWRITEAOF", 1, 1, CmdFlags::ConnLocal | CmdFlags::OrderedLocal | CmdFlags::Admin,
+     cmd_bgrewriteaof, 0, 0, 0},
     {"LASTSAVE", 1, 1, CmdFlags::ConnLocal | CmdFlags::Admin, cmd_lastsave, 0, 0, 0},
     {"ECHO", 2, 2, CmdFlags::ConnLocal, cmd_echo, 0, 0, 0},
     {"AUTH", 2, 3, CmdFlags::ConnLocal | CmdFlags::AclExempt, cmd_auth, 0, 0, 0},
@@ -4783,24 +4815,22 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"CONFIG", 2, -1, CmdFlags::Admin | CmdFlags::ConfigRoute, cmd_config, 0, 0, 0},
     {"DEBUG", 2, -1, CmdFlags::Admin | CmdFlags::ConfigRoute | CmdFlags::DebugSleep, cmd_debug, 0,
      0, 0},
-    {"FLIP", 1, 3,
-     CmdFlags::Write | CmdFlags::Admin | CmdFlags::ConnLocal | CmdFlags::OrderedLocal |
-         CmdFlags::NoScript | CmdFlags::NoMulti | CmdFlags::NoAsyncLoading | kFlipRowFlags,
-     kFlipRowHandler, 0, 0, 0},
     {"INFO", 1, -1, CmdFlags::ConfigRoute | CmdFlags::Admin, cmd_info, 0, 0, 0},
     {"SELECT", 2, 2, CmdFlags::ConnLocal, cmd_select, 0, 0, 0},
     {"MOVE", 3, 3, CmdFlags::Write | CmdFlags::MultiShard, cmd_xshard_only, 1, 1, 1},
     {"SWAPDB", 3, 3, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards,
      cmd_transaction_control, 0, 0, 0},
     {"DBSIZE", 1, 2, CmdFlags::Admin | CmdFlags::ConfigRoute, cmd_dbsize, 0, 0, 0},
-    {"FLUSHALL", 1, 2, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0, 0},
-    {"FLUSHDB", 1, 2, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0, 0},
+    {"FLUSHALL", 1, -1, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0,
+     0},
+    {"FLUSHDB", 1, -1, CmdFlags::Write | CmdFlags::Admin | CmdFlags::AllShards, cmd_flush, 0, 0, 0},
     {"RANDOMKEY", 1, 1, CmdFlags::Readonly | CmdFlags::AllShards, cmd_xshard_only, 0, 0, 0},
-    {"SCAN", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible | CmdFlags::CursorShard, cmd_scan, 0, 0, 0},
+    {"SCAN", 2, -1, CmdFlags::Readonly | CmdFlags::YieldEligible | CmdFlags::CursorShard, cmd_scan,
+     0, 0, 0},
     {"KEYS", 2, 2, CmdFlags::Readonly | CmdFlags::Admin | CmdFlags::MultiShard, cmd_xshard_only, 0,
      0, 0},
-    {"SORT", 2, -1, CmdFlags::Write | CmdFlags::DenyOom | CmdFlags::MultiShard, cmd_xshard_only, 1,
-     1, 1},
+    {"SORT", 2, -1, CmdFlags::Write | CmdFlags::Pausable | CmdFlags::DenyOom | CmdFlags::MultiShard,
+     cmd_xshard_only, 1, 1, 1},
     {"MULTI", 1, 1, CmdFlags::ConnLocal | CmdFlags::Transaction, cmd_transaction_control, 0, 0, 0},
     {"EXEC", 1, 1, CmdFlags::ConnLocal | CmdFlags::Transaction, cmd_transaction_control, 0, 0, 0},
     {"DISCARD", 1, 1, CmdFlags::ConnLocal | CmdFlags::Transaction, cmd_transaction_control, 0, 0,
@@ -4846,15 +4876,6 @@ DebugSleepResult debug_sleep_prepare(Server& server, Client& client, Op& op, uin
     }
     delay_us = static_cast<uint64_t>(micros);
     return DebugSleepResult::Deferred;
-}
-
-void cmd_flip_unavailable(Shard&, Op& op) {
-#if TOMO_SPLIT_BUILD
-    reply_err(op.sink(), "ERR FLIP is unavailable with --thread-mode 1s: threads are fused");
-#else
-    reply_err(op.sink(), "ERR FLIP is unavailable: tomokv is fused (1s) only; split mode (2s) and "
-                         "FLIP live in the tomokv-split test build");
-#endif
 }
 
 bool debug_command_allowed(const Server& server, const Client* client) {
@@ -4949,6 +4970,11 @@ void command_config_snapshot(std::vector<std::pair<std::string, std::string>>& o
         // capability has no boot directive and must never enter that file.
         if (!std::strcmp(item.name, "zc-min-read-local")) continue;
         out.emplace_back(item.name, item.value);
+        // Redis's GET spelling collapses all ordinary classes to A, losing
+        // the independent new-key bit. Snapshot both under this same lock.
+        if (item.kind == ConfigKind::NotifyFlags && g_server &&
+            (g_server->configured_notify_events() & NOTIFY_NEW) && item.value.starts_with('A'))
+            out.back().second.push_back('n');
     }
 }
 
@@ -4962,13 +4988,15 @@ void command_config_resetstat() {
     error_stats_reset();
     latency_tracking_reset();
     query_limit_disconnections.store(0, std::memory_order_relaxed);
+    output_limit::storage.closes.store(0, std::memory_order_relaxed);
     // Capture the CURRENT aggregate rather than writing zeros into per-shard/per-thread counters
     // that only their owner may write. INFO subtracts this baseline. The reads here are the same
     // cross-thread reads INFO already performs on every call, so no new sharing is introduced.
     StatBaseline baseline;
     collect_stat_totals(baseline);
     info_stats_reset(baseline.total_ops,
-                     accounted_memory_bytes(baseline.object_bytes, baseline.keys),
+                     accounted_memory_bytes(baseline.object_bytes, baseline.keys,
+                                            g_server ? g_server->pressure_totals().extra() : 0),
                      baseline.net_input_bytes, baseline.net_output_bytes);
     std::lock_guard<std::mutex> lock(g_stat_baseline_mu);
     g_stat_baseline = baseline;
@@ -5007,6 +5035,91 @@ bool command_client_slowlog_identity(uint64_t id, std::string& addr, std::string
     return false;
 }
 
+// Included by t_server.cc. Only the IO owner reads private allocations.
+// g_client_meta_mu protects the published balances, exemption, global
+// selection and ownership edge. No foreign Client or container is inspected.
+void command_client_storage(Client& c, uint64_t storage, bool eligible) {
+    ClientMeta* m = client_meta(&c);
+    if (!m || !m->budget) return;
+    m->io_storage = storage;
+    const auto bytes = client_allocation(c, *m);
+    const bool closing = m->disconnected || c.closing();
+    const uint64_t lent = output_limit::shortage.watched() ? c.lent_bytes() : m->balance.lent;
+    if (m->balance.bytes == bytes && m->balance.lent == lent && m->balance.closing == closing &&
+        m->eligible == eligible)
+        return;
+    std::lock_guard lock(g_client_meta_mu);
+    m->eligible = eligible;
+    m->budget->publish(m->balance, bytes, c.ifid_thread(), closing, lent);
+}
+
+// The arena belongs to the issuing IO from checkout until abandonment or
+// retirement. Deferred MVCC pins and pooled storage are then server-owned.
+bool command_client_arena(uint64_t id, Client* client, uint64_t bytes, bool acquire) {
+    if (!id) return false;
+    if (!client) {
+        const auto it = g_client_meta.find(id);
+        if (it == g_client_meta.end() || !it->second.client) return false;
+        client = it->second.client;
+    }
+    if (acquire)
+        client->charge_arena(bytes);
+    else
+        client->release_arena(bytes);
+    return true;
+}
+
+// First select by published size. The winning IO refreshes its candidate
+// outside the lock, then only claims it if it is still the global maximum.
+// IDs break ties without comparing pointers. A second owner sees the
+// projected release immediately, even while kernel references delay close.
+ClientVictim command_client_victim(Server& server, uint32_t io, Client* confirm) {
+    std::lock_guard lock(g_client_meta_mu);
+    if (server.signal_shutdown_pending() ||
+        server.shutting_down().load(std::memory_order_acquire)) {
+        output_limit::shortage.chosen.store(output_limit::Shortage::kNobody,
+                                            std::memory_order_relaxed);
+        return {};
+    }
+    auto& budget = server.client_budget;
+    return budget.choose<Client>(
+        [&](auto&& one) {
+            for (auto* catalog : g_client_catalogs) {
+                if (!catalog) continue;
+                for (auto& [id, m] : *catalog)
+                    if (m.budget == &budget) one(id, m.balance, m.eligible, m.client);
+            }
+        },
+        io, confirm);
+}
+
+ClientBudget<kMaxThreads>::Report command_client_report(Server& server, uint32_t io,
+                                                        uint64_t round) {
+    std::lock_guard lock(g_client_meta_mu);
+    return server.client_budget.report(io, round);
+}
+
+void command_client_settle(Server& server, uint64_t round, uint64_t can_give) {
+    std::lock_guard lock(g_client_meta_mu);
+    server.client_budget.settle(round, can_give);
+}
+// Two figures change together, so nobody may choose a client between the two.
+void command_client_returned(uint64_t promised) {
+    std::lock_guard lock(g_client_meta_mu);
+    output_limit::shortage.returned(promised);
+}
+
+// The catalog node is detached and no further source failure is possible.
+// Publish both subtotals and the release store in the same critical section.
+void command_client_budget_move(void* opaque, Client& c, uint32_t destination) {
+    auto& m = static_cast<ClientMigrationCatalog*>(opaque)->node.mapped();
+    std::lock_guard lock(g_client_meta_mu);
+    if (m.budget)
+        m.budget->publish(m.balance, m.balance.bytes, destination, m.balance.closing,
+                          m.balance.lent);
+    c.set_ifid_thread(destination);
+}
+
 void command_client_connected(Client* client, const char* addr, const char* laddr, bool unix_socket,
                               uint64_t now_ms) {
     if (!client) return;
@@ -5021,7 +5134,15 @@ void command_client_connected(Client* client, const char* addr, const char* ladd
     // are read back by whichever IO thread runs SLOWLOG GET. The recorder keeps its own sharded
     // id -> (addr, name) directory; connection lifecycle is the only writer.
     slowlog_note_client(client->id(), meta.addr.c_str());
-    g_client_meta[client->id()] = std::move(meta);
+    auto& record = g_client_meta[client->id()];
+    client_balance_forget(record);
+    record = std::move(meta);
+    record.client = client;
+    if (g_server) {
+        record.budget = &g_server->client_budget;
+        record.budget->publish(record.balance, client_allocation(*client, record),
+                               client->ifid_thread(), false);
+    }
     g_connected_clients.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -5030,7 +5151,11 @@ void command_client_closing(Client* client) {
     ClientMeta* meta = client_meta(client);
     if (!meta || meta->disconnected) return;
     meta->disconnected = true;
-    if (!g_connected_clients.fetch_sub(1, std::memory_order_relaxed)) std::abort();
+    if (meta->budget) {
+        std::lock_guard lock(g_client_meta_mu);
+        meta->budget->publish(meta->balance, meta->balance.bytes, meta->balance.owner, true);
+    }
+    (void)tomokv_accounting::take_off(g_connected_clients, 1, "connected clients");
 }
 
 void command_client_disconnected(Client* client) {
@@ -5039,12 +5164,13 @@ void command_client_disconnected(Client* client) {
     register_client_catalog();
     std::lock_guard<std::mutex> lock(g_client_meta_mu);
     slowlog_forget_client(client->id());
+    if (auto* m = client_meta(client)) client_balance_forget(*m);
     g_client_meta.erase(client->id());
 }
 
 void* command_client_migration_extract(Client* client) {
     if (!client) return nullptr;
-    // AT4.12: a connection leaving its IO leaves that IO's script FIFO (a no-op for a connection
+    // A connection leaving its IO leaves that IO's script FIFO (a no-op for a connection
     // that never queued). finish_client_transfer calls this on the source IO, before the commit
     // hands the connection to its destination, so no other thread can close it while queued.
     // Out of line here, the IO templates keep their PRE bodies.
@@ -5070,7 +5196,10 @@ bool command_client_migration_install(void* opaque) {
 }
 
 void command_client_migration_discard(void* opaque) {
-    delete static_cast<ClientMigrationCatalog*>(opaque);
+    std::unique_ptr<ClientMigrationCatalog> catalog(static_cast<ClientMigrationCatalog*>(opaque));
+    if (!catalog || catalog->node.empty()) return;
+    std::lock_guard lock(g_client_meta_mu);
+    client_balance_forget(catalog->node.mapped());
 }
 
 bool command_client_migration_reserve(uint32_t extra) {
@@ -5086,23 +5215,22 @@ bool command_client_migration_reserve(uint32_t extra) {
 
 // Cold process-wide directory. CLIENT UNBLOCK and CLIENT TRACKING REDIRECT need to name a
 // connection owned by ANOTHER io thread; the per-owner catalog above deliberately cannot. The
-// mutex is taken at accept/close, by those two cold commands, and by stale notification delivery
-// after migration -- never on an ordinary command or reply path.
+// mutex is taken at accept/close, by those two cold commands, and by a delivery to a redirect
+// target -- never on an ordinary command or reply path. It names the IO that has the connection
+// installed: the new owner of a moved one enters itself, after everything that belongs to it.
 std::mutex g_client_dir_mu;
-std::unordered_map<uint64_t, Client*> g_client_dir;
+std::unordered_map<uint64_t, uint32_t> g_client_dir;
 
 void command_client_directory_add(Client* client, uint32_t io) {
     if (!client) return;
     std::lock_guard<std::mutex> lock(g_client_dir_mu);
     if (client->ifid_thread() != io) std::abort();
-    g_client_dir[client->id()] = client;
+    g_client_dir[client->id()] = io;
 }
 
 void command_client_directory_move(uint64_t id, uint32_t io) {
     std::lock_guard<std::mutex> lock(g_client_dir_mu);
-    auto found = g_client_dir.find(id);
-    if (found == g_client_dir.end() || !found->second || found->second->ifid_thread() != io)
-        std::abort();
+    g_client_dir.at(id) = io;
 }
 
 void command_client_directory_remove(uint64_t id) {
@@ -5114,12 +5242,7 @@ bool command_client_directory_find(uint64_t id, uint32_t& io) {
     std::lock_guard<std::mutex> lock(g_client_dir_mu);
     auto found = g_client_dir.find(id);
     if (found == g_client_dir.end()) return false;
-    Client* client = found->second;
-    if (!client) return false;
-    // Do not trust a captured registry value at the correctness edge.  The acquire load is the
-    // documented single-owner publication and remains safe while the directory lock prevents
-    // concurrent close from removing and eventually freeing this pointer.
-    io = client->ifid_thread();
+    io = found->second;
     return true;
 }
 
@@ -5143,7 +5266,7 @@ std::string command_client_info_line(const Client& client, uint64_t now_ms) {
 
 bool command_client_filter_match(const Client& client, const PubSubEvent& event, uint64_t now_ms) {
     const ClientMeta* meta = client_meta(&client);
-    if (!meta || client.dead() || client.closing()) return false;
+    if (!meta || client.dead()) return false;  // the caller decides about closing clients
     if (event.client_skipme && client.id() == event.caller_id) return false;
     if ((event.client_filter_mask & ClientFilterId) && client.id() != event.client_id) return false;
     if (event.client_filter_mask & ClientFilterIdList) {
@@ -5159,7 +5282,9 @@ bool command_client_filter_match(const Client& client, const PubSubEvent& event,
         event.client_user != acl_username(client.acl_user_idx()))
         return false;
     if (event.client_filter_mask & ClientFilterMaxAge) {
-        const uint64_t age = now_ms >= meta->created_ms ? (now_ms - meta->created_ms) / 1000 : 0;
+        // Redis compares two whole-second clocks, not a rounded difference.
+        const uint64_t age =
+            now_ms >= meta->created_ms ? now_ms / 1000 - meta->created_ms / 1000 : 0;
         if (age < event.client_max_age) return false;
     }
     if (event.client_filter_mask & ClientFilterType) {
@@ -5208,10 +5333,13 @@ bool command_client_set_info(Client* client, Slice option, Slice value) {
 }
 
 void command_client_set_no_evict(Client* client, bool enabled) {
-    // Metadata only. There is no consumer by design: Redis's NO-EVICT gates client output-buffer
-    // eviction, while TomoKV implements only key eviction. Keeping the bit lets CLIENT INFO/LIST
-    // round-trip the accepted Redis surface without falsely coupling it to FlatStore eviction.
-    if (ClientMeta* meta = client_meta(client)) meta->no_evict = enabled;
+    if (ClientMeta* meta = client_meta(client)) {
+        std::lock_guard lock(g_client_meta_mu);
+        if (meta->budget)
+            meta->budget->exempt(meta->balance, enabled);
+        else
+            meta->balance.exempt = enabled;
+    }
 }
 
 void command_client_set_no_touch(Client* client, bool enabled) {
@@ -5230,6 +5358,8 @@ void command_client_note_command(Client* client, Op& op, const CommandSpec* spec
     const auto* child = op.argc() > 1 ? command_metadata_subcommand(*spec, op.arg(1)) : nullptr;
     meta->last_command = child ? child : command_metadata_for(*spec);
     meta->last_command_id = client->rob().dispatch_id();
+    // Both the container gate and CLIENT PAUSE run before advance_parse.
+    meta->last_command_bytes = client->frame_size();
 }
 
 std::string command_client_addr(const Client* client) {
@@ -5237,11 +5367,16 @@ std::string command_client_addr(const Client* client) {
     return meta ? meta->addr : std::string("unknown:0");
 }
 
-void command_client_set_tracking_view(Client* client, bool on, int64_t redirect) {
+void command_client_set_tracking_view(Client* client, int64_t redirect, bool bcast, bool broken) {
     ClientMeta* meta = client_meta(client);
     if (!meta) return;
-    meta->tracking = on;
     meta->tracking_redirect = redirect;
+    meta->tracking_bcast = bcast;
+    meta->tracking_broken = broken;
+}
+
+void command_client_set_monitor(Client* client, bool enabled) {
+    if (ClientMeta* meta = client_meta(client)) meta->monitor = enabled;
 }
 
 void command_client_reset_meta(Client* client) {
@@ -5250,16 +5385,20 @@ void command_client_reset_meta(Client* client) {
     std::lock_guard<std::mutex> lock(g_client_meta_mu);
     meta->name.clear();
     // Library identity describes the connection across RESET (Redis 7.4).
-    meta->no_evict = false;
+    if (meta->budget) meta->budget->exempt(meta->balance, false);
     meta->no_touch = false;
-    meta->tracking = false;
+    meta->monitor = false;
+    meta->tracking_bcast = false;
+    meta->tracking_broken = false;
     meta->tracking_redirect = -1;
     slowlog_note_client_name(client->id(), "", 0);
 }
 
-bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker, uint64_t connection_id) {
+bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker, uint64_t connection_id,
+                                Client* client) {
     if (op.spec->flags & CmdFlags::SubcmdRoute) return command_prepare_subcmd_route(server, op);
-    if (op.spec->flags & CmdFlags::ScriptRoute) return command_prepare_script_route(server, op);
+    if (op.spec->flags & CmdFlags::ScriptRoute)
+        return command_prepare_script_route(server, op, client, worker);
     if (op.spec->flags & CmdFlags::StreamRoute) {
         if (op.local_xshard()) return true;
         reply_err(op.sink(), "ERR internal XREAD local routing error");
@@ -5275,15 +5414,13 @@ bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker, uint64_
         if (worker == UINT32_MAX) worker = g_thread ? g_thread->id() : 0;
         auto& stats = server.scan_spread_stats(worker);
         stats.walks.fetch_add(1, std::memory_order_relaxed);
-        // Thread mode is fixed by boot configuration. Split executors retain
-        // legacy starts; already-tagged continuations bypass this start-only gate.
-        if (server.thread_mode() == ThreadMode::Fused) {
+        {
             // Accepted connections already have unique monotonic IDs. Reuse them;
             // do not introduce a process-wide walk counter. Ownerless unit callers
             // use the per-producer rotating sequence instead.
-            const uint32_t start = connection_id
-                ? uint32_t((connection_id - 1) % server.nshards())
-                : scan_spread_start(stats.sequence++, worker, server.nshards());
+            const uint32_t start =
+                connection_id ? uint32_t((connection_id - 1) % server.nshards())
+                              : scan_spread_start(stats.sequence++, worker, server.nshards());
             cursor = ScanCursor{start, start, 0, true}.encode();
             stats.spread.fetch_add(1, std::memory_order_relaxed);
             stats.starts[start].fetch_add(1, std::memory_order_relaxed);
@@ -5295,11 +5432,14 @@ bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker, uint64_
     return true;
 }
 
+bool command_flush_options_valid(const Op& op) {
+    return op.argc() == 1 ||
+           (op.argc() == 2 && (eq_icase(op.arg(1), "ASYNC") || eq_icase(op.arg(1), "SYNC")));
+}
+
 bool command_validate_all_shards(Op& op) {
     if (op.cmd_name().eq_icase("swapdb")) return g_server && multidb_validate_swap(*g_server, op);
-    if (op.argc() == 1) return true;
-    if (op.argc() == 2 && (eq_icase(op.arg(1), "ASYNC") || eq_icase(op.arg(1), "SYNC")))
-        return true;
+    if (command_flush_options_valid(op)) return true;
     reply_syntax(op.sink());
     return false;
 }
@@ -5308,7 +5448,7 @@ bool command_config_routes_all_shards(Op& op, bool execution_boundary) {
 #if TOMO_STRICT_BUILD
     if (op.cmd_name().eq_icase("dbsize") && op.argc() == 1) return true;
 #endif
-    // The conditional-scatter route: CONFIG SET fans out; DBSIZE NOW (owner request 2026-08-25)
+    // The conditional-scatter route: CONFIG SET fans out; DBSIZE NOW
     // is the exact-on-demand variant -- each owner counts its own store at execution time, so the
     // reply reflects everything already dispatched ahead of it on every shard, with none of the
     // batch-boundary publication lag the plain DBSIZE reads.
@@ -5336,6 +5476,87 @@ bool command_validate_config_set(Op& op) {
     return collect_config_updates(op, updates);
 }
 
+// `CONFIG SET zc-min 0` on each owner, after it has stopped lending. A loan that is out comes
+// back when its reply is sent or its connection closes, and that is up to a client: nothing waits
+// for it, least of all the command (it once did not answer while any client left a reply with a
+// loan unread). Storage that nothing uses goes now. What still serves a loan stays, and the next
+// `CONFIG SET zc-min 0` that finds every owner without loans frees it (INFO zc_draining until then).
+static void command_config_loans_settle(Shard& sh, const Op& op) {
+    ConfigLock lock;
+    if (loan_control.drain != &op) return;
+    if (!sh.store().drain_borrow_storage()) ++loan_control.lent;
+    if (--loan_control.remaining) return;
+    loan_control.drain = nullptr;
+    bool unused = !loan_control.lent;
+    for (unsigned t = 0; unused && t < g_server->nthreads(); ++t)
+        unused = !g_server->thread(t).releases_pending();
+    if (unused)
+        for (unsigned t = 0; t < g_server->nthreads(); ++t)
+            g_server->thread(t).install_release_mapping({});
+    loan_control.kept = !unused;
+}
+
+bool command_config_set_part(Shard& sh, Op& op, bool child) {
+    // EXEC owns an open group itself. Its child must take the ordinary
+    // rendezvous verdict and can never wait for that group to finish.
+    if (!config_step(sh, op, !child, !child)) return false;
+    command_config_loans_settle(sh, op);
+    return true;
+}
+
+bool auth_parse_hello(const Op& op, HelloCall& call, std::string& error) {
+    uint32_t next = 1;
+    call.has_version = op.argc() >= 2;
+    if (call.has_version) {
+        if (!cfg_parse_integer(op.arg(next++), call.version)) {
+            error = "ERR Protocol version is not an integer or out of range";
+            return false;
+        }
+        if (call.version < 2 || call.version > 3) {
+            error = "NOPROTO unsupported protocol version";
+            return false;
+        }
+    }
+    while (next < op.argc()) {
+        const Slice option = op.arg(next);
+        if (eq_icase(option, "auth") && next + 2 < op.argc()) {
+            call.username = op.arg(next + 1);
+            call.password = op.arg(next + 2);
+            call.has_auth = true;
+            next += 3;
+        } else if (eq_icase(option, "setname") && next + 1 < op.argc()) {
+            call.client_name = op.arg(next + 1);
+            if (!valid_client_text(call.client_name)) {
+                error = "ERR Client names cannot contain spaces, newlines or special characters.";
+                return false;
+            }
+            call.has_name = true;
+            next += 2;
+        } else {
+            error = "ERR Syntax error in HELLO option '";
+            error.append(option.p, option.n);
+            error.push_back('\'');
+            return false;
+        }
+    }
+    return true;
+}
+
+void command_config_set_users(const Op& op) {
+    if (op.argc() < 4 || !op.arg(1).eq_icase("set")) return;
+    if (op.reply.size() && op.reply.data()[0] == '-') return;
+    {
+        ConfigLock lock;  // on all shards, the error comes when the reply is put together
+        for (const auto& result : g_config_apply_results)
+            if (result.op == &op && !result.error.empty()) return;
+    }
+    for (uint32_t i = 2; i + 1 < op.argc(); i += 2) {
+        if (op.arg(i).eq_icase("requirepass")) auth_publish_requirepass(*g_server, op.arg(i + 1));
+        if (op.arg(i).eq_icase("acl-pubsub-default"))
+            acl_set_pubsub_default(op.arg(i + 1).eq_icase("allchannels"));
+    }
+}
+
 bool command_config_apply_reply(Op& op) {
     ConfigLock lock;
     for (auto it = g_config_apply_results.begin(); it != g_config_apply_results.end(); ++it) {
@@ -5358,12 +5579,7 @@ CommandTable server_command_table() { return {kTable, sizeof(kTable) / sizeof(kT
 
 }  // namespace tomo
 
-#if !TOMO_SPLIT_BUILD && !TOMO_STRICT_BUILD
-// splitout: the compiled-out FLIP debug dump was this unit's only use of
-// std::string::replace(size_type, size_type, const char*, size_type), a libstdc++ COMDAT that the
-// executable exports. The linked strict engine's INFO helpers still use it, so keep the default
-// engine its owner: the strict engine then adds no dynamic symbol (the strict6single layout
-// contract checked by tools/strict_engine_layout.py). Cold; no default path calls it.
+#if !TOMO_STRICT_BUILD
 template std::string& std::string::replace(std::string::size_type, std::string::size_type,
                                            const char*, std::string::size_type);
 #endif

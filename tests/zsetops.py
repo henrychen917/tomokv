@@ -142,7 +142,7 @@ def negative_zero_battery(c):
            "  R1 control: equal-score update leaves the stored sign alone")
 
     # NEGATIVE CONTROL: no other double is touched by the normalization. (Values whose canonical
-    # text is settled; the exponent-form divergence noted in NOTES-ZSETFIX.md is a separate,
+    # text is settled; the exponent-form divergence is a separate,
     # pre-existing reply_double question and is deliberately not pinned here.)
     for value in ("-0.015", "-1", "3.5", "-2.5", "0.1", "-inf", "inf"):
         make_zset(c, "nz:other", [(value, "m")], False)

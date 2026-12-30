@@ -8,12 +8,15 @@
 // SmallBuf: an owned, growable byte buffer used for replies and for anything that must outlive the
 //          read buffer.
 #pragma once
+#include "platform.h"
+#include "one_store.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <string_view>
 #include "database_variant.h"
+#include "../net/output_limit.h"
 
 namespace tomo {
 
@@ -24,7 +27,6 @@ inline constexpr size_t kInlineLiteralMax = 16;
 // No shared word and no change to any locked object layout.
 inline thread_local uint64_t reply_retention_releases = 0;
 inline thread_local uint64_t exec_retention_releases = 0;
-inline constexpr size_t kOutputRetain = 64 * 1024;
 
 // ---- key byte equality ------------------------------------------------------------------------
 // Key equality for FlatStore probes and other key-identity lookups. Inlining short comparisons
@@ -154,11 +156,13 @@ struct Slice {
     // insert_into_read_local and read_local_capture_in. Each site states its spill/inlining
     // rationale. key_mem_eq applies the same namespace/length identity before comparing bytes,
     // so both spellings answer identically.
+    // A copy of the slice and identity() load length and namespace together, often right behind this.
     void set_namespace(uint32_t value) {
 #if TOMO_SINGLE_DATABASE
         (void)value;
 #else
-        ns = value;
+        static_assert(offsetof(Slice, ns) == offsetof(Slice, n) + sizeof(n));
+        store_word(reinterpret_cast<char*>(this) + offsetof(Slice, n), uint64_t{value} << 32 | n);
 #endif
     }
     KeyIdentity identity() const {
@@ -170,7 +174,7 @@ struct Slice {
         return value;
 #endif
     }
-    bool key_eq(const Slice& o) const {
+    [[gnu::always_inline]] bool key_eq(const Slice& o) const {
         return identity() == o.identity() && bytes_equal(p, o.p, n);
     }
     bool key_mem_eq(const Slice& o) const {
@@ -196,26 +200,39 @@ struct Slice {
 // serializes writes and length changes. Direct-reply writers may fill reserved bytes before the
 // sender commits them through its completion protocol; this class supplies no atomic publication.
 // Inline must be positive. reserve/advance and commit_raw require caller-maintained bounds, and
-// append requires non-overlapping source storage. Allocation failure and size overflow are not
-// handled here; growth can invalidate borrowed pointers. clear retains capacity for reuse.
-template <size_t Inline>
+// append requires non-overlapping source storage. A failed reservation returns null and latches
+// failure until clear. The prefix remains owned but must never be sent as a complete frame.
+template <size_t Inline, bool Output = false>
 class SmallBuf {
     friend class IdleBuffers;
 
 public:
     SmallBuf() : data_(inline_), cap_(Inline) {}
     ~SmallBuf() {
-        if (data_ != inline_) std::free(data_);
+        if (data_ != inline_) release_heap();
     }
     SmallBuf(const SmallBuf&) = delete;
     SmallBuf& operator=(const SmallBuf&) = delete;
 
     char* data() { return data_; }
     const char* data() const { return data_; }
-    size_t size() const { return len_; }
-    bool empty() const { return len_ == 0; }
+    // No legal allocation exceeds PTRDIFF_MAX. Keep the failure bit out of the byte count
+    // and let even a short later reservation take the failed slow path.
+    static constexpr size_t kFailed = size_t(PTRDIFF_MAX) + 1;
+    static_assert(Inline && Inline < kFailed);
+    bool failed() const { return len_ & kFailed; }
+    void fail() { len_ |= kFailed; }
+    size_t size() const { return len_ & ~kFailed; }
+    bool empty() const { return size() == 0; }
     void clear() { len_ = 0; }  // keeps the allocation for reuse
-    size_t cap() const { return cap_; }
+    // ClientBudget may sample the spill capacity on IO while its worker
+    // grows it. Only this number crosses threads before Done, never data_.
+    size_t cap() const {
+        if constexpr (Output)
+            return cap_.load(std::memory_order_relaxed);
+        else
+            return cap_;
+    }
 
     // Advance len_ over n bytes already written past it; capacity must cover them, with no grow.
     // During operation only the connection's IO thread calls this, at in-order retire: direct
@@ -229,21 +246,35 @@ public:
     // an unusually large reply, so one big reply does not permanently inflate every ring slot.
     void shrink_to_inline() {
         if (data_ != inline_) {
-            std::free(data_);
+            release_heap();
             data_ = inline_;
-            cap_ = Inline;
+            if constexpr (Output)
+                cap_.store(Inline, std::memory_order_relaxed);
+            else
+                cap_ = Inline;
         }
         len_ = 0;
     }
 
-    // WbEngine stages completed replies with conn.fill_buf().append(op.reply.data(),
-    // op.reply.size()). A whole reply can be five bytes for +OK or value length plus RESP framing
+    // Called only after a queue has accepted ownership. No outstanding send
+    // can point into this worker-owned spill.
+    void disown_heap()
+        requires Output
+    {
+        if (data_ == inline_) std::abort();
+        data_ = inline_;
+        cap_.store(Inline, std::memory_order_relaxed);
+        len_ = 0;
+    }
+
+    // A whole reply can be five bytes for +OK or value length plus RESP framing
     // for GET; it is not bounded by bytes_copy's short-copy ceiling. Keep the library copy here
     // so large replies do not pay that helper's length tests.
     void append(const char* src, size_t n) {
-        if (len_ + n > cap_) grow(len_ + n);
-        std::memcpy(data_ + len_, src, n);
-        len_ += n;
+        if (char* p = reserve(n)) {
+            if (n) std::memcpy(p, src, n);
+            advance(n);
+        }
     }
     void append(std::string_view s) { append(s.data(), s.size()); }
     void append(Slice s) { append(s.p, s.n); }
@@ -254,41 +285,71 @@ public:
     void append(const char (&lit)[N]) {
         static_assert(N >= 1, "append() takes a string literal");
         if constexpr (N - 1 <= kInlineLiteralMax) {
-            if (len_ + (N - 1) > cap_) grow(len_ + (N - 1));
-            __builtin_memcpy(data_ + len_, lit, N - 1);
-            len_ += N - 1;
+            if (char* p = reserve(N - 1)) {
+                __builtin_memcpy(p, lit, N - 1);
+                advance(N - 1);
+            }
         } else {
             append(static_cast<const char*>(lit), N - 1);
         }
     }
     void push_back(char c) {
-        if (len_ + 1 > cap_) grow(len_ + 1);
-        data_[len_++] = c;
+        if (char* p = reserve(1)) {
+            *p = c;
+            advance(1);
+        }
     }
 
     // Reserve n writable bytes and return the cursor; caller commits with advance(). Lets a RESP
     // integer be formatted straight into the buffer instead of via a temporary.
-    char* reserve(size_t n) {
-        if (len_ + n > cap_) grow(len_ + n);
+    char* reserve(size_t n, size_t ceiling = 0) {
+        size_t need;
+        if (__builtin_add_overflow(len_, n, &need) || need > cap()) [[unlikely]] {
+            if (need < len_ || need >= kFailed || !grow(need, ceiling)) {
+                fail();
+                return nullptr;
+            }
+        }
         return data_ + len_;
     }
     void advance(size_t n) { len_ += n; }
+    // Room for n more bytes in one piece, if it can be had now. A long reply then never copies what it
+    // already has, which would be one long step; the memory is touched as it fills. Never a failure.
+    void expect(size_t n) {
+        size_t need;
+        if (!__builtin_add_overflow(len_, n, &need) && need > cap() && need < kFailed)
+            grow(need, need);
+    }
 
 private:
+    void release_heap() {
+        if constexpr (Output)
+            output_limit::free_block(data_, cap());
+        else
+            std::free(data_);
+    }
+
     // Keep allocation/copy/free register pressure out of the ordinary append.
     // The integrated IO body otherwise outlines even its already-sized copies.
-    [[gnu::cold, gnu::noinline]] void grow(size_t need) {
-        size_t ncap = cap_ * 2;
-        while (ncap < need) ncap *= 2;
-        char* nd = static_cast<char*>(std::malloc(ncap));
+    [[gnu::cold, gnu::noinline]] bool grow(size_t need, size_t ceiling) {
+        size_t ncap = cap();
+        while (ncap < need) ncap = ncap > PTRDIFF_MAX / 2 ? need : ncap * 2;
+        if (ceiling && ceiling >= need) ncap = std::min(ncap, ceiling);
+        char* nd =
+            static_cast<char*>(Output ? output_limit::allocate(ncap, true) : std::malloc(ncap));
+        if (!nd) return false;
         std::memcpy(nd, data_, len_);
-        if (data_ != inline_) std::free(data_);
+        if (data_ != inline_) release_heap();
         data_ = nd;
-        cap_ = ncap;
+        if constexpr (Output)
+            cap_.store(ncap, std::memory_order_relaxed);
+        else
+            cap_ = ncap;
+        return true;
     }
     char* data_;
     size_t len_ = 0;
-    size_t cap_;
+    std::conditional_t<Output, std::atomic<size_t>, size_t> cap_;
     char inline_[Inline];
 };
 

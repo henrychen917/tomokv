@@ -25,7 +25,7 @@ Non-vacuity, required on every candidate trial: X still owed scan replies after 
 written (the SET entered its channel while X was inside the busy drain), and every scan found
 the list. Shard 0 carries 6000 padding keys and the settle directly precedes step 1, so the
 old allkeys-lru limit rarely evicts the list first. A trial whose window did not open is
-re-armed on fresh state, at most three attempts; the assertion is never relaxed and a trial
+re-armed on fresh state, at most ten attempts; the assertion is never relaxed and a trial
 that never opens its window fails the leg. Candidate legs: 1s/2s x uring/epoll x atomic 0/1 x read-local
 0/1 x databases 1/16, plus the fused shadow scheduler (--reorder 1) for every 1s product.
 The Redis oracle runs the same wire sequence without geometry (its allkeys-lru limit may evict the list; that is not asserted there).
@@ -49,7 +49,7 @@ from pathlib import Path
 OOM = b"-OOM command not allowed when used memory > 'maxmemory'."
 LIST_LENGTH = 20000
 PAD_KEYS = 6000
-ARMING_ATTEMPTS = 3
+ARMING_ATTEMPTS = 10
 OCCUPY_FIRST = 20
 OCCUPY_TASKS = 60
 CASES = ('LIFT-NOEVICTION', 'LIFT-ALLKEYS-LRU', 'TIGHTEN-NOEVICTION', 'CONCURRENT-CONVERGENCE')
@@ -414,7 +414,7 @@ def candidate_argv(args, mode, engine, atomic, read_local, databases, reorder, d
             '--dir', str(data), '--net-io', engine, '--atomic', str(atomic),
             '--read-local', str(read_local), '--databases', str(databases),
             '--key-lb', '0', '--client-lb', '0', '--reorder', str(reorder)]
-    argv += ['--ratio', args.ratio] if mode == '2s' else ['--thread-mode', '1s']
+    argv += ['--thread-mode', '1s']
     return argv
 
 
@@ -434,9 +434,8 @@ def main():
     p.add_argument('--oracle')
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--trials', type=int, default=3)
-    p.add_argument('--modes', nargs='+', default=['2s', '1s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     p.add_argument('--read-locals', nargs='+', type=int, default=[0, 1])

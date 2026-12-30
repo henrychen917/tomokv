@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     require(argc == 2, "1s|2s");
     const bool fused = std::strcmp(argv[1], "1s") == 0;
     ThreadCtx owner;
-    owner.init(1, fused ? Role::Ifid : Role::Ex, 2, 0, 0);
+    owner.init(1, Role::Ifid, 2, 0);
     require(owner.init_task_inbox_local_fused(), "inbox allocation");
     if (fused) owner.bind_fused_executor_hooks(&owner, nullptr, nullptr);
     Task task{nullptr, 193, 7, nullptr};

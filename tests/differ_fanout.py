@@ -17,8 +17,8 @@ import sys
 from _differ_history import allocate, default_history, failing_seeds, permanent_seeds, write_json
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTS = ('split-0', 'split-1', 'armed-0', 'armed-1', 'equivalence')
-LABELS = {'split': 'Redis 7.4 differential matrix',
+PARTS = ('owner-0', 'owner-1', 'armed-0', 'armed-1', 'equivalence')
+LABELS = {'owner': 'Redis 7.4 differential matrix (unarmed fused, both atomic modes)',
           'armed': 'Redis 7.4 differential matrix (armed fused + read-local)'}
 
 
@@ -53,8 +53,8 @@ def expected_legs(plan, part):
     require(part in PARTS, 'unknown differential part')
     if part == 'equivalence':
         return []
-    mode, atomic = part.split('-')
-    names = [name for name in plan['suites'] if mode != 'armed' or name != 'sort']
+    _, atomic = part.split('-')
+    names = plan['suites']
     rows = [(suite, int(atomic), seed, 0) for seed in plan['manifest']['seeds'] for suite in names]
     if atomic == '1':
         rows += [('multi', 1, 19, rep) for rep in range(1, plan['repeats'] + 1)]
@@ -106,7 +106,7 @@ def check_matrix(plan, part, directory):
 def check_equivalence(plan, directory):
     # The actual runner must return every named cell, reached and compared. An exit0 summary is
     # insufficient: a deleted loop iteration or stale successful prefix cannot satisfy this fold.
-    from mode_equivalence import CELLS, command_stream
+    from fused_equivalence import CELLS, command_stream
     count = 0
     for seed in plan['equivalence_seeds']:
         folder = directory / f'mode-equivalence-{seed}'
@@ -137,7 +137,7 @@ def finish(plan, part, directory, failures, passed):
 
 
 def fold(plan, group, run_directory):
-    selected = [f'{group}-0', f'{group}-1'] + (['equivalence'] if group == 'split' else [])
+    selected = [f'{group}-0', f'{group}-1'] + (['equivalence'] if group == 'owner' else [])
     starts, ends, total = [], [], 0
     for part in selected:
         directory = run_directory / 'jobs' / ('differ-' + part)
@@ -170,7 +170,7 @@ def failed_span(group, run_directory):
     Every child must have finalized both artifacts; missing timing remains an explicit
     infrastructure failure, never an invented successful row or an incomplete wall span.
     """
-    selected = [f'{group}-0', f'{group}-1'] + (['equivalence'] if group == 'split' else [])
+    selected = [f'{group}-0', f'{group}-1'] + (['equivalence'] if group == 'owner' else [])
     starts, ends, timed_out = [], [], False
     for part in selected:
         directory = run_directory / 'jobs' / ('differ-' + part)

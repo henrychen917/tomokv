@@ -54,20 +54,22 @@ int main(int argc, char** argv) {
     const bool check = argc == 2 && std::string(argv[1]) == "--check";
     need(command_registry_init(false), "registry");
     Counter counter;
-    double first[3]{};
-    std::puts("blocked_keys,LPUSH_instructions,XADD_instructions,BLPOP_registration_instructions");
+    double first[6]{};
+    std::puts(
+        "blocked_keys,LPUSH_instructions,XADD_instructions,BLPOP_registration_instructions,"
+        "LPUSH_that_has_nothing_for_n_clients_at_its_key,end_of_one_of_n_waits_at_a_key,"
+        "upkeep_after_a_new_key");
     for (unsigned n : {1u, 100u, 10000u}) {
         Config cfg;
         cfg.databases = 1;
         cfg.shards = 16;
-        cfg.even_ifid = 6;
-        cfg.even_ex = 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.key_lb = cfg.client_lb = 0;
         Server server;
         need(server.prepare_boot(cfg) && server.init(cfg), "16 shards, split 6:2");
         command_bind_server(&server);
         Shard& shard = server.shard(0);
-        shard.set_cached_now_ms(now_realtime_ms(), 0);
+        shard.set_cached_now_ms(now_realtime_ms());
         ThreadCtx self;
         Ring ring;
         blocking_bind_executor(&server, &self, &ring);
@@ -97,7 +99,7 @@ int main(int argc, char** argv) {
             blocking_state_release(s);
         }
         constexpr unsigned repeats = 64;
-        double counts[3]{};
+        double counts[6]{};
         for (unsigned kind = 0; kind < 2; ++kind) {
             const std::string target = key();
             std::vector<std::unique_ptr<Request>> commands;
@@ -123,11 +125,56 @@ int main(int argc, char** argv) {
                     })) /
                     repeats;
         for (auto* s : registrations) blocking_state_release(s);
-        std::printf("%u,%.2f,%.2f,%.2f\n", n, counts[0], counts[1], counts[2]);
-        for (unsigned k = 0; k < 3; ++k) {
+        // n clients at one key. They wait for a sorted set, and a list element comes: the push asks
+        // one of them. Then one in the middle gives up, and its owner finds it by its name.
+        const std::string crowd = key();
+        auto waiting = [&](BlockingKind kind) {
+            auto* s = state();
+            s->kind = kind;
+            s->keys[0].key = crowd;
+            s->keys[0].hash = FlatStore::hash_key(Slice(crowd));
+            need(registry->add(shard, *s, 0), "crowd");
+            return s;
+        };
+        auto upkeep = [&] {
+            uint64_t steps = 0;
+            while (registry->visit_one(shard, self, ring)) ++steps;
+            return steps;
+        };
+        std::vector<BlockingState*> clients;
+        for (unsigned i = 0; i < n + 1; ++i) clients.push_back(waiting(BlockingKind::Bzpopmin));
+        std::vector<std::unique_ptr<Request>> pushes;
+        for (unsigned i = 0; i < repeats; ++i)
+            pushes.push_back(
+                std::make_unique<Request>(std::vector<std::string>{"LPUSH", crowd, "v"}));
+        counts[3] = double(counter.count([&] {
+                        for (auto& r : pushes) r->op.spec->handler(shard, r->op);
+                    })) /
+                    repeats;
+        for (auto& r : pushes)
+            need(r->op.reply.size() && r->op.reply.data()[0] == ':', "push reply");
+        (void)upkeep();
+        Client client(-1);
+        auto* leaver = clients[n / 2];
+        leaver->phase.store(BlockingPhase::Finished);
+        counts[4] = double(counter.count([&] {
+            blocking_release_queues(server, client, *leaver);
+            (void)upkeep();
+        }));
+        need(leaver->refs.load() == 1, "the ended wait has left its key");
+        Request fresh({"LPUSH", key(), "v"});
+        counts[5] = double(counter.count([&] {
+            fresh.op.spec->handler(shard, fresh.op);
+            (void)upkeep();
+        }));
+        for (auto* s : clients) blocking_state_release(s);
+        std::printf("%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n", n, counts[0], counts[1], counts[2],
+                    counts[3], counts[4], counts[5]);
+        for (unsigned k = 0; k < 6; ++k) {
             if (n == 1) first[k] = counts[k];
             if (check)
-                need(counts[k] < first[k] * 4, "unrelated blocked keys must not cause linear work");
+                need(counts[k] < first[k] * 4,
+                     "waiting clients that get nothing must not cause linear work");
         }
         blocking_bind_executor(nullptr, nullptr, nullptr);
     }

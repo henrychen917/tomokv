@@ -131,7 +131,7 @@ expect(client.command("GET", "debug:offline-load-canary"), None,
 expect(client.command("CONFIG", "GET", "appendonly"),
        [b"appendonly", b"no"], "DEBUG LOADAOF keeps appendonly disabled")
 expect(client.command("DEBUG", "JMAP"),
-       "ERR unknown subcommand or wrong number of arguments for 'debug' command",
+       "ERR unknown subcommand or wrong number of arguments for 'JMAP'. Try DEBUG HELP.",
        "DEBUG JMAP intentionally absent")
 
 # DEBUG SHARDS preserves input order and reports the live owner, not a sid-derived guess. This

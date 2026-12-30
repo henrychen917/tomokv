@@ -30,7 +30,6 @@ def replay(args, binary, mode, name, case):
             "--enable-debug-command", "yes"]
     if mode != "redis":
         argv += ["--thread-mode", mode, "--shards", "16", "--databases", "16", "--net-io", args.engine]
-        if mode == "2s": argv += ["--ratio", "6:2"]
     clients = {}
     transcript = []
     with (folder / "server.log").open("w") as log:
@@ -78,7 +77,7 @@ def projection(root, result):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, required=True)
-    p.add_argument("--oracle", type=Path, default=Path("/home/user/Projects/redis74/src/redis-server"))
+    p.add_argument("--oracle", type=Path, default=Path("/opt/redis74/src/redis-server"))
     p.add_argument("--cores", default="16-23")
     p.add_argument("--port", type=int, default=20400)
     p.add_argument("--engine", choices=("uring", "epoll"), default="uring")
@@ -91,7 +90,7 @@ def main():
     for root in args.root or ROOTS:
         name = next(k for k in source if k.endswith(root))
         results[root] = {}
-        for mode in ("redis", "2s", "1s"):
+        for mode in ("redis", "1s"):
             results[root][mode] = replay(args, args.oracle if mode == "redis" else args.binary,
                                          mode, root, source[name])
             if mode != "redis":

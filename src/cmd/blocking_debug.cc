@@ -1,7 +1,9 @@
 // Cold DEBUG parser for the blocked-XREAD schedule. No ordinary dispatch hooks.
 #include "../exec/op.h"
 #include "../net/resp.h"
+#include <algorithm>
 #include <atomic>
+#include <string>
 
 namespace tomo {
 
@@ -13,8 +15,12 @@ std::atomic<uint32_t> debug_xread_stage{0};
 // Argument: 0 releases, 1 arms registration, 2 advances to the last-Task hold.
 void debug_xread_registration_command(Op& op) {
     if (!op.arg(1).eq_icase("xread-registration-hold")) {
-        reply_err(op.sink(),
-                  "ERR unknown subcommand or wrong number of arguments for 'debug' command");
+        // The words of Redis's addReplySubcommandSyntaxError.
+        const Slice name = op.arg(1);
+        std::string message = "ERR unknown subcommand or wrong number of arguments for '";
+        message.append(name.p, std::min<size_t>(name.n, 128));
+        message += "'. Try DEBUG HELP.";
+        reply_err(op.sink(), message.c_str());
         return;
     }
     if (op.argc() == 2) {

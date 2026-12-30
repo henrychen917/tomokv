@@ -41,8 +41,8 @@ static int run() {
          "IPv6 wildcard skip counted");
     Config cfg;
     cfg.shards = 1;
-    cfg.even_ifid = cfg.even_ex = 1;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     char path[] = "build/fixpack-config-XXXXXX";
     int fd = mkstemp(path); need(fd >= 0, "temporary config"); close(fd);
     for (const char* directive : {"rename-command CONFIG \"\"\n", "loadmodule /missing/module.so arg\n"}) {
@@ -78,7 +78,7 @@ static int run() {
     command_bind_server(&server);
     g_ring_test_fail = -1;
     unsigned worker; const char* role;
-    need(!ring_reserve_boot(1, false, worker, role), "forced ring fallback");
+    need(!ring_reserve_boot(1, worker, role), "forced ring fallback");
     need(config_rewrite(error), "rewrite after fallback");
 #ifndef TOMO_FIXPACK_REWRITE_CONTROL
     need(config_rewrite_normalized_values() > 0, "rewrite normalization counted");
@@ -123,7 +123,7 @@ static int run() {
     const Slice key("s:embed256");
     const auto hash = FlatStore::hash_key(key);
     for (bool pressure : {false, true})
-        for (uint32_t n : {200u, 256u, 512u, 1024u, 1025u}) {
+        for (uint32_t n : {1u, 200u, 256u, 512u, 1024u, 1025u}) {
             store.clear();
             store.configure_maxmemory(pressure, 0, MaxmemoryPolicy::NoEviction, 5);
             // Match embedfit: retain pressure for representation selection while
@@ -133,6 +133,8 @@ static int run() {
             auto* direct = store.make_set_string(key, Slice(bytes));
             need(direct && store.insert(hash, direct) == FlatStore::InsertResult::Inserted, "direct SET");
             const auto encoding = direct->encoding();
+            if (n <= 1024) need(encoding == Enc::Raw, "inline replay control armed");
+            if (n > 1024) need(encoding == Enc::Extern, "external replay control armed");
             const auto accounted = store.accounted_bytes();
             store.clear();
             AofReplayPlan plan;
@@ -148,11 +150,18 @@ static int run() {
             snapshot_put_u64(record.data() + 24, uint64_t(-1));
             memcpy(record.data() + 40, key.p, key.n);
             memcpy(record.data() + 40 + key.n, bytes.data(), n);
+            const auto& stats = store.embed_fit_stats();
+            const auto embedded = stats.embed_free.load(), external = stats.extern_built.load();
             need(aof_load_shard(plan, server, server.shard(0), error), "replay record");
             auto* replayed = store.find(hash, key);
             need(replayed && replayed->encoding() == encoding && replayed->str_value() == Slice(bytes),
                  "replay encoding matches direct SET");
             need(store.accounted_bytes() == accounted, "replay accounting matches direct SET");
+            // E8 also calibrates the generic decoder. Only owner construction
+            // accounts the replayed allocation in this store.
+            need(stats.embed_free.load() == embedded + (encoding == Enc::Raw) &&
+                 stats.extern_built.load() == external + (encoding == Enc::Extern),
+                 "one owner string build on replay");
         }
     command_bind_server(nullptr);
     std::puts("fixpack: PASS");

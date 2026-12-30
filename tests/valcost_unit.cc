@@ -131,8 +131,10 @@ int main(int argc, char**) {
         require(FlatStoreRegressionTest::capturing_record(s, original), "partial serialization active");
         require(s.try_overwrite(h, key, Slice(b)) == R::NotPossible, "capturing snapshot falls back");
         require(original->str_value() == Slice(a), "snapshot preimage unchanged");
-        require(s.snapshot_prepare_write(h, key) == FlatStore::SnapshotWriteResult::Pending,
-                "write waits for active preimage");
+        // The write ends the record under way first. It is short, so that is one call.
+        require(s.snapshot_prepare_write(h, key) == FlatStore::SnapshotWriteResult::Ready &&
+                    !FlatStoreRegressionTest::capturing_record(s, original),
+                "a write completes the record that captures its object");
         std::string serialized;
         for (unsigned i = 0; i < 8 && s.snapshot_active(); ++i) {
             s.snapshot_progress(4096, 2048);

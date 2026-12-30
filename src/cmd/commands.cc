@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace tomo {
@@ -25,6 +26,7 @@ namespace {
 struct Registry {
     std::vector<CommandSpec> entries;
     std::vector<CommandSpec> notify_entries;
+    std::vector<uint8_t> reports_changes;  // by id, see command_reports_changes
     std::vector<CommandSpec> tls_entries;
     std::vector<CommandSpec> tls_notify_entries;
     std::vector<const CommandSpec*> slots;
@@ -35,9 +37,60 @@ struct Registry {
 
 Registry g_registry;
 
+CommandVerb command_verb_of(const char* name) {
+    static constexpr std::pair<const char*, CommandVerb> kVerbs[] = {
+        {"SUBSCRIBE", CommandVerb::Subscribe},
+        {"UNSUBSCRIBE", CommandVerb::Unsubscribe},
+        {"PSUBSCRIBE", CommandVerb::Psubscribe},
+        {"PUNSUBSCRIBE", CommandVerb::Punsubscribe},
+        {"SSUBSCRIBE", CommandVerb::Ssubscribe},
+        {"SUNSUBSCRIBE", CommandVerb::Sunsubscribe},
+        {"PUBLISH", CommandVerb::Publish},
+        {"SPUBLISH", CommandVerb::Spublish},
+        {"PUBSUB", CommandVerb::Pubsub},
+        {"CLIENT", CommandVerb::Client},
+        {"MONITOR", CommandVerb::Monitor},
+        {"EXEC", CommandVerb::Exec},
+        {"FLUSHALL", CommandVerb::FlushAll},
+        {"FLUSHDB", CommandVerb::FlushDb},
+        {"SWAPDB", CommandVerb::SwapDb},
+        {"XGROUP", CommandVerb::Xgroup},
+        {"FUNCTION", CommandVerb::Function},
+        {"SORT", CommandVerb::Sort},
+        {"SORT_RO", CommandVerb::SortRo},
+        {"DBSIZE", CommandVerb::Dbsize},
+        {"MULTI", CommandVerb::Multi},
+        {"DISCARD", CommandVerb::Discard},
+        {"WATCH", CommandVerb::Watch},
+        {"RESET", CommandVerb::Reset},
+        {"QUIT", CommandVerb::Quit},
+        {"PING", CommandVerb::Ping},
+        {"PFCOUNT", CommandVerb::Pfcount},
+    };
+    for (const auto& [known, verb] : kVerbs)
+        if (!std::strcmp(known, name)) return verb;
+    return CommandVerb::Other;
+}
+
+void classify_nature(CommandSpec& spec) {
+    spec.flags |= uint64_t(command_verb_of(spec.name)) << CmdFlags::VerbShift;
+    // tests/v13_command_nature.cc compares this list with the key specifications of Redis: every
+    // command that reads one key and overwrites another is either here or a named exception.
+    for (const char* name : {"BITOP", "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE", "ZUNIONSTORE",
+                             "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE", "SORT", "GEOSEARCHSTORE",
+                             "GEORADIUS", "GEORADIUSBYMEMBER", "PFMERGE"})
+        if (!std::strcmp(spec.name, name)) spec.flags |= CmdFlags::StoreResult;
+    for (const char* name :
+         {"RENAME", "RENAMENX", "MSETNX", "SMOVE", "LMOVE", "RPOPLPUSH", "BLMOVE", "BRPOPLPUSH"})
+        if (!std::strcmp(spec.name, name)) spec.flags |= CmdFlags::ReapsFirst;
+    for (const char* name : {"RENAME", "RENAMENX", "MOVE", "COPY"})
+        if (!std::strcmp(spec.name, name)) spec.flags |= CmdFlags::MovesKey;
+    for (const char* name : {"LMOVE", "RPOPLPUSH", "BLMOVE", "BRPOPLPUSH"})
+        if (!std::strcmp(spec.name, name)) spec.flags |= CmdFlags::MovesElement;
+}
+
 void classify_broad_route(CommandSpec& spec) {
-    if (spec.first_key == 0 &&
-        (!std::strcmp(spec.name, "PUBLISH") || !std::strcmp(spec.name, "SPUBLISH")))
+    if (spec.verb() == CommandVerb::Publish || spec.verb() == CommandVerb::Spublish)
         spec.flags |= CmdFlags::Publish;
     if (spec.flags & CmdFlags::StreamRoute) return;
     if (spec.first_key == 0) {
@@ -93,87 +146,6 @@ bool command_equal(Slice input, const char* canonical) {
     return true;
 }
 
-template <size_t N>
-bool command_name_in(const char* name, const char* const (&names)[N]) {
-    for (const char* candidate : names)
-        if (!std::strcmp(name, candidate)) return true;
-    return false;
-}
-
-// Owner scheduler class table. This runs once while copying the registry; execution reads only
-// the stamped metadata byte. Static means deliberately argv-independent: MGET is SmallMulti at
-// every arity, and a bounded LRANGE is still Long. That is the cost of constant policy lookup.
-CommandLengthClass command_length_class_for(const CommandSpec& spec, bool read_local_armed) {
-    static constexpr const char* kSmallMulti[] = {
-        "DEL",   "UNLINK",     "EXISTS",   "TOUCH",  "MGET",       "MSET",      "MSETNX",
-        "HMGET", "SMISMEMBER", "ZMSCORE",  "SMOVE",  "LMOVE",      "RPOPLPUSH", "BLPOP",
-        "BRPOP", "BZPOPMIN",   "BZPOPMAX", "BLMOVE", "BRPOPLPUSH",
-    };
-    static constexpr const char* kLong[] = {
-        "GETRANGE",
-        "SUBSTR",
-        "SETRANGE",
-        "BITFIELD",
-        "BITFIELD_RO",
-        "BITCOUNT",
-        "BITPOS",
-        "DUMP",
-        "RESTORE",
-        "RESTORE-ASKING",
-        "HGETALL",
-        "HKEYS",
-        "HVALS",
-        "HRANDFIELD",
-        "HSCAN",
-        "LINDEX",
-        "LINSERT",
-        "LRANGE",
-        "LREM",
-        "LSET",
-        "LPOS",
-        "LTRIM",
-        "SMEMBERS",
-        "SRANDMEMBER",
-        "SSCAN",
-        "ZRANGE",
-        "ZRANGEBYSCORE",
-        "ZREVRANGEBYSCORE",
-        "ZRANGEBYLEX",
-        "ZREVRANGEBYLEX",
-        "ZREVRANGE",
-        "ZRANDMEMBER",
-        "ZSCAN",
-        "ZREMRANGEBYRANK",
-        "ZREMRANGEBYSCORE",
-        "ZREMRANGEBYLEX",
-        "GEOSEARCH",
-        "XRANGE",
-        "XREVRANGE",
-        "XPENDING",
-        "XCLAIM",
-        "XAUTOCLAIM",
-        "XTRIM",
-        "SCAN",
-    };
-    CommandLengthClass length = CommandLengthClass::Point;
-    if (command_name_in(spec.name, kSmallMulti))
-        length = CommandLengthClass::SmallMulti;
-    else if ((spec.flags & CmdFlags::MultiShard) || command_name_in(spec.name, kLong))
-        length = CommandLengthClass::Long;
-
-    // Armed read-local raises write-side cost, most visibly because raw-string updates lose the
-    // try_overwrite path used by plain SET. Stamp that coarse boot-only cost into the existing
-    // two-bit class: Point -> SmallMulti, SmallMulti -> Long, and Long saturates at Long. The
-    // unarmed branch returns the historical assignment byte-for-byte.
-    if (read_local_armed && (spec.flags & CmdFlags::Write)) {
-        if (length == CommandLengthClass::Point)
-            length = CommandLengthClass::SmallMulti;
-        else
-            length = CommandLengthClass::Long;
-    }
-    return length;
-}
-
 }  // namespace
 
 HotCommandSpecs g_hot_command_specs;
@@ -184,14 +156,15 @@ bool command_hash_view_row_valid(const CommandSpec& row, uint64_t categories, bo
         if (!std::strcmp(category.name, "hash")) hash = category.bit;
         if (!std::strcmp(category.name, "write")) write = category.bit;
     }
-    // Generic key replacement/deletion uses the store's H1/H2/H3 hooks. This
+    // Generic key replacement/deletion uses the store's hash-view hooks. This
     // registry check covers commands that can mutate the hash value itself,
     // irrespective of which command family registered them.
     if (!(categories & hash) ||
         !((categories & write) || (row.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash))))
         return true;
     const CommandTable originals[] = {hash_command_table(), hash_ttl_command_table()};
-    const CommandTable wrapped[] = {hash_command_table_read_local(), hash_ttl_command_table_read_local()};
+    const CommandTable wrapped[] = {hash_command_table_read_local(),
+                                    hash_ttl_command_table_read_local()};
     for (unsigned family = 0; family < 2; ++family) {
         if (originals[family].size != wrapped[family].size) return false;
         for (size_t i = 0; i < originals[family].size; ++i) {
@@ -199,9 +172,11 @@ bool command_hash_view_row_valid(const CommandSpec& row, uint64_t categories, bo
             if (std::strcmp(plain.name, row.name)) continue;
             const auto& selected = wrapped[family].specs[i];
             if (std::strcmp(plain.name, selected.name) || plain.handler == selected.handler ||
-                plain.handler_notify == selected.handler_notify) return false;
+                plain.handler_notify == selected.handler_notify)
+                return false;
             const auto& expected = armed ? selected : plain;
-            return row.handler == expected.handler && row.handler_notify == expected.handler_notify &&
+            return row.handler == expected.handler &&
+                   row.handler_notify == expected.handler_notify &&
                    (row.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash)) ==
                        (expected.flags & (CmdFlags::Write | CmdFlags::ReadLocalHash));
         }
@@ -210,9 +185,7 @@ bool command_hash_view_row_valid(const CommandSpec& row, uint64_t categories, bo
 }
 
 bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_armed) {
-#if !TOMO_SPLIT_BUILD
     (void)fused_mode;  // fused is the only mode of the default build
-#endif
     if (g_registry.built) return true;
     CommandTable families[] = {
         string_command_table(),       hash_command_table(),        hash_ttl_command_table(),
@@ -224,7 +197,7 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
     };
     if (read_local_armed) {
         const CommandTable selected[] = {hash_command_table_read_local(),
-                                          hash_ttl_command_table_read_local()};
+                                         hash_ttl_command_table_read_local()};
         for (unsigned f = 0; f < 2; ++f) {
             const auto& original = families[f + 1];
             const auto& armed = selected[f];
@@ -233,17 +206,19 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
                 const auto& a = original.specs[i];
                 const auto& b = armed.specs[i];
                 if (std::strcmp(a.name, b.name) || a.min_arity != b.min_arity ||
-                    a.max_arity != b.max_arity || a.flags != (b.flags & ~uint64_t(CmdFlags::ReadLocalHash)) ||
+                    a.max_arity != b.max_arity ||
+                    a.flags != (b.flags & ~uint64_t(CmdFlags::ReadLocalHash)) ||
                     a.first_key != b.first_key || a.last_key != b.last_key ||
                     a.key_step != b.key_step || a.id != b.id ||
-                    (b.flags & CmdFlags::ReadLocalEligible)) std::abort();
+                    (b.flags & CmdFlags::ReadLocalEligible))
+                    std::abort();
             }
             families[f + 1] = armed;
         }
     }
     size_t total = 0;
     for (const CommandTable& family : families) total += family.size;
-    if (total > 255) {
+    if (total <= kReservedCommandId || total + 1 > 255) {
         std::fprintf(stderr, "command registry exceeds the reserved 255 ACL command bits\n");
         return false;
     }
@@ -267,16 +242,13 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
                 if (const auto* metadata = command_metadata_lookup(Slice(copy.name));
                     metadata && command_metadata_is_container(*metadata))
                     copy.flags |= CmdFlags::ClientCommandName;
-                copy.set_wb_class(wblat::classify(copy, command_length_class_for(copy, false)));
-                copy.set_length_class(
-                    static_cast<uint8_t>(command_length_class_for(copy, read_local_armed)));
-#if TOMO_SPLIT_BUILD  // the default build's FLIP row is already the unavailable handler
-                if (fused_mode && !std::strcmp(copy.name, "FLIP")) {
-                    copy.flags &= ~uint64_t(CmdFlags::FlipAsync);
-                    copy.handler = cmd_flip_unavailable;
-                    copy.handler_notify = cmd_flip_unavailable;
-                }
-#endif
+                else if (metadata &&
+                         (command_metadata_never_oom(*metadata) ||
+                          (copy.flags & CmdFlags::SnapshotWrite)))  // PFCOUNT keeps its count
+                    copy.flags |= CmdFlags::NeverOom;
+                // Only routing and mandatory progress survive registry construction.
+                // No command name or deployment option predicts service.
+                copy.set_wb_class(wblat::classify(copy));
                 const AclCommandCategoryDefinition* categories =
                     generated_acl_categories(copy.name);
                 if (!categories) {
@@ -288,6 +260,8 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
                     return false;
                 }
                 copy.id = static_cast<uint16_t>(g_registry.entries.size());
+                if (copy.id >= kReservedCommandId) ++copy.id;
+                classify_nature(copy);
                 classify_broad_route(copy);
                 g_registry.acl_categories[copy.id] = categories->categories;
                 g_registry.entries.push_back(copy);
@@ -309,10 +283,30 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
             if (!std::strcmp(entry.name, "CLIENT") ||
                 (!std::strcmp(entry.name, "MULTI") && clientcompat_post()))
                 entry.flags |= CmdFlags::PreserveCaching;
-        g_registry.notify_entries = g_registry.entries;
-        for (CommandSpec& entry : g_registry.notify_entries) {
-            entry.flags |= CmdFlags::NotifySelected;
-            entry.handler = entry.handler_notify;
+        constexpr uint32_t ordinary = CmdFlags::Write | CmdFlags::Readonly | CmdFlags::DenyOom |
+                                      CmdFlags::ReadLocalEligible | CmdFlags::ReadLocalHash |
+                                      CmdFlags::Pausable;
+        for (auto& entry : g_registry.entries) {
+            const auto special = static_cast<uint32_t>(entry.flags) & ~ordinary;
+            if (entry.first_key != 1 || !(entry.flags & (CmdFlags::Write | CmdFlags::Readonly)))
+                continue;
+            if (entry.last_key == 1 && !special)
+                entry.flags |= CmdFlags::Plain;
+            else if (entry.last_key == -1 && entry.key_step == 1 &&
+                     special == CmdFlags::MultiShard && entry.handler != cmd_xshard_only)
+                entry.flags |= CmdFlags::PlainAlone;
+        }
+        // Variant arrays are indexed by the original ordinal on the hot path.
+        const CommandSpec invalid(nullptr, 0, 0, 0, nullptr, 0, 0, 0);
+        g_registry.notify_entries.assign(command_ordinal_extent(), invalid);
+        g_registry.reports_changes.assign(command_ordinal_extent(), 0);
+        for (const CommandSpec& entry : g_registry.entries) {
+            g_registry.reports_changes[entry.id] = entry.handler != entry.handler_notify;
+            auto& notify = g_registry.notify_entries[entry.id];
+            notify = entry;
+            notify.flags = (notify.flags | CmdFlags::NotifySelected) &
+                           ~(CmdFlags::Plain | CmdFlags::PlainAlone);
+            notify.handler = entry.handler_notify;
         }
     } catch (const std::bad_alloc&) {
         g_registry.entries.clear();
@@ -324,10 +318,12 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
     }
     if (tls_enabled) {
         try {
-            g_registry.tls_entries = g_registry.entries;
+            g_registry.tls_entries = g_registry.notify_entries;
             g_registry.tls_notify_entries = g_registry.notify_entries;
-            for (size_t i = 0; i < g_registry.entries.size(); i++) {
-                if (std::strcmp(g_registry.entries[i].name, "GET")) continue;
+            for (const CommandSpec& entry : g_registry.entries) {
+                const auto i = entry.id;
+                g_registry.tls_entries[i] = entry;
+                if (std::strcmp(entry.name, "GET")) continue;
                 g_registry.tls_entries[i].handler = cmd_get_tls;
                 g_registry.tls_entries[i].handler_notify = cmd_get_tls_notify;
                 g_registry.tls_notify_entries[i].handler = cmd_get_tls_notify;
@@ -367,6 +363,8 @@ bool command_registry_init(bool tls_enabled, bool fused_mode, bool read_local_ar
             g_hot_command_specs.mset = spec;
         else if (!std::strcmp(spec->name, "INCR"))
             g_hot_command_specs.incr = spec;
+        else if (!std::strcmp(spec->name, "HGETALL"))
+            g_hot_command_specs.hgetall = spec;
         if (n == 0 || spec->min_arity < 1 ||
             (spec->max_arity >= 0 && spec->max_arity < spec->min_arity) || spec->first_key < 0 ||
             spec->key_step < 0 ||
@@ -432,6 +430,48 @@ void reply_metadata_subcommand_wrong_args(Op& op, const CommandSpec& spec,
 }
 
 }  // namespace
+
+// Client libraries and humans both read this line to tell a typo from an unsupported command. The
+// shape is exact: each argument is quoted and followed by one space, the list stops once it reaches
+// 128 bytes, and the argument that crosses that line is cut to what is left of it (so the trailing
+// space is always there, also with no arguments at all).
+void command_reply_unknown(Op& op) {
+    std::string message = "ERR unknown command '";
+    // As printf's %.*s in Redis: at most so many bytes, and none behind a zero byte.
+    const auto append = [&](Slice text, size_t most) {
+        most = std::min<size_t>(most, text.n);
+        const void* zero = most ? std::memchr(text.p, 0, most) : nullptr;
+        message.append(text.p, zero ? static_cast<const char*>(zero) - text.p : most);
+    };
+    append(op.cmd_name(), 128);
+    message += "', with args beginning with: ";
+    const size_t begin = message.size();
+    for (uint32_t i = 1; i < op.argc() && message.size() - begin < 128; i++) {
+        const size_t room = 128 - (message.size() - begin);
+        message += '\'';
+        append(op.arg(i), room);
+        message += "' ";
+    }
+    reply_err(op.sink(), message.c_str());
+}
+
+bool command_reply_child_error(Op& op, const CommandSpec& spec) {
+    if (op.argc() < 2 || !command_metadata_for(spec)) return false;
+    const CommandMetadata* metadata = command_metadata_resolve(op, 0);
+    if (metadata && (!command_metadata_is_subcommand(*metadata) ||
+                     command_metadata_arity_ok(*metadata, op.argc())))
+        return false;
+    if (metadata)
+        reply_metadata_subcommand_wrong_args(op, spec, *metadata);
+    else
+        command_reply_subcommand_error(op, spec.name);
+    return true;
+}
+
+bool command_is_cross_protocol(const Op& op) {
+    const Slice name = op.cmd_name();
+    return name.eq_icase("post") || name.eq_icase("host:");
+}
 
 void command_reply_subcommand_error(Op& op, const char* container, bool unknown) {
     // Redis formats argv[1] with %.128s, then sanitizes CR/LF in the complete
@@ -511,11 +551,8 @@ bool command_reply_container_outer_arity(Op& op, const CommandSpec& spec, bool u
     if (op.argc() < 2) return false;
     if (spec.flags & CmdFlags::SubcmdRoute) {
         int16_t first_key = 0;
-        // Reaching this hook means the broad top-level row rejected the request. Usually the
-        // generated child rejects it too and supplies the precise child name. The one remaining
-        // shape is MEMORY USAGE crossing its finite container maximum. Its handler grammar
-        // precedes key lookup and Redis reports syntax error for those tails. XINFO STREAM
-        // has no outer maximum: its handler must look up the key before parsing the tail.
+        // Recover the child-specific error on a rejected container frame.
+        // Variadic tails (MEMORY USAGE, XINFO STREAM) reach their own handlers.
         if (command_validate_container_subcommand(op, spec, first_key)) reply_syntax(op.sink());
         return true;
     }
@@ -538,8 +575,8 @@ __attribute__((noinline)) bool command_broad_arguments(const Op& op) {
     return true;
 }
 
-const CommandSpec* command_registry_at(uint32_t id) {
-    return id < g_registry.entries.size() ? &g_registry.entries[id] : nullptr;
+const CommandSpec* command_registry_at(uint32_t index) {
+    return index < g_registry.entries.size() ? &g_registry.entries[index] : nullptr;
 }
 
 uint64_t command_acl_category_mask(const CommandSpec& spec) {
@@ -550,6 +587,10 @@ const CommandSpec* command_notify_variant(const CommandSpec* spec) {
     return spec && spec->id < g_registry.notify_entries.size()
                ? &g_registry.notify_entries[spec->id]
                : spec;
+}
+
+bool command_reports_changes(const CommandSpec& spec) {
+    return spec.id < g_registry.notify_entries.size() && g_registry.reports_changes[spec.id];
 }
 
 const CommandSpec* command_tls_variant(const CommandSpec* spec) {

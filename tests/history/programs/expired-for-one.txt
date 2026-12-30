@@ -1,0 +1,17 @@
+# Strict order: c2 is told that k0 has ended and that k1 is still 615. Then the EXEC of c3 makes k1 616, and finds k0 alive: it judged by the
+# instant of its dispatch, and had waited for its claims. (Also in 1.2.1. In the default order the EXEC was under way, and may do so.)
+# modes: strict strict-reorder strict-readlocal
+# tries: 1500
+place 0:0 1:0
+start SET k0 511 PX 2 ; SET k1 612
+c1 +0 MULTI ; INCRBY k1 1 ; GET k0 ; EXEC
+c1 +300 MULTI ; INCRBY k1 1 ; GET k0 ; EXEC
+c1 +300 MULTI ; INCRBY k1 1 ; GET k0 ; EXEC
+c2 +500 MULTI ; EXISTS k1 k0 ; EXEC
+c2 +500 GET k0 ; GET k1
+c2 +500 GET k0 ; GET k1
+c2 +500 GET k0 ; GET k1
+c3 +600 MULTI ; INCRBY k1 1 ; EXISTS k0 k1 ; EXEC
+c3 +600 MULTI ; INCRBY k1 1 ; EXISTS k0 k1 ; EXEC
+c4 +700 GET k0 ; GET k1 ; GET k0 ; GET k1
+c4 +500 GET k0 ; GET k1 ; GET k0 ; GET k1

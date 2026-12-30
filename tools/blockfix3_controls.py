@@ -24,7 +24,7 @@ def build():
         source = dest / 'source'
         shutil.copytree(ROOT / 'src', source / 'src', dirs_exist_ok=True)
         path = source / 'src/cmd/t_stream_groups.cc'
-        # PRE is this lane's base (already containing blockfix2's six
+        # PRE is this change's base (already containing blockfix2's six
         # passing fixes). Keep POST's stream/server objects so this control
         # changes only the publication boundary, not error accounting.
         keep = ('/t_stream_groups.o', '/t_server.o')

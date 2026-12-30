@@ -135,7 +135,7 @@ using Sleeper = bool (*)(void*);
 enum class Counter : unsigned { GateChecks, GateParks, WakeCompleter, WakeIo, WakeM, GatePolls,
                                 SleepRegistrations, Count };
 class Iop {
-    struct Oldest { uint64_t client = 0, op = none; uint32_t dispatched = 0; const char* command = nullptr; };
+    struct Oldest { uint64_t client = 0, op = none; uint64_t dispatched = 0; const char* command = nullptr; };
     struct alignas(64) Owner {
         std::atomic<uint64_t> counters[unsigned(Counter::Count)]{};
         std::atomic<uint64_t> wait_us[32]{}; // log2 buckets; index 0 includes zero
@@ -161,7 +161,7 @@ public:
     void configure(unsigned threads, Wake wake, void* arg);
     void bind(unsigned owner, std::atomic<bool>* flag) { wake_flags_[owner] = flag; }
     void bind_sleeper(unsigned owner, Sleeper fn, void* ctx) { sleepers_[owner] = {fn, ctx}; }
-    // Rings one owner that registered itself as a sleeper (flag, then wake_if_parked).
+    // Rings one owner that registered itself as a sleeper (flag, then ThreadCtx::tell).
     void ring_sleeper(unsigned from, unsigned to, Counter source) { ring(from, to, source); }
     MWaiters& m_waiters() { return m_waiters_; }
     void m_advanced(unsigned from);
@@ -173,13 +173,14 @@ public:
     void note_n(unsigned owner, Counter counter, uint64_t n);
     void note_wait(unsigned owner, uint64_t us);
     void parked(unsigned owner, size_t count, uint64_t client = 0, uint64_t op = none,
-                uint32_t dispatched = 0, const char* command = nullptr);
+                uint64_t dispatched = 0, const char* command = nullptr);
     void watchdog(unsigned owner);
     bool held(uint64_t client, uint32_t shard) const;
     // The gate fast path's only global load: true while any DEBUG hold exists.
     bool holds_armed() const { return holds_armed_.load(acquire); }
     void hold(uint64_t client, uint32_t shard, bool on, unsigned from);
     void hold_m(bool on, Prefix& prefix, unsigned from);
+    const std::atomic<uint64_t>& m_hold() const { return m_hold_; }
     bool m_held() const { return m_hold_.load(relaxed) != 0; }
     std::string info() const;
 };

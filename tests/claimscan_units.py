@@ -1,9 +1,9 @@
 """Serverless mode/image/atomic matrix and deliberately broken claim controls."""
 import subprocess
 
-cases = ('claims', 'placement', 'readonly', 'f1', 'f2', 'f4', 'f5', 'f6', 'f8')
+cases = ('claims', 'placement', 'readonly', 'f1', 'f4', 'f5', 'f6', 'f8')
 for binary in ('atomic-survivors-unit', 'atomic-survivors-db0-unit'):
-    for mode in ('1s', '2s'):
+    for mode in ('1s',):
         for atomic in ('0', '1'):
             for case in (*cases, 'claims_legacy', 'claims_no_hold'):
                 result = subprocess.run(

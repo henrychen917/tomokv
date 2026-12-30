@@ -23,7 +23,7 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--calls', type=int, default=1000)
     p.add_argument('--deadline-ms', type=float, default=5)
-    p.add_argument('--modes', nargs='+', default=['1s', '2s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring', 'epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     a = p.parse_args()

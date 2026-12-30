@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Cross-owner SORT BY/GET battery.
 
-Usage: tests/sort.py HOST PORT [SEED [1s|2s]]
+Usage: tests/sort.py HOST PORT [SEED [1s]]
 
 Required server geometry (the gate boot):
 
-  --shards 16 --ratio 6:2 --enable-debug-command yes
+  --shards 16 --thread-mode fused --enable-debug-command yes
 
-The default split leg fails on any other geometry. The explicit 1s leg requires eight fused
+The fused leg requires eight fused
 threads, 16 shards and disabled balancing. The default shard-home map assigns shard `sid` to owner
 slot `sid % owners`; the test walks candidate names and asks DEBUG SHARD for every source/derived key. It
 will not run the semantic checks until it has proved that at least one concrete BY key and one
@@ -25,8 +25,8 @@ import sys
 
 HOST, PORT = sys.argv[1], int(sys.argv[2])
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 17
-MODE = sys.argv[4] if len(sys.argv) > 4 else "2s"
-assert MODE in ("1s", "2s"), "expected thread mode must be 1s or 2s"
+MODE = sys.argv[4] if len(sys.argv) > 4 else "1s"
+assert MODE in ('1s',), "expected thread mode must be 1s"
 failures = []
 checks = 0
 
@@ -115,17 +115,13 @@ def placement(c):
     """Client-role and owner-role counts; fused roles share the same threads."""
     found = {}
     for line in str(c.cmd("INFO", "LB")).split("\r\n"):
-        if line.startswith(("lb_io_threads:", "lb_ex_threads:", "lb_fused_threads:")):
+        if line.startswith("lb_fused_threads:"):
             key, value = line.split(":", 1)
             found[key] = int(value)
-    if MODE == "1s":
-        assert found.get("lb_fused_threads") == 8, ("eight fused threads required", found)
-        for knob in ("key-lb", "client-lb", "flip-auto"):
-            assert c.cmd("CONFIG", "GET", knob) == [knob, "0"], ("fixed fused placement required", knob)
-        return 8, 8
-    if "lb_io_threads" not in found or "lb_ex_threads" not in found:
-        raise AssertionError("INFO LB did not report I/O and executor thread counts")
-    return found["lb_io_threads"], found["lb_ex_threads"]
+    assert found.get("lb_fused_threads") == 8, ("eight fused threads required", found)
+    for knob in ("key-lb", "client-lb"):
+        assert c.cmd("CONFIG", "GET", knob) == [knob, "0"], ("fixed fused placement required", knob)
+    return 8, 8
 
 
 def shard_of(c, key):
@@ -182,7 +178,7 @@ def find_cross_owner_key(c, source, stem, executors):
 def required_geometry(c):
     io_threads, ex_threads = placement(c)
     shards = observed_shards(c)
-    expected = (8, 8) if MODE == "1s" else (6, 2)
+    expected = (8, 8)
     if (io_threads, ex_threads) != expected or shards != set(range(16)):
         raise AssertionError(
             "sort battery requires 16 shards and %s roles %r; got shards=%r roles=%r"
@@ -553,8 +549,8 @@ def main():
     phase_random(c, rng)
 
     final = stats(c)
-    check("legacy refusal counter remains zero", final.get("sort_deref_refusals", -1), 0)
-    check("legacy escape counter remains zero", final.get("sort_deref_escapes", -1), 0)
+    check("retired SORT refusals absent", "sort_deref_refusals" in final, False)
+    check("retired SORT escapes absent", "sort_deref_escapes" in final, False)
     print("  counters: %s" % final)
 
     c.cmd("FLUSHALL")

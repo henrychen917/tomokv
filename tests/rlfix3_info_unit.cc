@@ -164,14 +164,13 @@ int main(int argc, char** argv) {
     assert(command_registry_init(false));
     const bool guarded = std::string(argv[1]) == "guard";
     Config cfg;
-    cfg.thread_mode = std::string(argv[2]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg.shards = std::stoi(argv[3]);
     cfg.databases = kSingleDatabase ? 1 : 4;
     cfg.read_local = 1;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
+
     cpu_set_t allowed;
     assert(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
     std::string placement;

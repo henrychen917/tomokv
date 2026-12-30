@@ -142,11 +142,27 @@ class PublicationControls(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from datetime import datetime, timezone
-        # Keep this regression tied to campaign 7 even after current.json is
-        # deliberately advanced to a future independently validated campaign.
-        cls.control = standing.read_null(ROOT / 'tests/standing-null/'
-            '3dcdaa497a4f1e2a670342e17daa27bb9c36e9a2cbc633196d134d85b65efb9a-'
-            '8a56ccba5a53802f23645efed184407954cf75e7992b3c37d0e03e735a099764.receipt.json')
+        import hashlib
+        import shutil
+        work = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(work.cleanup)
+        path = Path(work.name) / 'replay.json'
+        shutil.copytree(ROOT / 'tests/fixtures/null-replay', path.parent, dirs_exist_ok=True)
+        receipt = json.loads(path.read_bytes())
+        source = path.parent / receipt['source']['path']
+        control = json.loads(gzip.decompress(source.read_bytes()))
+        control['promotion'] = receipt['promotion']
+        raw = json.dumps(control, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+        expected = receipt.pop('expected_null_sha256')
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError('historical control differs from the stored samples')
+        packed = gzip.compress(raw, compresslevel=1, mtime=0)
+        (path.parent / 'null.json.gz').write_bytes(packed)
+        receipt['kind'] = 'tracked-standing-null'
+        receipt['null'] = dict(path='null.json.gz', sha256=expected,
+                               compressed_sha256=hashlib.sha256(packed).hexdigest())
+        path.write_text(json.dumps(receipt))
+        cls.control = standing.read_null(path)
         cls.comparison = copy.deepcopy(dict(cls.control))
         report = cls.comparison
         report.pop('null_control')
@@ -221,5 +237,4 @@ def self_test():
 
 
 if __name__ == '__main__':
-    os.sched_setaffinity(0, set(range(112, 128)))
     raise SystemExit(self_test())

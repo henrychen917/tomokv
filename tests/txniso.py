@@ -500,7 +500,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
     parser.add_argument("port", type=int)
-    parser.add_argument("--mode", choices=("1s", "2s"), default="2s")
+    parser.add_argument("--mode", choices=('1s',), default='1s')
     parser.add_argument("--pre", action="store_true")
     parser.add_argument("--only")
     args = parser.parse_args()
@@ -510,13 +510,10 @@ def main():
         assert _lib.thread_mode(battery.admin) == args.mode
         print("geometry", args.mode, "atomic", battery.admin.must("CONFIG", "GET", "atomic")[1],
               "databases", battery.admin.must("CONFIG", "GET", "databases")[1], flush=True)
-        for knob in ("key-lb", "client-lb", "flip-auto"):
+        for knob in ("key-lb", "client-lb"):
             assert battery.admin.must("CONFIG", "GET", knob)[1] == b"0", knob
         for name in ("D1", "D2", "D3", "D4a", "D4b"):
             battery.run(name, lambda n=name: battery.directed(n))
-        if args.mode == "2s":
-            battery.run("D1b", battery.commit_window)
-            battery.run("D5", lambda: battery.commit_window(child=True))
         battery.run("S1", lambda: battery.audit("t15_exec_only_stress.py", "tomo", args.mode, 16, 500, 4))
         battery.run("S2", lambda: battery.audit("t01_exec_counter.py", "tomo", 0, args.mode, 500))
         battery.run("S3", lambda: battery.audit("t14_exec_window.py", 0, extra=("--clients", "200")))

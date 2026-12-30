@@ -88,8 +88,6 @@ int main() {
         for (bool atomic : {false, true})
             for (const char* shape : {"EXEC-single", "EXEC-cross"}) {
                 latency_tracking_reset();
-                CoreConcurrencyTest::run<false>(shape, 4, atomic, -1);
-                latency_tracking_reset();
                 CoreConcurrencyTest::run<true>(shape, 4, atomic, -1);
             }
     }

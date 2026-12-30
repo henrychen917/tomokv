@@ -170,7 +170,6 @@ def main():
     p.add_argument('--oracle', required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     args.output = args.output.resolve()
@@ -181,7 +180,7 @@ def main():
         run = Run(args, binary, oracle)
         run.reference = reference
         legs = [('redis', '', 0, 16)] if oracle else itertools.product(
-            ('1s', '2s'), ('epoll', 'uring'), (0, 1), (1, 16))
+            ('1s',), ('epoll', 'uring'), (0, 1), (1, 16))
         for mode, engine, atomic, databases in legs:
             label = f'{mode}-{engine}-a{atomic}-db{databases}'
             extra = ['--databases', str(databases), '--enable-debug-command', 'yes']

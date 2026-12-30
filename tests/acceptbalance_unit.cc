@@ -14,6 +14,7 @@
 #include "src/net/tls.h"
 #undef private
 #include "src/core/io_loop.h"
+#include "tests/post_from.h"
 
 namespace {
 tomo::Server* observed_server = nullptr;
@@ -52,42 +53,42 @@ struct CoreConcurrencyTest {
         Server server;
         std::unique_ptr<IoLoop[]> loops;
         std::vector<std::unique_ptr<Client>> dummy;
-        Fixture(unsigned margin, bool fused = true, unsigned n = 8) : loops(new IoLoop[n]) {
+        Fixture(bool explicit_placement = true, unsigned n = 8) : loops(new IoLoop[n]) {
             cpu_set_t cpus;
             require(sched_getaffinity(0, sizeof(cpus), &cpus) == 0, "affinity");
             std::vector<int> allowed;
             for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) if (CPU_ISSET(cpu, &cpus)) allowed.push_back(cpu);
             require(allowed.size() >= 8, "eight allowed CPUs required");
+            // No worker is started. Boot requires one distinct CPU per logical owner.
+            while (allowed.size() < n) allowed.push_back(allowed.back() + 1);
             std::string domain, placement;
-            for (unsigned i = 0; i < 8; ++i) {
+            for (unsigned i = 0; i < n; ++i) {
                 if (i) domain += '+';
                 domain += std::to_string(allowed[i]);
             }
-            require(server.topo_.declare(domain.c_str()), "topology");
-            if (fused) {
+            require(server.topo_.declare(domain.c_str(), {allowed, {}, {}}), "topology");
+            if (explicit_placement) {
                 for (unsigned i = 0; i < n; ++i) {
                     if (i) placement += ',';
-                    placement += "ifid@" + std::to_string(allowed[i % 8]);
+                    placement += "ifid@" + std::to_string(allowed[i]);
                 }
                 require(server.placement_.build_fused(server.topo_, placement.c_str()), "fused");
-            } else require(server.placement_.build_even(server.topo_, 6, 2), "split");
-            require(server.placement_.reserve_runtime_roles(n), "roles");
+            } else require(server.placement_.build_fused(server.topo_, nullptr), "automatic");
+            require(server.placement_.total_threads() == n, "roles");
             Config cfg;
             cfg.shards = 16;
             cfg.databases = 1;
-            cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
-            cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+            cfg.thread_mode = ThreadMode::Fused;
+            cfg.key_lb = cfg.client_lb = 0;
             cfg.protected_mode = 0;
-            cfg.accept_balance = margin;
-            cfg.net_incoming_cpu = 0;  // Exercise accept balancing rather than CPU placement.
+            cfg.pin_threads = false;  // Exercise accept balancing rather than CPU placement.
             cfg.save.clear();
             require(server.init(cfg), "server state init");
-            require(bool(server.accept_inflight_) == (margin != 0), "allocation iff enabled");
+            require(bool(server.accept_inflight_), "reservation book allocated");
             for (unsigned i = 0; i < n; ++i) {
                 auto& io = loops[i];
                 io.srv_ = &server;
                 io.self_ = &server.thread(i);
-                io.accept_balance_ = margin;
                 io.epoll_ = true;
                 require(io.ep_.init(), "epoll set without ring/listener");
             }
@@ -136,46 +137,45 @@ struct CoreConcurrencyTest {
             observed_fd = c->fd();
         }
         void post(unsigned from, Client* c, unsigned target) {
-            require(server.thread(target).post_client(from, c, loops[from].ring_,
+            require(post_from<Door::Client>(server.thread(target), from, c, loops[from].ring_,
                                                        server.thread(from).sig()), "publish");
         }
     };
     static void chooser() {
         for (unsigned n : {8u, 32u, 64u}) {
-            Fixture f(1, true, n);
+            Fixture f(true, n);
             auto& io = f.loops[n - 1];
-            require(io.accept_balance_target() == n - 1, "U1 equal loads stay local");
+            require(io.accept_balance_target().first == n - 1, "U1 equal loads stay local");
             f.count(n - 1, 3);
             io.accept_scan_ = 2;
-            require(io.accept_balance_target() == 2, "U1 rotating minimum");
+            require(io.accept_balance_target().first == 2, "U1 rotating minimum");
             io.accept_scan_ = 2;
-            require(io.accept_balance_target() == 3, "U2 next choice sees reservation");
+            require(io.accept_balance_target().first == 3, "U2 next choice sees reservation");
             f.server.accept_handoff_landed(2);
             f.server.accept_handoff_landed(3);
             f.zeros();
             io.accept_scan_ = 2;
-            require(io.accept_balance_target() == 2, "U2 release restores choice");
+            require(io.accept_balance_target().first == 2, "U2 release restores choice");
             f.server.accept_handoff_landed(2);
         }
         {
-            Fixture f(2); f.count(7, 1);
-            require(f.loops[7].accept_balance_target() == 7, "U1 margin keeps +1 local");
-            f.count(7, 1);
-            require(f.loops[7].accept_balance_target() != 7, "U1 exact margin hands off");
+            Fixture f; f.count(7, 1);
+
+            require(f.loops[7].accept_balance_target().first != 7, "U1 one extra client hands off");
             for (unsigned i = 0; i < 7; ++i)
                 if (f.server.accept_inflight(i)) f.server.accept_handoff_landed(i);
         }
         {
-            Fixture f(1, false);
+            Fixture f(false);
             for (unsigned i = 0; i < 6; ++i) f.count(i, i == 0 ? 4 : 2);
-            const auto target = f.loops[0].accept_balance_target();
-            require(target > 0 && target < 6, "U1 excludes empty executor threads");
+            const auto target = f.loops[0].accept_balance_target().first;
+            require(target >= 6 && target < 8, "U1 uses an empty fused worker");
             f.server.accept_handoff_landed(target);
         }
-        std::puts("ok U1 chooser table; U2 reservation visibility/release (8/32/64, split)");
+        std::puts("ok U1 chooser table; U2 reservation visibility/release (8/32/64, automatic)");
     }
     static void publication() {
-        Fixture f(1);
+        Fixture f;
         f.reserve(7); // own effective load, with an empty source client list
         const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         require(fd >= 0, "admission fd");
@@ -201,7 +201,7 @@ struct CoreConcurrencyTest {
         std::puts("ok U3 production admission/publication/TCP adoption");
     }
     static void receiver(bool busy, bool failure, bool eof) {
-        Fixture f(1);
+        Fixture f;
         auto* fresh = f.fresh(0);
         f.observe(fresh);
         auto* completion = new Client(-1);
@@ -231,11 +231,11 @@ struct CoreConcurrencyTest {
                     failure, eof);
     }
     static void shutdown() {
-        Fixture f(1);
+        Fixture f;
         auto* pending = f.fresh(3);
-        f.loops[0].pending_handoffs_.push_back(pending);
+        f.loops[0].pending_handoffs_[3].push_back(pending);
         // Duplicate ownership reference must not double-release or double-delete.
-        f.loops[0].pending_handoffs_.push_back(pending);
+        f.loops[0].pending_handoffs_[3].push_back(pending);
         auto* inbox = f.fresh(1);
         f.post(0, inbox, 1);
         auto* completion = new Client(-1);
@@ -254,122 +254,94 @@ struct CoreConcurrencyTest {
         require(f.server.live_clients() == 0, "shutdown returns global reservations");
         std::puts("ok shutdown pending/inbox/duplicate/completion/null/repeated cleanup");
     }
-    static void tls_local() {
-        // SSL waits for a ClientHello on a socketpair; no TLS engine changes or listener.
+    static void full_channel() {
+        // One worker does not empty its inbox. What waits for it stays, in order; the
+        // connections of the other workers go on.
+        Fixture f;
+        auto& io = f.loops[0];
+        unsigned filled = 0;
+        while (f.server.thread(1).post<Door::Client>(f.server.thread(0), io.ring_, nullptr) != Posted::Kept) ++filled;
+        Client* kept[2];
+        const auto arrive = [&](unsigned target) {
+            auto* c = f.fresh(target);
+            io.pending_handoffs_[target].push_back(c);
+            return c;
+        };
+        kept[0] = arrive(1);
+        arrive(2);
+        kept[1] = arrive(1);
+        arrive(3);
+        arrive(2);
+        require(io.flush_handoffs() == 3, "a full channel holds back its own connections only");
+        require(io.flush_handoffs() == 0, "nothing more can go");
+        unsigned seen = 0;
+        for (unsigned tid : {2u, 3u})
+            f.server.thread(tid).drain_clients_unmasked([&](Client* c) {
+                require(c && c->ifid_thread() == tid, "each at its own worker");
+                ++seen;
+                f.loops[tid].script_busy_take_client<true>(c);
+            });
+        require(seen == 3, "all three arrived");
+        f.server.thread(1).drain_clients_unmasked([&](Client* c) { require(!c, "fillers first"); });
+        require(io.flush_handoffs() == 2, "room lets the rest go");
+        unsigned at = 0;
+        f.server.thread(1).drain_clients_unmasked([&](Client* c) {
+            require(at < 2 && c == kept[at++], "in the order of their arrival");
+            f.loops[1].script_busy_take_client<true>(c);
+        });
+        require(at == 2 && io.pending_handoffs_.empty(), "none left behind");
+        std::printf("ok full channel of one worker (%u entries) and two others\n", filled);
+    }
+    static void tls_landing() {
+        // Socketpair only. Leave a unique minimum and overload the acceptor.
         TlsContext context(SSL_CTX_new(TLS_server_method()));
         require(context.native() != nullptr, "TLS context");
-        Fixture f(1);
-        f.count(7, 3);
-        int sockets[2];
-        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
-                             sockets) == 0, "TLS fixture socketpair");
-        f.loops[7].tls_context_ = &context;
-        f.loops[7].admit_retained_fd<true>(sockets[0], UrKind::TlsAccept);
-        require(f.server.thread(7).client_count() == 4 &&
-                    f.server.thread(7).sig().tls_handshakes_started == 1,
-                "TLS attaches and adopts on overloaded accepting owner");
-        auto* c = f.server.thread(7).clients().back();
-        require(c->ifid_thread() == 7 && c->is_tls() &&
-                    f.loops[7].tls_slot_conn(c) != nullptr, "TLS sidecar remains local");
-        for (unsigned i = 0; i < 7; ++i)
-            require(f.server.thread(i).drain_clients_unmasked([](Client*) {}) == 0,
-                    "TLS never published to another owner");
-        f.zeros();
-        ::close(sockets[1]);
-        std::puts("ok U3 TLS exclusion on overloaded accepting owner");
+        for (bool refuse : {false, true}) {
+            Fixture f;
+            for (unsigned i = 0; i < 8; ++i) {
+                f.loops[i].tls_context_ = refuse && !i ? nullptr : &context;
+                if (i) f.count(i, i == 7 ? 3 : 1);
+            }
+            int sockets[2];
+            require(!::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                                  sockets), "TLS fixture socketpair");
+            f.loops[7].admit_retained_fd<true>(sockets[0], UrKind::TlsAccept);
+            require(f.server.accept_inflight(0) == 1 && f.loops[7].tls_slots_.empty() &&
+                    !f.server.thread(7).sig().tls_handshakes_started &&
+                    f.server.thread(7).client_count() == 3, "source hands off before TLS");
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto n = f.server.thread(i).drain_clients_unmasked(
+                    [&](Client* c) { f.loops[i].script_busy_take_client<true>(c); });
+                require(n == (i == 0), "one TLS arrival at unique minimum");
+            }
+            f.zeros();
+            auto& target = f.server.thread(0);
+            if (refuse) {
+                require(!target.client_count() && !target.sig().tls_handshakes_started &&
+                        target.sig().accept_err == 1 && !f.server.live_clients() &&
+                        ::fcntl(sockets[0], F_GETFD) == -1 && errno == EBADF,
+                        "TLS refusal returns admission and closes the fd");
+            } else {
+                require(target.client_count() == 1 && target.sig().tls_handshakes_started == 1,
+                        "destination starts one handshake");
+                auto* c = target.clients().back();
+                require(c->ifid_thread() == 0 && c->is_tls() &&
+                        f.loops[0].tls_slot_conn(c) && f.loops[7].tls_slots_.empty(),
+                        "TLS sidecar belongs exclusively to landing owner");
+            }
+            ::close(sockets[1]);
+        }
+        std::puts("ok U3 TLS landing and refusal on unique destination");
     }
     static void off_and_config() {
-        Fixture f(0);
-        f.count(7, 3);
-        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        require(fd >= 0, "off fd");
-        f.loops[7].admit_retained_fd<true>(fd, UrKind::Accept);
-        require(f.server.thread(7).client_count() == 4 && !f.server.accept_inflight_,
-                "U5 knob zero adopts locally and allocates nothing");
-        for (unsigned i = 0; i < 7; ++i)
-            require(f.server.thread(i).drain_clients_unmasked([](Client*) {}) == 0,
-                    "U5 no handoff");
         for (const char* value : {"0", "1", "255", "256", "-1", "bad"}) {
             Config cfg; ConfigParseState state;
             const int rc = parse_config_args({"--accept-balance", value}, cfg, state, 2, "unit");
-            const bool valid = std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0 ||
-                               std::strcmp(value, "255") == 0;
-            require((rc == kConfigParsed) == valid, "knob grammar/range");
-            if (valid) require(cfg.accept_balance == std::strtoul(value, nullptr, 10), "knob value");
+            require(rc != kConfigParsed, "retired accept-balance rejected");
         }
-        Config bad; bad.accept_balance = 256;
-        require(validate_config(bad) == kConfigError, "programmatic config validation");
-        std::puts("ok U5 off allocation/local adoption; knob validation; layouts compiled");
-    }
-    static void flip_late_handoff() {
-        Fixture f(1, false);
-        std::string error;
-        require(f.server.flip_begin(4, 4, 0, error), "late-handoff FLIP begins");
-        auto* client = f.fresh(1);
-        // B acknowledges before A posts its already-reserved connection. A then
-        // posts and acknowledges; the coordinator must not plan B's vector yet.
-        f.server.flip_ack(1, FlipStage::IoDrain);
-        f.post(2, client, 1);
-        for (uint32_t tid : f.server.placement().ifid_threads()) {
-            f.loops[tid].flip_close_pin_ = true;
-            f.server.flip_ack(tid, FlipStage::IoDrain);
-        }
-        auto& coordinator = f.loops[0];
-        coordinator.flip_stage_snapshot_ = FlipStage::IoDrain;
-        require(f.server.flip_all_role_acked(Role::Ifid, FlipStage::IoDrain) &&
-                    f.server.accept_inflight(1) == 1 && f.server.live_clients() == 1 &&
-                    f.server.thread(1).client_count() == 0,
-                "late publication across acknowledgement actually armed");
-        coordinator.flip_control_pass<true>();
-        if (f.server.flip_failed(error))
-            std::fprintf(stderr, "late-handoff coordinator: %s\n", error.c_str());
-        require(f.server.flip_stage() == FlipStage::IoDrain,
-                "coordinator waits for the reserved late handoff before planning");
-        // Check each pass, not merely a one-pass delay.
-        coordinator.flip_control_pass<true>();
-        require(f.server.flip_stage() == FlipStage::IoDrain,
-                "coordinator rechecks the reservation on every pass");
-        f.loops[1].collect_retire_work<true, true>(true);
-        f.zeros();
-        require(f.server.thread(1).client_count() == f.server.live_clients(),
-                "late landing conserves connection ownership");
-        coordinator.flip_control_pass<true>();
-        require(f.server.flip_stage() == FlipStage::IoPrepare,
-                "landing releases the coordinator to build the client plan");
-        f.server.flip_stage_.store(FlipStage::Idle);
-        std::puts("ok FLIP late handoff across IoDrain acknowledgement");
-    }
-    static void flip_controls() {
-        for (unsigned margin : {0u, 1u}) {
-            Fixture f(margin, false);
-            std::string error;
-            require(f.server.flip_begin(4, 4, 0, error), "FLIP control begins");
-            if (margin) {
-                f.post(2, f.fresh(1), 1);
-                f.server.flip_deadline_ns_.store(1);
-            }
-            for (uint32_t tid : f.server.placement().ifid_threads()) {
-                f.loops[tid].flip_close_pin_ = true;
-                f.server.flip_ack(tid, FlipStage::IoDrain);
-            }
-            f.loops[0].flip_stage_snapshot_ = FlipStage::IoDrain;
-            f.loops[0].flip_control_pass<true>();
-            if (margin) {
-                require(f.server.flip_stage() == FlipStage::Rollback &&
-                            f.server.flip_failed(error) &&
-                            error == "ERR FLIP timed out before the ownership commit",
-                        "outstanding reservation retains existing deadline refusal/rollback");
-            } else {
-                require(!f.server.accept_inflight_ &&
-                            f.server.flip_stage() == FlipStage::IoPrepare,
-                        "knob zero plans immediately without reservation allocation");
-            }
-            f.server.flip_stage_.store(FlipStage::Idle);
-        }
-        std::puts("ok FLIP deadline rollback and knob-zero no-allocation controls");
     }
     static void concurrent_landings() {
-        Fixture f(1);
+        Fixture f;
         // Four overloaded acceptors race for four lighter owners. Every owner
         // alone mutates its vector and drains its real production inbox.
         for (unsigned tid = 1; tid < 8; tid += 2) f.count(tid, 64);
@@ -421,16 +393,8 @@ struct CoreConcurrencyTest {
     }
 };
 }
-int main(int argc, char** argv) {
+int main() {
     require(tomo::command_registry_init(false), "command registry");
-    if (argc == 2 && std::strcmp(argv[1], "--flip-witness") == 0) {
-        tomo::CoreConcurrencyTest::flip_late_handoff();
-        return 0;
-    }
-    if (argc == 2 && std::strcmp(argv[1], "--flip-controls") == 0) {
-        tomo::CoreConcurrencyTest::flip_controls();
-        return 0;
-    }
     tomo::CoreConcurrencyTest::chooser();
     tomo::CoreConcurrencyTest::publication();
     for (bool busy : {false, true}) {
@@ -439,10 +403,9 @@ int main(int argc, char** argv) {
         tomo::CoreConcurrencyTest::receiver(busy, false, true);
     }
     tomo::CoreConcurrencyTest::shutdown();
-    tomo::CoreConcurrencyTest::tls_local();
+    tomo::CoreConcurrencyTest::full_channel();
+    tomo::CoreConcurrencyTest::tls_landing();
     tomo::CoreConcurrencyTest::off_and_config();
-    tomo::CoreConcurrencyTest::flip_late_handoff();
-    tomo::CoreConcurrencyTest::flip_controls();
     std::puts("PASS acceptbalance serverless");
     return 0;
 }

@@ -1,0 +1,7 @@
+# XREAD BLOCK of two streams beside an EXEC that writes both: one half is seen.
+# modes: default
+# tries: 1500
+place 0:0 1:0
+start XADD k0 7-* f 11 ; XADD k1 7-* f 12
+c1 +0 MULTI ; XADD k0 7-* f 13 ; XADD k1 7-* f 14 ; EXEC
+c2 +0 XREAD BLOCK 0 STREAMS k0 k1 0 0

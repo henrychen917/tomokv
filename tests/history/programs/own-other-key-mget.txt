@@ -1,0 +1,10 @@
+# An own write on another key had lifted the read of k0, and not that of the MGET behind it.
+# modes: default readlocal reorder
+# tries: 3000
+# open: what a connection is shown of a key never goes back
+place 0:0 1:0 0:0 2:0
+c1 +0 MSET k0 11 k1 11 ; MSET k0 12 k1 12 ; MSET k0 13 k1 13
+c2 +0 MSET k1 21 k0 21 ; MSET k1 22 k0 22 ; MSET k1 23 k0 23 ; MSET k2 24 k3 24 ; MSET k2 25 k3 25
+c3 +20 APPEND k2 1 ; GET k0 ; MGET k0 k1 ; APPEND k2 1 ; GET k0 ; MGET k0 k1
+c4 +30 APPEND k2 1 ; GET k0 ; MGET k0 k1 ; APPEND k2 1 ; GET k0 ; MGET k0 k1
+c5 +40 APPEND k2 1 ; GET k0 ; MGET k0 k1 ; APPEND k2 1 ; GET k0 ; MGET k0 k1

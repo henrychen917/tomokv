@@ -52,9 +52,29 @@ def stalled_reply(a, admin):
     try:
         client.send('GET', key)
         client.sock.shutdown(socket.SHUT_WR)
-        wait(lambda: not any(line.startswith(f'id={identity} '.encode())
-                             for line in admin.must('CLIENT', 'LIST').splitlines()),
-             'non-reading half-closed client retired', 5)
+        def present():
+            return any(line.startswith(f'id={identity} '.encode())
+                       for line in admin.must('CLIENT', 'LIST').splitlines())
+
+        if a.oracle:
+            wait(lambda: not present(), 'Redis retired stalled client', 5)
+        else:
+            # M10 keeps an orderly close alive while the reply is blocked.
+            # Observe a real reply prefix without releasing receive credit.
+            client.sock.settimeout(5)
+            assert client.sock.recv(1, socket.MSG_PEEK) == b'$'
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                assert present(), 'stalled client retired before its reply drained'
+                time.sleep(.05)
+            assert present()
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            if hasattr(socket, "TCP_WINDOW_CLAMP"):
+                client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 1 << 20)
+            client.sock.settimeout(15)
+            assert client.read() == b'x' * (4 * 1024 * 1024)
+            assert client.file.read(1) == b'', 'expected EOF after the complete reply'
+            wait(lambda: not present(), 'drained client retired', 5)
     finally:
         client.close()
         admin.must('DEL', key)
@@ -126,11 +146,10 @@ def main():
     p.add_argument('--tls-oracle', type=Path)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     a = p.parse_args(); os.environ['LC_ALL'] = 'C'
     a.output.mkdir(parents=True, exist_ok=True)
     legs = [(True, 'oracle', 'normal', 1)] + [
-        (False, mode, engine, db) for mode in ('1s', '2s')
+        (False, mode, engine, db) for mode in ('1s',)
         for engine in ('uring', 'epoll') for db in (1, 16)]
     rows = []; failures = []
     for oracle, mode, engine, db in legs:

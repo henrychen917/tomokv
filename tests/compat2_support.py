@@ -96,10 +96,7 @@ def server(binary, directory, port, cores, mode='2s', engine='uring', extra=(), 
                '--protected-mode', 'no', '--enable-debug-command', 'yes']
     if not oracle:
         command += ['--shards', '16', '--thread-mode', mode,
-                    '--net-io', engine, '--key-lb', '0', '--client-lb', '0',
-                    '--flip-auto', '0', '--read-local', '0', '--reorder', '0', '--databases', '16']
-        if mode == '2s':
-            command += ['--ratio', '6:2']
+                    '--net-io', engine, '--key-lb', '0', '--client-lb', '0', '--read-local', '0', '--reorder', '0', '--databases', '16']
     command += list(extra)
     save(directory / 'command.json', command)
     with (directory / 'server.log').open('w') as log:
@@ -128,7 +125,7 @@ def server(binary, directory, port, cores, mode='2s', engine='uring', extra=(), 
 def arguments(parser):
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--mode', choices=('1s', '2s'), default='2s')
+    parser.add_argument('--mode', choices=('1s',), default='1s')
     parser.add_argument('--engine', choices=('epoll', 'uring'), default='uring')
     parser.add_argument('--cores', required=True)
     parser.add_argument('--port', type=int, required=True)

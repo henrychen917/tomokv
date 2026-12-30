@@ -62,6 +62,7 @@ struct AclUser {
     std::vector<std::array<uint64_t, 4>> passwords;
     uint32_t flags = AclUserDisabled;
     uint32_t index = 0;
+    bool lent = false;  // of AclLent: nobody finds it by name
 };
 
 enum class AclDeniedReason : uint8_t { None, Command, Key, Channel, Auth };
@@ -78,8 +79,13 @@ bool acl_default_nopass();
 const char* acl_username(uint32_t user_index);
 void acl_set_pubsub_default(bool allchannels);
 void acl_set_log_max_len(uint64_t max_len);
-void acl_log_denial(ThreadCtx& thread, const Client& client, AclDeniedReason reason,
-                    AclLogContext context, Slice object, Slice username);
+// One ACL LOG row for a command that the connection sent, inside MULTI or not.
+void acl_log_denial(ThreadCtx& thread, const Client& client, AclDeniedReason reason, Slice object,
+                    Slice username);
+void acl_log_entry(ThreadCtx& thread, std::string client_info, AclDeniedReason reason,
+                   AclLogContext context, Slice object, Slice username);
+// Redis's full name of the command: `client|kill`.
+std::string acl_command_full_name(Op& op);
 
 // One guarded Wave-A/ACL dispatch call above subscriber-mode handling. True means a complete reply
 // was published locally. `security_flags` is the one per-pass Wave-A/ACL latch.
@@ -88,6 +94,8 @@ bool acl_dispatch_entry(IoLoop& loop, Client& client, Op& op, uint32_t consumed,
 bool acl_finish_dispatch_denial(IoLoop& loop, Client& client, Op& op, uint32_t consumed,
                                 AclDeniedReason denied, uint32_t denied_arg);
 void acl_command_entry(IoLoop& loop, Client& client, Op& op);
+// This worker drops its hold on the user's permission image. Each worker calls it for each change.
+void acl_forget_held(uint32_t user_index);
 void acl_broadcast_user_change(IoLoop& loop, uint32_t user_index, const AclPerm* permissions,
                                bool deleted);
 
@@ -96,15 +104,55 @@ bool acl_channel_allowed_any(const AclPerm& permissions, Slice channel, bool lit
 AclDeniedReason acl_check_queued(uint32_t user_index, const CommandSpec& spec,
                                  const std::vector<std::string>& argv,
                                  uint32_t* denied_arg = nullptr);
+// The caller of a running script, named by the slot its Op carries: its live rules for one command
+// of the script, and the error text of a denial, which is also counted and logged.
+AclDeniedReason acl_check_script(uint32_t slot, const CommandSpec& spec, const Op& nested,
+                                 uint32_t* denied_arg);
+std::string acl_script_denial(ThreadCtx* thread, uint32_t slot, Op& nested, AclDeniedReason reason,
+                              uint32_t denied_arg);
 bool acl_reply_sort_option_denied(Op& op, AclDeniedReason reason, uint32_t denied_arg);
-// EXEC preflight sees earlier SETUSER changes to its own caller without
-// publishing any ACL side effect from an attempt that can still abort.
-AclDeniedReason acl_check_multi(uint32_t user_index, const CommandSpec& spec,
-                                const Op& op,
-                                std::unique_ptr<AclPerm>& permissions, uint32_t* denied_arg);
+// Users that end with one transaction: the callers of its scripts, under the rules that its own
+// commands will have made.
+class AclLent {
+public:
+    AclLent() = default;
+    AclLent(const AclLent&) = delete;
+    ~AclLent();
+    uint32_t add(const std::string& name, const AclPerm& permissions);
+
+private:
+    std::vector<uint32_t> handles_;
+};
+
+// Every command of an EXEC is checked with the permissions that its user has when it runs. The
+// commands that touch data run before the ACL, AUTH, HELLO and CONFIG commands among them take
+// effect, and an attempt can still abort. So the plan keeps the users as those commands will leave
+// them. Without such a command it asks the registry and copies nothing.
+class AclPlan {
+public:
+    explicit AclPlan(uint32_t user);
+    ~AclPlan();
+    AclDeniedReason check(const CommandSpec& spec, const Op& op, uint32_t* denied_arg);
+    // The command that was just checked can change users, or who the connection is. If it will not
+    // answer with an error, note() what it does.
+    bool changes() const { return changes_; }
+    void note(const Op& op);
+    std::string username() const;
+    // For Op::set_script_user.
+    uint32_t script_user(std::unique_ptr<AclLent>& lent) const;
+
+private:
+    struct Ahead;
+    Ahead& ahead();
+    void login(Slice username, Slice password);
+    uint32_t user_;
+    bool changes_ = false;
+    std::unique_ptr<Ahead> ahead_;
+};
 // Live ACL check of a parked command, by whichever thread is about to run it (or retire a reply
 // it never executed for). True means it denied: the reply is now exactly that denial.
-bool acl_recheck_blocking(Client& client, Op& op, ThreadCtx& thread);
+// `tell`: a denial is the reply, and stands in ACL LOG.
+bool acl_recheck_blocking(Client& client, Op& op, ThreadCtx& thread, bool tell = true);
 
 void cmd_acl(Shard& shard, Op& op);
 

@@ -317,9 +317,16 @@ def section_options(c):
     # Messages that name the thing they are about.
     c.cmd("DEL", "ep:x")
     c.cmd("XADD", "ep:x", "1-1", "f", "v")
+    info = c.cmd("INFO", "SERVER")
+    if b"tomokv_version:" in info or b"redis_version:8.8.1\r\n" in info:
+        ids = b"ID, '+', or '$'"
+    elif b"redis_version:7.4.10\r\n" in info:
+        ids = b"ID or '$'"
+    else:
+        raise AssertionError("unrecognized XREAD endpoint")
     expect(c, ["XREAD", "STREAMS", "ep:x", "ep:x", "0-0"],
-           b"-ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' "
-           b"must be specified.\r\n")
+           b"-ERR Unbalanced 'xread' list of streams: for each stream key an " + ids +
+           b" must be specified.\r\n")
     c.cmd("DEL", "ep:s")
     c.cmd("SADD", "ep:s", "a")
     expect(c, ["SSCAN", "ep:s", "0", "NOVALUES"],

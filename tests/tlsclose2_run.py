@@ -9,5 +9,5 @@ if len(sys.argv) > 2:
     assert result.returncode == 1 and message in result.stderr, result
     print('PASS negative control:', case, result.stderr.strip())
 else:
-    for case in ('alert', 'limit', 'kill', 'idle', 'query', 'empty'):
+    for case in ('alert', 'reset', 'limit', 'kill', 'idle', 'query', 'empty'):
         subprocess.run([sys.argv[1], case], check=True)

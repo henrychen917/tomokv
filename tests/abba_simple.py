@@ -25,7 +25,7 @@ import sys
 DEFAULT_PCT = 3.0
 READ_LOCAL_PCT = 5.0
 # Tail cells report only. The valid 65,536-key, 16-generator, rate-limited instrument
-# has same-binary p99.9 spreads of 2-3.5% (1s) and 6-10% (2s), per owner 2026-09-15.
+# has same-binary p99.9 spreads of 2-3.5% (1s) and 6-10% (2s).
 # These are reference observations, not a regression tolerance; t00 is first-boot warmup.
 TAIL_GATES = False
 

@@ -1,0 +1,9 @@
+# The same between the second and the third step, the weights of BY and the values of GET: "7" "4", in the order of the old values. With LIMIT
+# (SORTTOP) the last step reads on fewer shards than the one before, and has to let go on the others.
+# modes: default readlocal reorder one-db
+# tries: 300
+place 0:0 0:0 0:0
+start SORTSET k2 k0 k1 ; MSET k0 5 k1 6
+c1 +0 SORTBY k2 k0 k1 ; SORTTOP k2 k0 k1 ; SORTBY k2 k0 k1
+c2 +0 MSET k0 7 k1 4 ; MSET k0 5 k1 6 ; MSET k0 7 k1 4
+c3 +20 EVAL @set 2 k0 k1 5 ; MULTI ; SET k0 8 ; APPEND k1 1 ; EXEC

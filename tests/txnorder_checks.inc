@@ -120,15 +120,14 @@ void txnorder_checks(Server& server, const std::string& name) {
         // SCAN holds the shard it actually visits, not necessarily the shard
         // of GET/SORT. Fused cursor starts spread by connection ID; split starts
         // retain shard zero. Derive the expected route independently of the Op.
-        const uint32_t scan_shard = server.thread_mode() == ThreadMode::Fused
-                                        ? (client.id() - 1) % server.nshards()
-                                        : 0;
+        const uint32_t scan_shard =
+            server.thread_mode() == ThreadMode::Fused ? (client.id() - 1) % server.nshards() : 0;
         require(state->commands[2]->kind == MultiCommandKind::Scan &&
                     state->commands[2]->op->shard == static_cast<int32_t>(scan_shard),
                 "SCAN uses connection spread only in fused mode");
         require(scan_stats.walks.load() == walks_before + 1 &&
-                    scan_stats.spread.load() == spread_before +
-                        (server.thread_mode() == ThreadMode::Fused ? 1 : 0),
+                    scan_stats.spread.load() ==
+                        spread_before + (server.thread_mode() == ThreadMode::Fused ? 1 : 0),
                 "SCAN start counters witness selected route");
         if (name == "txnorder_claims_no_hold") {
             // Negative control: simulate a missing prepared whole-shard hold.
@@ -187,6 +186,9 @@ void txnorder_checks(Server& server, const std::string& name) {
             prepare_commands(server, *state, queue) && state->read_only && state->exec_read_fanout,
             "two local GETs on different shards need one cut");
         state->snapshot = cut;
+#if !TOMO_STRICT_BUILD
+        multi_read_at(*state, cut, now_realtime_ms());
+#endif
         require(execute_local_command(server, *state, *state->commands[0], shard,
                                       server.worker_of_shard(0)),
                 "readonly local command executes");
@@ -195,59 +197,6 @@ void txnorder_checks(Server& server, const std::string& name) {
                 "local GET uses registered cut");
         require(!state->watch_refs.load() && !shard.has_watches(), "readonly creates no claims");
         shard.store().atomic_script_unpin(FlatStore::hash_key(slice(src)), slice(src));
-    } else if (name == "txnorder_f2") {
-        const auto remote = key_on(server, 1, "txnorder-script-");
-        ScatterRun script(server,
-                          {"EVAL", "return redis.call('SET',KEYS[1],'s')", "2", src, remote});
-        script.phase(ScriptPhase::Pin);
-        script.state->script_cut = server.atomic_snapshot();
-        script.phase(ScriptPhase::Read);
-        script.phase(ScriptPhase::Run);
-        script.state->script_ticket = server.atomic_commit_reserve();
-        script.phase(ScriptPhase::Validate);
-        require(!script.state->script_conflict.load(), "F2 certified script holds open bracket");
-        const auto hash = FlatStore::hash_key(slice(dst));
-        require(shard.store().atomic_script_pin(hash, slice(dst)), "F2 force versioned writer");
-        require(local(server, {"SET", dst, "new"}) == "+OK\r\n", "F2 foreign version committed");
-        std::unique_ptr<MultiExecState> holder(
-            fixture_allocate_state(server, client, 0, MultiStateKind::Execute));
-        holder->read_only = false;
-        holder->watched.push_back({src, FlatStore::hash_key(slice(src)), 0, 0, 0});
-        require(shard.watch_append_reservation(
-                    watch_key_string(slice(src)),
-                    Shard::WatchReservation{holder.get(), &holder->decision.epoch,
-                                            &holder->decision.aborted, &holder->watch_refs, &client,
-                                            0, false, true}),
-                "F2 WATCH claim");
-        require(!multi_touch_key(*holder, shard, hash, slice(dst), false) &&
-                    !holder->decision.aborted.load(),
-                "F2 EXEC waits on rule P with its WATCH claim");
-        script.state->script_phase = ScriptPhase::Apply;
-        script.state->phase = 2;
-        const auto count = script_select_positions(*script.state, ScriptPhase::Apply);
-        reset_groups(*script.state);
-        build_groups(*script.state, script.state->hop2, count);
-        initialize_owner_completion(*script.state);
-        require(count > 0, "F2 nonempty APPLY wave");
-        for (uint32_t i = 0; i < script.state->nsub; ++i) {
-            const int sid = script.state->groups[i].shard;
-            require(xshard_execute(Task{&script.client, 0, sid, script.state}, server.shard(sid),
-                                   script.request.op,
-                                   server.worker_of_shard(sid)) == ScatterTaskResult::Complete,
-                    "F2 APPLY must yield while EXEC holds WATCH and waits on its open bracket");
-        }
-        require(script.state->script_conflict.load() && script.state->aborted.load(),
-                "F2 script APPLY yields instead of waiting on the claim");
-
-#if TOMO_STRICT_BUILD
-        server.atomic_commit_publish(script.state->script_ticket);
-#else
-        server.atomic_commit_publish();
-#endif
-
-        holder->decision.aborted.store(true);
-        finalize_reservations(*holder, shard);
-        shard.store().atomic_script_unpin(hash, slice(dst));
     } else if (name == "txnorder_f1") {
         require(
             shard.watch_append_reservation(
@@ -303,6 +252,52 @@ void txnorder_checks(Server& server, const std::string& name) {
         }
         aborted.store(true);
         require(shard.watch_write_ready(slice(src)), "F5 claim released");
+        // A background cut can still be walking this shard after WATCH
+        // releases it. Use empty recovery plans so resumption really clears it.
+        auto& store = shard.store();
+        for (auto kind : {Kind::DebugReload, Kind::DebugLoadAof}) {
+            require(local(server, {"SET", src, "frozen"}) == "+OK\r\n", "F5 snapshot key");
+            require(store.snapshot_prepare(1, 100) == FlatStore::SnapshotWriteResult::Ready &&
+                        store.snapshot_mark(0, 100) && store.snapshot_active() &&
+                        store.snapshot_progress(1, 4096) && store.snapshot_active(),
+                    "F5 capture started");
+            Request request({"DEBUG", kind == Kind::DebugReload ? "RELOAD" : "LOADAOF"});
+            ScatterState state;
+            ShardGroup group;
+            state.server = &server;
+            state.kind = kind;
+            state.groups = &group;
+            state.nsub = state.group_cap = 1;
+            group.shard = 0;
+            auto& plan = kind == Kind::DebugReload ? state.reload_plan : state.aof_reload_base;
+            plan = std::make_unique<SnapshotLoadPlan>();
+            plan->database_map = server.databases().capture();
+            plan->metadata_loaded = true;
+            plan->shard_count = server.nshards();
+            plan->sections.resize(plan->shard_count);
+            // LOADAOF votes on the map separately from the base sections.
+            // A null reload_plan would exercise the missing-log error instead.
+            if (kind == Kind::DebugLoadAof) {
+                state.reload_plan = std::make_unique<SnapshotLoadPlan>();
+                state.reload_plan->database_map = plan->database_map;
+            }
+            auto load = [&] {
+                return xshard_execute(Task{&client, 0, 0, &state}, shard, request.op,
+                                      server.worker_of_shard(0));
+            };
+            require(load() == ScatterTaskResult::Defer && store.snapshot_active() &&
+                        store.rehashing() &&
+                        store.find_resident(FlatStore::hash_key(slice(src)), slice(src)),
+                    "F5 loader preserves the frozen table");
+            for (unsigned i = 0; i < 1024 && store.snapshot_active(); ++i) {
+                store.snapshot_progress(4096, 4096);
+                if (store.snapshot_take_chunk()) store.snapshot_handoff_complete();
+            }
+            require(!store.snapshot_active() && !store.snapshot_failed() && store.rehashing() &&
+                        load() == ScatterTaskResult::Complete && group.error == WorkError::None &&
+                        group.reload_installed && !store.size() && !store.rehashing(),
+                    "F5 loader clears the pair after snapshot handoff");
+        }
     } else if (name == "txnorder_f8") {
         const auto remote = key_on(server, 1, "txnorder-blind-");
         ScatterRun blind(server, {"MSET", src, "first", remote, "second"});

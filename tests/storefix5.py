@@ -6,6 +6,8 @@ import time
 import threading
 from collections import Counter
 from _lib import Conn, RespError, encode, info
+from evict_capacity import settled
+from v13_e8_encoding import encoding
 
 
 def populate(c, count, value=b'v'):
@@ -111,7 +113,7 @@ def append(c):
             command_times.append(entries[0][2])
         assert c.cmd('GET', 'append') == original + b'z' * 5
         assert 0 < c.cmd('PTTL', 'append') <= 60000
-        assert c.cmd('OBJECT', 'ENCODING', 'append') == b'raw'
+        assert c.cmd('OBJECT', 'ENCODING', 'append') == b'raw', length
         assert c.cmd('APPEND', 'append', '') == length + 5
         result[length] = dict(single_call_us=times, slowlog_command_us=command_times,
                               value_and_ttl=True)
@@ -165,20 +167,38 @@ def randomkey_footprint(c):
 
 
 def idle(c, strict=True):
+    def census():
+        state = settled(c)
+        assert not state.get('unsettled') and state['keys'] == 10000, state
+        assert state['dataset'] > 0, state
+        return state['used']
+
     assert c.cmd('CONFIG', 'SET', 'maxmemory', 0) == b'OK'
     assert c.cmd('FLUSHALL') == b'OK'
     populate(c, 10000, b'x' * 100)
-    before = int(info(c, 'memory')['used_memory'])
+    # MSET leaves versions and reusable blocks charged until upkeep releases them (649a3603e7).
+    deadline = time.monotonic() + 10
+    while True:
+        c.must('DBSIZE', 'NOW')  # drive publication by every owner
+        stats = info(c, 'server', 'stats')
+        pending = int(stats['atomic_pending_entries'])
+        cached = int(stats['atomic_cached_bytes'])
+        if not pending and not cached:
+            break
+        assert time.monotonic() < deadline, ('idle upkeep did not finish', pending, cached)
+        time.sleep(1 / int(stats['hz']))
+    before = census()
     assert c.cmd('CONFIG', 'SET', 'maxmemory', '1gb') == b'OK'
-    after = int(info(c, 'memory')['used_memory'])
-    # Accounting queries must not create nodes or touch access times.
+    assert c.cmd('CONFIG', 'GET', 'maxmemory') == [b'maxmemory', b'1073741824']
+    after = census()
+    # The idle bucket occupies existing header bits, even after repeated INFO calls.
     observed = [int(info(c, 'memory')['used_memory']) for _ in range(5)]
-    result = dict(before=before, armed=after, queries=observed)
-    print(json.dumps(result), flush=True)
     assert c.cmd('CONFIG', 'SET', 'maxmemory', 0) == b'OK'
+    result = dict(before=before, armed=after, queries=observed, disabled=census())
+    print(json.dumps(result), flush=True)
     assert c.cmd('FLUSHALL') == b'OK'
     if strict:
-        assert after > before + 10000 * 16, 'idle clock missing from used_memory'
+        assert before == after == result['disabled'], result
         assert all(v == after for v in observed), 'accounting has side effects'
     return result
 

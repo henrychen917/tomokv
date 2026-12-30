@@ -29,11 +29,8 @@ def server(args, directory, result):
     require(not listeners.strip(), f'port already owned: {listeners}')
     argv = ['taskset', '-c', args.cores, str(args.binary.resolve()), '--bind', '127.0.0.1',
             '--port', str(args.port), '--dir', str(data.resolve()), '--thread-mode', args.mode,
-            '--shards', '16', '--databases', '1', '--key-lb', '0', '--client-lb', '0',
-            '--flip-auto', '0', '--slowlog-log-slower-than', '-1', '--save', '',
+            '--shards', '16', '--databases', '1', '--key-lb', '0', '--client-lb', '0', '--slowlog-log-slower-than', '-1', '--save', '',
             '--appendonly', 'no', '--enable-debug-command', 'yes']
-    if args.mode == '2s':
-        argv += ['--ratio', '6:2']
     env = os.environ.copy()
     if args.case == 'counters':
         argv = ['setarch', 'x86_64', '-R', *argv]
@@ -50,8 +47,10 @@ def server(args, directory, result):
             row = info(ready, 'SERVER')
             require(int(row['process_id']) == child.pid, 'listener identity differs from owned child')
             require(row['thread_mode'] == args.mode, 'wrong thread mode')
-            result['geometry'] = {k: v for k, v in row.items()
-                                  if k in ('thread_mode', 'io_threads', 'executor_threads', 'shards')}
+            # Fused workers serve both roles. Require the actual counts in
+            # the receipt so a renamed field cannot silently drop the geometry.
+            result['geometry'] = {k: row[k] for k in
+                                  ('thread_mode', 'fused_threads', 'client_threads', 'owner_threads', 'shards')}
             ready.close()
             ready = None
             yield
@@ -67,7 +66,7 @@ def server(args, directory, result):
 
 
 def counters(args, result):
-    # Exact bounded T6 client from round4-read/PENDING.md, with the port supplied
+    # Exact bounded T6 client, with the port supplied
     # by this gate slot instead of the audit's hard-coded 23400-23499 range.
     c = Conn('127.0.0.1', args.port, timeout=3)
     try:
@@ -158,13 +157,17 @@ def climon(args, result):
         result['parked'] = parked
         require(parked['armed_value'] == 0 and parked['worker'] == a,
                 'wrong worker/value parked')
-        require(n.must('MONITOR') == b'OK', 'replacement MONITOR')
-        require(int(info(control, 'CLIENTS')['monitor_clients']) == 1, 'replacement monitor count')
+        # Its reply waits until every worker has seen the change, the parked one included.
+        n.send('MONITOR')
+        deadline = time.monotonic() + 2
+        while int(info(control, 'CLIENTS')['monitor_clients']) != 1:
+            require(time.monotonic() < deadline, 'replacement monitor count')
         result['before_release'] = status(control)
         baseline = int(info(control, 'STATS')['monitor_feed_lines'])
         require(control.must('DEBUG', 'racefix-climon', 'release') == b'OK', 'release hook')
         final = await_stage(control, 4 if args.suppress_stale else 3)
         result['after_release'] = final
+        require(n.read() == b'OK', 'replacement MONITOR')
         require(0 < final['park_serial'] < final['other_arm_serial'] < final['final_serial'],
                 'A zero publication did not follow B arming')
         require(final['monitor_clients'] == 1, 'live monitor disappeared')
@@ -256,7 +259,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case', choices=('counters', 'climon'))
     parser.add_argument('--binary', type=Path, required=True)
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--cores', required=True)
     parser.add_argument('--output', type=Path, required=True)

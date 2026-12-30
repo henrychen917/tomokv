@@ -50,7 +50,7 @@ if (variant.starts_with("pipeline-")) {
                     "EXEC completes and releases its existing barrier");
         }
     }
-    require(reader.rpos() == reader.rlen() && reader.rob().dispatch_id() - first == depth,
+    require(!reader.has_input() && reader.rob().dispatch_id() - first == depth,
             "whole pipeline consumed without new input");
     if (!transaction) retire(reader);
     require(replies.size() == depth, "every pipeline reply retires exactly once");
@@ -114,12 +114,15 @@ if (variant == "wake-read" || variant == "wake-write" || variant == "wake-demote
     input(reader, wire({"DBSIZE"}));
     const auto stopped = reader.rpos();
     parse(reader);
-    require(reader.rpos() == stopped && reader.rob().dispatch_id() == first + 1,
+    // The next frame may be parsed already, but it is not admitted.
+    auto waits = [&] { return reader.rpos() == stopped || reader.has_frame(); };
+    require(waits() && reader.rob().dispatch_id() == first + 1,
             "broad wake witness waits for the unfinished older command");
     // Drive the production buffered-input traversal, without a socket or new
     // receive event. Arming recv prevents the fixture from requesting kernel IO.
     for (auto& client : clients) client->set_recv_armed(true);
     PassRequests traversal_budget;
+    traversal_budget.allowance = kRobWindow;
     PassRequests* saved_budget = pass_requests_local;
     pass_requests_local = &traversal_budget;
     auto visit = [&] {
@@ -128,19 +131,22 @@ if (variant == "wake-read" || variant == "wake-write" || variant == "wake-demote
         return f.io.template visit_active_rotating<false, false, Fused>();
     };
     visit();
-    require(reader.in_active() && f.io.receive_work_pending_ && reader.rpos() == stopped,
-            "unfinished broad waiter retains an active buffered-input retry");
+    // It is not looked at again before one of its older commands ends (docs/design/sleep-and-wakeup.md). That
+    // it does not keep its worker awake: tests/conn_wait.py.
+    require(waits(), "unfinished broad waiter still waits");
+    // Behind an MGET that this worker answers itself in this very pass, the parser stops before it
+    // has seen a frame (local_mget_fence_pending): that connection is looked at again.
+    require(!reader.in_active() || (mget && local), "it has left the walk");
     // Drain old readiness before completing the predecessor: the next activation
     // must be caused by its completion, not by a setup notification.
     f.io.template collect_retire_work<false, false>(true);
-    f.io.active_.erase(&reader); reader.set_in_active(false);
     lane(); owners();
     require(broad_all_finished(reader.rob()) && !reader.rob().quiesced(),
             "older effects finish while their replies remain unretired");
     f.io.template collect_retire_work<false, false>(true);
     require(reader.in_active(), "older completion reactivates broad waiter without new input");
     visit();
-    require(reader.rpos() == reader.rlen() && reader.rob().dispatch_id() == first + 2 &&
+    require(!reader.has_input() && reader.rob().dispatch_id() == first + 2 &&
                 reader.rob().at(first + 1).state.load() == OpState::Done &&
                 reader.rob().flush_id() == first,
             "production retry admits broad command after completion before flush");
@@ -173,7 +179,7 @@ if (variant == "atomic-visible") {
                     .store().atomic_has_record(FlatStore::hash_key(slice(x)), slice(x)),
                 "NOT-ARMED: older write has a retained atomic version");
     input(reader, wire({"KEYS", "*"})); parse(reader);
-    require(reader.rob().dispatch_id() == first + 2 && reader.rpos() == reader.rlen(),
+    require(reader.rob().dispatch_id() == first + 2 && !reader.has_input(),
             "broad read admits after own effects despite a foreign open commit");
     for (unsigned attempt = 0; attempt < 128 && !broad_all_finished(reader.rob()); ++attempt)
         owners();
@@ -226,7 +232,7 @@ if (variant == "window") {
         op.state.store(OpState::AofWait, std::memory_order_release);
     }
     input(reader, wire({"DBSIZE"})); parse(reader);
-    require(reader.rpos() == reader.rlen() && reader.rob().dispatch_id() == first + 17 &&
+    require(!reader.has_input() && reader.rob().dispatch_id() == first + 17 &&
                 reader.rob().flush_id() == first,
             "AofWait prefix admits a real broad command without retirement");
     for (unsigned i = 0; i < 16; ++i)

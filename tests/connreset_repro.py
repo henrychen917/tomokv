@@ -47,13 +47,9 @@ def parse_info(raw):
 
 def check_geometry(info, mode, shards):
     require(info["thread_mode"] == mode, "observed thread mode differs")
-    if mode == "2s":
-        require((int(info["io_threads"]), int(info["ex_threads"])) == (8, 8),
-                "observed IO/EX counts differ from 8/8")
-    else:
-        require(all(int(info[key]) == 16 for key in ("fused_threads", "client_threads", "owner_threads")),
-                "observed fused/client/owner counts differ from 16")
-    require(int(info["shards"]) == (shards or (64 if mode == "2s" else 128)),
+    require(all(int(info[key]) == 16 for key in ("fused_threads", "client_threads", "owner_threads")),
+            "observed fused/client/owner counts differ from 16")
+    require(int(info["shards"]) == (shards or (128)),
             "observed shard count differs")
 
 
@@ -274,7 +270,7 @@ def command(args, variant, directory):
     client_lb, key_lb, _, _ = PROFILES[profile]
     argv = ["taskset", "-c", "112-127", str(args.binary.resolve()), "--bind", "127.0.0.1",
             "--port", str(args.port), "--thread-mode", mode, "--client-lb", str(client_lb),
-            "--databases", "1", "--key-lb", str(key_lb), "--flip-auto", "0", "--enable-debug-command", "yes",
+            "--databases", "1", "--key-lb", str(key_lb), "--enable-debug-command", "yes",
             "--save", "", "--appendonly", "no", "--dir", str(directory.resolve())]
     if args.shards is not None:
         argv += ["--shards", str(args.shards)]
@@ -381,7 +377,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build/tomokv")
     parser.add_argument("--output", type=Path, default=ROOT / "build/connreset/repro")
     parser.add_argument("--port", type=int, default=19079)
-    parser.add_argument("--modes", nargs="+", choices=("2s", "1s"), default=["2s", "1s"])
+    parser.add_argument("--modes", nargs="+", choices=('1s',), default=["1s"])
     parser.add_argument("--events", nargs="+", choices=("both", "close", "storm"), default=["both", "close", "storm"])
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
     parser.add_argument("--repeats", type=int, default=10)

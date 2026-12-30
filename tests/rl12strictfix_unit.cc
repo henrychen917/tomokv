@@ -1,5 +1,5 @@
 // Small driver over the existing production concurrency fixture. Keep rebuilds
-// of this lane's schedules independent of the fixture's other test instantiations.
+// of this change's schedules independent of the fixture's other test instantiations.
 #define TOMO_CORE_CONCURRENCY_EMBED
 #include "core_concurrency_unit.cc"
 template tomo::IoLoop::DispatchResult tomo::IoLoop::parse_and_dispatch<true, 0>(tomo::Client*);

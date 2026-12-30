@@ -115,8 +115,31 @@ void /* TOMO_TOOL_BIND txn_link_waiter */ txn_link_waiter(TxnKeyQueue& q, TxnWai
 }
 }
 
-bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation unit,
-                             const MultiRetryPromoter* promoter) {
+// May a conditional deletion finish here as a read? The owner must be
+// able to place *now*. A queued reader could wake to a newly present key.
+// Keep the write path for anything that needs arbitration or resolution,
+// including an elapsed resident or a version behind an empty physical slot.
+bool Shard::watch_absent_now(std::span<const TxnClaim> keys) const {
+    if (watch_reservations_.find(TxnKeyName{}) != watch_reservations_.end()) return false;
+    for (const auto& key : keys) {
+        if (key.key.empty() || key.waiter.queue) return false;
+        const Slice name = key.key.slice();
+        if (store_.atomic_has_record(key.hash, name) || store_.find_resident(key.hash, name))
+            return false;
+        const auto found = watch_reservations_.find(key.key);
+        if (found == watch_reservations_.end()) continue;
+        const auto& q = found->second;
+        if (q.head || !q.marks.empty()) return false;
+        for (const auto& r : q.held)
+            if (!r.unit_kind || r.entry_kind != 1 ||
+                r.unit_mode != static_cast<uint8_t>(TxnClaimMode::Read))
+                return false;
+    }
+    return true;
+}
+
+bool Shard::watch_place_unit(std::span<const TxnClaim> keys, WatchReservation unit,
+                             const MultiRetryPromoter* promoter, bool packed) {
 #if TOMO_STRICT_BUILD
     order::assert_install("claim install");
 #endif
@@ -133,7 +156,7 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
         return true;
     }
     if (cached.live()) {
-        server_->note_txn(server_->worker_of_shard(id()), TxnCounter::PollSkips);
+        server_->note_txn_own(server_->worker_of_shard(id()), TxnCounter::PollSkips);
         return false;
     }
     cached.clear();
@@ -174,6 +197,15 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
                         txn_unlink_waiter(*predecessor);
                         predecessor = previous;
                     }
+                } else if (key.mode == TxnClaimMode::Write && q.tail &&
+                           txn_version_before(txn_unit_view(q.tail->entry), own) &&
+                           txn_reservation_live(q.tail->entry)) {
+                    // Appending a writer: the tail is its immediate predecessor. Pin
+                    // that unit, as on a second visit above. Pinning the oldest would
+                    // make every head try once when its predecessor *places* and once
+                    // again when it finishes. An out-of-order arrival still asks the head.
+                    TOMO_TXN_REGISTRY_VISIT();
+                    predecessor = q.tail;
                 } else {
                     const bool writes = key.mode == TxnClaimMode::Read;
                     predecessor = txn_live_head(q, writes);
@@ -237,7 +269,7 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
         if (!ready) server_->note_txn(server_->worker_of_shard(id()), TxnCounter::PlaceWaits);
         for (const auto& key : keys) {
             auto& node = key.waiter;
-            auto& q = node.queue ? *node.queue : watch_reservations_[key.key];
+            auto& q = node.queue ? *node.queue : watch_reservations_.open(key.key, ready && packed);
             unit.entry_kind = ready ? 1 : 3;
             unit.blocking = ready;
             unit.unit_mode = static_cast<uint8_t>(key.mode);
@@ -263,17 +295,37 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
                 node.queue = &q;
                 if (!ready) {
                     const auto waiter = r;
-                    q.held.erase(q.held.begin() + i);
+                    q.held.erase(i);
                     txn_link_waiter(q, node, waiter, false);
                 }
                 exists = true;
                 break;
             }
-            if (!exists && !watch_append_reservation(key.key, unit, &node)) throw std::bad_alloc();
+            if (exists) continue;
+            // We already have the position. No second lookup or name copy.
+            if (ready) {
+                q.held.emplace_back(unit, &node);
+                if (unit.mutates) watch_note_database(q.held.back(), server_, key.key.slice().ns);
+                node.queue = &q;
+                if (unit.refs) unit.refs->fetch_add(1, std::memory_order_release);
+            } else {
+                TOMO_ASSERT(!unit.mutates);
+                txn_link_waiter(q, node, unit);
+            }
+            arm_watches();
         }
-        if (ready)
-            for (const auto& key : keys) watch_promote_unit_waiter(key.key, promoter);
-        else if (older.refs && !younger_placing)
+        if (ready) {
+            for (const auto& key : keys) {
+                const auto* q = key.waiter.queue;
+                if (q->head || (promoter && !q->marks.empty()))
+                    watch_promote_unit_waiter(key.key, promoter);
+            }
+            // What this unit writes is there for all from its decision on, and this owner asks later.
+            if (has_blocking_waiters() &&
+                std::any_of(keys.begin(), keys.end(),
+                            [](const TxnClaim& key) { return key.mode == TxnClaimMode::Write; }))
+                owe_blocked_clients();
+        } else if (older.refs && !younger_placing)
             cached.take(older);
         return ready;
     } catch (const std::bad_alloc&) {
@@ -285,6 +337,12 @@ bool Shard::watch_place_unit(const std::vector<TxnClaim>& keys, WatchReservation
             group_for(state, id())->error = WorkError::Oom;
         }
         unit.aborted->store(true, std::memory_order_release);
+        const auto owner = server_->worker_of_shard(id());
+        if (unit.unit_kind == 1)
+            multi_ring_participants(*static_cast<MultiExecState*>(const_cast<void*>(unit.token)),
+                                    owner, true, MultiWaveBell::Cancel);
+        else
+            step_taken(*static_cast<const ScatterState*>(unit.token), owner);
         return true;
     }
 }
@@ -309,11 +367,24 @@ void Shard::watch_promote_unit_waiter(const TxnKeyName& key, const MultiRetryPro
     }
     if (head->entry.unit_kind != 1) return;
     auto& next = *static_cast<MultiExecState*>(const_cast<void*>(head->entry.token));
-    next.execution_noted[next.slot(id())] |= 16u;
-    if (promoter) promoter->promote(promoter->context, next.owner_retries[next.slot(id())]);
+    const auto slot = next.slot(id());
+    next.execution_noted[slot] |= 16u;
+    // A placement also exposes the next waiter. It may still be pinned to this very
+    // holder, or to an older unit at another key. That release will find it again.
+    if (next.place_blockers[slot].live()) return;
+    auto& node = next.owner_retries[slot];
+    if (promoter) {
+        promoter->promote(promoter->context, node);
+    } else if (auto* lane = server_->txn_retry_line(id()).lane) {
+        // A group, script or pop releases from its anchor, often during upkeep. The
+        // owner is the same one. Do not require an EXEC call frame to promote its head.
+        lane->make_runnable(node);
+        const auto owner = server_->worker_of_shard(id());
+        server_->ring_owner(owner, owner);
+    }
 }
 
-void Shard::watch_finish_unit(const std::vector<TxnClaim>& keys, const void*,
+void Shard::watch_finish_unit(std::span<const TxnClaim> keys, const void*,
                               const MultiRetryPromoter* promoter) {
     for (const auto& key : keys) {
         if (key.waiter.waiting && !txn_reservation_live(key.waiter.entry)) {
@@ -323,5 +394,18 @@ void Shard::watch_finish_unit(const std::vector<TxnClaim>& keys, const void*,
         watch_finalize_reservation(key.key);
         watch_promote_unit_waiter(key.key, promoter);
     }
-    if (has_blocking_waiters()) set_blocking_dirty();
+    // An exact claim also inspected the whole-shard line and conversely. In one
+    // direction there is just one more head. In the other the release spans the shard.
+    if (!keys.empty()) {
+        auto& line = server_->txn_retry_line(id());
+        if (line.lane) {
+            if (std::any_of(keys.begin(), keys.end(), [](const auto& k) { return k.key.empty(); })) {
+                line.lane->poll_again(line);
+                const auto owner = server_->worker_of_shard(id());
+                server_->ring_owner(owner, owner);
+            } else {
+                watch_promote_unit_waiter({}, promoter);
+            }
+        }
+    }
 }

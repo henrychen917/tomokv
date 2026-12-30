@@ -205,7 +205,7 @@ expect(admin.command("ACL", "SETUSER", "bad-selector", "(on +get)"),
        "invalid selector rejected")
 expect(admin.command("ACL", "GETUSER", "bad-selector"), None,
        "rejected selector creates no user")
-# Redis 7.4 oracle: `git show v1.0:docs/dispatchfix/acl-firstarg-oracle-replies.json`.
+# Redis 7.4 oracle.
 expect(admin.command("ACL", "SETUSER", "bad-firstarg", "+select|0"),
        b"OK", "first-argument grant accepted")
 expect(fields(admin.command("ACL", "GETUSER", "bad-firstarg"))[b"commands"],
@@ -216,7 +216,7 @@ expect(admin.command("ACL", "DELUSER", "bad-firstarg"), 1,
 alice = Conn()
 expect(alice.command("AUTH", "alice", password), b"OK", "multi-user AUTH")
 # Redis names a denied subcommand by its full name (acl.c:2739-2740 prints cmd->fullname);
-# Redis 7.4.10 oracle replies: `git show v1.0:docs/wave4/oracle/acl-redis74.json`.
+# Redis 7.4.10 oracle replies.
 expect(alice.command("ACL", "WHOAMI"),
        "NOPERM User alice has no permissions to run the 'acl|whoami' command", "ACL command bit")
 expect(alice.command("AUTH", "default", "anything"), b"OK", "AUTH identity switch")
@@ -235,8 +235,13 @@ expect(alice.command("MGET", "a:1", "b:1"),
 expect(alice.command("MSET", "a:2", "x", "b:2", "y"),
        "NOPERM No permissions to access a key", "denied key inside MSET")
 expect(admin.command("GET", "a:2"), None, "denied MSET is atomic at admission")
-expect(alice.command("EVAL", "return redis.call('GET',KEYS[1])", 1, "a:1"),
-       "NOPERM User alice has no permissions to run the 'eval' command", "Lua v1 deny")
+# As in Redis 7.4 a user whose keys are restricted may run scripts: the keys are checked, those that
+# are named before the script runs and the others when it touches them.
+expect(alice.command("EVAL", "return redis.call('GET',KEYS[1])", 1, "a:1"), b"A", "script on an allowed key")
+expect(alice.command("EVAL", "return redis.call('GET',KEYS[1])", 1, "b:1"),
+       "NOPERM No permissions to access a key", "script on a denied key")
+expect(alice.command("EVAL", "return redis.pcall('GET','b:1')", 0),
+       "ERR ACL failure in script: No permissions to access a key", "script that touches a denied key")
 
 # Queue-time denial dirties EXEC; a later permission change is instead a per-element EXEC error.
 expect(alice.command("MULTI"), b"OK", "MULTI queue-time")

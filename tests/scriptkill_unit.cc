@@ -8,7 +8,7 @@
 static std::string single_script(Server& server, std::vector<std::string> args) {
     Request request(std::move(args));
     auto& shard = server.shard(sid(server, request.args[3]));
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     request.op.shard = shard.id();
     PlainForeignReadScope scope;
     require(xshard_plain_prepare(server, shard, request.op, 91, scope), "single owner preparation");
@@ -22,14 +22,13 @@ int main(int argc, char** argv) {
     alarm(15);
     require(command_registry_init(false), "registry");
     Config cfg;
-    cfg.wb_policy = 1;  // The serverless workbench uses an unopened callback ring.
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.net_io = NetIoEngine::Epoll;
-    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg_process_store(cfg, cfg_process_find(Slice("lua-time-limit")), "50");
     require(std::string(cfg_process_value(cfg, cfg_process_find(Slice("busy-reply-threshold")))) == "50",
             "boot aliases share value");
@@ -197,7 +196,7 @@ int main(int argc, char** argv) {
         const std::string cross = std::string("if ARGV[1]=='spin' then while true do end end; return 7") +
             (claims ? " -- claim" : " -- optimistic");
         if (!claims) run_script(server, {"EVAL", cross, "2", a, b, "warm"}, true, false);
-        const bool split = cfg.thread_mode == ThreadMode::Split;
+        const bool split = cfg.thread_mode == ThreadMode::Fused;
         if (split) script_bind_worker(0); // emulate the real connection worker lifetime binding
         auto cross_kill = killer(1, "SCRIPT", false, split ? 0 : 129);
         run_script(server, {"EVAL", cross, "2", a, b, "spin"}, claims, false, true, true);
@@ -218,7 +217,7 @@ int main(int argc, char** argv) {
         const std::string cross = std::string("if ARGV[1]=='write' then redis.call('SET',KEYS[1],'staged'); local n=0; for i=1,50000000 do n=n+i end end; return 7") +
             (claims ? " -- written claim" : " -- written optimistic");
         if (!claims) run_script(server, {"EVAL", cross, "2", a, b, "warm"}, true, false);
-        const bool split = cfg.thread_mode == ThreadMode::Split;
+        const bool split = cfg.thread_mode == ThreadMode::Fused;
         if (split) script_bind_worker(0);
         auto written_kill = killer(1, "SCRIPT", true, split ? 0 : 129);
         run_script(server, {"EVAL", cross, "2", a, b, "write"}, claims, true);

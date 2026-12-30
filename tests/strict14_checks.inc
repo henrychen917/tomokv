@@ -10,7 +10,7 @@
 // IO). R's kb fragment samples kb (absent); the IO's retry-lane pass runs; q writes kb then ka
 // (program order: whoever reads ka new must read kb new); R's ka fragment samples ka = w and is
 // the LAST completion. The owner hands round 2 to the IO; the IO's check sees kb's bump and
-// retries; the retry reads both new values. Then a second reader is driven through
+// queues the claim fallback, which reads both new values. Then a second reader is driven through
 // kLeanAttempts failed attempts (each round 2 on the IO) to its claim fallback, which the IO
 // dispatches; and a third reader meets an undecided version of a key of another connection's
 // MSET (owner validation wave posted by the IO). Every reply is one instant.
@@ -126,6 +126,134 @@ static void strict14_parse_mget(Strict3& s, Client& c, const std::vector<std::st
 #endif
 
 #if TOMO_STRICT_BUILD
+// Matched negative control for the strict 9:1 depth-one cell. No overlapping
+// frames, pending handoff or full executor batch in this schedule.
+static void strict14_depth_one() {
+    Strict3 s(true, false);
+    auto& server = s.f.server;
+    auto& c = s.client();
+    std::string k[8], expected = "*8\r\n";
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto sid = server.thread(i).shards().front()->id();
+        k[i] = strict14_key(server, sid, "p1-" + std::to_string(i) + "-");
+        expected += strict14_bulk("v");
+    }
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto id = c.rob().dispatch_id();
+        if (!i) s.parse(c, {{"MSET", k[0], "v", k[1], "v", k[2], "v", k[3], "v",
+                             k[4], "v", k[5], "v", k[6], "v", k[7], "v"}});
+        else s.parse(c, {{"MGET", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]}});
+        require(!c.capacity_wait() && c.rpos() == c.rlen() && c.rob().dispatch_id() == id + 1,
+                "strict depth-one consumes the whole frame immediately");
+        Strict14Pool pool{s, {}};
+        pool.take();
+        require(pool.run_all(c) == 8, "one fragment per owner");
+        // The schedule just consumed each sole fragment. Progress the
+        // strict decision and validation without idle wall-clock probes.
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            for (unsigned t = 0; t < 8; ++t) {
+                s.f.loops[t].flush_xshard_commits();
+                server.ord_poll(t);
+            }
+            strict14_io_pass(s);
+        }
+        require(c.rob().at(id).state.load() == OpState::Done, "depth-one frame complete");
+        const auto& op = c.rob().at(id);
+        auto reply = strict14_reply(s, c, id);
+        if (op.direct_len) reply.insert(0, op.direct, op.direct_len);
+        if (op.reply_code_) {
+            char bytes[32];
+            reply.append(bytes, format_reply_code(bytes, op.reply_code_, op.reply_ival_));
+        }
+        require(reply == (i ? expected : "+OK\r\n"), "exact depth-one reply");
+        require(s.retire(c) == 1 && c.rob().quiesced(), "retire before next frame");
+    }
+    for (unsigned i = 0; i < 8; ++i)
+        require(!server.fused_drain_budget(i).hits, "depth-one schedule has no continuation");
+    require(server.lb_stage() == LbStage::Idle && !server.lb_bucket_moves() &&
+            !server.lb_policy_->stall.shard_timeouts && !server.atomic_window_stalls(), "no LB or admission intervention in depth-one control");
+}
+
+// The last gather can finish just after the IO's retry-lane pass. Its
+// validation can still publish a claim wave to an otherwise empty owner.
+static void strict14_lb(bool local) {
+    Strict3 s(true, local);
+    auto& f = s.f;
+    auto& server = f.server;
+    auto& reader = s.client();
+    auto& writer = s.client();
+    f.io.self_->add_client(&reader);
+    f.io.self_->add_client(&writer);
+    constexpr unsigned x = 1, y = 2;
+    const int32_t a = server.thread(x).shards().front()->id();
+    const int32_t b = server.thread(y).shards().front()->id();
+    std::string keys[8];
+    for (unsigned i = 0; i < 8; ++i)
+        keys[i] = strict14_key(server, i % 2 ? b : a, "lb-" + std::to_string(i) + "-");
+    s.parse(reader, {{"MGET", keys[0], keys[1], keys[2], keys[3], keys[4], keys[5], keys[6], keys[7]}});
+    auto& op = reader.rob().at(0);
+    Strict14Pool pool{s, {}};
+    std::string value;
+    for (unsigned wave = 0; wave < order::kLeanAttempts; ++wave) {
+        pool.take();
+        s.run(pool.pick(reader, 0, a));
+        value = std::to_string(wave);
+        s.parse(writer, {{"MSET", keys[0], value, keys[1], value, keys[2], value, keys[3], value,
+                          keys[4], value, keys[5], value, keys[6], value, keys[7], value}});
+        pool.take();
+        require(pool.run_all(writer) == 2, "MSET touches both hot shards");
+        for (unsigned n = 0; n < 8; ++n) s.pump(1);
+        require(s.retire(writer) == 1, "one writer retires between reader samples");
+        strict14_io_pass(s);
+        s.run(pool.pick(reader, 0, b));
+        require(server.multi_retry_lane(f.io_id).head.load() && pool.tasks.empty() &&
+                op.state.load() != OpState::Done, "unvalidated reader is the only remaining producer");
+        if (wave + 1 < order::kLeanAttempts) strict14_io_pass(s);
+    }
+    require(!server.atomic_inflight() && !server.atomic_apply_inflight() &&
+            !f.io.scatter_pool_.lean_slots_held() && f.loops[x].owner_quiesced(),
+            "narrow reader invisible to credit, apply and slot counts");
+    server.lb_epoch_.store(1);
+    server.lb_coordinator_ = f.io_id;
+    server.lb_shard_moves_ = {{uint32_t(a), x, y, 1, 0}};
+    server.lb_deadline_ns_.store(now_ns() + LbAutotune::kMoveTimeoutNs);
+    server.lb_start_shard_drain();
+    for (uint32_t id : server.placement().ifid_threads())
+        if (id != f.io_id) server.lb_ack(id);
+    f.io.lb_control_pass();
+    f.loops[x].lb_control_pass();
+    const bool frozen = server.lb_stage() == LbStage::ExDrain && server.lb_acked(x);
+    strict14_io_pass(s);
+    strict14_io_pass(s);
+    require(op.has_multi_state() && server.atomic_apply_inflight() &&
+            !server.thread(x).ex_inbound_quiesced(), "real claim fallback posted to source");
+    unsigned turns = 0;
+    for (; turns < 64 && server.lb_stage() != LbStage::Idle; ++turns) {
+        f.io.lb_pass_begin();
+        for (unsigned id = 0; id < 8; ++id) f.loops[id].fused_baseline_pass();
+        strict14_io_pass(s);
+        f.io.lb_control_pass();
+    }
+    if (server.lb_stage() != LbStage::Idle) {
+        require(frozen && !server.thread(x).ex_inbound_quiesced() && server.atomic_apply_inflight() &&
+                !server.lb_all_ex_acked(), "source frozen with a queued claim and peers waiting for apply");
+        server.lb_deadline_ns_.store(now_ns() - 1);  // advance to the timeout without sleeping
+        f.io.lb_control_pass();
+    }
+    std::printf("strict14-lb local=%d frozen=%d turns=%u moves=%llu timeouts=%llu\n", local, frozen, turns,
+                (unsigned long long)server.lb_bucket_moves(),
+                (unsigned long long)server.lb_policy_->stall.shard_timeouts.load());
+    std::fflush(stdout);
+    require(!frozen && server.lb_bucket_moves() == 1 && !server.lb_policy_->stall.shard_timeouts &&
+            server.worker_of_shard(a) == y && !server.atomic_apply_inflight() &&
+            op.state.load() == OpState::Done, "complete both drains without the timeout");
+    std::string reply = "*8\r\n";
+    for (unsigned i = 0; i < 8; ++i) reply += strict14_bulk(value);
+    require(strict14_reply(s, reader, 0) == reply && s.retire(reader) == 1, "one untorn reply after transfer");
+    f.io.self_->remove_client(&reader);
+    f.io.self_->remove_client(&writer);
+}
+
 static void strict14_r2io() {
     Strict3 s;
     auto& server = s.f.server;
@@ -139,7 +267,7 @@ static void strict14_r2io() {
     const std::string ka = strict14_key(server, A, "s14-a-"), kb = strict14_key(server, B, "s14-b-");
     Strict14Pool pool{s, {}};
     auto lane_node = [&] { return server.multi_retry_lane(s.f.io_id).head.load(); };
-    // ---- (a) the check after the last completion; the retry posted by the IO ----
+    // ---- (a) the check after the last completion; the claim fallback queued by the IO ----
     s.parse(p, {{"MGET", ka, kb}});
     require(p.rob().dispatch_id() == 1, "R dispatched (lean)");
     constexpr uint64_t R = 0;
@@ -157,11 +285,7 @@ static void strict14_r2io() {
     const bool handed = lane_node() != nullptr;
     std::printf("ARMED strict14-r2io last completion on owner %u: round 2 handed to the IO=%d done=%d\n",
                 X, int(handed), int(r_done()));
-    for (unsigned round = 0; round < 64 && !r_done(); ++round) {
-        strict14_io_pass(s);
-        pool.take();
-        pool.run_all(p);
-    }
+    for (unsigned round = 0; round < 256 && !r_done(); ++round) strict3mget_pump(s, 1);
     require(r_done(), "R completes");
     const std::string reply = strict14_reply(s, p, R);
     std::printf("ARMED strict14-r2io reply %s\n", reply == "*2\r\n$2\r\nw1\r\n$2\r\nw1\r\n" ? "ka=w1 kb=w1"
@@ -170,10 +294,10 @@ static void strict14_r2io() {
     require(reply == "*2\r\n$2\r\nw1\r\n$2\r\nw1\r\n",
             "the lean MGET MUST read one instant: its round 2 MUST run after the last completion is acquired");
     const uint64_t io_checks = order::test_strict14_round2_io.load() - io_checks0;
-    require(handed && io_checks == 2,
-            "round 2 ran on the coordinator IO: the first check (retry) and the retry's check (accept)");
+    require(handed && io_checks == 1,
+            "round 2 ran on the coordinator IO: one failed check, then the claim fallback");
     require(s.retire(p) == 1, "R retires");
-    std::puts("ARMED strict14-r2io check-after-last-completion retry-from-IO");
+    std::puts("ARMED strict14-r2io check-after-last-completion fallback-after-one-check");
     // ---- (b) kLeanAttempts failed checks on the IO, then the claim fallback dispatched by the IO ----
     s.parse(p, {{"MGET", ka, kb}});
     const uint64_t R2 = 1;
@@ -559,6 +683,9 @@ static void strict14_leanwin_narrow() {
 
 static void strict14_all(const std::string& row) {
 #if TOMO_STRICT_BUILD
+    if (row == "strict14-depth-one") return strict14_depth_one();
+    if (row == "strict14-lb") return strict14_lb(false);
+    if (row == "strict14-lb-local") return strict14_lb(true);
     if (row == "strict14-r2io") return strict14_r2io();
     if (row == "strict14-leanwin") return strict14_leanwin();
     if (row == "strict14-leanwin-fifo") return strict14_leanwin_fifo();

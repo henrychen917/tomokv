@@ -36,12 +36,9 @@ def boot(args, label, extra=()):
             "--save", "", "--appendonly", "no", "--enable-debug-command", "yes"]
     if not args.oracle:
         argv += ["--databases", "1", "--thread-mode", args.mode, "--shards", "16",
-                 "--net-io", args.net_io, "--flip-auto", "0", "--key-lb", "0",
+                 "--net-io", args.net_io, "--key-lb", "0",
                  "--client-lb", "0", "--enable-debug-command", "yes", *extra]
-        if args.mode == "1s":
-            argv += ["--read-local", str(getattr(args, "read_local", 1))]
-        else:
-            argv += ["--ratio", args.ratio]
+        argv += ["--read-local", str(getattr(args, "read_local", 1))]
     emit(event="boot", argv=argv, affinity=sorted(os.sched_getaffinity(0)))
     with (directory / "server.log").open("w") as log:
         p = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
@@ -89,7 +86,7 @@ def epoll_snapshot(pid):
             continue
         for line in Path(f"/proc/{pid}/fdinfo/{ep}").read_text().splitlines():
             m = re.search(r"tfd:\s+(\d+).*data:\s*([0-9a-f]+).*ino:\s*([0-9a-f]+)", line)
-            if not m or int(m[2], 16) >> 56 != 2:  # UrKind::Recv, excluding listeners
+            if not m or int(m[2], 16) >> 57 != 2:  # UrKind::Recv, excluding listeners
                 continue
             fd, inode = int(m[1]), int(m[3], 16)
             # The inode, not just fd existence, detects reuse by a different socket.
@@ -145,38 +142,12 @@ def events(admin, peers, phase):
     assert e == n, f"{phase}: expected 1.000 epoll event/command, got {e}/{n}"
 
 
-def epoll_flip(args):
-    # The exact one-event-per-command oracle predates policy 2's intentional
-    # slow-owner wake events. Pin that policy and placement input explicitly.
-    with boot(args, "epoll-flip", ["--wb-policy", "1", "--net-incoming-cpu", "0"]) as (admin, p), ExitStack() as stack:
-        peers = [stack.enter_context(closing(Conn("127.0.0.1", args.port))) for _ in range(200)]
-        traffic(peers, 1)
-        shape = dict(zip(*[iter(admin.must("FLIP"))]*2))
-        total = shape[b"live_io"] + shape[b"live_ex"]
-        audit(p.pid, "initial", len(peers)+1)
-        events(admin, peers[:64], "initial")
-        failures = []
-        for i, nio in enumerate([total//4, total//2, total*3//4, total//2]*3):
-            reply = admin.cmd("FLIP", nio, total-nio)
-            if reply != b"OK":
-                failures.append(f"FLIP {i}: {reply}")
-                break
-            traffic(peers, 2)
-            # Retain both T16's growth and T16b's event amplification on a broken arm.
-            # Every failed assertion is retained and fails the row after collection.
-            for check in (lambda: audit(p.pid, f"flip-{i}", len(peers)+1),
-                          lambda: events(admin, peers[:64], f"flip-{i}")):
-                try: check()
-                except AssertionError as error: failures.append(str(error))
-        assert not failures, failures
-
-
 def epoll_lb(args):
     # Policy admission and a three-source-pass destination ACK are allowed to
     # refuse a move. They are not an arming mechanism for a transport regression.
     # DEBUG CLIENT-LB requests the normal source transfer from a destination whose
     # own IO has already reserved capacity; readiness/lifetime fences still apply.
-    with boot(args, "epoll-lb", ["--client-lb", "1", "--wb-policy", "1", "--net-incoming-cpu", "0"]) as (admin, p), ExitStack() as stack:
+    with boot(args, "epoll-lb", ["--client-lb", "1"]) as (admin, p), ExitStack() as stack:
         peers = [stack.enter_context(closing(Conn("127.0.0.1", args.port))) for _ in range(96)]
         traffic(peers, 1)
         registered = audit(p.pid, "lb-initial", len(peers)+1)
@@ -359,19 +330,17 @@ def metadata(c):
 def main():
     started = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("case", choices=["epoll-flip", "epoll-lb", "stream", "metadata"])
+    ap.add_argument("case", choices=["epoll-lb", "stream", "metadata"])
     ap.add_argument("--binary", type=Path, required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--cores", required=True)
-    ap.add_argument("--ratio", default="6:2")
-    ap.add_argument("--mode", choices=["1s", "2s"], default="2s")
+    ap.add_argument("--mode", choices=["1s"], default='1s')
     ap.add_argument("--net-io", default="epoll")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--oracle", action="store_true")
     ap.add_argument("--record-oracle", action="store_true")
     args = ap.parse_args()
-    if args.case == "epoll-flip": epoll_flip(args)
-    elif args.case == "epoll-lb": epoll_lb(args)
+    if args.case == "epoll-lb": epoll_lb(args)
     else:
         with boot(args, args.case) as (c, _):
             actual = metadata(c)

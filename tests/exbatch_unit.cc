@@ -55,7 +55,8 @@ void put(Shard& sh, Slice key, int64_t deadline = -1) {
 }
 void gauges(const Shard& sh) {
     check(sh.published_size() == sh.store().size(), "published size includes every changed shard");
-    check(sh.published_obj_bytes() == sh.store().object_bytes(), "published object bytes exact");
+    check(sh.published_dataset_bytes() == sh.store().object_bytes(),
+          "published object bytes exact");
     check(sh.published_expires() == sh.store().expire_count(), "published expiry count exact");
     check(sh.published_evicted() == sh.stats().evicted, "published eviction count exact");
 }

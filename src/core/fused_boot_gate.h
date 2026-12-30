@@ -8,7 +8,7 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
+#include "signal_doorbell.h"
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -23,8 +23,8 @@ namespace tomo {
 // Main calls wait_loaded/advance_ready/wait_ready/advance_running; each worker
 // calls arrive/wait/give_up for one valid slot. stop() may wake either side.
 // Mutex unlock/lock publishes initialization and phase changes. Relaxed stop
-// loads are cancellation checks, not publication of worker data. Waits poll
-// stop every 10 ms without an overall deadline. Worker calls abort on bad ids or
+// loads cancel boot. Main multiplexes phase arrivals and the signal doorbell,
+// then releases workers through stop(). Worker calls abort on bad ids or
 // out-of-order states; main's advances return false when phase, arrival count or
 // failure state forbids them. give_up accepts any state for a valid id. Reported
 // failure or stopping makes the corresponding waits return false.
@@ -33,7 +33,12 @@ public:
     enum class Phase : uint8_t { Loaded, Ready, Running, Stopping };
 
     explicit FusedBootGate(uint32_t workers)
-        : workers_(workers), worker_state_(workers, WorkerState::Loading) {}
+        : workers_(workers), worker_state_(workers, WorkerState::Loading) {
+        if (arrivals_ < 0) fail_locked("cannot open boot eventfd");
+    }
+    ~FusedBootGate() {
+        if (arrivals_ >= 0) ::close(arrivals_);
+    }
 
     bool arrive_loaded(uint32_t tid, bool ok, const std::string& error) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -46,7 +51,7 @@ public:
             mark_gave_up_locked(tid);
             if (!ok) fail_locked(error.empty() ? "unified thread initialization failed" : error);
         }
-        cv_.notify_all();
+        notify_locked();
         return worker_state_[tid] == WorkerState::Loaded;
     }
 
@@ -56,7 +61,7 @@ public:
         if (worker_state_[tid] != WorkerState::Loaded) std::abort();
         if (!wait_for_phase_locked(lock, Phase::Ready, stop)) {
             mark_gave_up_locked(tid);
-            cv_.notify_all();
+            notify_locked();
             return false;
         }
         return true;
@@ -71,13 +76,13 @@ public:
         // not an impossible transition.
         if (phase_ == Phase::Stopping) {
             mark_gave_up_locked(tid);
-            cv_.notify_all();
+            notify_locked();
             return false;
         }
         if (phase_ != Phase::Ready) std::abort();
         worker_state_[tid] = WorkerState::Ready;
         ready_++;
-        cv_.notify_all();
+        notify_locked();
         return true;
     }
 
@@ -87,7 +92,7 @@ public:
         if (worker_state_[tid] != WorkerState::Ready) std::abort();
         if (!wait_for_phase_locked(lock, Phase::Running, stop)) {
             mark_gave_up_locked(tid);
-            cv_.notify_all();
+            notify_locked();
             return false;
         }
         worker_state_[tid] = WorkerState::Running;
@@ -99,7 +104,7 @@ public:
         check_tid(tid);
         mark_gave_up_locked(tid);
         fail_locked(error);
-        cv_.notify_all();
+        notify_locked();
     }
 
     bool wait_loaded(const std::atomic<bool>& stop) {
@@ -113,12 +118,12 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (stop.load(std::memory_order_relaxed)) {
             phase_ = Phase::Stopping;
-            cv_.notify_all();
+            notify_locked();
             return false;
         }
         if (phase_ != Phase::Loaded || loaded_ != workers_ || failed_) return false;
         phase_ = Phase::Ready;
-        cv_.notify_all();
+        notify_locked();
         return true;
     }
 
@@ -133,19 +138,19 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (stop.load(std::memory_order_relaxed)) {
             phase_ = Phase::Stopping;
-            cv_.notify_all();
+            notify_locked();
             return false;
         }
         if (phase_ != Phase::Ready || ready_ != workers_ || failed_) return false;
         phase_ = Phase::Running;
-        cv_.notify_all();
+        notify_locked();
         return true;
     }
 
     void stop() {
         std::lock_guard<std::mutex> lock(mu_);
         phase_ = Phase::Stopping;
-        cv_.notify_all();
+        notify_locked();
     }
 
     uint32_t gave_up() const {
@@ -161,7 +166,17 @@ public:
 private:
     enum class WorkerState : uint8_t { Loading, Loaded, Ready, Running, GaveUp };
 
-    static constexpr auto kStopPoll = std::chrono::milliseconds(10);
+    const int arrivals_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
+    void notify_locked() {
+        cv_.notify_all();
+        if (arrivals_ < 0) return;
+        const uint64_t one = 1;
+        ssize_t n;
+        do n = ::write(arrivals_, &one, sizeof(one));
+        while (n < 0 && errno == EINTR);
+        if (n != sizeof(one) && !(n < 0 && errno == EAGAIN)) std::abort();
+    }
 
     void check_tid(uint32_t tid) const {
         if (tid >= workers_) std::abort();
@@ -184,7 +199,7 @@ private:
         while (phase_ != Phase::Stopping &&
                static_cast<uint8_t>(phase_) < static_cast<uint8_t>(target) &&
                !stop.load(std::memory_order_relaxed)) {
-            cv_.wait_for(lock, kStopPoll);
+            cv_.wait(lock);
         }
         return phase_ != Phase::Stopping && !stop.load(std::memory_order_relaxed) &&
                static_cast<uint8_t>(phase_) >= static_cast<uint8_t>(target);
@@ -193,8 +208,24 @@ private:
     template <typename Predicate>
     void wait_main_locked(std::unique_lock<std::mutex>& lock, Predicate done,
                           const std::atomic<bool>& stop) {
-        while (!done() && phase_ != Phase::Stopping && !stop.load(std::memory_order_relaxed)) {
-            cv_.wait_for(lock, kStopPoll);
+        while (!done() && !failed_ && phase_ != Phase::Stopping &&
+               !stop.load(std::memory_order_relaxed)) {
+            pollfd waits[] = {{arrivals_, POLLIN, 0}, {signal_doorbell_fd(), POLLIN, 0}};
+            lock.unlock();
+            int n;
+            do n = ::poll(waits, 2, -1);
+            while (n < 0 && errno == EINTR);
+            if (n > 0 && (waits[0].revents & POLLIN)) {
+                uint64_t count;
+                while (::read(arrivals_, &count, sizeof(count)) < 0 && errno == EINTR) {
+                }
+            }
+            lock.lock();
+            if (n < 0 || waits[1].revents) {
+                if (n < 0) fail_locked("boot poll failed");
+                phase_ = Phase::Stopping;
+                notify_locked();
+            }
         }
     }
 

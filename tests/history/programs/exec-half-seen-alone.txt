@@ -1,0 +1,25 @@
+# A transaction wrote k0 and k1, which lie in one shard, in two steps, and an MSET of somebody else put its version of k2 between them. It was
+# decided while an MGET of k0 and k1 was on its way, the MSET was not. The version of k0 left, the one of k1 had to stay behind that of k2:
+# the MGET, which had been stamped before, found the new k0 beside the old k1.
+# modes: default one-db epoll
+# tries: 2000
+place 0:0 0:0 0:0 1:0 2:0
+start MSET k0 1 k1 1 k2 1 k3 1 k4 1
+c1 +0 MULTI ; SET k3 11 ; SET k0 11 ; COPY k3 k1 REPLACE ; EXEC
+c1 +0 MULTI ; SET k3 12 ; SET k0 12 ; COPY k3 k1 REPLACE ; EXEC
+c1 +0 MULTI ; SET k3 13 ; SET k0 13 ; COPY k3 k1 REPLACE ; EXEC
+c1 +0 MULTI ; SET k3 14 ; SET k0 14 ; COPY k3 k1 REPLACE ; EXEC
+c2 +0 MSET k2 21 k4 21 ; MSET k2 22 k4 22 ; MSET k2 23 k4 23 ; MSET k2 24 k4 24 ; MSET k2 25 k4 25 ; MSET k2 26 k4 26
+c3 +0 MGET k0 k1
+c3 +0 MGET k0 k1
+c3 +0 MGET k0 k1
+c3 +0 MGET k0 k1
+c4 +0 MGET k0 k1
+c4 +0 MGET k0 k1
+c4 +0 MGET k0 k1
+c4 +0 MGET k0 k1
+c5 +0 MGET k0 k1
+c5 +0 MGET k0 k1
+c5 +0 MGET k0 k1
+c5 +0 MGET k0 k1
+end

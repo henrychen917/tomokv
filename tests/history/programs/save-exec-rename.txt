@@ -1,0 +1,9 @@
+# A RENAME over two shards inside EXEC never asked the write gate of a save, and the server crashed (also v1.2.1).
+# modes: default strict readlocal
+# tries: 1500
+place 0:0 1:0
+scale 24000
+side +241 bgsave
+start RPUSH k0 11
+c1 +0 EVAL @push 2 k0 k1 16
+c1 +0 MULTI ; RENAME k1 k0 ; EXEC

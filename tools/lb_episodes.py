@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Mainline-only LB convergence episodes; --self-test and --dry-run start nothing.
+"""maintainer-only LB convergence episodes; --self-test and --dry-run start nothing.
 
 PRE probes must admit key movement before a key-skew matrix can run. Key episodes
 require a stationary key suffix; client episodes score spread improvement.
-See `git show v1.0:MEASURE-REQUEST-bench5.md` for the comparison and read-only --replay rules.
+Use --replay to read a prior run.
 """
 import argparse
 from collections import Counter
@@ -189,9 +189,8 @@ def geometry(sample, mode, requested_shards=None, threads=16):
     roles = Counter(r["role"] for r in snap["threads"].values())
     require(snap["derived"]["thread_mode"] == mode,
             f"expected thread-mode={mode}, observed {snap['derived']['thread_mode']}; observed {roles!r}")
-    valid = (roles == {"fused": threads} if mode == "1s" else
-             len(snap["threads"]) == roles["io"] + roles["ex"] == threads and roles["io"] >= 2)
-    expected = f"{threads} fused threads" if mode == "1s" else f"{threads} IO + EX threads with at least 2 IO"
+    valid = (roles == {"fused": threads})
+    expected = f"{threads} fused threads"
     require(valid, f"expected {expected} on requested server CPUs; observed {roles!r}")
     count = len(snap["shards"])
     require(count > 0 and set(snap["shards"]) == set(range(count)),
@@ -822,12 +821,11 @@ def sampled_episode(sampler, result):
 
 
 def server_command(args, arm, mode, directory):
-    # Match `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:calib/lb-stationary.sh`: the default split uses all 16 allowed CPUs.
+    # The default split uses all 16 allowed CPUs.
     # --ratio specifies whole-server counts, not a ratio scaled to CPU affinity.
     argv = ["taskset", "-c", getattr(args, "server_cores", SERVER_CORES), str(ROOT / arm_table(args)[arm][0]),
             "--bind", "127.0.0.1", "--port", str(args.port), "--thread-mode", mode,
-            "--databases", "1", "--key-lb", "1", "--client-lb", "1", "--flip-auto", "0",
-            "--enable-debug-command", "yes", "--save", "", "--appendonly", "no",
+            "--databases", "1", "--key-lb", "1", "--client-lb", "1", "--enable-debug-command", "yes", "--save", "", "--appendonly", "no",
             "--dir", str(directory), "--dbfilename", "seed.tomo"]
     if args.shards is not None:
         argv += ["--shards", str(args.shards)]
@@ -923,7 +921,7 @@ def key_mapping(conn, hotmax, shards):
 
 
 def mode_hotmax(args, mode):
-    override = getattr(args, "hotmax_2s", None) if mode == "2s" else None
+    override = None
     return args.hotmax if override is None else override
 
 
@@ -1137,7 +1135,7 @@ def run_episode(args, arm, mode, episode, round_no, seed, seed_record, criterion
 
 def schedule(episodes="both", rounds=3):
     for episode in (("key-skew", "client-skew") if episodes == "both" else (episodes,)):
-        for mode in ("1s", "2s"):
+        for mode in ('1s',):
             for number in range(1, rounds + 1):
                 order = ("PRE", "PAD-A", "POST") if number % 2 else ("POST", "PAD-A", "PRE")
                 for arm in order:
@@ -1278,7 +1276,7 @@ def assess(results, episodes="both", rounds=3):
                     "no aggregate/cohort rate or p99 loss, PRE/PAD-A actuator mix within binomial counting noise, PassLimit == PRE exactly; every paired round must pass",
             "actuator_noise": {"method": "two-sided exact conditional binomial (Fisher), Bonferroni over scheduled comparisons",
                                "family_alpha": .05, "comparison_alpha": alpha},
-            "pad_kind": "A: PRE behaviour with candidate text size/layout; diagnostic control, no placement claim without mainline null",
+            "pad_kind": "A: PRE behaviour with candidate text size/layout; diagnostic control, no placement claim without maintainer null",
             "rate_tail_tolerance": "none; no arm-dependent or invented noise allowance"}
 
 
@@ -1517,7 +1515,7 @@ def argument_parser():
     parser.add_argument("--hotmax", type=int, default=int(os.environ.get("HOTMAX", "2000")))
     parser.add_argument("--hotmax-2s", type=int, default=None,
                         help="2s hot-key upper bound; omitted inherits --hotmax (1s always uses --hotmax)")
-    parser.add_argument("--probe-only", choices=("1s", "2s"),
+    parser.add_argument("--probe-only", choices=('1s',),
                         help="run only this mode's PRE seed, calibration and key-skew admission probe; no scored rounds")
     parser.add_argument("--hot-pipeline", type=int, default=PIPELINE,
                         help="hot stimulus cohort depth; cold and balanced cohorts stay at 128")
@@ -1751,7 +1749,7 @@ class SelfTest(unittest.TestCase):
         return {"signals": parse_signals(("\n".join(rows) + "\n").encode())}
 
     def test_failed_split_topology_from_saved_server_log(self):
-        # Exact startup rows from build/lbplanner-episodes-mainline-01/
+        # Exact startup rows from build/lbplanner-episodes-maintainer-01/
         # balanced-2s-PRE-r1/server.log. DEBUG LBSIGNALS names ifid's role "io".
         # Keep the excerpt inline so self-test needs no local measurement files.
         saved_rows = """  thread t0: role=ifid cpu=0 L3=0 shards=0
@@ -1865,7 +1863,7 @@ class SelfTest(unittest.TestCase):
         servers = [argv for argv in commands if "--thread-mode" in argv]
         self.assertEqual(len(servers), 46)  # two probes, two seeds, up to six calibrations, 36 scored
         self.assertTrue(all("probe" in argv[argv.index("--dir") + 1] for argv in servers[:2]))
-        self.assertEqual({argv[argv.index("--thread-mode") + 1] for argv in servers}, {"1s", "2s"})
+        self.assertEqual({argv[argv.index("--thread-mode") + 1] for argv in servers}, {"1s"})
         for argv in servers:
             self.assertNotIn("--ratio", argv)
             self.assertEqual(argv[:3], ["taskset", "-c", "0-15"])
@@ -2139,7 +2137,7 @@ class SelfTest(unittest.TestCase):
         config = {"episodes": "key-skew", "warm": 0, "baseline": 12, "max_converge": 20, "suffix": 3}
         criterion = self.criterion()
         save_json(directory / "manifest.json", {"config": config})
-        save_json(directory / "criteria.json", {m: criterion for m in ("1s", "2s")})
+        save_json(directory / "criteria.json", {m: criterion for m in ('1s',)})
         samples = self.trace(end=42)
         for s in samples:
             s["signals"]["shards"][0]["owner"] = int(18 <= s["t"] < 41)
@@ -2555,7 +2553,7 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(result["accounting"]["count_outstanding_bound"], 64 * (128 + 4))
 
     def test_128_shard_topology_from_saved_server_log(self):
-        # Exact startup excerpt from cx-lbplanner/build/c4kw-build_tomokv/
+        # Exact startup excerpt from the build directory
         # s4kg/n8-2-B/server.log. Its 32-thread topology is NOT an episode
         # geometry; its 128-shard map must nevertheless parse without a cap.
         saved = """tomokv-cpp: 32 threads (16 io + 16 ex), 128 shard(s), thread-mode=2s, overlap=1, io_uring, alloc=jemalloc, reorder=0, read-local=0
@@ -2678,11 +2676,11 @@ class SelfTest(unittest.TestCase):
                 continue
             mode = "2s" if "-2s-" in target else "1s"
             ranges_checked[mode, Path(target).stem] += 1
-            hotmax = 64 if mode == "2s" else 256
+            hotmax = 256
             self.assertIn(f"--key-minimum={1 if target.endswith('/hot.json') else hotmax + 1}", argv)
             self.assertIn(f"--key-maximum={hotmax if target.endswith('/hot.json') else KEYS}", argv)
         self.assertEqual(ranges_checked, Counter({(mode, cohort): 19
-                         for mode in ("1s", "2s") for cohort in ("hot", "cold")}))
+                         for mode in ('1s',) for cohort in ("hot", "cold")}))
         self.assertIn("memtier-256 in batches", output.getvalue())
         self.assertIn("memtier-64 in batches", output.getvalue())
         fallback = argument_parser().parse_args(["--hotmax", "256"])
@@ -2793,12 +2791,12 @@ class SelfTest(unittest.TestCase):
             def fake_compile(argv, **kwargs):
                 (output / "owner-select.so").write_bytes(b"not a shared object")
             def seed(args, mode):
-                return output / ("seed-" + mode), {"shards": 128 if mode == "1s" else 64}
+                return output / ("seed-" + mode), {"shards": 128}
             jobs = []
             def episode(args, arm, mode, kind, number, *rest, **kwargs):
                 jobs.append((kind, kwargs.get("probe", False)))
                 return {"status": "REFUSED", "reason": "UNARMED"} if kwargs.get("probe") else {
-                    "status": "PASS", "criterion": {"shards": 128 if mode == "1s" else 64}}
+                    "status": "PASS", "criterion": {"shards": 128}}
             with patch(__name__ + ".verify_arms"), patch(__name__ + ".prepare_seed", side_effect=seed), \
                     patch(__name__ + ".run_episode", side_effect=episode), \
                     patch.object(shutil, "which", return_value=__file__), \

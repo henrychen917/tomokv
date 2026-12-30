@@ -1,4 +1,6 @@
 #include "command.h"
+#include "collection_edit.h"
+#include "collection_scan.h"
 #include "blocking.h"
 #include "xshard.h"
 #include "notify.h"
@@ -6,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +18,8 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -135,7 +141,22 @@ bool parse_i64(Slice s, int64_t& out) {
 // one was the whole of this tree's numeric-acceptance divergence. A value goes through
 // getDoubleFromObject, which refuses "" and " 5" and an out-of-range magnitude; a bound goes
 // through zslParseRange, which is a bare strtod and accepts all three. See src/base/numeric.h.
-bool parse_score_arg(Slice s, double& out) { return parse_double_strict(s, out); }
+bool parse_score_arg(Slice s, double& out) {
+    // All integers of at most fifteen decimal digits are exactly
+    // representable. A signed zero still has to retain its sign bit.
+    const uint32_t start = s.n && s.p[0] == '-';
+    if (s.n > start && s.n - start <= 15) {
+        uint64_t value = 0;
+        for (uint32_t i = start; i < s.n; ++i) {
+            const unsigned digit = s.p[i] - '0';
+            if (digit >= 10) return parse_double_strict(s, out);
+            value = 10 * value + digit;
+        }
+        out = start ? -static_cast<double>(value) : static_cast<double>(value);
+        return true;
+    }
+    return parse_double_strict(s, out);
+}
 
 bool parse_score_range(Slice min, Slice max, ScoreRange& out) {
     out = {};
@@ -222,225 +243,130 @@ uint64_t member_hash(Slice member) {
 
 uint64_t random_bounded(uint64_t limit);
 
-// A shard-local incremental open-addressed index. Resizes move only eight old slots per mutation,
-// matching FlatStore's bounded-rehash shape instead of letting std::unordered_map stop one write
-// to migrate the entire collection.
+struct ZsetGrowth {
+    FlatStore& store;
+    KvObj* object;
+    bool refused = false;
+    bool prepared = false;
+    // Before linking, backward threads the new nodes in argument order.
+    ZsetNode* first = nullptr;
+    ~ZsetGrowth() {
+        while (first) {
+            auto* node = first;
+            first = node->backward;
+            ::operator delete(node);
+        }
+    }
+};
+
+// The members of an expanded sorted set by name, in a table that grows, shrinks and is rebuilt in
+// bounded steps (store/stepped_table.h). ZSCAN walks its homes, so a member that is there for the
+// whole iteration is emitted at least once, however often the table changed underneath it.
 class ZsetMemberMap {
-public:
-    ZsetMemberMap() = default;
-    ~ZsetMemberMap() {
-        std::free(table_[0].slots);
-        std::free(table_[1].slots);
-    }
-    ZsetMemberMap(const ZsetMemberMap&) = delete;
-    ZsetMemberMap& operator=(const ZsetMemberMap&) = delete;
-
-    bool reserve(uint64_t wanted) {
-        if (table_[0].slots) return true;
-        uint64_t cap = 16;
-        while (cap * 7 / 10 < wanted) {
-            if (cap > std::numeric_limits<uint32_t>::max() / 2) return false;
-            cap *= 2;
-        }
-        return allocate(table_[0], static_cast<uint32_t>(cap));
-    }
-
-    ZsetNode* find(Slice member) const {
-        const uint64_t hash = member_hash(member);
-        if (ZsetNode* node = find_in(table_[0], hash, member)) return node;
-        return find_in(table_[1], hash, member);
-    }
-
-    bool insert(ZsetNode* node) {
-        rehash_step();
-        if (!table_[0].slots && !reserve(1)) return false;
-        if (!table_[1].slots && (table_[0].live + table_[0].tombs + 1) * 10 >= table_[0].cap * 7) {
-            const bool grow = table_[0].live * 20 >= table_[0].cap * 7;
-            if (!start_rehash(grow ? table_[0].cap * 2 : table_[0].cap)) return false;
-        }
-        const Slice member = node_member(node);
-        if (find(member)) return false;
-        return insert_into(table_[0], member_hash(member), node);
-    }
-
-    bool erase(Slice member) {
-        rehash_step();
-        const uint64_t hash = member_hash(member);
-        return erase_in(table_[0], hash, member) || erase_in(table_[1], hash, member);
-    }
-
-    uint64_t size() const { return table_[0].live + table_[1].live; }
-    uint64_t allocation_bytes() const {
-        return static_cast<uint64_t>(table_[0].cap + table_[1].cap) * sizeof(ZsetNode*);
-    }
-
-    ZsetNode* random_node() const {
-        const uint64_t total = static_cast<uint64_t>(table_[0].cap) + table_[1].cap;
-        if (!total || !size()) return nullptr;
-        for (;;) {
-            const uint64_t pos = random_bounded(total);
-            const Table& table = pos < table_[0].cap ? table_[0] : table_[1];
-            const uint64_t base = pos < table_[0].cap ? 0 : table_[0].cap;
-            ZsetNode* node = table.slots[pos - base];
-            if (node && node != tombstone()) return node;
-        }
-    }
-
-    // Reverse-binary HOME cursor, the same contract FlatStore::scan and HashFieldMap::scan carry:
-    // a member present for the whole iteration is emitted at least once however many times the
-    // member table was rebuilt underneath it. A raw physical position cannot promise that, because
-    // a rebuild relocates a node from ahead of the position to behind it. See the derivation next
-    // to scan_cursor_next() in src/store/flatstore.h.
-    template <typename Fn>
-    uint64_t scan(uint64_t cursor, uint64_t work, Fn&& fn) const {
-        if (!table_[0].slots) return 0;
-        const uint64_t slot_budget = work * 10;  // see FlatStore::scan for the two budgets
-        uint64_t homes = 0, slots = 0;
-        do {
-            if (!table_[1].slots) {
-                slots += scan_home(table_[0], static_cast<uint32_t>(cursor) & table_[0].mask, fn);
-                homes++;
-                cursor = scan_cursor_next(cursor, table_[0].mask);
-            } else if (table_[0].mask == table_[1].mask) {
-                const uint32_t home = static_cast<uint32_t>(cursor) & table_[0].mask;
-                slots += scan_home(table_[0], home, fn);  // separate statements: both visits
-                slots += scan_home(table_[1], home, fn);  // emit, so their order must be fixed
-                homes += 2;
-                cursor = scan_cursor_next(cursor, table_[0].mask);
-            } else {
-                const Table& small = table_[0].cap < table_[1].cap ? table_[0] : table_[1];
-                const Table& large = table_[0].cap < table_[1].cap ? table_[1] : table_[0];
-                const uint64_t small_mask = small.mask;
-                const uint64_t large_mask = large.mask;
-                slots += scan_home(small, static_cast<uint32_t>(cursor & small_mask), fn);
-                homes++;
-                do {
-                    slots += scan_home(large, static_cast<uint32_t>(cursor & large_mask), fn);
-                    homes++;
-                    cursor = scan_cursor_next(cursor, large_mask);
-                } while (cursor & (small_mask ^ large_mask));
-            }
-        } while (cursor && homes < work && slots < slot_budget);
-        return cursor;
-    }
-
-private:
-    struct Table {
-        ZsetNode** slots = nullptr;
-        uint32_t cap = 0;
-        uint32_t mask = 0;
-        uint32_t live = 0;
-        uint32_t tombs = 0;
+    struct Members {
+        using Slot = ZsetNode*;
+        static bool free(const Slot& slot) { return !slot; }
+        static bool live(const Slot& slot) { return reinterpret_cast<uintptr_t>(slot) > 1; }
+        static uint64_t home(const Slot& slot) { return member_hash(node_member(slot)); }
+        static uintptr_t row(const Slot& slot) { return uintptr_t(slot); }
+        static void bury(Slot& slot) { slot = reinterpret_cast<ZsetNode*>(uintptr_t{1}); }
+        static void clear(Slot& slot) { slot = nullptr; }
+        static void move(Slot& to, Slot& from) { to = from; }
+        static bool continue_change(KvObj* object);
     };
+    using Table = SteppedTable<Members>;
+    static constexpr auto kNoneMoved = [](ZsetNode*&, uint32_t) {};
+    Table table_;
 
-    static ZsetNode* tombstone() { return reinterpret_cast<ZsetNode*>(static_cast<uintptr_t>(1)); }
-
-    // Every node whose HOME slot is `home`, wherever linear probing placed it. They all lie in the
-    // run of occupied slots starting at `home`, because an insert stops at the first null and
-    // nothing writes a null back over an occupied slot (erase leaves a tombstone). Returns slots
-    // examined, never zero, so a sparse table cannot walk itself out inside one call.
-    template <typename Fn>
-    static uint64_t scan_home(const Table& table, uint32_t home, Fn& fn) {
-        uint64_t examined = 0;
-        uint32_t slot = home;
-        for (uint32_t probes = 0; probes <= table.cap; probes++) {
-            ZsetNode* node = table.slots[slot];
-            if (!node) break;  // free slot — end of the run
-            examined++;
-            if (node != tombstone() &&
-                (static_cast<uint32_t>(member_hash(node_member(node))) & table.mask) == home)
-                fn(node);
-            slot = (slot + 1) & table.mask;
-        }
-        return examined ? examined : 1;
-    }
-
-    static bool allocate(Table& table, uint32_t cap) {
-        auto** slots = static_cast<ZsetNode**>(std::calloc(cap, sizeof(ZsetNode*)));
-        if (!slots) return false;
-        table = {slots, cap, cap - 1, 0, 0};
+public:
+    bool reserve(uint64_t wanted) {
+        if (table_.places()) return true;
+        Table::Growth growth;
+        if (!table_.prepare(wanted, growth)) return false;
+        table_.install(growth, kNoneMoved);
         return true;
     }
 
-    static ZsetNode* find_in(const Table& table, uint64_t hash, Slice member) {
-        if (!table.slots) return nullptr;
-        uint32_t slot = static_cast<uint32_t>(hash) & table.mask;
-        for (uint32_t probes = 0; probes <= table.cap; probes++) {
-            ZsetNode* node = table.slots[slot];
-            if (!node) return nullptr;
-            if (node != tombstone() && node_member(node) == member) return node;
-            slot = (slot + 1) & table.mask;
+    ZsetNode* find(Slice member) const {
+        ZsetNode* const* slot = table_.seek(
+            member_hash(member), [&](const ZsetNode* node) { return node_member(node) == member; });
+        return slot ? *slot : nullptr;
+    }
+
+    // Room for all members of a command, which then come with insert(). A refusal changes nothing.
+    bool prepare_batch(uint64_t added, size_t node_bytes, ZsetGrowth& growth) {
+        if (!added) return true;
+        Table::Growth slots;
+        if (!table_.prepare(added, slots)) return false;
+        if (!growth.store.admit_collection_resize(growth.object, slots.frees,
+                                                  node_bytes + slots.table.bytes())) {
+            growth.refused = true;
+            return false;
+        }
+        table_.install(slots, kNoneMoved);
+        return true;
+    }
+
+    bool insert(ZsetNode* node, ZsetGrowth* growth) {
+        const Slice member = node_member(node);
+        if (!growth || !growth->prepared) {
+            Table::Growth slots;
+            if (!table_.prepare(1, slots)) return false;
+            if (growth && !growth->store.admit_collection_resize(
+                              growth->object, slots.frees,
+                              slots.table.bytes() + good_size(node_allocation_size(
+                                                        node->levels, node->member_len)))) {
+                growth->refused = true;
+                return false;
+            }
+            table_.install(slots, kNoneMoved);
+            if (find(member)) return false;
+        }
+        table_[table_.take(member_hash(member), kNoneMoved)] = node;
+        return true;
+    }
+
+    bool erase(Slice member) {
+        const uint32_t name = table_.find(
+            member_hash(member), [&](const ZsetNode* node) { return node_member(node) == member; });
+        if (name == Table::npos) return false;
+        table_.remove(name, kNoneMoved);
+        return true;
+    }
+
+    uint64_t size() const { return table_.size(); }
+    uint64_t allocation_bytes() const { return table_.bytes(); }
+    // One step of a change of table, for the owner's maintenance.
+    bool continue_change() {
+        table_.nudge(kNoneMoved);
+        return table_.changing();
+    }
+
+    ZsetNode* random_node(unsigned budget) const {
+        if (!size()) return nullptr;
+        while (budget--) {
+            const uint32_t name = table_.name_of(random_bounded(table_.places()));
+            if (table_.live_at(name)) return table_[name];
         }
         return nullptr;
     }
 
-    static bool insert_into(Table& table, uint64_t hash, ZsetNode* node) {
-        uint32_t slot = static_cast<uint32_t>(hash) & table.mask;
-        int32_t first_tomb = -1;
-        for (uint32_t probes = 0; probes <= table.cap; probes++) {
-            ZsetNode* current = table.slots[slot];
-            if (!current) {
-                const uint32_t target = first_tomb >= 0 ? static_cast<uint32_t>(first_tomb) : slot;
-                table.slots[target] = node;
-                table.live++;
-                if (first_tomb >= 0) table.tombs--;
-                return true;
-            }
-            if (current == tombstone() && first_tomb < 0) first_tomb = static_cast<int32_t>(slot);
-            slot = (slot + 1) & table.mask;
-        }
-        return false;
-    }
+    auto pin_index() { return table_.pin_scan(); }
+    const auto& index() const { return table_; }
 
-    static bool erase_in(Table& table, uint64_t hash, Slice member) {
-        if (!table.slots) return false;
-        uint32_t slot = static_cast<uint32_t>(hash) & table.mask;
-        for (uint32_t probes = 0; probes <= table.cap; probes++) {
-            ZsetNode* node = table.slots[slot];
-            if (!node) return false;
-            if (node != tombstone() && node_member(node) == member) {
-                table.slots[slot] = tombstone();
-                table.live--;
-                table.tombs++;
-                return true;
-            }
-            slot = (slot + 1) & table.mask;
-        }
-        return false;
+    template <typename Fn>
+    uint64_t scan(uint64_t cursor, uint64_t count, Fn&& fn) const {
+        if (!size()) return 0;
+        const uint64_t limit = scan_home_limit(count);
+        uint64_t homes = 0, slots = 0, met = 0;
+        do {
+            cursor = table_.scan_step(cursor, [&](ZsetNode* node, uint32_t) {
+                ++met;
+                fn(node);
+            }, homes, slots);
+        } while (cursor && met < count && homes < limit);
+        return cursor;
     }
-
-    bool start_rehash(uint32_t cap) {
-        Table fresh;
-        if (!allocate(fresh, cap)) return false;
-        table_[1] = table_[0];
-        table_[0] = fresh;
-        rehash_position_ = 0;
-        return true;
-    }
-
-    void rehash_step() {
-        if (!table_[1].slots) return;
-        uint32_t work = 8;
-        while (work && rehash_position_ < table_[1].cap) {
-            ZsetNode* node = table_[1].slots[rehash_position_];
-            if (node && node != tombstone()) {
-                table_[1].slots[rehash_position_] = tombstone();
-                table_[1].live--;
-                table_[1].tombs++;
-                insert_into(table_[0], member_hash(node_member(node)), node);
-            }
-            rehash_position_++;
-            work--;
-        }
-        if (rehash_position_ == table_[1].cap) {
-            std::free(table_[1].slots);
-            table_[1] = {};
-            rehash_position_ = 0;
-        }
-    }
-
-    Table table_[2];
-    uint32_t rehash_position_ = 0;
 };
 
 uint64_t next_random() {
@@ -453,10 +379,11 @@ uint64_t next_random() {
 
 uint64_t random_bounded(uint64_t limit) {
     if (limit <= 1) return 0;
-    const uint64_t threshold = static_cast<uint64_t>(-limit) % limit;
+    // The xorshift orbit excludes zero. Keep a whole number of cycles.
+    const uint64_t threshold = UINT64_MAX % limit;
     for (;;) {
         const uint64_t value = next_random();
-        if (value >= threshold) return value % limit;
+        if (value > threshold) return value % limit;
     }
 }
 
@@ -490,6 +417,76 @@ struct ZsetData {
     uint8_t level = 1;
     ZsetMemberMap by_member;
 
+    // Readers use rank, so preserving a removed element alone is insufficient.
+    // Save the old links and spans of every rewired predecessor as well.
+    // Address reuse is safe because the first save wins for each pinned view.
+    struct OldNode {
+        std::vector<ZsetNode::Level> links;
+        std::string member;
+        double score;
+        ZsetNode* backward;
+    };
+    PinnedRows<OldNode, uintptr_t> versions;
+    void preserve(ZsetNode* node) noexcept {
+        versions.preserve(uintptr_t(node), [&] {
+            const auto text = node_member(node);
+            return OldNode{{node->level, node->level + node->levels},
+                           std::string(text.p, text.n),
+                           node->score,
+                           node->backward};
+        });
+    }
+    // The elements as they are now. Every node is looked up in the version first: one that is not there
+    // has not changed since, nor gone. So a reader may keep a node as its place from one slice to the
+    // next, and needs no new descent; its address is never followed once it has been preserved.
+    struct Reader {
+        using Version = PinnedRows<OldNode, uintptr_t>::Version;
+        std::shared_ptr<Version> version;
+        ZsetNode* root;
+        uint8_t height;
+
+        ZsetNode* at_rank(uint64_t rank) const {  // 1-based
+            uint64_t traversed = 0;
+            auto* node = root;
+            for (int i = height - 1; i >= 0 && traversed != rank; --i) {
+                for (;;) {
+                    const auto* old = version->lookup(uintptr_t(node));
+                    const auto link = old ? old->links[i] : node->level[i];
+                    if (!link.forward || traversed + link.span > rank) break;
+                    traversed += link.span;
+                    node = link.forward;
+                    if (traversed == rank) break;
+                }
+            }
+            if (!rank || traversed != rank) std::abort();
+            return node;
+        }
+        // `n` nodes from `node` on, each with what the version has of it; answers where the next one is, null
+        // behind the last.
+        template <class Visit>
+        ZsetNode* go(ZsetNode* node, uint32_t n, bool reverse, Visit&& visit) const {
+            for (; n; --n) {
+                if (!node) std::abort();  // fewer rows than the version had
+                const auto* old = version->lookup(uintptr_t(node));
+                visit(node, old);
+                node = reverse ? (old ? old->backward : node->backward)
+                               : (old ? old->links[0] : node->level[0]).forward;
+            }
+            return node;
+        }
+        // The same as rows.
+        template <class Row>
+        ZsetNode* walk(ZsetNode* node, uint32_t n, bool reverse, Row&& row) const {
+            return go(node, n, reverse, [&](ZsetNode* at, const OldNode* old) {
+                if (old)
+                    row(Slice(old->member), old->score);
+                else
+                    row(node_member(at), at->score);
+            });
+        }
+    };
+    Reader pin() { return {versions.pin(length), header, level}; }
+
     static ZsetData* create() {
         auto* data = new (std::nothrow) ZsetData;
         if (!data) return nullptr;
@@ -499,6 +496,17 @@ struct ZsetData {
             return nullptr;
         }
         return data;
+    }
+
+    ReclaimResult reclaim_one() {
+        if (versions.release_one()) return ReclaimResult::Progress;
+        auto* node = header ? header->level[0].forward : nullptr;
+        if (!node) return ReclaimResult::Empty;
+        // The dictionary only borrows members. Its destructor frees the
+        // two arrays without visiting or dereferencing those pointers.
+        header->level[0].forward = node->level[0].forward;
+        free_node(node);
+        return ReclaimResult::Progress;
     }
 
     ~ZsetData() {
@@ -514,16 +522,54 @@ struct ZsetData {
     bool reserve(uint64_t count) { return by_member.reserve(count); }
 
     uint64_t allocation_bytes() const {
-        return sizeof(*this) + node_bytes + by_member.allocation_bytes();
+        return good_size(sizeof(*this)) + node_bytes + by_member.allocation_bytes();
     }
 
     ZsetNode* find(Slice member) const { return by_member.find(member); }
 
-    ZsetNode* insert(double score, Slice member) {
-        const uint8_t node_level = random_level();
-        ZsetNode* node = allocate_node(node_level, score, member);
-        if (!node) return nullptr;
-        if (!by_member.insert(node)) {
+    // All input scores have been parsed. INCR has exactly one operand.
+    // For every other mode a missing member is inserted on its first
+    // occurrence unless XX is set. Replay still handles CH, GT/LT and NX
+    // sequentially, including repeated updates to the same member.
+    bool prepare_batch(std::span<const ZsetScoreMember> pairs, ZsetGrowth& growth) {
+        std::unordered_set<std::string_view> seen;
+        auto** end = &growth.first;
+        uint64_t added = 0;
+        size_t bytes = 0;
+        for (const auto& pair : pairs) {
+            if (find(pair.member)) continue;
+            if (pairs.size() == 2) {
+                if (&pair != &pairs.front() && pair.member == pairs.front().member) continue;
+            } else if (!seen.emplace(pair.member.p, pair.member.n).second)
+                continue;
+            const auto levels = random_level();
+            auto* node = allocate_node(levels, pair.score, pair.member);
+            if (!node) return false;
+            const auto charge = good_size(node_allocation_size(levels, pair.member.n));
+            node_bytes -= charge;  // held by growth until insert()
+            bytes += charge;
+            ++added;
+            *end = node;
+            end = &node->backward;
+        }
+        growth.prepared = true;
+        return by_member.prepare_batch(added, bytes, growth);
+    }
+
+    ZsetNode* insert(double score, Slice member, uint8_t node_level = random_level(),
+                     ZsetGrowth* growth = nullptr) {
+        ZsetNode* node;
+        if (growth && growth->prepared) {
+            node = growth->first;
+            if (!node || !(node_member(node) == member)) std::abort();
+            growth->first = node->backward;
+            node->backward = nullptr;
+            node_bytes += good_size(node_allocation_size(node->levels, node->member_len));
+        } else {
+            node = allocate_node(node_level, score, member);
+            if (!node) return nullptr;
+        }
+        if (!by_member.insert(node, growth)) {
             free_node(node);
             return nullptr;
         }
@@ -567,6 +613,14 @@ struct ZsetData {
             if (node == target) return rank;
         }
         return 0;
+    }
+
+    ZsetNode* random_node() const {
+        // Every live member has one slot across the two tables. Cap uniform
+        // slot draws at the cost of a rank descent, then draw a fresh live
+        // rank. Neither branch gives a member next to a hole extra weight.
+        if (auto* hit = by_member.random_node(std::bit_width(length))) return hit;
+        return by_rank(1 + random_bounded(length));
     }
 
     ZsetNode* by_rank(uint64_t rank) const {
@@ -716,12 +770,12 @@ private:
         node->reserved[0] = node->reserved[1] = node->reserved[2] = 0;
         for (uint8_t i = 0; i < levels; i++) node->level[i] = {nullptr, 0};
         if (member.n) std::memcpy(node_member_ptr(node), member.p, member.n);
-        node_bytes += bytes;
+        node_bytes += good_size(bytes);
         return node;
     }
 
     void free_node(ZsetNode* node) {
-        node_bytes -= node_allocation_size(node->levels, node->member_len);
+        node_bytes -= good_size(node_allocation_size(node->levels, node->member_len));
         ::operator delete(node);
     }
 
@@ -750,6 +804,11 @@ private:
             }
             update[i] = cursor;
         }
+        if (versions.armed()) {
+            preserve(header);
+            for (uint8_t i = 0; i < level; ++i) preserve(update[i]);
+            if (update[0]->level[0].forward) preserve(update[0]->level[0].forward);  // its way back
+        }
         if (node->levels > level) {
             for (uint8_t i = level; i < node->levels; i++) {
                 rank[i] = 0;
@@ -775,6 +834,11 @@ private:
     }
 
     void insert_at_tail(ZsetNode* node) {
+        if (versions.armed()) {
+            preserve(header);
+            for (uint8_t i = 0; i < level; ++i)
+                if (level_tail[i]) preserve(level_tail[i]);
+        }
         const uint8_t old_level = level;
         ZsetNode* old_tail = tail;
         for (uint8_t i = 0; i < node->levels; i++) node->level[i] = {nullptr, 0};
@@ -798,6 +862,12 @@ private:
     }
 
     void unlink_node(ZsetNode* node, ZsetNode** update) {
+        if (versions.armed()) {
+            preserve(node);
+            preserve(header);
+            for (uint8_t i = 0; i < level; ++i) preserve(update[i]);
+            if (node->level[0].forward) preserve(node->level[0].forward);  // its way back
+        }
         for (uint8_t i = 0; i < level; i++) {
             if (update[i]->level[i].forward == node) {
                 update[i]->level[i].span += node->level[i].span - 1;
@@ -846,11 +916,20 @@ private:
     }
 };
 
-ZsetVal::~ZsetVal() { delete expanded; }
+ReclaimResult ZsetVal::reclaim_one() {
+    if (pinned && pinned.use_count() != 1) return ReclaimResult::Pinned;
+    return expanded ? expanded->reclaim_one() : ReclaimResult::Empty;
+}
+
+ZsetVal::~ZsetVal() {
+    if (!pinned) delete expanded;
+}
 
 namespace {
 
-bool compact_decode(const Compact::Entry& entry, double& score, Slice& member) {
+// `inline`: both of these belong into the loops of the range commands. Without the word the compiler
+// takes them out again as soon as a cold caller is added (193 instructions for ten rows).
+inline bool compact_decode(const Compact::Entry& entry, double& score, Slice& member) {
     if (entry.value.n < kCompactScoreBytes) return false;
     member = Slice(entry.value.p, entry.value.n - kCompactScoreBytes);
     std::memcpy(&score, entry.value.p + member.n, sizeof(score));
@@ -890,7 +969,7 @@ int tuple_compare(double score, Slice member, double other_score, Slice other_me
 
 bool compact_find(const CollectionRef& value, Slice wanted, Compact::Entry* found,
                   double* score_out) {
-    for (const Compact::Entry entry : value.compact()) {
+    for (const Compact::Entry& entry : value.compact()) {
         double score;
         Slice member;
         if (!compact_decode(entry, score, member)) continue;
@@ -904,7 +983,7 @@ bool compact_find(const CollectionRef& value, Slice wanted, Compact::Entry* foun
 }
 
 uint32_t compact_insert_offset(const CollectionRef& value, double score, Slice member) {
-    for (const Compact::Entry entry : value.compact()) {
+    for (const Compact::Entry& entry : value.compact()) {
         double other_score;
         Slice other_member;
         if (compact_decode(entry, other_score, other_member) &&
@@ -918,13 +997,23 @@ ZsetData* zset_expanded(const CollectionRef& value) {
     return value.external_as<ZsetVal>()->expanded;
 }
 
+bool ZsetMemberMap::Members::continue_change(KvObj* object) {
+    CollectionRef zset(object);
+    if (!object->is_type(Type::Zset) || zset.encoding() == CollectionEncoding::Compact)
+        return false;
+    ZsetData* data = zset_expanded(zset);
+    const bool more = data->by_member.continue_change();
+    zset.external_as<ZsetVal>()->note_expanded_allocation(data->allocation_bytes());
+    return more;
+}
+
 bool promote_zset(CollectionRef& value) {
     ZsetData* data = ZsetData::create();
     if (!data || !data->reserve(value.entries())) {
         delete data;
         return false;
     }
-    for (const Compact::Entry entry : value.compact()) {
+    for (const Compact::Entry& entry : value.compact()) {
         double score;
         Slice member;
         if (!compact_decode(entry, score, member) || !data->insert(score, member)) {
@@ -951,7 +1040,7 @@ enum class AddOutcome : uint8_t { Added, Updated, Unchanged, Noop, Oom, Nan };
 
 AddOutcome zset_add_one(CollectionRef& value, const CompactLimit& limit, double input_score,
                         Slice member, bool nx, bool xx, bool gt, bool lt, bool incr,
-                        double& resulting_score) {
+                        double& resulting_score, ZsetGrowth* growth = nullptr) {
     if (value.encoding() == CollectionEncoding::Compact) {
         Compact::Entry existing;
         double old_score = 0;
@@ -1002,7 +1091,12 @@ AddOutcome zset_add_one(CollectionRef& value, const CompactLimit& limit, double 
     }
     if (xx) return AddOutcome::Noop;
     resulting_score = input_score;
-    if (!external->expanded->insert(input_score, member)) return AddOutcome::Oom;
+    if (!external->expanded->insert(input_score, member,
+                                    growth && growth->prepared ? 0 : random_level(), growth)) {
+        // A migration step may have released its old table before refusal.
+        external->note_expanded_allocation(external->expanded->allocation_bytes());
+        return AddOutcome::Oom;
+    }
     external->note_expanded_insert(member.n + kCompactScoreBytes,
                                    external->expanded->allocation_bytes());
     return AddOutcome::Added;
@@ -1037,7 +1131,7 @@ struct CompactItems {
     bool load(const CollectionRef& value) {
         try {
             entries.reserve(value.entries());
-            for (const Compact::Entry entry : value.compact()) entries.push_back(entry);
+            for (const Compact::Entry& entry : value.compact()) entries.push_back(entry);
             return true;
         } catch (const std::bad_alloc&) {
             entries.clear();
@@ -1055,7 +1149,7 @@ bool externalize_zset(Shard& shard, Op& op, KvObj*& object) {
         reply_oom(op);
         return false;
     }
-    for (const Compact::Entry entry : source.compact()) {
+    for (const Compact::Entry& entry : source.compact()) {
         if (!value->append(entry.value)) {
             delete value;
             reply_oom(op);
@@ -1069,7 +1163,7 @@ bool externalize_zset(Shard& shard, Op& op, KvObj*& object) {
         reply_oom(op);
         return false;
     }
-    replacement->set_eviction_meta(object->eviction_meta());
+    replacement->set_eviction_meta(shard.store().eviction_score(object));
     const FlatStore::InsertResult inserted = shard.store_insert<kNotify>(op.hash, replacement);
     if (inserted != FlatStore::InsertResult::Inserted) {
         kvobj_free(replacement);
@@ -1097,7 +1191,7 @@ bool ensure_zset_write_capacity(Shard& shard, Op& op, KvObj*& object, uint32_t a
     return externalize_zset<kNotify>(shard, op, object);
 }
 
-void emit_item(Op& op, Slice member, double score, bool withscores, bool nested = true) {
+inline void emit_item(Op& op, Slice member, double score, bool withscores, bool nested = true) {
     if (withscores && nested && op.resp3()) reply_array_header(op.sink(), 2);
     reply_bulk(op.sink(), member);
     if (withscores) reply_double(op.sink(), score, op.resp3());
@@ -1107,17 +1201,157 @@ uint64_t scored_array_length(uint64_t count, bool withscores, bool resp3) {
     return count * (withscores && !resp3 ? 2 : 1);
 }
 
-struct ParsedScoreMember {
-    double score;
-    Slice member;
-};
+template <bool kNotify>
+void apply_zadd(Shard& shard, Op& op, std::span<const ZsetScoreMember> pairs, bool nx, bool xx,
+                bool ch, bool gt, bool lt, bool incr, bool geo) try {
+    KvObj* object = lookup_zset<kNotify>(shard, op);
+    if (object == reinterpret_cast<KvObj*>(-1)) return;
+    if (!object && xx) {
+        if (incr)
+            reply_null(op.sink(), op.resp3());
+        else
+            reply_int(op.sink(), 0);
+        return;
+    }
+
+    const bool new_key = object == nullptr;
+    const auto pair_count = pairs.size();
+    ZsetGrowth growth{shard.store(), object};
+    CollectionEdit edit;
+    ZsetGrowth* plan = nullptr;
+    if (object) {
+        const auto& limit = shard.type_limits().zset;
+        CollectionRef old(object);
+        if (old.encoding() != CollectionEncoding::Compact) {
+            if (pair_count > 1 && !xx) {
+                if (!zset_expanded(old)->prepare_batch(pairs, growth)) {
+                    if (growth.refused)
+                        reply_maxmemory_oom(op);
+                    else
+                        reply_oom(op);
+                    return;
+                }
+                plan = &growth;
+            } else if (shard.store().maxmemory_enabled()) {
+                plan = &growth;
+            }
+        } else {
+            uint64_t bytes = old.compact().encoded_bytes();
+            uint32_t incoming_max = 0;
+            for (const auto& pair : pairs) {
+                bytes += Compact::entry_encoded_size(kCompactScoreBytes + pair.member.n);
+                incoming_max = std::max(incoming_max, pair.member.n);
+            }
+            // Reordering a single existing tuple never grows its storage.
+            double prior = 0;
+            const bool replacing =
+                pair_count == 1 && compact_find(old, pairs.front().member, nullptr, &prior);
+            if (replacing && !incr && prior == pairs.front().score) {
+                reply_int(op.sink(), 0);
+                if (!nx && !lt && !gt && !geo && shard.has_blocking_waiters())
+                    blocking_publish_zset_op(shard, op);
+                return;
+            }
+            if (replacing) bytes = old.compact().encoded_bytes();
+            const bool fits = replacing || (old.entries() + pair_count <= limit.max_entries &&
+                                            incoming_max <= limit.max_value);
+            if (old.is_embedded() && fits && bytes <= kCollectionEmbedMax) {
+                if (pair_count > 1 || shard.store().read_local_enabled() ||
+                    !old.embedded_bytes_fit(bytes))
+                    edit.stage_embedded(object, bytes);
+            } else if (pair_count > 1 || !fits || old.is_embedded() ||
+                       (shard.store().maxmemory_enabled() && !replacing)) {
+                edit.stage<ZsetVal>(object, [](CollectionRef, ZsetVal&) {});
+            }
+        }
+    }
+    ZsetVal* owned = new_key ? new (std::nothrow) ZsetVal : nullptr;
+    if (new_key && !owned) {
+        reply_oom(op);
+        return;
+    }
+    CollectionRef value = new_key ? CollectionRef(owned) : zset_value(object);
+    ObjectSizeTracker size_tracker(shard.store(), edit.tracked(object));
+
+    // Redis lets the number of pairs choose the form before it adds the first one, and for a new
+    // key also the length of the first member. The form is not only a name: a packed score of -0
+    // loses its sign, one in the expanded form keeps it.
+    const CompactLimit& packed = shard.type_limits().zset;
+    if (value.encoding() == CollectionEncoding::Compact && !value.is_embedded() &&
+        (pair_count > packed.max_entries ||
+         (new_key && pairs.front().member.n > packed.max_value)) &&
+        !promote_zset(value)) {
+        if (new_key) delete owned;
+        reply_oom(op);
+        return;
+    }
+
+    uint64_t added = 0, updated = 0, processed = 0;
+    double last_score = 0;
+    for (const ZsetScoreMember& pair : pairs) {
+        const AddOutcome outcome =
+            zset_add_one(value, shard.type_limits().zset, pair.score, pair.member, nx, xx, gt, lt,
+                         incr, last_score, plan);
+        if (outcome == AddOutcome::Oom || outcome == AddOutcome::Nan) {
+            if (new_key) delete owned;
+            if (growth.refused)
+                reply_maxmemory_oom(op);
+            else if (outcome == AddOutcome::Oom)
+                reply_oom(op);
+            else
+                reply_err(op.sink(), "ERR resulting score is not a number (NaN)");
+            return;
+        }
+        if (outcome == AddOutcome::Added) added++;
+        if (outcome == AddOutcome::Updated) updated++;
+        if (outcome != AddOutcome::Noop) processed++;
+    }
+
+    if (new_key && value.entries()) {
+        KvObj* header = kvobj_adopt_zset(op.key(), owned);
+        if (!header) {
+            delete owned;
+            reply_oom(op);
+            return;
+        }
+        const FlatStore::InsertResult inserted_ = shard.store_insert<kNotify>(op.hash, header);
+        if (inserted_ != FlatStore::InsertResult::Inserted) {
+            kvobj_free(header);
+            if (inserted_ == FlatStore::InsertResult::MaxmemoryOom)
+                reply_maxmemory_oom(op);
+            else
+                reply_err(op.sink(), "ERR keyspace insert failed");
+            return;
+        }
+    } else if (new_key) {
+        delete owned;
+    }
+
+    if ((added || updated) && !edit.commit<kNotify>(shard, op)) return;
+    if (incr) {
+        if (processed)
+            reply_double(op.sink(), last_score, op.resp3());
+        else
+            reply_null(op.sink(), op.resp3());
+    } else {
+        reply_int(op.sink(), static_cast<long long>(ch ? added + updated : added));
+    }
+    if constexpr (kNotify)
+        if (added + updated)
+            notify_record(shard, op, NOTIFY_ZSET, incr ? NotifyEventId::Zincr : NotifyEventId::Zadd,
+                          op.key());
+    if ((geo ? added + updated : processed) && shard.has_blocking_waiters())
+        blocking_publish_zset_op(shard, op);
+} catch (const std::bad_alloc&) {
+    reply_err(op.sink(), "ERR out of memory");
+}
 
 template <bool kNotify>
-void cmd_zadd_generic(Shard& shard, Op& op, bool force_incr) {
+void cmd_zadd_generic(Shard& shard, Op& op, bool force_incr) try {
     bool nx = false, xx = false, gt = false, lt = false, ch = false;
     bool incr = force_incr;
     uint32_t score_index = 2;
-    if (!force_incr) {
+    if (!force_incr && !(op.arg(2).n && op.arg(2).p[0] >= '0' && op.arg(2).p[0] <= '9')) {
         while (score_index < op.argc()) {
             const Slice option = op.arg(score_index);
             if (option.eq_icase("nx"))
@@ -1157,7 +1391,17 @@ void cmd_zadd_generic(Shard& shard, Op& op, bool force_incr) {
         return;
     }
 
-    std::vector<ParsedScoreMember> pairs;
+    if (pair_count == 1) {
+        double score;
+        if (!parse_score_arg(op.arg(score_index), score)) {
+            reply_err(op.sink(), "ERR value is not a valid float");
+            return;
+        }
+        const ZsetScoreMember pair{score, op.arg(score_index + 1)};
+        apply_zadd<kNotify>(shard, op, {&pair, 1}, nx, xx, ch, gt, lt, incr, false);
+        return;
+    }
+    std::vector<ZsetScoreMember> pairs;
     try {
         pairs.reserve(pair_count);
     } catch (const std::bad_alloc&) {
@@ -1173,85 +1417,9 @@ void cmd_zadd_generic(Shard& shard, Op& op, bool force_incr) {
         pairs.push_back({score, op.arg(score_index + i * 2 + 1)});
     }
 
-    KvObj* object = lookup_zset<kNotify>(shard, op);
-    if (object == reinterpret_cast<KvObj*>(-1)) return;
-    if (!object && xx) {
-        if (incr)
-            reply_null(op.sink(), op.resp3());
-        else
-            reply_int(op.sink(), 0);
-        return;
-    }
-
-    const bool new_key = object == nullptr;
-    uint64_t additional_encoded = 0;
-    uint32_t incoming_max = 0;
-    for (const ParsedScoreMember& pair : pairs) {
-        additional_encoded += Compact::entry_encoded_size(kCompactScoreBytes + pair.member.n);
-        incoming_max = std::max(incoming_max, pair.member.n);
-    }
-    if (!ensure_zset_write_capacity<kNotify>(shard, op, object, pair_count, additional_encoded,
-                                             incoming_max))
-        return;
-    ZsetVal* owned = new_key ? new (std::nothrow) ZsetVal : nullptr;
-    if (new_key && !owned) {
-        reply_oom(op);
-        return;
-    }
-    CollectionRef value = new_key ? CollectionRef(owned) : zset_value(object);
-    ObjectSizeTracker size_tracker(shard.store(), object);
-
-    uint64_t added = 0, updated = 0, processed = 0;
-    double last_score = 0;
-    for (const ParsedScoreMember& pair : pairs) {
-        const AddOutcome outcome = zset_add_one(value, shard.type_limits().zset, pair.score,
-                                                pair.member, nx, xx, gt, lt, incr, last_score);
-        if (outcome == AddOutcome::Oom || outcome == AddOutcome::Nan) {
-            if (new_key) delete owned;
-            if (outcome == AddOutcome::Oom)
-                reply_oom(op);
-            else
-                reply_err(op.sink(), "ERR resulting score is not a number (NaN)");
-            return;
-        }
-        if (outcome == AddOutcome::Added) added++;
-        if (outcome == AddOutcome::Updated) updated++;
-        if (outcome != AddOutcome::Noop) processed++;
-    }
-
-    if (new_key && value.entries()) {
-        KvObj* header = kvobj_adopt_zset(op.key(), owned);
-        if (!header) {
-            delete owned;
-            reply_oom(op);
-            return;
-        }
-        const FlatStore::InsertResult inserted_ = shard.store_insert<kNotify>(op.hash, header);
-        if (inserted_ != FlatStore::InsertResult::Inserted) {
-            kvobj_free(header);
-            if (inserted_ == FlatStore::InsertResult::MaxmemoryOom)
-                reply_maxmemory_oom(op);
-            else
-                reply_err(op.sink(), "ERR keyspace insert failed");
-            return;
-        }
-    } else if (new_key) {
-        delete owned;
-    }
-
-    if (incr) {
-        if (processed)
-            reply_double(op.sink(), last_score, op.resp3());
-        else
-            reply_null(op.sink(), op.resp3());
-    } else {
-        reply_int(op.sink(), static_cast<long long>(ch ? added + updated : added));
-    }
-    if constexpr (kNotify)
-        if (added + updated)
-            notify_record(shard, op, NOTIFY_ZSET, incr ? NotifyEventId::Zincr : NotifyEventId::Zadd,
-                          op.key());
-    if (processed && shard.has_blocking_waiters()) blocking_publish_zset_op(shard, op);
+    apply_zadd<kNotify>(shard, op, pairs, nx, xx, ch, gt, lt, incr, false);
+} catch (const std::bad_alloc&) {
+    reply_oom(op);
 }
 
 template <bool kNotify>
@@ -1315,7 +1483,7 @@ void cmd_zcount(Shard& shard, Op& op) {
     CollectionRef value = zset_value(object);
     uint64_t count = 0;
     if (value.encoding() == CollectionEncoding::Compact) {
-        for (const Compact::Entry entry : value.compact()) {
+        for (const Compact::Entry& entry : value.compact()) {
             double score;
             Slice member;
             if (compact_decode(entry, score, member) && score_gte_min(score, range) &&
@@ -1345,7 +1513,7 @@ void cmd_zlexcount(Shard& shard, Op& op) {
     uint64_t count = 0;
     if (value.encoding() == CollectionEncoding::Compact) {
         bool started = false;
-        for (const Compact::Entry entry : value.compact()) {
+        for (const Compact::Entry& entry : value.compact()) {
             double score;
             Slice member;
             if (!compact_decode(entry, score, member)) continue;
@@ -1364,6 +1532,11 @@ void cmd_zlexcount(Shard& shard, Op& op) {
 
 template <bool kNotify>
 void cmd_zrank_generic(Shard& shard, Op& op, bool reverse) {
+    if (op.argc() > 4) {
+        reply_err(op.sink(), reverse ? "ERR wrong number of arguments for 'zrevrank' command"
+                                     : "ERR wrong number of arguments for 'zrank' command");
+        return;
+    }
     const bool withscore = op.argc() == 4;
     if (withscore && !op.arg(3).eq_icase("withscore")) {
         reply_syntax(op.sink());
@@ -1383,7 +1556,7 @@ void cmd_zrank_generic(Shard& shard, Op& op, bool reverse) {
     double score = 0;
     bool found = false;
     if (value.encoding() == CollectionEncoding::Compact) {
-        for (const Compact::Entry entry : value.compact()) {
+        for (const Compact::Entry& entry : value.compact()) {
             Slice member;
             if (!compact_decode(entry, score, member)) continue;
             if (member == op.arg(2)) {
@@ -1483,7 +1656,7 @@ RemovalResult compact_erase_score(CollectionRef& value, const ScoreRange& range)
     RemovalResult result;
     uint32_t first = 0, last = 0;
     bool found = false;
-    for (const Compact::Entry entry : value.compact()) {
+    for (const Compact::Entry& entry : value.compact()) {
         double score;
         Slice member;
         if (!compact_decode(entry, score, member)) continue;
@@ -1506,7 +1679,7 @@ RemovalResult compact_erase_lex(CollectionRef& value, const LexRange& range) {
     RemovalResult result;
     uint32_t first = 0, last = 0;
     bool found = false;
-    for (const Compact::Entry entry : value.compact()) {
+    for (const Compact::Entry& entry : value.compact()) {
         double score;
         Slice member;
         if (!compact_decode(entry, score, member)) continue;
@@ -1688,6 +1861,114 @@ uint64_t limited_count(uint64_t available, int64_t limit) {
     return std::min<uint64_t>(available, static_cast<uint64_t>(limit));
 }
 
+// The cursor of an expanded sorted set (pinned_read.h): a version whose old links and spans the writers
+// preserve, read from one node to the next. The first row costs a descent, and so does a row by its index.
+class ZsetRows final : public RowCursor<ZsetRows> {
+    std::shared_ptr<std::unique_ptr<ZsetData>> owner_;
+    ZsetData::Reader read_;
+    uint64_t rank_;
+    ZsetNode* node_ = nullptr;
+    bool reverse_;
+    std::vector<ZsetNode*> places_;  // of all rows, for many picks
+
+public:
+    ZsetRows(ZsetVal& z, uint64_t rank, bool reverse)
+        : owner_(z.pinned), read_(z.expanded->pin()), rank_(rank), reverse_(reverse) {}
+    template <class Fn>
+    void each(uint32_t n, Fn&& fn) {
+        if (!node_) node_ = read_.at_rank(rank_);
+        node_ = read_.walk(node_, n, reverse_,
+                           [&](Slice member, double score) { fn(PinnedRow{member, {}, score}); });
+    }
+    bool searches() const override { return true; }
+    void note(uint32_t n) override {
+        if (places_.empty()) {
+            places_.reserve(count);
+            node_ = read_.at_rank(1);
+        }
+        node_ = read_.go(node_, n, false,
+                         [&](ZsetNode* node, const auto*) { places_.push_back(node); });
+    }
+    // A noted node may have changed or gone since then: like the place of a walk it is asked of the version first.
+    PinnedRow row(uint64_t index) const {
+        PinnedRow found;
+        read_.walk(places_.empty() ? read_.at_rank(index + 1) : places_[index], 1, false,
+                   [&](Slice member, double score) { found = {member, {}, score}; });
+        return found;
+    }
+    void ask(uint32_t step, uint64_t index) const {
+        if (places_.empty() || step > 1) return;
+        if (!step) return __builtin_prefetch(&places_[index]);
+        __builtin_prefetch(places_[index]);
+        __builtin_prefetch(reinterpret_cast<const char*>(places_[index]) + slices::kLine);
+    }
+};
+
+}  // namespace
+
+PinnedReadPtr pin_zset(KvObj* object, uint64_t rank, uint64_t count, bool reverse) try {
+    const CollectionRef value(object);
+    PinnedReadPtr pinned;
+    if (value.encoding() == CollectionEncoding::Compact) {
+        const auto decode = [](Slice entry, char*) -> PinnedRow {
+            PinnedRow row;
+            compact_decode({entry}, row.score, row.name);
+            return row;
+        };
+        return pin_packed(slices::ZRange, value.compact(), decode, rank - 1, count, reverse);
+    }
+    auto* z = value.external_as<ZsetVal>();
+    if (!z->pinned) z->pinned = std::make_shared<std::unique_ptr<ZsetData>>(z->expanded);
+    pinned = std::make_shared<ZsetRows>(*z, rank, reverse);
+    pinned->kind = slices::ZRange;
+    pinned->count = count;
+    pinned->bytes = uint64_t(slices::Wide(value.payload_bytes()) * count / value.entries());
+    return pinned;
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+// The ranks of the members with min <= score < end: what a search over score ranges has to look at.
+bool zset_rank_span(KvObj* object, double min, double end, uint64_t& rank, uint64_t& count) {
+    ScoreRange range;
+    range.min = min;
+    range.max = end;
+    range.max_exclusive = true;
+    uint64_t last = 0;
+    auto* data = zset_expanded(CollectionRef(object));
+    if (!data->first_by_score(range, &rank) || !data->last_by_score(range, &last)) return false;
+    count = last - rank + 1;
+    return true;
+}
+
+namespace {
+
+// `first` is the 1-based rank of the first row of the reply; a reversed reply goes down from there. The
+// header is written. False: answer directly.
+inline bool yield_rank_rows(Op& op, const CollectionRef& value, uint64_t first, uint64_t count,
+                            bool reverse, bool withscores) {
+    return collection_yielding(
+               op, slices::sized(slices::ZRange, value.payload_bytes(), value.entries()), count) &&
+           reply_rows_in_slices(op, pin_zset(value.object(), first, count, reverse),
+                                withscores ? RowShape::Score : RowShape::Name);
+}
+
+// Once the range is known all three selectors walk exactly the same rows.
+void emit_expanded_range(Op& op, ZsetNode* node, uint64_t count, bool reverse, bool withscores) {
+    if (!withscores && BulkWriter::fits_gather(op, count)) {
+        BulkWriter out(op);
+        for (uint64_t i = 0; i < count && node; ++i) {
+            out.bulk(node_member(node));
+            node = reverse ? node->backward : node->level[0].forward;
+        }
+        return;
+    }
+    for (uint64_t i = 0; i < count && node; ++i) {
+        emit_item(op, node_member(node), node->score, withscores);
+        node = reverse ? node->backward : node->level[0].forward;
+    }
+}
+
 void emit_rank_range(Op& op, const CollectionRef& value, int64_t start, int64_t stop, bool reverse,
                      bool withscores) {
     const int64_t length = static_cast<int64_t>(value.entries());
@@ -1708,6 +1989,9 @@ void emit_rank_range(Op& op, const CollectionRef& value, int64_t start, int64_t 
             return;
         }
         reply_array_header(op.sink(), scored_array_length(count, withscores, op.resp3()));
+        if (yield_rank_rows(op, value, reverse ? length - start : start + 1, count, reverse,
+                            withscores))
+            return;
         for (int64_t i = start; i <= stop; i++) {
             const size_t index =
                 reverse ? static_cast<size_t>(length - i - 1) : static_cast<size_t>(i);
@@ -1721,12 +2005,9 @@ void emit_rank_range(Op& op, const CollectionRef& value, int64_t start, int64_t 
 
     const uint64_t first_rank =
         reverse ? static_cast<uint64_t>(length - start) : static_cast<uint64_t>(start + 1);
-    ZsetNode* node = zset_expanded(value)->by_rank(first_rank);
     reply_array_header(op.sink(), scored_array_length(count, withscores, op.resp3()));
-    for (uint64_t i = 0; i < count && node; i++) {
-        emit_item(op, node_member(node), node->score, withscores);
-        node = reverse ? node->backward : node->level[0].forward;
-    }
+    if (yield_rank_rows(op, value, first_rank, count, reverse, withscores)) return;
+    emit_expanded_range(op, zset_expanded(value)->by_rank(first_rank), count, reverse, withscores);
 }
 
 void emit_score_range(Op& op, const CollectionRef& value, const ScoreRange& range,
@@ -1770,6 +2051,9 @@ void emit_score_range(Op& op, const CollectionRef& value, const ScoreRange& rang
         reply_array_header(op.sink(), scored_array_length(count, options.withscores, op.resp3()));
         int64_t index = options.reverse ? static_cast<int64_t>(last_rank - 1 - offset)
                                         : static_cast<int64_t>(first_rank - 1 + offset);
+        if (yield_rank_rows(op, value, static_cast<uint64_t>(index) + 1, count, options.reverse,
+                            options.withscores))
+            return;
         const int64_t step = options.reverse ? -1 : 1;
         for (uint64_t i = 0; i < count; i++, index += step) {
             double score;
@@ -1793,12 +2077,10 @@ void emit_score_range(Op& op, const CollectionRef& value, const ScoreRange& rang
     }
     const uint64_t count = limited_count(available - offset, options.limit);
     const uint64_t start_rank = options.reverse ? last_rank - offset : first_rank + offset;
-    ZsetNode* node = zset_expanded(value)->by_rank(start_rank);
     reply_array_header(op.sink(), scored_array_length(count, options.withscores, op.resp3()));
-    for (uint64_t i = 0; i < count && node; i++) {
-        emit_item(op, node_member(node), node->score, options.withscores);
-        node = options.reverse ? node->backward : node->level[0].forward;
-    }
+    if (yield_rank_rows(op, value, start_rank, count, options.reverse, options.withscores)) return;
+    emit_expanded_range(op, zset_expanded(value)->by_rank(start_rank), count, options.reverse,
+                        options.withscores);
 }
 
 void emit_lex_range(Op& op, const CollectionRef& value, const LexRange& range,
@@ -1843,6 +2125,9 @@ void emit_lex_range(Op& op, const CollectionRef& value, const LexRange& range,
         reply_array_header(op.sink(), count);
         int64_t index = options.reverse ? static_cast<int64_t>(last_rank - 1 - offset)
                                         : static_cast<int64_t>(first_rank - 1 + offset);
+        if (yield_rank_rows(op, value, static_cast<uint64_t>(index) + 1, count, options.reverse,
+                            false))
+            return;
         const int64_t step = options.reverse ? -1 : 1;
         for (uint64_t i = 0; i < count; i++, index += step) {
             double score;
@@ -1866,12 +2151,10 @@ void emit_lex_range(Op& op, const CollectionRef& value, const LexRange& range,
     }
     const uint64_t count = limited_count(available - offset, options.limit);
     const uint64_t start_rank = options.reverse ? last_rank - offset : first_rank + offset;
-    ZsetNode* node = zset_expanded(value)->by_rank(start_rank);
     reply_array_header(op.sink(), count);
-    for (uint64_t i = 0; i < count && node; i++) {
-        reply_bulk(op.sink(), node_member(node));
-        node = options.reverse ? node->backward : node->level[0].forward;
-    }
+    if (yield_rank_rows(op, value, start_rank, count, options.reverse, false)) return;
+    emit_expanded_range(op, zset_expanded(value)->by_rank(start_rank), count, options.reverse,
+                        false);
 }
 
 template <bool kNotify>
@@ -1948,6 +2231,10 @@ void cmd_zrevrangebylex(Shard& shard, Op& op) {
 
 template <bool kNotify>
 void cmd_zpop_generic(Shard& shard, Op& op, bool maximum) {
+    if (op.argc() > 3) {
+        reply_syntax(op.sink());
+        return;
+    }
     int64_t requested = 1;
     if (op.argc() == 3) {
         // One message for both failures, as redis's getRangeLongFromObject(0, LONG_MAX, msg).
@@ -2029,6 +2316,24 @@ bool get_item_by_zero_rank(const CollectionRef& value, const CompactItems* compa
     return true;
 }
 
+// A live slot names exactly one rank, including during a table change. For a
+// short sample compare those identities directly, at most one rank descent's
+// worth of comparisons per pick. On a hole budget exhaustion or a repeated
+// rank, discard the WHOLE sample and use the rank shuffle below. Conditional
+// on success every ordered tuple of distinct ranks has the same probability.
+using ShortSample = std::array<ZsetNode*, std::numeric_limits<uint32_t>::digits>;
+template <class Draw>
+bool try_distinct_ranks(ShortSample& out, uint32_t entries, uint64_t count, Draw draw) {
+    const unsigned budget = std::bit_width(entries);
+    if (count > budget) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        ZsetNode* node = draw(budget);
+        if (!node || std::find(out.begin(), out.begin() + i, node) != out.begin() + i) return false;
+        out[i] = node;
+    }
+    return true;
+}
+
 template <bool kNotify>
 void cmd_zrandmember(Shard& shard, Op& op) {
     const bool has_count = op.argc() >= 3;
@@ -2086,7 +2391,7 @@ void cmd_zrandmember(Shard& shard, Op& op) {
             get_item_by_zero_rank(value, compact_ptr, random_bounded(value.entries()), member,
                                   score);
         } else {
-            ZsetNode* node = zset_expanded(value)->by_member.random_node();
+            ZsetNode* node = zset_expanded(value)->random_node();
             member = node_member(node);
             score = node->score;
         }
@@ -2102,16 +2407,31 @@ void cmd_zrandmember(Shard& shard, Op& op) {
         return;
     }
 
+    // One rule for every form with a count: more rows than a slice go on in slices.
+    const bool all = unique && count == value.entries();
+    if (collection_yielding(op,
+                            slices::sized(all ? slices::ZRange : slices::Pick,
+                                          value.payload_bytes(), value.entries()),
+                            count)) {
+        const RowShape shape = withscores ? RowShape::Score : RowShape::Name;
+        reply_array_header(op.sink(), scored_array_length(count, withscores, op.resp3()));
+        auto rows = pin_zset(object, 1, value.entries(), false);
+        if (all ? reply_rows_in_slices(op, std::move(rows), shape)
+                : reply_picks_in_slices(op, std::move(rows), shape, count, unique, next_random()))
+            return;
+        op.clear_reply();
+    }
+
     if (!unique) {
         reply_array_header(op.sink(), scored_array_length(count, withscores, op.resp3()));
-        for (uint64_t i = 0; i < count; i++) {
+        for (uint64_t i = 0; i < count && !op.reply.failed(); i++) {
             Slice member;
             double score;
             if (value.encoding() == CollectionEncoding::Compact) {
                 get_item_by_zero_rank(value, compact_ptr, random_bounded(value.entries()), member,
                                       score);
             } else {
-                ZsetNode* node = zset_expanded(value)->by_member.random_node();
+                ZsetNode* node = zset_expanded(value)->random_node();
                 member = node_member(node);
                 score = node->score;
             }
@@ -2121,10 +2441,19 @@ void cmd_zrandmember(Shard& shard, Op& op) {
     }
 
     if (value.encoding() != CollectionEncoding::Compact) {
+        const auto& members = zset_expanded(value)->by_member;
+        ShortSample sample;
+        if (try_distinct_ranks(sample, value.entries(), count,
+                               [&](unsigned budget) { return members.random_node(budget); })) {
+            reply_array_header(op.sink(), scored_array_length(count, withscores, op.resp3()));
+            for (size_t i = 0; i < count; ++i)
+                emit_item(op, node_member(sample[i]), sample[i]->score, withscores);
+            return;
+        }
         std::vector<ZsetNode*> nodes;
         try {
             nodes.reserve(static_cast<size_t>(count));
-            if (count == value.entries() || count > value.entries() / 3) {
+            if (count > value.entries() / std::bit_width(value.entries())) {
                 nodes.reserve(value.entries());
                 for (ZsetNode* node = zset_expanded(value)->header->level[0].forward; node;
                      node = node->level[0].forward)
@@ -2135,11 +2464,19 @@ void cmd_zrandmember(Shard& shard, Op& op) {
                 }
                 nodes.resize(static_cast<size_t>(count));
             } else {
-                std::unordered_set<ZsetNode*> selected;
-                selected.reserve(static_cast<size_t>(count));
-                while (nodes.size() < count) {
-                    ZsetNode* node = zset_expanded(value)->by_member.random_node();
-                    if (selected.insert(node).second) nodes.push_back(node);
+                // Sparse Fisher-Yates on live ranks. Store only displaced
+                // positions, so even repeated identical draws make progress.
+                std::unordered_map<uint64_t, uint64_t> swaps;
+                swaps.reserve(static_cast<size_t>(count));
+                auto rank = [&](uint64_t i) {
+                    auto it = swaps.find(i);
+                    return it == swaps.end() ? i : it->second;
+                };
+                for (uint64_t i = 0; i < count; ++i) {
+                    const uint64_t last = value.entries() - i - 1;
+                    const uint64_t pick = random_bounded(last + 1);
+                    nodes.push_back(zset_expanded(value)->by_rank(rank(pick) + 1));
+                    if (pick != last) swaps.insert_or_assign(pick, rank(last));
                 }
             }
         } catch (const std::bad_alloc&) {
@@ -2188,14 +2525,51 @@ struct ScanItem {
     double score;
 };
 
-void reply_scan(Op& op, uint64_t cursor, const std::vector<ScanItem>& items) {
-    reply_array_header(op.sink(), 2);
-    reply_cursor(op, cursor);
-    reply_array_header(op.sink(), items.size() * 2);
+void reply_scan(Op& op, uint64_t cursor, const std::vector<ScanItem>& items, bool expanded) {
+    scan_header(op, cursor, items.size() * 2);
     for (const ScanItem& item : items) {
         reply_bulk(op.sink(), item.member);
-        reply_double(op.sink(), item.score);  // ZSCAN scores stay bulk strings under RESP3.
+        scan_score(op, item.score, expanded);
     }
+}
+
+struct ZscanRows {
+    using Id = uintptr_t;
+    std::shared_ptr<std::unique_ptr<ZsetData>> owner;
+    ZsetData::Reader read;
+    decltype(std::declval<ZsetMemberMap&>().pin_index()) index;
+
+    auto live_table() const {
+        const auto& table = (*owner)->by_member.index();
+        return !read.version->has_saved() && index.current(table) ? &table : nullptr;
+    }
+    PinnedRow live_row(Id i) const {
+        const auto* node = reinterpret_cast<const ZsetNode*>(i);
+        return {node_member(node), {}, node->score};
+    }
+    PinnedRow row(Id i) const {
+        if (const auto* old = read.version->lookup(i)) return {Slice(old->member), {}, old->score};
+        return live_row(i);
+    }
+    template <class Fn>
+    uint64_t scan_rows(uint64_t cursor, Fn visit, uint64_t& homes, uint64_t& probes) const {
+        return index.step(cursor, visit, homes, probes);
+    }
+};
+
+[[gnu::cold]] [[gnu::noinline]] bool zscan_in_slices(Op& op, KvObj* object, ScanPage page) try {
+    auto value = zset_value(object);
+    if (value.encoding() == CollectionEncoding::Compact)
+        return scan_compact_in_slices(op, slices::Zscan, page,
+                                      pin_zset(object, 1, value.entries(), false));
+    auto* z = value.external_as<ZsetVal>();
+    if (!z->pinned) z->pinned = std::make_shared<std::unique_ptr<ZsetData>>(z->expanded);
+    ZscanRows rows{z->pinned, z->expanded->pin(), z->expanded->by_member.pin_index()};
+    yield_work(op, slices::Zscan, scan_work(op, slices::Zscan, page, std::move(rows)));
+    return true;
+} catch (const std::bad_alloc&) {
+    reply_oom(op);
+    return true;
 }
 
 template <bool kNotify>
@@ -2231,7 +2605,7 @@ void cmd_zscan(Shard& shard, Op& op) {
             count = static_cast<uint64_t>(parsed);
         } else if (op.arg(i).eq_icase("match") && i + 1 < op.argc()) {
             pattern = op.arg(++i);
-            use_pattern = !(pattern.n == 1 && pattern.p[0] == '*');
+            use_pattern = !command_glob_all(pattern);
         } else if (op.arg(i).eq_icase("novalues")) {
             reply_err(op.sink(), "ERR NOVALUES option can only be used in HSCAN");
             return;
@@ -2242,11 +2616,16 @@ void cmd_zscan(Shard& shard, Op& op) {
     }
 
     CollectionRef value = zset_value(object);
+    const bool compact = value.encoding() == CollectionEncoding::Compact;
+    if (scan_yielding(op, slices::ZRange, value.payload_bytes(), value.entries(), count, compact) &&
+        zscan_in_slices(op, object, {cursor, count, pattern, use_pattern, RowShape::Score,
+                                     value.payload_bytes(), value.entries()}))
+        return;
     std::vector<ScanItem> result;
-    if (value.encoding() == CollectionEncoding::Compact) {
+    if (compact) {
         try {
             result.reserve(value.entries());
-            for (const Compact::Entry entry : value.compact()) {
+            for (const Compact::Entry& entry : value.compact()) {
                 ScanItem item;
                 if (!compact_decode(entry, item.score, item.member)) continue;
                 if (!use_pattern || command_glob_match(pattern, item.member))
@@ -2256,13 +2635,12 @@ void cmd_zscan(Shard& shard, Op& op) {
             reply_oom(op);
             return;
         }
-        reply_scan(op, 0, result);
+        reply_scan(op, 0, result, false);
         return;
     }
 
-    uint64_t next_cursor = 0;
     try {
-        next_cursor = zset_expanded(value)->by_member.scan(cursor, count, [&](ZsetNode* node) {
+        cursor = zset_expanded(value)->by_member.scan(cursor, count, [&](ZsetNode* node) {
             const Slice member = node_member(node);
             if (!use_pattern || command_glob_match(pattern, member))
                 result.push_back({member, node->score});
@@ -2271,7 +2649,7 @@ void cmd_zscan(Shard& shard, Op& op) {
         reply_oom(op);
         return;
     }
-    reply_scan(op, next_cursor, result);
+    reply_scan(op, cursor, result, true);
 }
 
 #define TOMO_HANDLER_PAIR(fn) fn<false>, 1, 1, 1, notify_handler<fn<true>>
@@ -2284,23 +2662,28 @@ static const CommandSpec /* TOMO_TOOL_BIND kTable */ kTable[] = {
     {"ZINCRBY", 4, 4, CmdFlags::Write | CmdFlags::DenyOom, TOMO_HANDLER_PAIR(cmd_zincrby)},
     {"ZCARD", 2, 2, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zcard)},
     {"ZCOUNT", 4, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zcount)},
-    {"ZRANGE", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrange)},
-    {"ZRANGEBYSCORE", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrangebyscore)},
-    {"ZREVRANGEBYSCORE", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrevrangebyscore)},
-    {"ZRANGEBYLEX", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrangebylex)},
-    {"ZREVRANGEBYLEX", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrevrangebylex)},
-    {"ZREVRANGE", 4, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrevrange)},
-    {"ZRANK", 3, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrank)},
-    {"ZREVRANK", 3, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrevrank)},
+    {"ZRANGE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_zrange)},
+    {"ZRANGEBYSCORE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_zrangebyscore)},
+    {"ZREVRANGEBYSCORE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_zrevrangebyscore)},
+    {"ZRANGEBYLEX", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_zrangebylex)},
+    {"ZREVRANGEBYLEX", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_zrevrangebylex)},
+    {"ZREVRANGE", 4, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_zrevrange)},
+    {"ZRANK", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrank)},
+    {"ZREVRANK", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrevrank)},
     {"ZREM", 3, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zrem)},
     {"ZREMRANGEBYRANK", 4, 4, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zremrangebyrank)},
     {"ZREMRANGEBYSCORE", 4, 4, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zremrangebyscore)},
     {"ZREMRANGEBYLEX", 4, 4, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zremrangebylex)},
     {"ZLEXCOUNT", 4, 4, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zlexcount)},
-    {"ZPOPMIN", 2, 3, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zpopmin)},
-    {"ZPOPMAX", 2, 3, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zpopmax)},
-    {"ZRANDMEMBER", 2, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zrandmember)},
-    {"ZSCAN", 3, -1, CmdFlags::Readonly, TOMO_HANDLER_PAIR(cmd_zscan)},
+    {"ZPOPMIN", 2, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zpopmin)},
+    {"ZPOPMAX", 2, -1, CmdFlags::Write, TOMO_HANDLER_PAIR(cmd_zpopmax)},
+    {"ZRANDMEMBER", 2, -1, CmdFlags::Readonly | CmdFlags::Pausable,
+     TOMO_HANDLER_PAIR(cmd_zrandmember)},
+    {"ZSCAN", 3, -1, CmdFlags::Readonly | CmdFlags::Pausable, TOMO_HANDLER_PAIR(cmd_zscan)},
     {"BZPOPMIN", 3, -1, CmdFlags::Write | CmdFlags::Blocking | CmdFlags::MultiShard,
      cmd_xshard_only, 1, -2, 1},
     {"BZPOPMAX", 3, -1, CmdFlags::Write | CmdFlags::Blocking | CmdFlags::MultiShard,
@@ -2401,7 +2784,7 @@ namespace {
 template <typename Fn>
 bool zset_walk(const CollectionRef& value, Fn&& fn) {
     if (value.encoding() == CollectionEncoding::Compact) {
-        for (const Compact::Entry entry : value.compact()) {
+        for (const Compact::Entry& entry : value.compact()) {
             double score;
             Slice member;
             if (!compact_decode(entry, score, member)) return false;
@@ -2437,43 +2820,65 @@ SnapshotHookStatus zset_snapshot_read(SnapshotSaveCursor& cursor, uint8_t* desti
     if (!cursor.object) return SnapshotHookStatus::Corrupt;
     CollectionRef value = zset_value(const_cast<KvObj*>(cursor.object));
     SnapshotElementEmitter e{destination, capacity};
-    uint64_t idx = 0;
-    bool stopped = false;
-    const bool walked = zset_walk(value, [&](double score, Slice member) {
-        if (idx < cursor.lane[0]) {
-            idx++;
-            return true;
+    e.next(cursor.resume);
+    const bool packed = value.encoding() == CollectionEncoding::Compact;
+    auto* node = static_cast<const ZsetNode*>(cursor.node);
+    if (!packed && !cursor.index) node = zset_expanded(value)->header->level[0].forward;
+    while (cursor.index < value.entries() && e.out < capacity) {
+        double score;
+        Slice member;
+        Compact::Entry entry;
+        if (packed) {
+            if (!value.compact().at_known_offset(cursor.logical, cursor.index, entry) ||
+                !compact_decode(entry, score, member))
+                return SnapshotHookStatus::Corrupt;
+        } else {
+            if (!node) return SnapshotHookStatus::Corrupt;
+            score = node->score;
+            member = node_member(node);
         }
-        e.pos = 0;
-        e.resume = idx == cursor.lane[0] ? cursor.lane[1] : 0;
         uint64_t bits;
         std::memcpy(&bits, &score, sizeof(bits));
-        if (!(e.put_u64(bits) && e.put_u32(member.n) && e.put(member.p, member.n))) {
-            cursor.lane[0] = idx;
-            cursor.lane[1] = e.pos;
-            stopped = true;
-            return false;
-        }
-        idx++;
-        return true;
-    });
-    if (!walked) return SnapshotHookStatus::Corrupt;
-    if (!stopped) {
-        cursor.lane[0] = idx;
-        cursor.lane[1] = 0;
+        if (!e.put_u64(bits) || !e.put_u32(member.n) || !e.put(member.p, member.n)) break;
+        if (packed)
+            cursor.logical += entry.span;
+        else
+            node = node->level[0].forward;
+        ++cursor.index;
+        e.next(0);
     }
-    cursor.offset += e.out;
-    written = e.out;
-    return SnapshotHookStatus::Ok;
+    cursor.node = node;
+    return e.finish(cursor, written);
+}
+
+// Whether the rows of a zset image stay within the limits of the packed form. The loader checks the
+// framing; a row that does not end ends the walk here.
+bool snapshot_rows_fit(Slice payload, const CompactLimit& limit) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.p);
+    uint64_t left = payload.n, rows = 0;
+    while (left >= 12) {
+        const uint32_t member = snapshot_get_u32(p + 8);
+        if (++rows > limit.max_entries || member > limit.max_value) return false;
+        if (left - 12 < member) break;
+        p += 12ull + member;
+        left -= 12ull + member;
+    }
+    return true;
 }
 
 SnapshotHookStatus zset_snapshot_load(Slice key, uint8_t encoding, int64_t expire_at_ms,
-                                      Slice payload, const TypeLimits& limits, KvObj*& result) {
+                                      Slice payload, const TypeLimits& limits, int64_t,
+                                      KvObj*& result) {
     result = nullptr;
     if (encoding != 0 || !payload.n) return SnapshotHookStatus::Corrupt;
     auto* value = new (std::nothrow) ZsetVal;
     if (!value) return SnapshotHookStatus::Oom;
     CollectionRef value_ref(value);
+    // Redis loads a set of this size in its expanded form, where a score of -0 keeps its sign.
+    if (!snapshot_rows_fit(payload, limits.zset) && !promote_zset(value_ref)) {
+        delete value;
+        return SnapshotHookStatus::Oom;
+    }
     const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.p);
     uint64_t left = payload.n;
     while (left) {
@@ -2519,13 +2924,14 @@ namespace {
 // compact limits (externalize_zset + promote_zset), minus the reply plumbing.
 template <bool kNotify>
 bool zset_sort_promote_one(Shard& shard, uint64_t hash, Slice key) {
-    KvObj* object = kNotify ? shard.store_find<true>(hash, key) : shard.store().find(hash, key);
+    // Silent about a missing key: SORT's own lookup, which follows, reports it.
+    KvObj* object = shard.store().find(hash, key);
     if (!object || static_cast<Type>(object->type) != Type::Zset) return true;
     if (CollectionRef(object).encoding() != CollectionEncoding::Compact) return true;
     if (CollectionRef(object).is_embedded()) {
         auto* moved = new (std::nothrow) ZsetVal;
         if (!moved) return false;
-        for (const Compact::Entry entry : CollectionRef(object).compact())
+        for (const Compact::Entry& entry : CollectionRef(object).compact())
             if (!moved->append(entry.value)) {
                 delete moved;
                 return false;
@@ -2536,7 +2942,7 @@ bool zset_sort_promote_one(Shard& shard, uint64_t hash, Slice key) {
             delete moved;
             return false;
         }
-        replacement->set_eviction_meta(object->eviction_meta());
+        replacement->set_eviction_meta(shard.store().eviction_score(object));
         if (shard.store_insert<kNotify>(hash, replacement) != FlatStore::InsertResult::Inserted) {
             kvobj_free(replacement);
             return false;
@@ -2557,6 +2963,31 @@ void zset_sort_promote(Shard& shard, uint64_t hash, Slice key, bool notify) {
         zset_sort_promote_one<false>(shard, hash, key);
 }
 
+bool zset_member_score(KvObj* object, Slice member, double& score) {
+    return object && zset_get_score(zset_value(object), member, score);
+}
+
+void zset_geoadd(Shard& shard, Op& op, const std::vector<ZsetScoreMember>& pairs, bool nx, bool xx,
+                 bool ch, bool notify) {
+    const auto apply = notify ? apply_zadd<true> : apply_zadd<false>;
+    apply(shard, op, pairs, nx, xx, ch, false, false, false, true);
+}
+
+ZsetOwnerResult zset_copy_entries(KvObj* object, std::vector<ZsetEntry>& entries) try {
+    entries.clear();
+    entries.reserve(CollectionRef(object).entries());
+    return zset_walk(zset_value(object),
+                     [&](double score, Slice member) {
+                         entries.push_back({std::string(member.p, member.n), score});
+                         return true;
+                     })
+               ? ZsetOwnerResult::Ok
+               : ZsetOwnerResult::Oom;
+} catch (const std::bad_alloc&) {
+    entries.clear();
+    return ZsetOwnerResult::Oom;
+}
+
 ZsetOwnerResult zset_owner_read(Shard& shard, Slice key, uint64_t hash, bool notify,
                                 bool read_stats, std::vector<ZsetEntry>& entries,
                                 int64_t& expire_at_ms, bool* reserve_ttl_slot) {
@@ -2573,18 +3004,7 @@ ZsetOwnerResult zset_owner_read(Shard& shard, Slice key, uint64_t hash, bool not
     if (static_cast<Type>(object->type) != Type::Zset) return ZsetOwnerResult::WrongType;
     expire_at_ms = shard.store().deadline(hash, object);
     if (reserve_ttl_slot) *reserve_ttl_slot = object->has_ttl_slot();
-    try {
-        entries.reserve(CollectionRef(object).entries());
-        if (!zset_walk(zset_value(object), [&](double score, Slice member) {
-                entries.push_back({std::string(member.p, member.n), score});
-                return true;
-            }))
-            return ZsetOwnerResult::Oom;
-    } catch (const std::bad_alloc&) {
-        entries.clear();
-        return ZsetOwnerResult::Oom;
-    }
-    return ZsetOwnerResult::Ok;
+    return zset_copy_entries(object, entries);
 }
 
 ZsetOwnerResult zset_owner_replace(Shard& shard, Slice key, uint64_t hash, bool notify,

@@ -6,7 +6,7 @@
 static std::string single_script(Server& server, std::vector<std::string> args) {
     Request request(std::move(args));
     auto& shard = server.shard(sid(server, request.args[3]));
-    shard.set_cached_now_ms(now_realtime_ms(), 0);
+    shard.set_cached_now_ms(now_realtime_ms());
     request.op.shard = shard.id();
     PlainForeignReadScope scope;
     require(xshard_plain_prepare(server, shard, request.op, 91, scope), "single owner preparation");
@@ -20,14 +20,13 @@ int main(int argc, char** argv) {
     alarm(8);
     require(command_registry_init(false), "registry");
     Config cfg;
-    cfg.wb_policy = 1;  // The serverless workbench uses an unopened callback ring.
     cfg.databases = 1;
     cfg.shards = 16;
-    cfg.even_ifid = cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.net_io = NetIoEngine::Epoll;
-    cfg.thread_mode = argc > 1 && std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
+    cfg.thread_mode = ThreadMode::Fused;
     cfg_process_store(cfg, cfg_process_find(Slice("lua-time-limit")), "50");
     require(std::string(cfg_process_value(cfg, cfg_process_find(Slice("busy-reply-threshold")))) == "50",
             "boot aliases share value");

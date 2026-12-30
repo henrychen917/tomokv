@@ -23,14 +23,14 @@ and the three fixes are in
 
 - **Stall under local reads with atomic multi-key writes.** With
   `--read-local 1` and atomic multi-key writes, the server could stall: when
-  the local lane handed a multi-key read to the key owners while the thread's
+  the local lane handed a multi-key read to the key workers while the thread's
   window of read snapshots was full, the read took a place in a wait queue
   that was released only when its connection sent another command, and every
   later request on that thread that needed a snapshot waited behind it. Such a
   hand-over no longer joins that queue.
 - **Program order of one connection's reads with local reads on.** A later
   read could be served before an earlier read of the same connection that left
-  the local lane (for example a read routed to the key's owner, or a read of a
+  the local lane (for example a read routed to the key's worker, or a read of a
   key the connection had just written). One connection's reads now take effect
   in program order. See [Known limitations](#known-limitations), item 3, for
   what this costs such pipelines.
@@ -128,11 +128,11 @@ data, and every accepted request is answered.
    Because `atomic 1` is now the default, ordinary multi-key writes take the
    grouped path unless `atomic 0` is set. Advice: more executor threads, fused
    mode, or `atomic 0` for such a load.
-3. **Pipelines that mix local and owner reads get no benefit from local reads.**
+3. **Pipelines that mix local and worker reads get no benefit from local reads.**
    With local reads on, a pipeline that contains a read which must go to the
-   key's owner (a long command such as LPOS, or a read of a key the same
+   key's worker (a long command such as LPOS, or a read of a key the same
    connection has just written) now sends that connection's other pending local
-   reads to the owner too, in program order: that is the read-order fix above.
+   reads to the worker too, in program order: that is the read-order fix above.
    Such pipelines get no benefit from local reads in 1.1.2. Pipelines of plain
    GETs, and connections whose long commands come from other connections, are
    unaffected.

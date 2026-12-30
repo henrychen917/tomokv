@@ -66,7 +66,7 @@ class Server:
     """One owned server lifetime; stop() requires a clean exit."""
 
     def __init__(self, a, label, *, mode=None, engine=None, databases=16, extra=(), cores=None,
-                 ratio=None, hz='1', lb=False, flip_auto=False, appendonly='no', timeout=60,
+                 hz='1', lb=False, appendonly='no', timeout=60,
                  preload=None):
         self.a, self.label = a, label
         mode = mode or a.mode
@@ -79,11 +79,8 @@ class Server:
                 '--port', str(a.port), '--dir', str(self.directory.resolve()), '--save', '',
                 '--appendonly', appendonly, '--enable-debug-command', 'yes', '--shards', '16',
                 '--thread-mode', mode, '--net-io', engine, '--databases', str(databases),
-                '--net-incoming-cpu', '0',
                 '--hz', hz, '--dynamic-hz', 'no', '--key-lb', '0',
                 '--client-lb', '1' if lb else '0']
-        if mode == '2s':
-            argv += ['--ratio', ratio or a.ratio, '--flip-auto', '1' if flip_auto else '0']
         argv += list(extra)
         self.argv = argv
         (self.directory / 'argv.json').write_text(json.dumps(argv) + '\n')
@@ -133,7 +130,7 @@ def io_thread(conn):
 
 def io_threads(admin, mode):
     roles = topology(admin).roles
-    return sorted(t for t, role in roles.items() if role == ('fused' if mode == '1s' else 'io'))
+    return sorted(t for t, role in roles.items() if role == 'fused')
 
 
 def placed(server, want, limit=4000):
@@ -411,134 +408,6 @@ def fill_list(conn, key, count, batch=10000):
 
 
 # ---- F2: script re-post refused by the executor's own full lane -----------------------------
-def case_script(a, leg):
-    require(a.mode == '2s', 'the own-lane livelock needs a split boot with one executor')
-    s = Server(a, leg['label'], databases=leg['databases'], ratio='7:1', extra=('--atomic', '0'))
-    conns = []
-    try:
-        admin = s.admin
-        ios = io_threads(admin, '2s')
-        require(len(ios) == 7 and len(topology(admin).owners) == 1, 'need 7 IO threads and one executor')
-        last = max(ios)
-        # The drain visits producers in thread order: the scripts' lane is drained last, after
-        # every RPOPLPUSH first hop posted its second hop into the executor's own lane.
-        movers = a.movers
-        per_io = {t: (movers + len(ios) - 2) // (len(ios) - 1) for t in ios if t != last}
-        per_io[last] = a.scripts
-        groups = placed(s, per_io, limit=40 * (movers + a.scripts))
-        conns = [c for v in groups.values() for c in v]
-        src, dst = [], []
-        names = [f'pw:q:{i}' for i in range(4 * movers)]
-        rows = []
-        for start in range(0, len(names), 256):
-            rows += admin.must('DEBUG', 'SHARDS', *names[start:start + 256])
-        by_shard = {}
-        for name, (sid, _owner) in zip(names, rows):
-            by_shard.setdefault(sid, []).append(name)
-        shards = sorted(by_shard)
-        for i in range(movers):
-            a_sid, b_sid = shards[i % len(shards)], shards[(i + 1) % len(shards)]
-            src.append(by_shard[a_sid].pop())
-            dst.append(by_shard[b_sid].pop())
-        for i in range(0, movers, 64):
-            admin.raw(b''.join(encode('RPUSH', k, 'job') for k in src[i:i + 64]))
-            for _ in src[i:i + 64]:
-                require(admin.read() == 1, 'source list setup')
-        e1, e2 = keys_on_distinct_shards(admin, 'pw:sx', 2)
-        fill_list(admin, 'pw:block', a.blocker_elements)
-        blocker = s.conn(timeout=60)
-        movers_conns = [c for t, v in groups.items() if t != last for c in v][:movers]
-        script_conns = groups[last]
-        script = "redis.call('INCR', KEYS[1]); return redis.call('INCR', KEYS[2])"
-        blocker.send('SORT', 'pw:block', 'ALPHA', 'LIMIT', 0, 1)
-        time.sleep(0.05)
-        for c, k1, k2 in zip(movers_conns, src, dst):
-            c.send('RPOPLPUSH', k1, k2)
-        time.sleep(0.02)
-        for c in script_conns:
-            c.send('EVAL', script, 2, e1, e2)
-        deadline = time.monotonic() + a.reply_seconds
-        full = ok = 0
-        for c in movers_conns + script_conns + [blocker]:
-            c.sock.settimeout(max(0.05, deadline - time.monotonic()))
-            try:
-                reply = c.read()
-            except (socket.timeout, TimeoutError):
-                leg['reasons'].append(f'a reply did not arrive within {a.reply_seconds} s '
-                                      f'(executor livelocked)')
-                break
-            if isinstance(reply, RespError):
-                require('second hop queue is full' in str(reply), f'unexpected error {reply}')
-                full += 1
-            else:
-                ok += 1
-        leg.update(movers=len(movers_conns), scripts=len(script_conns), lane_full_errors=full,
-                   replies_ok=ok)
-        if not leg['reasons'] and full == 0:
-            leg['reasons'].append('vacuous: the executor\'s own lane never filled '
-                                  '(no "second hop queue is full")')
-        if not leg['reasons']:
-            require(admin.must('GET', e1) == str(len(script_conns)).encode(), 'script effects lost')
-            require(s.alive(), 'server died')
-    finally:
-        for c in conns:
-            c.close()
-        finish(s, leg)
-
-
-# ---- F3: SWAPDB while EXEC replies retire behind fsync --------------------------------------
-def case_swapdb(a, leg):
-    require(a.mode == '2s', 'the fused IO acknowledges DatabaseExDrain itself (1s is immune)')
-    # Durability must lag the executors' spin: under epoll persistence uses the syscall engine,
-    # and the LD_PRELOAD shim delays each fsync/fdatasync (tests/parkwake_slowsync.c).
-    s = Server(a, leg['label'], databases=16, appendonly='yes', engine='epoll', preload=a.slowsync,
-               extra=('--appendfsync', 'everysec', '--atomic', str(leg.get('atomic', 1))))
-    stop = threading.Event()
-    errors = []
-    try:
-        admin = s.admin
-        k1, k2 = keys_on_distinct_owners(admin, 'pw:w', 2)
-
-        def load(index):
-            conn = s.conn()
-            try:
-                while not stop.is_set():
-                    conn.raw(encode('MULTI') + encode('INCR', k1) + encode('INCR', k2) + encode('EXEC'))
-                    replies = [conn.read() for _ in range(4)]
-                    if not (isinstance(replies[3], list) and len(replies[3]) == 2):
-                        raise AssertionError(f'EXEC reply {replies!r}')
-            except BaseException as error:
-                if not stop.is_set():
-                    errors.append(repr(error))
-            finally:
-                conn.close()
-
-        workers = [threading.Thread(target=load, args=(i,), daemon=True) for i in range(4)]
-        for t in workers:
-            t.start()
-        time.sleep(0.2)
-        swapper = s.conn()
-        samples = []
-        for i in range(a.calls):
-            gap(i)
-            ms, reply = timed(lambda: swapper.cmd('SWAPDB', 0, 1))
-            require(reply == b'OK', f'SWAPDB reply {reply!r}')
-            samples.append(ms)
-        stop.set()
-        for t in workers:
-            t.join(10)
-        require(not errors, f'load failed: {errors[:2]}')
-        leg['swapdb'] = summary(samples, a.deadline_ms)
-        if leg['swapdb']['misses']:
-            leg['reasons'].append(f"{leg['swapdb']['misses']} SWAPDB over {a.deadline_ms} ms "
-                                  f"(max {leg['swapdb']['max_ms']:.1f} ms)")
-        swapper.close()
-    finally:
-        stop.set()
-        finish(s, leg)
-
-
-# ---- item 4: SWAPDB during a command longer than the namespace watchdog ----------------------
 def case_watchdog(a, leg):
     s = Server(a, leg['label'], databases=16)
     try:
@@ -610,6 +479,7 @@ def case_control(a, leg):
     s = Server(a, leg['label'] + '-config', databases=leg['databases'])
     try:
         admin = s.admin
+        rewrites = stat(admin, 'aof_rewrites', 'persistence')
         samples = []
         for i in range(a.config_calls):
             gap(i)
@@ -617,11 +487,19 @@ def case_control(a, leg):
             ms, reply = timed(lambda: admin.cmd('CONFIG', 'SET', 'appendonly', value))
             require(reply == b'OK', f'CONFIG SET appendonly {value}: {reply!r}')
             samples.append(ms)
-            if value == 'yes':   # let the triggered rewrite settle before the next rendezvous
+            if value == 'yes':
+                # A queued rewrite also reports zero in progress. Wait for this enable's rewrite before OFF.
                 for _ in range(400):
-                    if b'aof_rewrite_in_progress:0' in admin.must('INFO', 'persistence'):
+                    p = info(admin, 'persistence')
+                    if (int(p['aof_rewrites']) > rewrites and
+                            p['aof_rewrite_scheduled'] == p['aof_rewrite_in_progress'] ==
+                            p['rdb_bgsave_in_progress'] == '0'):
+                        require(p['aof_last_bgrewrite_status'] == 'ok', 'initial AOF rewrite failed')
+                        rewrites = int(p['aof_rewrites'])
                         break
                     time.sleep(0.005)
+                else:
+                    raise AssertionError(f'initial AOF rewrite did not settle after {rewrites} rewrites')
         out['config_rendezvous'] = summary(samples, a.deadline_ms)
         # CLIENT UNPAUSE: a held write on another IO must resume at once.
         ios = io_threads(admin, a.mode)
@@ -641,71 +519,75 @@ def case_control(a, leg):
         held.close()
     finally:
         finish(s, leg)
-    if a.mode == '2s':
-        # DEBUG CLIENT-LB: the source IO performs the move requested on the destination. In the
-        # 16-database runtime the readiness fence refuses a move while any peer is mid-pass
-        # (reported residual), so the wake is witnessed where a move completes: one database.
-        s = Server(a, leg['label'] + '-clientlb', databases=1, lb=True)
-        try:
-            admin = s.admin
-            ios = io_threads(admin, '2s')
-            witnessed = False
-            attempts = []
-            # A DEBUG acceptance reserves a request, not a completed transfer.
-            # Ordinary LB can move either endpoint, or the source can refuse a
-            # busy lifetime fence. Re-arm on fresh connections, bounded; only
-            # this connection reaching the request's actual destination passes.
-            for attempt in range(8):
-                groups = placed(s, {ios[0]: 2, ios[1]: 1})
-                selected, waker = groups[ios[0]]
-                destination = groups[ios[1]][0]
-                try:
-                    for _ in range(20):
-                        for c in (selected, waker, destination):
-                            require(c.must('PING') == b'PONG', 'warm-up')
-                    client_id = selected.must('CLIENT', 'ID')
-                    before = info(admin, 'LB')
-                    deadline = time.monotonic() + 30
-                    while True:
-                        destination.raw(encode('DEBUG', 'CLIENT-LB', client_id) +
-                                        encode('DEBUG', 'IO-THREAD'))
-                        reply, target = destination.read(), destination.read()
-                        if reply == b'OK':
-                            break
-                        require(isinstance(reply, RespError) and any(reason in str(reply) for reason in
-                                ('no owner observation', 'different live IO owner', 'idle topology',
-                                 'previous move still has readers')), f'{reply!r}')
-                        require(time.monotonic() < deadline, 'client-LB owner observation never armed')
-                        if 'different live IO owner' in str(reply):
-                            break
-                        require(selected.must('PING') == b'PONG', 'observation traffic')
-                        time.sleep(0.01)
-                    if reply != b'OK':
-                        attempts.append(str(reply))
-                        continue
-                    t0 = time.monotonic_ns()
-                    while True:
-                        after = info(admin, 'LB')
-                        moved = int(after['tomokv_clientlb_moves']) > int(before['tomokv_clientlb_moves'])
-                        refused = int(after['tomokv_clientlb_refused']) > int(before['tomokv_clientlb_refused'])
-                        if moved or refused:
-                            break
-                        require(time.monotonic_ns() - t0 < 10e9, 'directed client-LB request never completed/refused')
-                        time.sleep(0.0005)
-                    elapsed = (time.monotonic_ns() - t0) / 1e6
-                    actual = io_thread(selected)
-                    attempts.append(dict(target=target, actual=actual, moved=moved, refused=refused))
-                    if moved and actual == target:
-                        out['debug_clientlb'] = summary([elapsed], a.deadline_ms)
-                        witnessed = True
-                        break
-                finally:
+    # DEBUG CLIENT-LB: the source IO performs the move requested on the destination. In the
+    # 16-database runtime the readiness fence refuses a move while any peer is mid-pass
+    # (reported residual), so the wake is witnessed where a move completes: one database.
+    s = Server(a, leg['label'] + '-clientlb', databases=1, lb=True)
+    try:
+        admin = s.admin
+        ios = io_threads(admin, '1s')
+        witnessed = False
+        attempts = []
+        # A DEBUG acceptance reserves a request, not a completed transfer.
+        # Ordinary LB can move either endpoint, or the source can refuse a
+        # busy lifetime fence. Re-arm on fresh connections, bounded; only
+        # this connection reaching the request's actual destination passes.
+        for attempt in range(8):
+            groups = placed(s, {ios[0]: 2, ios[1]: 1})
+            selected, waker = groups[ios[0]]
+            destination = groups[ios[1]][0]
+            try:
+                for _ in range(20):
                     for c in (selected, waker, destination):
-                        c.close()
-            leg['clientlb_attempts'] = attempts
-            require(witnessed, f'no selected client-LB transfer in eight fresh attempts: {attempts!r}')
-        finally:
-            finish(s, leg)
+                        require(c.must('PING') == b'PONG', 'warm-up')
+                client_id = selected.must('CLIENT', 'ID')
+                before = info(admin, 'LB')
+                deadline = time.monotonic() + 30
+                while True:
+                    destination.raw(encode('DEBUG', 'CLIENT-LB', client_id) +
+                                    encode('DEBUG', 'IO-THREAD'))
+                    reply, target = destination.read(), destination.read()
+                    if reply == b'OK':
+                        break
+                    require(isinstance(reply, RespError) and any(reason in str(reply) for reason in
+                            ('no owner observation', 'different live IO owner', 'idle topology',
+                             'previous move still has readers')), f'{reply!r}')
+                    require(time.monotonic() < deadline, 'client-LB owner observation never armed')
+                    if 'different live IO owner' in str(reply):
+                        break
+                    require(selected.must('PING') == b'PONG', 'observation traffic')
+                    time.sleep(0.01)
+                if reply != b'OK':
+                    attempts.append(str(reply))
+                    continue
+                t0 = time.monotonic_ns()
+                while True:
+                    after = info(admin, 'LB')
+                    moved = int(after['tomokv_clientlb_moves']) > int(before['tomokv_clientlb_moves'])
+                    refused = int(after['tomokv_clientlb_refused']) > int(before['tomokv_clientlb_refused'])
+                    if moved or refused:
+                        break
+                    require(time.monotonic_ns() - t0 < 10e9, 'directed client-LB request never completed/refused')
+                    time.sleep(0.0005)
+                elapsed = (time.monotonic_ns() - t0) / 1e6
+                actual = io_thread(selected)
+                # INFO counters are server-wide. Preserve the observed deltas
+                # even if another move also ran during this attempt.
+                stalls = {k: int(v) - int(before[k]) for k, v in after.items()
+                          if k.startswith('tomokv_lbstall_') and v != before[k]}
+                attempts.append(dict(target=target, actual=actual, moved=moved,
+                                     refused=refused, stalls=stalls))
+                if moved and actual == target:
+                    out['debug_clientlb'] = summary([elapsed], a.deadline_ms)
+                    witnessed = True
+                    break
+            finally:
+                for c in (selected, waker, destination):
+                    c.close()
+        leg['clientlb_attempts'] = attempts
+        require(witnessed, f'no selected client-LB transfer in eight fresh attempts: {attempts!r}')
+    finally:
+        finish(s, leg)
     for name, row in out.items():
         if row['misses']:
             leg['reasons'].append(f"{name}: {row['misses']} over {a.deadline_ms} ms (max {row['max_ms']:.1f} ms)")
@@ -741,12 +623,8 @@ def case_epoch(a, leg):
 # ---- F12: completion notices for connections beyond the ready-mask slots ----------------------
 def case_slotless(a, leg):
     cores = cpus(a.cores)
-    if a.mode == '2s':
-        s = Server(a, leg['label'], databases=leg['databases'], ratio='1:1',
-                   cores=f'{cores[0]},{cores[1]}', extra=('--maxclients', '20000'))
-    else:
-        s = Server(a, leg['label'], databases=leg['databases'], cores=f'{cores[0]},{cores[1]}',
-                   extra=('--maxclients', '20000'))
+    s = Server(a, leg['label'], databases=leg['databases'], cores=f'{cores[0]},{cores[1]}',
+               extra=('--maxclients', '20000'))
     conns = []
     try:
         admin = s.admin
@@ -808,7 +686,7 @@ def case_slotless(a, leg):
         leg['reasons'].append('vacuous: no completion notice was refused (notify_drop 0)')
 
 
-CASES = {'retry': case_retry, 'script': case_script, 'swapdb': case_swapdb,
+CASES = {'retry': case_retry,
          'watchdog': case_watchdog, 'control': case_control, 'epoch': case_epoch,
          'slotless': case_slotless}
 
@@ -826,8 +704,7 @@ def main():
     p.add_argument('--case', choices=sorted(CASES), required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
-    p.add_argument('--mode', choices=('1s', '2s'), required=True)
+    p.add_argument('--mode', choices=('1s',), required=True)
     p.add_argument('--engine', choices=('uring', 'epoll'), required=True)
     p.add_argument('--databases', default='16,1')
     p.add_argument('--calls', type=int, default=200)
@@ -851,7 +728,7 @@ def main():
     p.add_argument('--rounds', type=int, default=10)
     p.add_argument('--slow-ms', type=float, default=100.0)
     a = p.parse_args()
-    require(1024 <= a.port < 32768, 'port outside the lane range')
+    require(1024 <= a.port < 32768, 'port outside the permitted range')
     os.environ['LC_ALL'] = 'C'
     a.output.mkdir(parents=True, exist_ok=True)
     legs = []

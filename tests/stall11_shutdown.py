@@ -62,7 +62,7 @@ def leg(args, name):
         probe.bind(('127.0.0.1', args.port))
     cmd = ['taskset', '-c', args.cores, str(args.binary), '--port', str(args.port), '--bind', '127.0.0.1',
            '--dir', str(data), '--save', '3600 1', '--appendonly', 'no', '--enable-debug-command', 'yes',
-           '--thread-mode', '2s', '--ratio', args.ratio, '--busy-reply-threshold', '1000']
+           '--thread-mode', '1s', '--busy-reply-threshold', '1000']
     log = open(args.output / ('server-' + name + '.log'), 'w')
     server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C'))
     try:
@@ -118,7 +118,6 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     os.environ['LC_ALL'] = 'C'

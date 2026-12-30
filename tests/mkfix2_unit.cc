@@ -35,7 +35,8 @@ int main() {
             for (unsigned i = 1; i < n / 2; ++i) c.rob().at(i).state.store(OpState::Done);
             for (unsigned i = 0; i < c.rob().in_flight(); ++i)
                 c.rob().at(c.rob().flush_id() + i).wb_dispatch_us = 1;
-            require(!wb_rule::defer(c, {}, nullptr, wb_rule::PassClock{4002}), "unchanged half rule opens the ready prefix");
+            require(!wb_rule::defer(c, {}, nullptr, wb_rule::PassClock{4002}),
+                    "unchanged half rule opens the ready prefix");
             head.detach_scatter_state();
             require(!head.has_scatter_state(), "retirement detaches both scatter forms");
         }

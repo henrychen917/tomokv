@@ -2,7 +2,6 @@
 """Run only serverless correctness schedules and require their fault controls to fail."""
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 
@@ -13,17 +12,20 @@ if outdir:
     outdir.mkdir(parents=True, exist_ok=True)
 
 
-def run(case, fault, witness, failure=False):
+def run(case, fault, witness):
     result = subprocess.run([binary, case, str(fault)], text=True, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
     if outdir:
         (outdir / f"{case}-{fault}.log").write_text(result.stdout)
-    if (result.returncode != 0) != bool(fault or failure) or witness not in result.stdout:
+    if (result.returncode != 0) != bool(fault) or witness not in result.stdout:
         print(result.stdout)
         raise SystemExit(f"FAIL mdbqsbr case={case} fault={fault}: missing expected result/witness")
-    if case == "deadline" and (result.returncode != -signal.SIGABRT or
-                               "fatal: database retire acknowledgement timeout" not in result.stdout):
-        raise SystemExit("FAIL mdbqsbr: deadline did not abort with the production acknowledgement diagnostic")
+    warning = "database map release waits for a worker"
+    participant = "participant=t1 os_tid=0 ack=0 exited=0"
+    if case in ("deadline", "shutdown"):
+        expected = int(case == "deadline" or fault == 11)
+        if result.stdout.count(warning) != expected or result.stdout.count(participant) != expected:
+            raise SystemExit(f"FAIL mdbqsbr: expected {expected} late t1 reports, got {result.stdout}")
     print(f"PASS control case={case} fault={fault} exit={result.returncode}: {witness}")
 
 
@@ -39,18 +41,17 @@ for case, fault, witness in [
     ("role", 3, "parked/even/role-changing participant not silently exempted"),
     ("nested", 4, "held map not deleted before final dereference"),
     ("coverage", 5, "ordinary IO/owner loop covers stamping with read-local off"),
-    ("coverage", 3, "role change cannot skip even physical participant"),
+    ("coverage", 3, "pass gap cannot skip even physical participant"),
     ("backlog", 6, "staggered active readers drain backlog"),
     ("backlog", 2, "staggered active readers drain backlog"),
     ("allocation", 7, "prepared commit performs zero allocations under denial"),
     ("journal", 8, "AOF refusal leaves old mapping live"),
     ("endpoints", 9, "COPY/MOVE endpoints use one immutable version across forced swap"),
     ("wake", 10, "every physical worker has a readable retire doorbell"),
-    ("shutdown", 11, "fatal: database retire acknowledgement timeout"),
+    ("shutdown", 11, "shutdown stops reclamation only"),
 ]:
     run(case, fault, witness)
 
-# A loud production deadline (not the Python subprocess deadline) must identify
-# the exact missing participant. A stopped participant follows the positive
-# shutdown selection in `all` instead and retains its maps for destruction.
-run("deadline", 0, "participant=t1 os_tid=0 ack=0 exited=0", failure=True)
+# The two monitor passes report t1 exactly once. A stopped server is silent.
+run("shutdown", 0, "")
+run("deadline", 0, "participant=t1 os_tid=0 ack=0 exited=0")

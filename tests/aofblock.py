@@ -49,12 +49,7 @@ class Run(PersistenceRun):
                 '--appendonly', 'yes', '--appendfsync', 'always', '--save', '',
                 '--auto-aof-rewrite-percentage', '0', '--enable-debug-command', 'yes',
                 '--key-lb', '0', '--client-lb', '0',
-                # on_io() reconnects until a client lands on a chosen IO; balanced accept
-                # (the 1.1.1 default) never places it above the minimum: kernel spread.
-                '--accept-balance', '0',
                 '--dir', str(self.root.resolve()), '--net-io', self.args.net_io]
-        if self.args.mode == '2s':
-            argv += ['--ratio', self.args.ratio]
         self.process = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.identity.update(pid=self.process.pid, argv=argv)
         self.save_identity()
@@ -62,13 +57,36 @@ class Run(PersistenceRun):
         wait_for(self.ready, 'owned server did not become ready', 30)
         return self.ready_client
 
+    def io_workers(self):
+        """Every IO worker of this boot, each proven by a connection that it serves.
+
+        All of them stay open, so the workers with the fewest connections get the next ones. A
+        worker that 256 connections do not reach is a server fault, and fails here.
+        """
+        table = self.ready_client.cmd('DEBUG', 'LBSIGNALS').decode().splitlines()
+        rows = [line.split() for line in table if line.startswith('thread ')]
+        serving = {int(row[1]) for row in rows if row[2] in ('io', 'fused')}
+        seen = set()
+        for _ in range(256):
+            seen.add(self.client().cmd('DEBUG', 'IO-THREAD'))
+            if seen >= serving:
+                break
+        assert seen == serving, (f'IO workers are {sorted(serving)}, but {len(self.clients)} '
+                                 f'connections were served only by {sorted(seen)}')
+        return serving
+
     def on_io(self, tid):
-        for _ in range(128):
-            client = self.client()
-            if client.cmd('DEBUG', 'IO-THREAD') == tid:
-                return client
-            client.close()
-            self.clients.remove(client)
+        others = []  # open until then: the worker with the fewest connections gets the next one
+        try:
+            for _ in range(512):
+                client = self.client()
+                if client.cmd('DEBUG', 'IO-THREAD') == tid:
+                    return client
+                others.append(client)
+        finally:
+            for client in others:
+                client.close()
+                self.clients.remove(client)
         raise AssertionError(f'could not place connection on IO {tid}')
 
     def clear_window(self):
@@ -149,8 +167,8 @@ def exercise(args):
     evidence = []
     try:
         ctrl = run.boot()
-        # Enumerate the gate's actual IO geometry; the largest IO id owns the writer.
-        tids = {run.client().cmd('DEBUG', 'IO-THREAD') for _ in range(48)}
+        # The last IO worker owns the AOF writer (Server::init, aof_.init).
+        tids = run.io_workers()
         writer = max(tids)
         assert 0 in tids and writer != 0, f'need independent IO and writer: {tids}'
         ctrl = run.on_io(0)
@@ -186,7 +204,8 @@ def exercise(args):
         if early:
             assert reply == expected, f'early reply was not the pop: {reply!r}'
         else:
-            assert ctrl.cmd('CLIENT', 'UNBLOCK', ident, 'TIMEOUT') == 1
+            # The pop is done and only its record is not durable: nothing is blocked any more.
+            assert ctrl.cmd('CLIENT', 'UNBLOCK', ident, 'TIMEOUT') == 0
             assert not select.select([victim.sock], [], [], .05)[0], 'cancel bypassed AofWait'
             victim.close()
             run.clients.remove(victim)
@@ -229,10 +248,9 @@ def exercise(args):
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--net-io', choices=('epoll', 'uring'), required=True)
     parser.add_argument('--cores', required=True)
-    parser.add_argument('--ratio', default='6:2')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)
     parser.add_argument('--case', choices=CASES, required=True)

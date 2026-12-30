@@ -34,8 +34,6 @@ enum class StrictOrderEvent : uint8_t { Unfinished, Watermark, Publish, InlineHi
     MkreadLeanSingle, MkreadLeanRemote, MkreadLeanOwner,
     // MKOPT3 item 4: remote acceptances (single-shard excluded) that validated a versioned key.
     MkreadLeanVremote,
-    // STRICT7STARVE: atomic groups admitted above the full window (connection held no group).
-    LeanWindowOver,
 #endif
     Count };
 struct alignas(128) StrictOrderCounters {

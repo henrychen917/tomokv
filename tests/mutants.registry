@@ -160,12 +160,12 @@
     {
       "name": "notification-reservation-release",
       "file": "src/cmd/notify.inc",
-      "find": "delete owned;\n            server.pubsub_notification_retire(count);",
-      "replace": "delete owned;\n            // throwaway mutant: do not release the notification reservation",
+      "find": "if (counted_by) counted_by->pubsub_notification_retire(items.size());",
+      "replace": "// throwaway mutant: do not release the notification reservation",
       "rows": [
         {
           "row": "notification-reservation",
-          "failure": "FAIL: reservation released exactly once on failure"
+          "failure": "FAIL: chain releases its reservation exactly once"
         }
       ]
     },

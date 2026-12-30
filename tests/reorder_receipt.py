@@ -262,7 +262,7 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--engagement', action='store_true')
-    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1', *r7shadow_noop.NAMED_INVENTORIES), default='v121')
+    parser.add_argument('--inventory', choices=('wave14', 'flipfix7', 'wave15', 'paper1', *r7shadow_noop.NAMED_INVENTORIES), default='v13')
     args = parser.parse_args()
     if args.engagement:
         engagement(args.binary, args.output)

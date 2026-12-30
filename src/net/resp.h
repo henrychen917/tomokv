@@ -237,7 +237,7 @@ inline ParseResult resp_parse_inline(const char* buf, uint32_t len, uint32_t& po
     message[sizeof(message) - 3] = actual;
     // Redis preserves even a NUL offending byte in this error. Its wire length cannot
     // be recovered with strlen; stage this cold error using the known literal size.
-    reply_err(op.reply, message, sizeof(message) - 1);
+    reply_err(op.sink(), message, sizeof(message) - 1);  // the sink charges a bounded connection
     return message;
 }
 
@@ -766,17 +766,17 @@ __attribute__((always_inline)) inline void reply_emptystr(Buf&& b) {
     b.append("$0\r\n\r\n");
 }
 template <typename Buf>
-inline void reply_wrongtype(Buf&& b) {
+[[gnu::cold, gnu::noinline]] inline void reply_wrongtype(Buf&& b) {
     error_stats_record("WRONGTYPE ", 10);
     b.append("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n", 68);
 }
 template <typename Buf>
-inline void reply_syntax(Buf&& b) {
+[[gnu::cold, gnu::noinline]] inline void reply_syntax(Buf&& b) {
     error_stats_record("ERR ", 4);
     b.append("-ERR syntax error\r\n", 19);
 }
 template <typename Buf>
-inline void reply_outofrange(Buf&& b) {
+[[gnu::cold, gnu::noinline]] inline void reply_outofrange(Buf&& b) {
     error_stats_record("ERR ", 4);
     // Redis's getRangeLongFromObject names the bounds it enforces; every caller of this helper
     // (SRANDMEMBER / ZRANDMEMBER / HRANDFIELD counts) is one of those sites.
@@ -784,6 +784,20 @@ inline void reply_outofrange(Buf&& b) {
         "-ERR value is out of range, value must between "
         "-9223372036854775807 and 9223372036854775807\r\n";
     b.append(kMsg, sizeof(kMsg) - 1);
+}
+
+// Only finite owner sinks debit their reservation. Use the actual
+// decimal width there so a fitting frame never pays for scratch space.
+template <typename Buf>
+inline size_t reply_header_room(Buf& b, uint64_t value, bool negative = false) {
+    if constexpr (requires { b.bounded(); }) {
+        if (b.bounded()) [[unlikely]] {
+            size_t bytes = 4 + negative;  // marker, one digit, CRLF and optional sign
+            for (; value >= 10; value /= 10) ++bytes;
+            return bytes;
+        }
+    }
+    return 24;
 }
 
 // DEL/EXISTS counts, SETNX's 0/1, INCR's value and LPUSH/SADD/HSET lengths can travel as values
@@ -796,7 +810,9 @@ inline void reply_int(Buf&& b, long long v) {
             b.code(ReplyCode::Int, static_cast<int32_t>(v)))
             return;
     }
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, v < 0 ? 0 - uint64_t(v) : uint64_t(v), v < 0));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = ':';
     q += i64_to_dec(q, v);
@@ -807,7 +823,9 @@ inline void reply_int(Buf&& b, long long v) {
 
 template <typename Buf>
 inline void reply_array_header(Buf&& b, uint64_t n) {
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, n));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '*';
     q += u64_to_dec(q, n);
@@ -818,7 +836,9 @@ inline void reply_array_header(Buf&& b, uint64_t n) {
 
 template <typename Buf>
 inline void reply_bulk_header(Buf&& b, uint32_t len) {
-    char* p = b.reserve(24);
+    char* p = b.reserve(reply_header_room(b, len));
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '$';
     q += u64_to_dec(q, len);
@@ -831,7 +851,9 @@ inline void reply_bulk_header(Buf&& b, uint32_t len) {
 // Its size is known before writing, so separate appends and repeated capacity checks are unnecessary.
 template <typename Buf>
 inline void reply_bulk(Buf&& b, Slice s) {
-    char* p = b.reserve(24 + static_cast<size_t>(s.n) + 2);
+    char* p = b.reserve(reply_header_room(b, s.n) + static_cast<size_t>(s.n) + 2);
+    if (!p) [[unlikely]]
+        return;
     char* q = p;
     *q++ = '$';
     q += u64_to_dec(q, s.n);
@@ -919,9 +941,12 @@ __attribute__((always_inline)) inline uint32_t format_reply_code(char* dst, uint
 // callers may also guard it when their surrounding work is conditional on a coded reply.
 __attribute__((noinline)) inline void op_materialise_code(Op& op) {
     if (op.reply_code_ == 0) return;
-    char* p = op.reply.reserve(kReplyCodeMax);
-    op.reply.advance(format_reply_code(p, op.reply_code_, op.reply_ival_));
+    // A reply that is charged to an output limit never carries a code (bind_output disarms it).
+    // Through the sink like every other byte, so that nothing depends on that.
+    char text[kReplyCodeMax];
+    const auto n = format_reply_code(text, op.reply_code_, op.reply_ival_);
     op.reply_code_ = 0;
+    op.sink().append(text, n);
 }
 
 // RESP2 has no native double: redis sends this same text as a bulk string.

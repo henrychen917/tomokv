@@ -5,6 +5,7 @@ No throughput measurements. The blocked-frame check measures only whether the IO
 keeps revisiting an unchanged frame, with a real blocking command as its witness.
 """
 import argparse
+from contextlib import closing
 import json
 import os
 import select
@@ -14,6 +15,7 @@ import ssl
 import threading
 import time
 import _lib
+from strict3gate_live import Witnesses, task_ticks, task_deltas
 
 
 def main():
@@ -38,6 +40,9 @@ def main():
     def counters():
         return {k:int(v) for k,v in _lib.info(ctl,'server').items() if k.startswith('strict_') and v.lstrip('-').isdigit()}
     iop='strict_gate_checks' in counters()
+    # The earlier parser counted unfinished frames. Current strict execution
+    # parks at the executor gate, where an actual park has its own counter.
+    progress='strict_gate_parks' if iop else 'strict_order_waits_unfinished'
     def cpu_ticks(pid):
         # /proc comm may contain spaces; utime/stime follow the closing parenthesis.
         data=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
@@ -58,32 +63,34 @@ def main():
         before=counters(); c.raw(_lib.encode('LRANGE',key,0,-1)+b''.join(_lib.encode('GET',tag+':absent') for _ in range(1000)))
         assert len(c.read())==200000
         assert all(c.read() is None for _ in range(1000))
-        delta=counters()['strict_order_waits_unfinished']-before['strict_order_waits_unfinished']
+        delta=counters()[progress]-before[progress]
         assert 0<=delta<64000 and (iop or delta>0),('completion-driven waits',delta)
         ctl.must('DEL',key)
-        return dict(commands=1001,waits_unfinished=delta)
+        return dict(commands=1001, **{progress: delta})
     run('slow-owner-then-1000-reads',slow_owner)
     def no_spin():
-        victim=conn(); key=tag+':park'; ctl.must('DEL',key)
-        pid=int(_lib.info(ctl,'server')['process_id']); before=counters(); ticks=cpu_ticks(pid)
-        start=time.monotonic()
-        victim.raw(_lib.encode('BLPOP',key,0)+_lib.encode('PING'))
-        time.sleep(.3)
-        elapsed=time.monotonic()-start; cpu=(cpu_ticks(pid)-ticks)/os.sysconf('SC_CLK_TCK')
-        after=counters(); waits=after['strict_order_waits_unfinished']-before['strict_order_waits_unfinished']
-        assert int(_lib.info(ctl,'clients')['blocked_clients'])>=1, 'NOT-ARMED: blocking owner never parked'
-        # Blocking barriers can suppress parser entry entirely; the preceding
-        # slow-owner row separately requires the S counter to fire.
-        assert waits<=16,('IO repeatedly parsed a blocked frame',waits)
-        assert cpu<elapsed*.6+.04,('waiting IO consumed a busy CPU',cpu,elapsed)
-        ctl.must('LPUSH',key,'wake')
-        assert victim.read()==[key.encode(),b'wake']; assert victim.read()==b'PONG'
-        victim.close()
-        return dict(wait_seconds=round(elapsed,3),cpu_seconds=cpu,waits_unfinished=waits)
+        key=tag+':park'; ctl.must('DEL',key)
+        with closing(conn()) as victim:
+            pid=int(_lib.info(ctl,'server')['process_id']); before=counters()
+            tasks=task_ticks(pid); ticks=cpu_ticks(pid)
+            start=time.monotonic()
+            victim.raw(_lib.encode('BLPOP',key,0)+_lib.encode('PING'))
+            try:
+                time.sleep(.3)
+                elapsed=time.monotonic()-start; cpu=(cpu_ticks(pid)-ticks)/os.sysconf('SC_CLK_TCK')
+                after=counters(); waits=after[progress]-before[progress]
+                assert int(_lib.info(ctl,'clients')['blocked_clients'])>=1, 'NOT-ARMED: blocking owner never parked'
+                # Blocking barriers can suppress parser entry entirely; the preceding
+                # slow-owner row separately requires the S counter to fire.
+                assert waits<=16,('IO repeatedly parsed a blocked frame',waits)
+                assert cpu<elapsed*.6+.04,('waiting IO consumed a busy CPU',cpu,elapsed,task_deltas(pid,tasks))
+            finally:
+                ctl.must('LPUSH',key,'wake')
+            assert victim.read()==[key.encode(),b'wake']; assert victim.read()==b'PONG'
+        return dict(wait_seconds=round(elapsed,3),cpu_seconds=cpu, **{progress: waits})
     run('waiting-frame-does-not-spin',no_spin)
     def unfinished_no_spin():
         if iop:
-            from strict3gate_live import Witnesses
             witness=Witnesses(a.port,int(_lib.info(ctl,'server')['process_id']))
             witness.ids={}
             try:

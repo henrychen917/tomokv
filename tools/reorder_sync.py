@@ -52,19 +52,22 @@ def rename(text, names):
 
 
 def update(path, generated, write):
-    old = cpp.read(path)
+    root = next((q for q in path.resolve().parents if (q / 'src').is_dir()), None)
+    old = cpp.Source(path.read_text(), cpp.source_aliases(root) if root else None)
     if old.count(BEGIN.strip()) != 1 or old.count(END.strip()) != 1:
         raise ValueError(f'missing or duplicate generated envelope marker in {path}')
     prefix, _, tail = old.partition(BEGIN.strip())
-    current, _, suffix = tail.partition(END.strip())
+    current, end_marker, suffix = tail.partition(END.strip())
+    if (not end_marker or not current.startswith('\n') or not current.endswith('\n')
+            or not prefix.endswith('// clang-format off\n')
+            or not re.match(r'\n *// clang-format on\n', suffix)):
+        raise ValueError(f'moved generated envelope marker in {path}')
+    generated = cpp.rename(generated, {stable: actual for actual, stable in old.aliases.items()})
     if write:
-        # Explicit regeneration also refreshes layout copied from formatted inputs.
-        # Check mode deliberately compares tokens, not physical source positions.
-        generated = cpp.rename(generated, {stable: actual for actual, stable in old.aliases.items()})
         updated = prefix + BEGIN + generated + END.rstrip() + suffix
         if updated != old:
             path.write_text(updated)
-    elif cpp.tokens(cpp.Source(current, old.aliases)) != cpp.tokens(cpp.Source(generated)):
+    elif current != "\n" + generated:
         raise ValueError(f'stale R7 envelope: {path}; run tools/reorder_sync.py --write')
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ static void cmdtax_counter() {
         });
     for (auto& worker : workers) worker.join();
     require(slowlog_batches_timed() == before + 10, "cmdtax all worker counts summed");
-    Fixture<false> f(false);
+    Fixture<true> f(false);
     command_bind_server(&f.server);
     Op info;
     info.push_arg(Slice("INFO"));
@@ -58,6 +58,8 @@ static void cmdtax_limits() {
     client.rob().publish();
     ClientOutputBufferLimits limits;
     limits.normal.hard_bytes = 4;
+    const std::string rest(output_limit::kUncounted, 'x');  // the first 16 KB are free, as in Redis
+    client.append_oob(rest.data(), rest.size());
     f.server.set_client_output_buffer_limits(limits);
     f.io.wb_.prepare(client, allowed);
     require(checks == 2 && !allowed && client.closing(), "cmdtax live normal limit refreshed and closes");
@@ -83,7 +85,7 @@ static void cmdtax_slowlog() {
             client.rob().publish();
         }
         Server::ClientWorkScope work(f.server, f.source);
-        ExLoopT<Fused>::template exec_batch_timed<false>(&loop, tasks, count);
+        ExLoop::template exec_batch_timed<false>(&loop, tasks, count);
         require(client.rob().drain([](Op&) {}) == count, "cmdtax timed batch completed");
     };
     batch(1);
@@ -104,7 +106,8 @@ static void cmdtax_local_off() {
     f.client(client);
     f.io.client_query_buffer_limit_ = 1024 * 1024;
     f.io.proto_max_bulk_len_ = 512ull * 1024 * 1024;
-    const std::string wire = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
+    // With two keys EXISTS takes the ordinary parser; with one it goes in a run of plain commands.
+    const std::string wire = "*3\r\n$6\r\nEXISTS\r\n$3\r\nkey\r\n$3\r\nkey\r\n";
     std::memcpy(client.rbuf(), wire.data(), wire.size());
     client.commit_read(wire.size());
     require(f.io.template parse_and_dispatch<false, kGenthreadIfidBatchOps>(&client) ==
@@ -120,8 +123,9 @@ static void cmdtax_soft_limit() {
     client.set_subscriber_mode(true);
     prepare(client, {Slice("GET"), Slice("pending")}, f.server);
     client.rob().publish();
-    // Pending WB frames count even before they become Client buffers.
-    f.io.wb_.defer_oob(client, "12345678", 8);
+    // Pending WB frames count even before they become Client buffers. The first 16 KB are free.
+    const std::string pending(output_limit::kUncounted + 8, 'x');
+    f.io.wb_.defer_oob(client, pending.data(), pending.size());
     ClientOutputBufferLimits limits;
     limits.pubsub = ClientBufferLimit{0, 8, 2};
     f.server.set_client_output_buffer_limits(limits);
@@ -168,7 +172,8 @@ static void cmdtax_retire_limit() {
         }, &now, &signals);
     Op& done = prepare(client, {Slice("GET"), Slice("done")}, f.server);
     done.attach_notify_state(reinterpret_cast<void*>(1));
-    done.reply.append("12345678", 8);
+    const std::string reply(output_limit::kUncounted + 8, 'x');  // the first 16 KB are free
+    done.sink().append(reply.data(), reply.size());
     done.state.store(OpState::Done, std::memory_order_release);
     client.rob().publish();
     prepare(client, {Slice("GET"), Slice("unfinished")}, f.server);
@@ -189,12 +194,11 @@ static void cmdtax_r7_scope() {
     Client client(-1);
     f.client(client);
     auto& loop = f.loops[f.source];
-    r7::ReorderLearn learning(8);
-    FusedExLoop::learning_ = &learning;
     Config config;
     config.slowlog_log_slower_than = 0;
     slowlog_configure(config);
     loop.slowlog_arm_ = SlowlogArm{0, 0};
+    loop.slowlog_armed_ = true;
     const std::string key = f.key(f.sid());
     Task tasks[2];
     for (unsigned i = 0; i < 2; ++i) {
@@ -208,10 +212,11 @@ static void cmdtax_r7_scope() {
     FusedExLoop::test_after_done_ = cmdtax_scope_done;
     const uint64_t before = f.server.client_work_epoch(f.source);
     require(!(before & 1), "cmdtax fixture begins outside scope");
-    // One continuous batch epoch must span both per-operation timing/capture scopes.
-    FusedExLoop::template exec_batch_timed<false>(&loop, tasks, 2);
+    // One continuous batch epoch must span both per-operation timing/capture scopes. The service of
+    // held reads runs outside of a pass, so its entry takes the scope.
+    loop.learn_exec_batch_prefetched<false>(tasks, 2);
     FusedExLoop::test_after_done_ = nullptr;
-    FusedExLoop::learning_ = nullptr;
+    loop.slowlog_armed_ = false;
     require(f.server.client_work_epoch(f.source) == before + 2,
             "cmdtax R7 timed batch owns client scope");
     require(client.rob().drain([](Op&) {}) == 2, "cmdtax R7 scope batch retires");

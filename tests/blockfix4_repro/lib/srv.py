@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from splitroute import route
 import re
 import signal
 import subprocess
@@ -53,7 +52,6 @@ class Server:
             argv = [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '',
                     '--appendonly', 'no', '--dir', self.dir, '--daemonize', 'no',
                     '--enable-debug-command', 'yes'] + args
-        argv = route(argv)
         self.binary = os.path.realpath(argv[0])
         self.argv = ['taskset', '-c', CPUS, 'env', 'LC_ALL=C'] + argv
         with open(self.binary, 'rb') as image:

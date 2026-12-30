@@ -20,7 +20,10 @@
 #endif
 
 namespace tomo {
-namespace r7 { struct HeldOwner; }
+class TimeShare;
+namespace r7 {
+struct HeldOwner;
+}
 
 struct ReorderResult {
     uint32_t multi_client_runs = 0;
@@ -42,7 +45,6 @@ struct alignas(64) ModeScheduleStats {
     // Reserved tail keeps the 64-byte stride and the asserted member offsets.
     uint8_t reorder_reserved[16]{};
 
-    // Each element has one physical-thread writer for its entire lifetime, including FLIP.
     // INFO reads atomically; no locked RMW and no changes to the shared ThreadCtx cache lines.
     static void add(std::atomic<uint64_t>& counter, uint64_t n = 1) {
         counter.store(counter.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
@@ -72,6 +74,6 @@ __attribute__((noinline, cold)) inline void append_mode_schedule_info(
 }
 
 void append_reorder_info(std::string& body, const ModeScheduleStats* stats, uint32_t nthreads,
-                         const r7::HeldOwner* held = nullptr);
+                         const r7::HeldOwner* held = nullptr, const TimeShare* share = nullptr);
 
 }  // namespace tomo

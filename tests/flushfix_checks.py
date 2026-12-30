@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ST1/ST10 serverless proofs and throwaway controls; live mode is mainline-only."""
+"""ST1/ST10 serverless proofs and throwaway controls; live mode is maintainer-only."""
 import argparse
 import hashlib
 import json
@@ -84,7 +84,7 @@ def check(group, pre):
 
 
 def live(args):
-    # This mode is intentionally never called by the serverless checks. Mainline
+    # This mode is intentionally never called by the serverless checks. maintainer
     # owns scheduling and starts only this test's isolated, disposable server.
     import os
     import resource
@@ -101,8 +101,7 @@ def live(args):
     with tempfile.TemporaryDirectory(prefix="flushfix-live-", dir=ROOT / "build") as directory:
         path = Path(directory)
         command = ["taskset", "-c", args.server_cores, str(args.binary.resolve()),
-                   "--port", str(args.port), "--shards", "16", "--ratio", ratio("correctness", 8),
-                   "--thread-mode", args.mode, "--databases", str(args.databases),
+                   "--port", str(args.port), "--shards", "16", "--thread-mode", args.mode, "--databases", str(args.databases),
                    "--save", "", "--appendonly", "no", "--maxmemory", "0", "--dir", str(path)]
         with (path / "server.log").open("wb") as log:
             process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log)
@@ -167,12 +166,12 @@ if __name__ == "__main__":
     checks = sub.add_parser("check")
     checks.add_argument("group", choices=("flush", "headers"))
     checks.add_argument("--pre", type=Path)
-    live_parser = sub.add_parser("live", help="MAINLINE ONLY: boots an isolated server")
+    live_parser = sub.add_parser("live", help="maintainer ONLY: boots an isolated server")
     live_parser.add_argument("--binary", type=Path, default=ROOT / "build/tomokv")
     live_parser.add_argument("--server-cores", default="112-119")
     live_parser.add_argument("--load-cores", default="120-127")
     live_parser.add_argument("--port", type=int, default=17953)
-    live_parser.add_argument("--mode", choices=("1s", "2s"), required=True)
+    live_parser.add_argument("--mode", choices=('1s',), required=True)
     live_parser.add_argument("--databases", type=int, choices=(1, 16), required=True)
     live_parser.add_argument("--keys", type=int, default=262144)
     live_parser.add_argument("--key-bytes", type=int, default=4096)

@@ -23,9 +23,9 @@ struct CoreConcurrencyTest {
             offsetof(Server, threads_),
             offsetof(Server, aof_),
             offsetof(Server, snapshot_),
-            offsetof(Server, flipctl_),
+            offsetof(Server, reserved_control_),
             offsetof(Server, shard_owner_),
-            offsetof(Server, flip_stage_),
+            offsetof(Server, boundary_stage_),
             offsetof(Server, lb_stage_),
         });
     }

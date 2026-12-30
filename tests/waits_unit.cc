@@ -1,4 +1,4 @@
-// Server-less checks for configuration publication and atomic admission. Run via `make unit`.
+// Server-less checks for configuration publication. Run via `make unit`.
 // alarm makes a reader that waits for our deliberately stopped writer FAIL instead of hanging.
 #include <atomic>
 #include <cstdio>
@@ -6,7 +6,6 @@
 #include <thread>
 #include <unistd.h>
 #include "src/core/live_config.h"
-#include "src/core/atomic_admission.h"
 
 using namespace tomo;
 
@@ -104,53 +103,9 @@ static void concurrent_config() {
         require(box.read(version).live.version == 20000, "final committed value lost");
 }
 
-static void admission_accounting() {
-    AtomicAdmissionCredits credits;
-    using Attempt = AtomicAdmissionCredits::Attempt;
-    credits.init(3);
-    for (unsigned i = 0; i < 3; i++)
-        require(credits.try_admit() == Attempt::Admitted, "initial reservation");
-    require(credits.try_admit() == Attempt::Full, "full window must refuse");
-    require(credits.active() == 3 && credits.debt() == 0 && credits.pool() == 0,
-            "full derived window accounting");
-    credits.retire();
-    require(credits.active() == 2 && credits.pool() == 1 && credits.can_admit(),
-            "retirement did not restore one credit");
-    require(credits.try_admit() == Attempt::Admitted && credits.debt() == 0,
-            "returned credit cannot be reused");
-    credits.retire();
-    credits.retire();
-    credits.retire();
-    require(credits.pool() == 3 && credits.active() == 0, "retirement stranded a credit");
-    credits.init(0);
-    require(credits.try_admit() == Attempt::Admitted && credits.debt() == 0,
-            "unlimited initialized window refused admission");
-    credits.retire();
-}
-
-static void concurrent_admission() {
-    AtomicAdmissionCredits credits;
-    credits.init(3);
-    std::atomic<unsigned> inside{0};
-    std::thread workers[4];
-    for (auto& worker : workers)
-        worker = std::thread([&] {
-            for (unsigned i = 0; i < 10000; i++) {
-                if (credits.try_admit() != AtomicAdmissionCredits::Attempt::Admitted) continue;
-                require(inside.fetch_add(1) < 3, "concurrent admission exceeded the limit");
-                inside.fetch_sub(1);
-                credits.retire();
-            }
-        });
-    for (auto& worker : workers) worker.join();
-    require(credits.active() == 0 && credits.pool() == 3, "concurrent retirement leaked credits");
-}
-
 int main() {
     alarm(30);
     stopped_writer_and_reader();
     concurrent_config();
-    admission_accounting();
-    concurrent_admission();
     std::puts("waits unit: PASS");
 }

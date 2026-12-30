@@ -77,8 +77,6 @@ class Harness:
         args += ['--databases', '1', '--bind', '127.0.0.1', '--port', str(self.port), '--shards', '16',
                  '--thread-mode', mode, '--save', '', '--dir', str(directory),
                  '--enable-debug-command', 'yes']
-        if mode == '2s':
-            args += ['--ratio', '6:2']
         return args + list(extra)
 
     @contextlib.contextmanager
@@ -302,7 +300,7 @@ def main():
         args.root = Path('build') / ('redisgap-tests-%d' % time.time_ns())
     h = Harness(args.binary, args.root, args.port)
     try:
-        for mode in ('2s', '1s'):
+        for mode in ('1s',):
             check_aliases(h, mode)
             check_recovery(h, mode)
     finally:

@@ -6,7 +6,7 @@
 // the domain lookup says which cache each chosen cpu belongs to.
 //
 // Nothing here DECIDES placement (that is placement.h) and nothing here is consulted on the hot
-// path. Its CPU/domain lookup supports placement and the flip/LB controller's interpretation of:
+// path. Its CPU/domain lookup supports placement and the LB controller's interpretation of:
 //
 //   - which L3 domain each CPU belongs to
 //   - a worker's latched CPU/domain (ThreadCtx::latch_placement)
@@ -30,33 +30,86 @@
 #include <cstdlib>
 #include <vector>
 
-namespace tomo {
+#if !defined(__x86_64__) || defined(__ILP32__)
+#error "TomoKV requires x86-64 LP64"
+#endif
 
+#include <cerrno>
+#include <climits>
+#include <memory>
+#include <pthread.h>
+
+// The kernel can require a larger mask than libc's fixed cpu_set_t, even
+// when sched_getcpu() happens to return a low ID. Use the same width for
+// selection, readback and restoring the launcher's affinity.
+namespace tomokv_hw {
+class CpuMask {
+    struct Free {
+        void operator()(cpu_set_t* p) const { CPU_FREE(p); }
+    };
+    std::unique_ptr<cpu_set_t, Free> data_;
+    size_t size_ = 0;
+
+public:
+    cpu_set_t* data() const { return data_.get(); }
+    size_t size() const { return size_; }
+    bool read() {
+        for (size_t n = CPU_SETSIZE; n <= INT_MAX; n *= 2) {
+            size_ = CPU_ALLOC_SIZE(n);
+            data_.reset(CPU_ALLOC(n));
+            if (!data_) {
+                errno = ENOMEM;
+                return false;
+            }
+            CPU_ZERO_S(size_, data());
+            if (::sched_getaffinity(0, size_, data()) == 0) return true;
+            if (errno != EINVAL) return false;
+        }
+        errno = EOVERFLOW;
+        return false;
+    }
+    bool contains(int id) const { return id >= 0 && CPU_ISSET_S(id, size_, data()); }
+    int pin(int id) const {
+        if (!contains(id)) return EINVAL;
+        std::unique_ptr<cpu_set_t, Free> one(CPU_ALLOC(size_ * CHAR_BIT));
+        if (!one) return ENOMEM;
+        CPU_ZERO_S(size_, one.get());
+        CPU_SET_S(id, size_, one.get());
+        int rc = ::pthread_setaffinity_np(pthread_self(), size_, one.get());
+        if (rc) return rc;
+        rc = ::pthread_getaffinity_np(pthread_self(), size_, one.get());
+        if (rc) return rc;
+        return CPU_COUNT_S(size_, one.get()) == 1 && CPU_ISSET_S(id, size_, one.get()) ? 0 : EINVAL;
+    }
+};
+
+inline std::vector<int> affinity() {
+    CpuMask mask;
+    if (!mask.read()) return {};
+    std::vector<int> cpus;
+    for (size_t i = 0; i < mask.size() * CHAR_BIT; ++i)
+        if (mask.contains(i)) cpus.push_back(i);
+    return cpus;
+}
+
+struct CpuMap {
+    std::vector<int> usable;
+    std::vector<std::vector<int>> siblings, l3;
+    // By CPU: cores of the same kind have the same small number. Empty: nothing tells them apart.
+    std::vector<uint32_t> kind;
+};
+}  // namespace tomokv_hw
+
+namespace tomo {
+namespace hw = ::tomokv_hw;
 inline constexpr uint32_t kNoDomain = UINT32_MAX;
 
-// Owns vectors describing the selected CPUs. Server::prepare_boot populates them before workers start;
-// direct users must serialize mutation against queries. No atomic publication is provided here.
-// discover falls back to one domain per CPU when L3 sysfs is unreadable, returning false only for
-// affinity-query failure or an empty mask. declare and discover_thread_siblings return false on
-// rejected input or missing required sysfs. Failed calls can leave partial vectors. cpus_in
-// requires a valid domain; vector allocation can throw.
+// Boot takes one snapshot. A manual L3 declaration may reduce membership,
+// but cannot add CPUs outside the effective mask or change their siblings.
 class Topology {
 public:
-    // Discovers L3 domains for the CPUs this process is ALLOWED to run on. Respecting the affinity
-    // mask matters: under taskset the machine's full topology is not what we get, and assuming
-    // otherwise is how threads end up "placed" onto cpus they can never run on.
-    // TOMOKV_L3_DOMAINS overrides broken sysfs: comma-separated domains, '+' joins CPU ranges.
-    // Every declared CPU must belong to the allowed affinity mask.
-    // Called by Server::prepare_boot and fixtures with exclusive access. Replaces the domain vectors with
-    // the declared subset, rejects duplicates/out-of-affinity CPUs, and returns false on malformed
-    // syntax or affinity-query failure. It provides no rollback, retry protocol or publication barrier.
-    bool declare(const char* spec) {
-        cpu_set_t allowed;
-        CPU_ZERO(&allowed);
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return false;
-        domain_of_.assign(CPU_SETSIZE, kNoDomain);
-        domains_.clear();
-
+    bool declare(const char* spec, const hw::CpuMap& map = {hw::affinity(), {}, {}}) {
+        if (!reset(map)) return false;
         if (!spec || !*spec) return false;
         const char* p = spec;
         while (*p) {
@@ -71,13 +124,13 @@ public:
                     b = std::strtol(p, &end, 10);
                     if (end == p) return false;
                 }
-                if (a < 0 || b < a || b >= CPU_SETSIZE || (*end && *end != '+' && *end != ','))
+                if (a < 0 || b < a || b > map.usable.back() || (*end && *end != '+' && *end != ','))
                     return false;
                 for (long c = a; c <= b; c++) {
                     if (domain_of_[c] != kNoDomain ||
                         std::find(cpus.begin(), cpus.end(), c) != cpus.end())
                         return false;
-                    if (!CPU_ISSET(c, &allowed)) {
+                    if (!std::binary_search(map.usable.begin(), map.usable.end(), c)) {
                         std::fprintf(
                             stderr, "topology: declared cpu %ld is outside the affinity mask\n", c);
                         return false;
@@ -104,69 +157,39 @@ public:
         return !domains_.empty();
     }
 
-    bool discover() {
-        cpu_set_t allowed;
-        CPU_ZERO(&allowed);
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return false;
-
-        domain_of_.assign(CPU_SETSIZE, kNoDomain);
-        domains_.clear();
-
-        for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-            if (!CPU_ISSET(cpu, &allowed)) continue;
+    bool discover(const hw::CpuMap& map) {
+        if (!reset(map)) return false;
+        for (int cpu : map.usable) {
             if (domain_of_[cpu] != kNoDomain) continue;
-
-            std::vector<int> peers;
-            if (!read_l3_peers(cpu, allowed, peers)) peers.push_back(cpu);  // no sysfs: own domain
-
-            const uint32_t d = static_cast<uint32_t>(domains_.size());
-            for (int p : peers)
-                if (domain_of_[p] == kNoDomain) domain_of_[p] = d;
-            domains_.push_back(std::move(peers));
-        }
-        return !domains_.empty();
-    }
-
-    // Read Linux's authoritative SMT relationship for every CPU in the selected topology. Keep
-    // the full sysfs list (rather than deriving an offset or intersecting it with affinity): the
-    // placement validator must be able to distinguish a complete pair from a taskset which made
-    // only one sibling available. This is boot-only and is always read before deriving SMT placement.
-    bool discover_thread_siblings() {
-        thread_siblings_.assign(CPU_SETSIZE, {});
-        for (const std::vector<int>& domain : domains_) {
-            for (int cpu : domain) {
-                if (!read_thread_siblings(cpu, thread_siblings_[cpu])) return false;
-                if (std::find(thread_siblings_[cpu].begin(), thread_siblings_[cpu].end(), cpu) ==
-                    thread_siblings_[cpu].end())
+            const auto d = ndomains();
+            // Unknown sharing gives no locality preference. The hardware facts intersect
+            // known shared lists with usable and checks reciprocity.
+            if (size_t(cpu) < map.l3.size() && !map.l3[cpu].empty())
+                domains_.push_back(map.l3[cpu]);
+            else
+                domains_.push_back({cpu});
+            for (int peer : domains_.back()) {
+                if (peer < 0 || size_t(peer) >= domain_of_.size() || domain_of_[peer] != kNoDomain)
                     return false;
+                domain_of_[peer] = d;
             }
         }
         return true;
     }
 
-    uint32_t allowed_sibling_pairs() const {
-        uint32_t pairs = 0;
-        for (const auto& domain : domains_) {
-            for (int cpu : domain) {
-                const auto& siblings = thread_siblings(cpu);
-                if (siblings.size() != 2) continue;
-                const int peer = siblings[0] == cpu ? siblings[1] : siblings[0];
-                if (cpu < peer && domain_of(peer) != kNoDomain) pairs++;
-            }
-        }
-        return pairs;
-    }
-
     uint32_t ndomains() const { return static_cast<uint32_t>(domains_.size()); }
     uint32_t domain_of(int cpu) const {
-        return (cpu >= 0 && cpu < static_cast<int>(domain_of_.size())) ? domain_of_[cpu]
-                                                                       : kNoDomain;
+        return (cpu >= 0 && size_t(cpu) < domain_of_.size()) ? domain_of_[cpu] : kNoDomain;
     }
     const std::vector<int>& cpus_in(uint32_t d) const { return domains_[d]; }
     const std::vector<int>& thread_siblings(int cpu) const {
         static const std::vector<int> empty;
-        return cpu >= 0 && cpu < static_cast<int>(thread_siblings_.size()) ? thread_siblings_[cpu]
-                                                                           : empty;
+        return cpu >= 0 && size_t(cpu) < thread_siblings_.size() ? thread_siblings_[cpu] : empty;
+    }
+
+    // CPUs whose cores are built alike have the same number. 0 for all where the machine names no difference.
+    uint32_t kind_of(int cpu) const {
+        return cpu >= 0 && size_t(cpu) < kind_.size() ? kind_[cpu] : 0;
     }
 
     void dump(FILE* f) const {
@@ -180,92 +203,19 @@ public:
     }
 
 private:
-    static bool read_thread_siblings(int cpu, std::vector<int>& out) {
-        char path[128];
-        std::snprintf(path, sizeof(path),
-                      "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
-        FILE* f = std::fopen(path, "r");
-        if (!f) return false;
-        char buf[512] = {0};
-        const bool read = std::fgets(buf, sizeof(buf), f) != nullptr;
-        std::fclose(f);
-        if (!read) return false;
-        parse_cpu_list(buf, out);
-        return !out.empty();
-    }
-
-    // Reads the CPUs sharing this cpu's level-3 cache, intersected with the allowed set.
-    static bool read_l3_peers(int cpu, const cpu_set_t& allowed, std::vector<int>& out) {
-        for (int idx = 0; idx < 8; idx++) {
-            char path[128];
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level",
-                          cpu, idx);
-            FILE* f = std::fopen(path, "r");
-            if (!f) continue;
-            int level = 0;
-            if (std::fscanf(f, "%d", &level) != 1) {
-                std::fclose(f);
-                continue;
-            }
-            std::fclose(f);
-            if (level != 3) continue;
-
-            std::snprintf(path, sizeof(path),
-                          "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpu, idx);
-            f = std::fopen(path, "r");
-            if (!f) continue;
-            char buf[512] = {0};
-            if (!std::fgets(buf, sizeof(buf), f)) {
-                std::fclose(f);
-                continue;
-            }
-            std::fclose(f);
-            parse_cpu_list(buf, allowed, out);
-            return !out.empty();
-        }
-        return false;
-    }
-
-    // "0-7,128-135" -> the allowed members of that set.
-    static void parse_cpu_list(const char* s, const cpu_set_t& allowed, std::vector<int>& out) {
-        while (*s) {
-            while (*s == ',' || *s == ' ' || *s == '\n') s++;
-            if (!*s) break;
-            char* end = nullptr;
-            long a = std::strtol(s, &end, 10);
-            long b = a;
-            if (end && *end == '-') b = std::strtol(end + 1, &end, 10);
-            for (long c = a; c <= b; c++)
-                if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(static_cast<int>(c), &allowed))
-                    out.push_back(static_cast<int>(c));
-            s = end ? end : s + 1;
-        }
-    }
-
-    // Sysfs topology parsing intentionally does not intersect the process affinity mask. A
-    // sibling outside that mask is still the sibling, and pair placement must reject an incomplete unit.
-    static void parse_cpu_list(const char* s, std::vector<int>& out) {
-        while (*s) {
-            while (*s == ',' || *s == ' ' || *s == '\n') s++;
-            if (!*s) break;
-            char* end = nullptr;
-            long a = std::strtol(s, &end, 10);
-            if (end == s) return;
-            long b = a;
-            if (*end == '-') {
-                const char* range = end + 1;
-                b = std::strtol(range, &end, 10);
-                if (end == range) return;
-            }
-            for (long c = a; c <= b; c++)
-                if (c >= 0 && c < CPU_SETSIZE) out.push_back(static_cast<int>(c));
-            s = end;
-        }
+    bool reset(const hw::CpuMap& map) {
+        if (map.usable.empty() || map.usable.front() < 0) return false;
+        domain_of_.assign(size_t(map.usable.back()) + 1, kNoDomain);
+        domains_.clear();
+        thread_siblings_ = map.siblings;
+        kind_ = map.kind;
+        return true;
     }
 
     std::vector<uint32_t> domain_of_;
     std::vector<std::vector<int>> domains_;
     std::vector<std::vector<int>> thread_siblings_;
+    std::vector<uint32_t> kind_;
 };
 
 }  // namespace tomo

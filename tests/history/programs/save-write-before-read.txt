@@ -1,0 +1,13 @@
+# Strict order: SREM waited beside its lane while a save was under way, a later SUNION of its connection passed it and claimed its keys,
+# and then waited for the SREM: with two SDIFFSTOREs a circle, and nobody was answered any more.
+# modes: strict strict-epoll
+# tries: 400
+place 0:0 0:1 0:2 1:0
+side +40 bgsave
+side +120 bgsave
+side +200 bgsave
+start SADD k0 a ; SADD k1 b c d ; SADD k2 a b c d ; SADD k3 d
+c1 +0 SREM k2 a ; SUNION k1 k0 ; SREM k2 b ; SUNION k1 k0 ; SREM k2 c ; SUNION k1 k0 ; SREM k2 d ; SUNION k1 k0
+c1 +0 SADD k2 a ; SUNION k1 k0 ; SREM k2 b ; SUNION k1 k0 ; SREM k2 c ; SUNION k1 k0 ; SREM k2 d ; SUNION k1 k0
+c2 +0 SDIFFSTORE k1 k1 k0 k2 ; SDIFFSTORE k1 k1 k0 k2 ; SDIFFSTORE k1 k1 k0 k2 ; SDIFFSTORE k1 k1 k0 k2
+c3 +0 SDIFFSTORE k1 k1 k2 k3 ; SDIFFSTORE k1 k1 k2 k3 ; SDIFFSTORE k1 k1 k2 k3 ; SDIFFSTORE k1 k1 k2 k3

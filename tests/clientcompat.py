@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Redis 7.4 client compatibility witnesses, run only by gate.sh whole jobs.
 
-The four MULTI shapes are t2_multitrack.py from round4-read/repro-tracking:
+The four MULTI shapes are:
 foreign write between QUEUED and EXEC, own write first, ordinary control, EXEC
 only. Both the early-push and missing-post-EXEC-push assertions are mandatory.
 Every case uses fresh connections/keys and records oracle and candidate results.
@@ -17,7 +17,7 @@ import select
 import time
 import traceback
 
-from _lib import Conn, RespError, encode
+from _lib import Conn, RespError, encode, landed
 from authfix import Run, Server, clean as base_clean
 
 CASES = ('pause', 'disconnect', 'multi-tracking', 'multi-controls', 'enable-race')
@@ -388,14 +388,7 @@ def probe(case, port, rows, oracle, mode=None):
             stack.callback(g.close)
             t.cmd('CLIENT', 'TRACKING', 'OFF')
             if not oracle:
-                for _ in range(96):
-                    candidate = peer(3)
-                    if candidate.cmd('DEBUG', 'IO-THREAD') == g.io:
-                        t = candidate
-                        break
-                    candidate.close()
-                else:
-                    raise AssertionError('no tracking connection on the selected IO')
+                t = landed(lambda: peer(3), lambda c: c.cmd('DEBUG', 'IO-THREAD'), g.io)
             prepare(g, 'noeviction')
             for attempt in range(12):
                 check('occupation tracking off', t.cmd('CLIENT', 'TRACKING', 'OFF'), b'OK')
@@ -414,23 +407,6 @@ def probe(case, port, rows, oracle, mode=None):
                     for _ in range(count):
                         check('occupation executed', source.read(), LIST_LENGTH - 1)
                 check('occupied invalidation', got, [g.witness.encode()])
-            if not oracle and mode == '2s':
-                # The pending TRACKING reply participates in IO drain. Owners
-                # must acknowledge ON during that drain, before FLIP can finish.
-                check('before flip off', t.cmd('CLIENT', 'TRACKING', 'OFF'), b'OK')
-                check('before flip settle', g.a.cmd('SET', g.witness, 'settled'), b'+OK')
-                scan = encode('LPOS', g.big, LIST_LENGTH - 1)
-                g.b1.send(scan * OCCUPY_FIRST)
-                g.b2.send(scan * OCCUPY_TASKS)
-                t.send('CLIENT', 'TRACKING', 'ON', 'BCAST')
-                a.send('FLIP', 5, 3)
-                check('tracking acknowledgement joins flip drain', t.response(), b'OK')
-                check('flip completes with tracking acknowledgement', a.response(), b'OK')
-                for source, count in ((g.b1, OCCUPY_FIRST), (g.b2, OCCUPY_TASKS)):
-                    for _ in range(count):
-                        check('flip occupation executed', source.read(), LIST_LENGTH - 1)
-                check('post-flip write', a.cmd('SET', g.witness, 'flipped'), b'OK')
-                check('post-flip invalidation', keys(t.drain(.3)), [g.witness.encode()])
 
 
 def main():
@@ -441,7 +417,6 @@ def main():
     p.add_argument('--oracle', required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     args.output = args.output.resolve()
@@ -450,19 +425,13 @@ def main():
     for binary, oracle in ((args.oracle, True), (args.binary, False)):
         run = Run(args, binary, oracle)
         legs = [('redis', 'oracle', 16, 1, 0)] if oracle else itertools.product(
-            ('1s', '2s'), ('uring', 'epoll'), (1, 16), (0, 1), (0, 1))
+            ('1s',), ('uring', 'epoll'), (1, 16), (0, 1), (0, 1))
         for mode, engine, db, atomic, local in legs:
-            if mode == '2s' and local:
-                continue
             label = f'{mode}-{engine}-db{db}-a{atomic}-r{local}'
             extra = ['--enable-debug-command', 'yes']
             if not oracle:
                 extra += ['--net-io', engine, '--databases', str(db), '--atomic', str(atomic),
                           '--read-local', str(local)]
-                if args.case == 'enable-race':
-                    # The tracker is found by reconnecting until it lands on maxmemrace's
-                    # most-populated IO; balanced accept never places it there (1.1.1).
-                    extra += ['--accept-balance', '0']
             rows = []
             try:
                 with Server(run, label, mode, extra=extra):

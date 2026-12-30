@@ -1,15 +1,13 @@
 // Deterministic owner sweeps: real preparation, no worker, socket or server loop.
 #include <cstdint>
-static uint64_t unitrule_clock_reads;
-#define TOMO_EX_WEAVE_CLOCK_WITNESS() (++unitrule_clock_reads)
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 #include "src/cmd/xshard.cc"
-#define TOMO_EX_CHAIN_TEST
+#define TOMO_OWNER_BATCH_TEST
 #include "owner_prefetch_unit.cc"
 
-void tomo::CoreConcurrencyTest::chain_checks() {
+void tomo::CoreConcurrencyTest::batch_checks() {
     require(command_registry_init(false), "unitweave registry");
-    for (auto mode : {ThreadMode::Fused, ThreadMode::Split})
+    for (auto mode : {ThreadMode::Fused})
     for (bool atomic : {false, true}) {
         Fixture f(mode, false);
         f.server.set_atomic_enabled(atomic);
@@ -76,7 +74,6 @@ void tomo::CoreConcurrencyTest::chain_checks() {
         }
         tasks[6] = f.prepare(clients[0], {Slice("GET"), slice(a)});
         WeaveKey keys[32];
-        // Populate each owned shard to the product floor; no study controls.
         auto fill = [&](unsigned size) {
             for (auto* sh : f.server.thread(f.owner).shards()) {
                 auto& store = sh->store();
@@ -89,52 +86,29 @@ void tomo::CoreConcurrencyTest::chain_checks() {
             }
         };
         fill(1024);
-        f.server.ex_weave_stats(f.owner).gate.mode = true;
-        require(f.loop.weave_eligible(tasks, 7) == 9, "raw eligibility counts unit keys");
-        const auto unit_before = f.server.ex_weave_total(11);
-        const auto task_before = f.server.ex_weave_total(10), keys_before = f.server.ex_weave_total(9);
+        const auto unit_before = f.server.ex_weave_total(10);
+        const auto task_before = f.server.ex_weave_total(9), keys_before = f.server.ex_weave_total(8);
         f.loop.prefetch_weave_batch(tasks, 7);
-        require(f.server.ex_weave_total(11) == unit_before + 8, "unit key counter");
-        require(f.server.ex_weave_total(10) == task_before + 6, "unit task counter");
-        require(f.server.ex_weave_total(9) == keys_before + 9, "mixed batch includes ordinary key");
-        auto& learned = f.server.ex_weave_stats(f.owner).gate;
-        ExWeaveGate ordinary;
-        learned = {};
-        for (unsigned i = 0; i < 512; ++i) {
-            // Both streams see identical synthetic ordinary execution costs.
-            auto ordinary_batch = [](ExWeaveGate& gate) {
-                if (!gate.sample()) return;
-                bool probe;
-                bool on = gate.choose(probe);
-                gate.observe_batch(on, probe, on ? 700 : 1000, 1);
-            };
-            ordinary_batch(ordinary);
-            ordinary_batch(learned);
-            if (!f.loop.weave_rule_batch(tasks, 6)) ordinary_batch(learned);
-        }
-        require(learned.mode == ordinary.mode && learned.samples == ordinary.samples &&
-                learned.batches == ordinary.batches && learned.probes == ordinary.probes &&
-                learned.cost[0] == ordinary.cost[0] && learned.cost[1] == ordinary.cost[1] &&
-                learned.evidence == ordinary.evidence && learned.switches[1] == ordinary.switches[1],
-                "unit interleaving preserves ordinary gate decisions");
-        learned = {};
-        // Gate OFF: mixed batch sweeps only units, without touching gate state.
-        for (unsigned size : {1023u, 1024u}) {
+        require(f.server.ex_weave_total(10) == unit_before + 8, "unit key counter");
+        require(f.server.ex_weave_total(9) == task_before + 6, "unit task counter");
+        require(f.server.ex_weave_total(8) == keys_before + 9, "mixed batch includes ordinary key");
+        // A mixed batch asks for the keys of its units; the plain commands beside them have theirs.
+        for (unsigned size : {1u, 1024u}) {
             for (auto* sh : f.server.thread(f.owner).shards()) sh->store().clear();
             fill(size);
-            const auto before_keys = f.server.ex_weave_total(11);
-            const auto before_tasks = f.server.ex_weave_total(10);
-            const auto all_keys = f.server.ex_weave_total(9);
-            require(f.loop.weave_rule_batch(tasks, 7), "unit batch excluded from gate");
-            const unsigned expected = size == 1024 ? 8 : 0;
-            require(f.server.ex_weave_total(11) == before_keys + expected, "OFF rule hints unit keys above floor only");
-            require(f.server.ex_weave_total(10) == before_tasks + (expected ? 6 : 0), "OFF rule unit tasks");
-            require(f.server.ex_weave_total(9) == all_keys + expected, "OFF mixed batch leaves ordinary keys alone");
+            const auto before_keys = f.server.ex_weave_total(10);
+            const auto before_tasks = f.server.ex_weave_total(9);
+            const auto all_keys = f.server.ex_weave_total(8);
+            f.loop.prefetch_weave_batch(tasks, 7, false);
+            const unsigned expected = 8;  // whatever the size of the shard is
+            require(f.server.ex_weave_total(10) == before_keys + expected, "unit keys in a small and in a large shard");
+            require(f.server.ex_weave_total(9) == before_tasks + 6, "unit tasks");
+            require(f.server.ex_weave_total(8) == all_keys + expected, "ordinary keys left alone");
         }
         for (auto* script : scripts) script->script_phase = ScriptPhase::Apply;
-        const auto apply_before = f.server.ex_weave_total(11);
+        const auto apply_before = f.server.ex_weave_total(10);
         f.loop.prefetch_weave_batch(tasks, 7);
-        require(f.server.ex_weave_total(11) == apply_before + 4, "claim-first APPLY is not swept");
+        require(f.server.ex_weave_total(10) == apply_before + 4, "claim-first APPLY is not swept");
         for (auto* script : scripts) script->script_phase = ScriptPhase::Place;
         require(xshard_weave_keys(tasks[0], clients[0].rob().at(tasks[0].op_id), f.sid(), keys, 32) == 2,
                 "EXEC claims enumerate exact shard");
@@ -181,14 +155,10 @@ void tomo::CoreConcurrencyTest::chain_checks() {
         // Cleanup is the unpublished path: the test never posted or executed a unit.
         for (auto* state : scripts) xshard_abandon_unpublished(state, pool, 0);
         for (unsigned i = 0; i < 2; ++i) multi_dispatch_started(clients[i], execs[i]);
-        f.server.ex_weave_stats(f.owner).gate = {};
-        const auto before = f.server.ex_weave_total(11);
+        const auto before = f.server.ex_weave_total(10);
         Task executable[2] = {tasks[0], tasks[1]};
-        const auto clocks = unitrule_clock_reads;
         f.loop.exec_batch(executable, 2);
-        require(unitrule_clock_reads == clocks && !f.server.ex_weave_stats(f.owner).gate.samples &&
-                !f.server.ex_weave_stats(f.owner).gate.batches, "real unit batch neither timed nor sampled");
-        require(f.server.ex_weave_total(11) == before + 4, "real automatic OFF batch sweeps EXEC keys");
+        require(f.server.ex_weave_total(10) == before + 4, "a real batch sweeps EXEC keys");
         for (auto* state : execs) require(state->finalized.load(), "EXEC batch commits");
         for (unsigned pass = 0; pass < 8; ++pass) f.loop.atomic_cleanup_cycle(256);
         for (auto* state : execs) {
@@ -203,4 +173,4 @@ void tomo::CoreConcurrencyTest::chain_checks() {
         std::printf("PASS unitweave %s atomic=%d\n", mode == ThreadMode::Fused ? "1s" : "2s", atomic);
     }
 }
-int main() { tomo::CoreConcurrencyTest::chain_checks(); std::fflush(stdout); }
+int main() { tomo::CoreConcurrencyTest::batch_checks(); std::fflush(stdout); }

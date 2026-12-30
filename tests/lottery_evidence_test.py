@@ -152,33 +152,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(reduce_events([post, done])['W13'], 0)
         self.assertEqual(reduce_events([post, done, begin, data, post, begin, data])['W13'], 0)
 
-    def flip(self, flip, begin, end, queued=0):
-        events = [E('flip_work', flip, t, epoch, 2, queued) for t, epoch in begin.items()]
-        events.append(E('flip_begin', flip))
-        events += [E('flip_work_end', flip, t, epoch, 2) for t, epoch in end.items()]
-        return events + [E('flip_end', flip)]
-
-    def test_flip_requires_inflight_work_at_request_and_progress_inside_window(self):
-        loaded = self.flip(0, {2: 7, 3: 10}, {2: 15, 3: 12})
-        self.assertEqual(reduce_events(loaded)['W11'], 1)
-        # Idle at the request (all epochs even), or no scope closed in the window.
-        self.assertEqual(reduce_events(self.flip(0, {2: 8, 3: 10}, {2: 20, 3: 12}))['W11'], 0)
-        self.assertEqual(reduce_events(self.flip(0, {2: 7, 3: 10}, {2: 7, 3: 10}))['W11'], 0)
-        self.assertEqual(reduce_events(self.flip(0, {2: 7, 3: 10}, {2: 8, 3: 10}))['W11'], 0)
-        # Tasks queued in an executor inbox at the request are admitted work.
-        self.assertEqual(reduce_events(self.flip(0, {2: 8, 3: 10}, {2: 20, 3: 12}, queued=3))
-                         ['W11'], 1)
-        # An IO thread's inbox is not executor backlog.
-        io = [E('flip_work', 0, 1, 8, 1, 5), E('flip_begin', 0),
-              E('flip_work_end', 0, 1, 20, 1), E('flip_end', 0)]
-        self.assertEqual(reduce_events(io)['W11'], 0)
-        # Every applied FLIP must be loaded; a refused one (no end) is not counted.
-        idle = self.flip(1, {2: 16, 3: 12}, {2: 16, 3: 12})
-        self.assertEqual(reduce_events(loaded + idle)['W11'], 0)
-        refused = [E('flip_work', 1, 2, 16), E('flip_begin', 1)]
-        self.assertEqual(reduce_events(loaded + refused)['W11'], 1)
-        self.assertEqual(reduce_events(refused)['W11'], 0)
-
     def test_completed_partial_frame_cannot_witness_a_later_window(self):
         partial = E('parser_partial', 7, 2, 0, 10)
         sample = E('lbsignals')

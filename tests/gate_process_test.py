@@ -4,8 +4,11 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +18,7 @@ import _gate_process as gate
 class SharedCorrectnessAllocation(unittest.TestCase):
     def test_only_explicit_correctness_can_share_eight_cpus(self):
         env = dict(GATE_SHARED_CORRECTNESS_CPUS='1', GATE_PROOF_NO_RATES='1',
-                   GATE_ONLY_JOBS='feature-cell-2s-1-0-0-0')
+                   GATE_ONLY_JOBS='feature-cell-1s-1-0-0-0')
         with patch.dict(os.environ, env, clear=True), patch.object(gate.os, 'sched_setaffinity') as pin:
             with self.assertRaisesRegex(AssertionError, 'overlap'):
                 gate.pin_driver('24-31', '24-31')
@@ -29,6 +32,66 @@ class SharedCorrectnessAllocation(unittest.TestCase):
             with self.subTest(missing=missing), patch.dict(os.environ, incomplete, clear=True), \
                     self.assertRaises(AssertionError):
                 gate.pin_driver('24-31', '24-31', correctness_only=True)
+
+
+class ServerEnd(unittest.TestCase):
+    """tests/server_end.sh: a server that nobody stops holds nothing up. (One did for 6.5 hours.)"""
+    TESTS = Path(__file__).resolve().parent
+
+    def shell(self, script):
+        return subprocess.run(['bash', '-uc', script], cwd=self.TESTS.parent, capture_output=True, text=True, timeout=30)
+
+    def test_a_server_that_nobody_stops_is_named_and_killed(self):
+        began = time.monotonic()
+        got = self.shell('. tests/server_end.sh; sleep 1234 & server_end $! 1; echo rc=$?; kill -0 $! 2>/dev/null || echo gone')
+        self.assertEqual(got.stdout.split(), ['rc=124', 'gone'])
+        self.assertRegex(got.stderr, r'^FAIL: server \d+ still runs after 1 s, and is killed: sleep 1234')
+        self.assertLess(time.monotonic() - began, 10)
+
+    def test_a_server_that_ends_gives_its_status(self):
+        got = self.shell('. tests/server_end.sh; (exit 7) & server_end $!; echo $?; sleep 1234 & kill -TERM $!; server_end $!; echo $?')
+        self.assertEqual((got.stdout.split(), got.stderr), (['7', '143'], ''))
+
+    def test_none_was_started(self):
+        # To kill, 0 is the caller's own process group. (A boot that is refused leaves SRV=0.)
+        got = self.shell('. tests/server_end.sh; server_end 0; echo $?; server_end "" 2>/dev/null; echo $?')
+        self.assertEqual((got.returncode, got.stdout.split(), got.stderr), (0, ['127', '127'], ''))
+
+    def test_a_script_that_ends_at_the_first_failure_ends_with_its_trap(self):
+        got = self.shell('set -e; . tests/server_end.sh; trap "echo exit=\\$?" EXIT; sleep 1234 & server_end $! 1; echo on')
+        self.assertEqual((got.returncode, got.stdout.split()), (124, ['exit=124']))
+
+    def test_the_gate_charges_it_to_its_row(self):
+        gate = (self.TESTS / 'gate.sh').read_text()
+        real = '\n'.join(re.search(r'(?ms)^%s\(\)\{(?:[^\n]*\}|.*?^\})$' % name, gate)[0]
+                         for name in ('say', 'ledger', 'ok', 'bad', 'server_gone'))
+        got = self.shell(real + """
+            canonical_label(){ cat; }; row_finish(){ ROW_SECONDS=1; }; row_save_history(){ :; }
+            LEDGER=/dev/stdout TIMINGS=/dev/null PASS=0 FAIL=0 ROW_EXPIRED=0 ROW_MONITOR_FAILED=0
+            ROW_ID='the row before'; ok "$ROW_ID"
+            sleep 1234 & server_gone $! 1; echo "rc=$?"
+            ROW_ID='an open row'; sleep 1234 & server_gone $! 1; ok "$ROW_ID"
+            echo "pass=$PASS fail=$FAIL" """)
+        said = re.sub(r'pid \d+', 'pid N', ' '.join(got.stdout.split()))
+        self.assertEqual(said, "the row before ok ok 1 the row before "
+                         "server shutdown FAIL (pid N did not end after row 'the row before' and was killed: sleep 1234 ) "
+                         "FAIL 0 server shutdown rc=124 "
+                         "an open row FAIL (pid N did not end and was killed: sleep 1234 ) an open row ok FAIL 1 an open row pass=1 fail=2")
+
+    SERVERS = {'gate.sh': 'SRV|GLOBCASE_ORACLE', 'aof_rewrite_matrix.sh': 'ACTIVE_PID|boot_pid', 'differ_gate.sh': 'pid',
+               'aof_rewrite_trigger_matrix.sh': 'ACTIVE_PID|boot_pid', 'lru_slow.sh': 'SRV_PID'}
+
+    @staticmethod
+    def unlimited(text, names):
+        """Lines that wait for a server, but for one that this line or the line before it has found gone."""
+        lines = [''] + text.splitlines()
+        return [n for n, line in enumerate(lines) if re.search(r'\bwait\s+"?\$\{?(%s)\b' % names, line.split(' #')[0])
+                and '! kill -0' not in lines[n - 1] + line]
+
+    def test_no_shell_file_of_the_gate_waits_for_a_server_in_another_way(self):
+        self.assertEqual(self.unlimited('kill -9 $SRV\nwait $SRV\nif ! kill -0 "$SRV"; then\n  wait "$SRV"\nfi\nx; wait "${SRV}"', 'SRV'), [2, 6])
+        for name, names in self.SERVERS.items():
+            self.assertEqual(self.unlimited((self.TESTS / name).read_text(), names), [], name)
 
 
 class Clock:

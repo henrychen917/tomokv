@@ -1,7 +1,7 @@
-// Included in the existing, unmodified CoreConcurrencyTest fixture by `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tools/iopass_receipts.py`.
+// Included in the existing, unmodified CoreConcurrencyTest fixture.
 template <class IO>
 static void iopass_begin(IO& io) {
-    if constexpr (requires { io.flip_pass_begin(); }) io.flip_pass_begin();
+    if constexpr (requires { io.boundary_pass_begin(); }) io.boundary_pass_begin();
 }
 
 static std::string wire(std::initializer_list<std::string> args) {
@@ -28,17 +28,17 @@ static void save_election(IO& io, Server& server) {
         io.refresh_notify_config();
         require(io.save_cron_writer_ && server.save_cron_writer(io.self_->id()),
                 "CONFIG disable cannot hide a pending shutdown from the elected looker");
-        server.flip_set_stage(FlipStage::ClientInstall);
+        server.boundary_set_stage(BoundaryStage::ClientInstall);
         io.refresh_save_cron_writer();
         require(io.save_cron_writer_, "election avoids mutating placement during conversion");
         server.placement_.set_runtime_role(io.self_->id(), Role::Ex);
-        server.flip_set_stage(FlipStage::RoleReady);
+        server.boundary_set_stage(BoundaryStage::RoleReady);
         io.refresh_save_cron_writer();
         require(!io.save_cron_writer_, "RoleReady removes former elected writer");
         io.self_ = &server.thread(server.placement().ifid_threads().front());
         io.refresh_save_cron_writer();
         require(io.save_cron_writer_, "RoleReady elects surviving IO");
-        server.flip_stage_.store(FlipStage::Idle);
+        server.boundary_stage_.store(BoundaryStage::Idle);
         std::puts("PASS IO2 boot/config/signal/role election");
     }
 }
@@ -89,7 +89,7 @@ static void run_iopass(const std::string& which) {
         input(client, request);
         clients.push_back(&client);
     }
-    extern uint32_t call_iopass_boundary(Fixture<false>&, Client**, uint32_t);
+    extern uint32_t call_iopass_boundary(Fixture<true>&, Client**, uint32_t);
     // The out-of-line boundary is visible to the existing instruction tracer.
     (void)call_iopass_boundary(f, clients.data(), count);
     require(f.io.self_->sig().ops == count, "every input frame was published");
@@ -121,18 +121,18 @@ static void run_iopass(const std::string& which) {
 
 template <class F>
 static void flip_fences(F& f) {
-    if constexpr (requires { f.io.flip_pass_begin(); }) {
+    if constexpr (requires { f.io.boundary_pass_begin(); }) {
         auto& io = f.io;
         auto& server = f.server;
         server.flip_coordinator_ = 1;  // test IO is a non-coordinator
         Client first(-1), blocked(-1), coordinator(-1), database(-1);
         for (Client* client : {&first, &blocked, &coordinator, &database}) f.client(*client);
         const auto request = wire({"GET", f.key(f.sid())});
-        io.flip_pass_begin();  // Idle, then a peer opens the drain
-        server.flip_epoch_.store(1);
-        server.flip_set_stage(FlipStage::IoDrain);
-        io.template flip_control_pass<false>();
-        require(!server.flip_acked(f.io_id, FlipStage::IoDrain),
+        io.boundary_pass_begin();  // Idle, then a peer opens the drain
+        server.boundary_epoch_.store(1);
+        server.boundary_set_stage(BoundaryStage::IoDrain);
+        io.template boundary_control_pass<false>();
+        require(!server.boundary_acked(f.io_id, BoundaryStage::IoDrain),
                 "Idle snapshot never ACKs a drain before its later sweep parsing");
         input(first, request);
         io.template parse_and_dispatch<false, 0>(&first);
@@ -143,24 +143,25 @@ static void flip_fences(F& f) {
         // The witness retired the reply directly; consume its completion notification too.
         require(io.self_->ready().take(first.wb_slot() / 64) != 0,
                 "old-route completion actually notified the IO owner");
-        io.flip_pass_begin();
-        io.template flip_control_pass<false>();
-        require(server.flip_acked(f.io_id, FlipStage::IoDrain), "next pass ACKs the armed drain");
+        io.boundary_pass_begin();
+        io.template boundary_control_pass<false>();
+        require(server.boundary_acked(f.io_id, BoundaryStage::IoDrain),
+                "next pass ACKs the armed drain");
         input(blocked, request);
         io.template parse_and_dispatch<false, 0>(&blocked);
         require(blocked.rpos() == 0 && blocked.rob().in_flight() == 0,
                 "post-ACK sweep/parser cannot publish through the snapshot fence");
 
         // Already-ACKed stage may end and a new epoch may start before this pass's tail.
-        server.flip_epoch_.store(2);
-        server.flip_set_stage(FlipStage::Planning);
-        io.template flip_control_pass<false>();
-        require(!server.flip_acked(f.io_id, FlipStage::IoDrain),
+        server.boundary_epoch_.store(2);
+        server.boundary_set_stage(BoundaryStage::Planning);
+        io.template boundary_control_pass<false>();
+        require(!server.boundary_acked(f.io_id, BoundaryStage::IoDrain),
                 "armed control tail does not ACK an old sampled stage in a new epoch");
 
-        server.flip_stage_.store(FlipStage::Idle);
-        io.flip_pass_begin();
-        server.flip_set_stage(FlipStage::IoDrain);
+        server.boundary_stage_.store(BoundaryStage::Idle);
+        io.boundary_pass_begin();
+        server.boundary_set_stage(BoundaryStage::IoDrain);
         io.flip_client_ = &coordinator;  // manual FLIP started after pass-start sample
         input(coordinator, request);
         io.template parse_and_dispatch<false, 0>(&coordinator);
@@ -169,23 +170,23 @@ static void flip_fences(F& f) {
         io.flip_client_ = nullptr;
 
         if constexpr (!kSingleDatabase) {
-            server.flip_set_stage(FlipStage::DatabaseIoDrain);
-            io.flip_pass_begin();
-            server.flip_stage_.store(FlipStage::Idle);
+            server.boundary_set_stage(BoundaryStage::DatabaseIoDrain);
+            io.boundary_pass_begin();
+            server.boundary_stage_.store(BoundaryStage::Idle);
             input(database, request);
             io.template parse_and_dispatch<false, 0>(&database);
             require(database.rpos() == 0 && database.rob().in_flight() == 0,
                     "paused snapshot cannot stamp old map then dispatch through new Idle");
-            io.flip_pass_begin();
+            io.boundary_pass_begin();
             require(!io.flip_dispatch_paused(),
                     "new pass observes completion before clearing backpressure");
-            database.set_flip_backpressure(false);  // flush_ready's resume gate
+            database.set_boundary_backpressure(false);  // flush_ready's resume gate
             io.template parse_and_dispatch<false, 0>(&database);
             require(database.rob().in_flight() == 1, "fresh Idle resumes map stamping/dispatch");
             require(f.loops[f.source].drain_tasks(true) == 1, "resumed GET completes");
             database.rob().drain([](Op&) {});
         }
-        server.flip_stage_.store(FlipStage::Idle);
+        server.boundary_stage_.store(BoundaryStage::Idle);
         std::puts(
             "PASS IO3 delayed ACK, post-ACK dispatch, epoch rollover, coordinator, database fences");
     }
@@ -273,7 +274,7 @@ static void slot_bounds(F& f) {
                 "full table retains channel fallback sentinel");
         Client overflow(-1);
         overflow.retire_queued().store(true);
-        require(thread.post_client(f.source, &overflow, io.ring_, thread.sig()),
+        require(post_from<Door::Client>(thread, f.source, &overflow, io.ring_, thread.sig()),
                 "full-table fallback actually posts a retirement message");
         require(io.template collect_retire_work<false, false>(true) == 1 &&
                     !overflow.retire_queued().load(),

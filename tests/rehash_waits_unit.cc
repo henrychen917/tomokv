@@ -1,8 +1,8 @@
 #include "probeadapter_checks.h"
 // Real FlatStore + real QSBR queue, without worker threads or sockets. Each child pins one
 // non-parked participant and fills all 4096 entries. A one-second alarm bounds the attempted
-// read; the parent treats that deadline as FAILURE except in the explicit blocking control.
-// `lookups` isolates the cx-waits fix; `retirement` also asserts the broader law for lazy expiry.
+// read. The parent treats every deadline as failure, even with no remaining credit.
+// `lookups` isolates the wait fix; `retirement` also asserts the broader law for lazy expiry.
 // No mock reclaim policy, probabilistic timing window, retrying reader, or successful skip.
 #include <array>
 #include <cerrno>
@@ -117,9 +117,12 @@ struct Fixture {
             queue.defer(this, &payloads[i], 1, [](void* owner, void*, size_t) {
                 static_cast<Fixture*>(owner)->reclaimed++;
             });
-        require(queue.size() == 4096 && queue.drain_ready() == 0,
+        // D-W5 can now grow the object ring. Charge its remaining credit
+        // so the blocking control and the maintenance refusal are real.
+        queue.set_credit(queue.pending_bytes());
+        require(queue.size() == 4096 && queue.drain_ready() == 0 && !queue.reserve_one(),
                 "full, sealed, unreclaimable ring");
-        server.thread(owner).publish_read_local_tick(server.read_local_epoch());
+        server.thread(owner).require_read_local_quiescent();
         uint32_t hint = pinned;
         require(server.read_local_grace_floor(stamp, hint) == stamp && hint == pinned &&
                     queue.drain_ready() == 0 && reclaimed == 0,
@@ -184,11 +187,24 @@ static void child(const char* kind) {
     read_armed = 1;
     alarm(1);
     if (control) {
-        // Establish that one additional retirement REALLY cannot return under this pin.
-        f.queue.defer(&f, &f.payloads.back(), 1, [](void*, void*, size_t) {});
+        f.queue.set_credit(f.queue.pending_bytes());
+        require(!f.queue.reserve_one(1) && !f.queue.sink()->available(f.queue.sink()->context),
+                "pin plus exhausted credit refuses the next retirement before unlink");
+        f.queue.set_credit(SIZE_MAX);
+        require(f.queue.reserve_one(1) && f.queue.capacity() == 2 * f.queue.kCapacity,
+                "the same pin permits funded growth");
     } else if (expiry) {
-        require(lookup(f.store, kind, "elapsed") == nullptr,
-                "expired read returns logical absence");
+        require(!lookup(f.store, kind, "elapsed") &&
+                    f.store.find_resident(hash("elapsed"), Slice("elapsed")) &&
+                    f.store.expire_count() == 1 && f.queue.size() == f.queue.kCapacity &&
+                    !f.reclaimed &&
+                    f.server.thread(Fixture::pinned).read_local_publication() == publication,
+                "exhausted credit gives logical absence without unlink or reclamation");
+        f.queue.set_credit(SIZE_MAX);
+        require(!lookup(f.store, kind, "elapsed") &&
+                    !f.store.find_resident(hash("elapsed"), Slice("elapsed")) &&
+                    !f.store.expire_count() && f.queue.capacity() == 2 * f.queue.kCapacity,
+                "funded expiry unlinks through the same pinned full queue");
     } else {
         for (const std::string& key : {f.old_key, f.new_key}) {
             const KvObj* value = lookup(f.store, kind, key);
@@ -202,13 +218,19 @@ static void child(const char* kind) {
                 "lookup must not advance or retire the rehash table");
     }
     alarm(0);
-    require(f.queue.size() == 4096 && f.reclaimed == 0 &&
+    require(f.queue.size() == f.queue.kCapacity + unsigned(expiry) && f.reclaimed == 0 &&
                 f.server.thread(Fixture::pinned).read_local_publication() == publication,
             "read returned without reclamation or releasing the pin");
-    std::printf("RETURNED %s ring=4096 reclaims=0 stale_tick_unchanged=1\n", kind);
+    std::printf("RETURNED %s ring=%u reclaims=0 stale_tick_unchanged=1\n", kind, f.queue.size());
+    f.server.thread(Fixture::pinned).publish_read_local_parked(f.server.read_local_epoch());
+    f.server.thread(Fixture::owner).publish_read_local_parked(f.server.read_local_epoch());
+    require(f.queue.drain_ready() == f.queue.kCapacity + unsigned(expiry) &&
+                f.reclaimed == f.queue.kCapacity && f.queue.empty() &&
+                f.queue.capacity() == f.queue.kCapacity,
+            "drain the full funded prefix after release");
 }
 
-static bool run(const char* kind, bool expect_block = false) {
+static bool run(const char* kind, bool credit_control = false) {
     std::fflush(nullptr);
     const pid_t pid = fork();
     require(pid >= 0, "fork failed (no skip)");
@@ -223,11 +245,11 @@ static bool run(const char* kind, bool expect_block = false) {
         result = waitpid(pid, &status, 0);
     } while (result < 0 && errno == EINTR);
     require(result == pid, "wait for our own child");
-    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == (expect_block ? 42 : 0);
-    std::printf(
-        "%s %s%s (status=%d)\n", ok ? "PASS" : "FAIL", kind,
-        expect_block ? " proves pinned retirement blocks" : " read must not wait for quiescence",
-        status);
+    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::printf("%s %s%s (status=%d)\n", ok ? "PASS" : "FAIL", kind,
+                credit_control ? " proves credit refusal before mutation"
+                               : " read must not wait for quiescence",
+                status);
     return ok;
 }
 
@@ -254,6 +276,7 @@ static void maintenance_child(bool expiry) {
     read_armed = 1;
     alarm(1);
     if (expiry) {
+        f.queue.set_credit(f.queue.pending_bytes());
         struct Events {
             uint32_t expired = 0, missed = 0;
         } events;
@@ -277,6 +300,7 @@ static void maintenance_child(bool expiry) {
                 "maintenance did not release the stale participant");
         f.server.thread(Fixture::pinned).publish_read_local_parked(f.server.read_local_epoch());
         f.server.thread(Fixture::owner).publish_read_local_parked(f.server.read_local_epoch());
+        f.queue.set_credit(SIZE_MAX);
         require(f.queue.drain_ready() == 4096 && f.reclaimed == 4096, "release the real pin");
         require(f.store.active_expire(64) != 0 && !f.store.expire_count() &&
                     !f.store.find_resident(hash("elapsed"), Slice("elapsed")) &&
@@ -351,6 +375,7 @@ static void hash_expiry_child() {
     KvObj* partial = put_hash("partial-hash", true);
     require(shard.store().field_expire_count() == 2, "both real hash attention entries armed");
     f.full();
+    f.queue.set_credit(f.queue.pending_bytes());
     read_armed = 1;
     alarm(1);
     // hash_ttl_on_access answers read-only commands from hexpread's views first (a parked
@@ -376,6 +401,7 @@ static void hash_expiry_child() {
             "partial expiry preserves the live field without header retirement");
     f.server.thread(Fixture::pinned).publish_read_local_parked(f.server.read_local_epoch());
     f.server.thread(Fixture::owner).publish_read_local_parked(f.server.read_local_epoch());
+    f.queue.set_credit(SIZE_MAX);
     require(f.queue.drain_ready() == 4096, "hash release of pinned capacity");
     require(shard.store().active_expire(64) != 0 && shard.store().field_expired() == 2 &&
                 !shard.store().find_resident(hash("elapsed-hash"), Slice("elapsed-hash")) &&
@@ -398,6 +424,7 @@ static void snapshot_retirement_child() {
             "snapshot must reserve its own table retirement");
     f.store.snapshot_cancel();  // cancellation leaves an ordinary merge of both live tables
     f.full();
+    f.queue.set_credit(f.queue.pending_bytes());
     read_armed = 1;
     alarm(1);
     const auto armed = f.store.rehash_progress();
@@ -422,9 +449,16 @@ static void consume_boot_reservation(Fixture& f) {
 
 static void finish_resize(Fixture& f, const char* why) {
     const auto armed = f.store.rehash_progress();
-    for (uint32_t step = 0; step <= armed.old_capacity / 8 && f.store.rehashing(); step++)
+    // The merge is over when the store has no old table, or another one: a table that has become far
+    // too large for its keys begins to shrink at once.
+    const auto same = [&] {
+        const auto now = f.store.rehash_progress();
+        return f.store.rehashing() && now.old_capacity == armed.old_capacity &&
+               now.current_capacity == armed.current_capacity;
+    };
+    for (uint32_t step = 0; step <= armed.old_capacity / 8 && same(); step++)
         require(f.store.active_expire(0) != 0, why);
-    require(!f.store.rehashing() && f.queue.resize_pending(),
+    require(!same() && f.queue.resize_pending(),
             "the completed resize reached the owner FIFO with its reserved record");
 }
 
@@ -526,31 +560,51 @@ void CoreConcurrencyTest::idle_visit_bound() {
     alarm(10);
     Server server;
     participants(server);
-    std::array<Shard, 32> shards;
+    // More than one grant of busy shards. Freeze the clock so waiting for
+    // another millisecond, restarting the cursor, or skipping a shard fails.
+    server.fused_drain_budgets_ = std::make_unique<FusedDrainBudget[]>(server.nthreads());
+    constexpr unsigned count = rounds::width + 1;
+    std::array<Shard, count> shards;
     ThreadCtx& owner = server.thread(Fixture::owner);
-    for (auto& shard : shards) owner.shards().push_back(&shard);
-    FlatStore& store = shards.back().store();
-    for (unsigned n = 0; n < 2048 && !store.rehashing(); n++) {
-        const std::string key = "unsampled-" + std::to_string(n);
-        KvObj* value = kvobj_new_string(slice(key), Slice("value"));
-        require(value && store.insert(hash(key), value) == FlatStore::InsertResult::Inserted,
-                "start resize on a shard outside the first twenty visits");
+    uint32_t owed = 0;
+    for (auto& shard : shards) {
+        owner.shards().push_back(&shard);
+        auto& store = shard.store();
+        for (unsigned n = 0; n < 2048 && !store.rehashing(); n++) {
+            const std::string key = "migrate-" + std::to_string(n);
+            KvObj* value = kvobj_new_string(slice(key), Slice("value"));
+            require(value && store.insert(hash(key), value) == FlatStore::InsertResult::Inserted,
+                    "seed each owned shard");
+        }
+        require(store.rehashing(), "every shard has real migration work");
+        const auto r = store.rehash_progress();
+        owed += (r.old_capacity - r.cursor + FlatStore::kRehashSlotsPerOp - 1) /
+                FlatStore::kRehashSlotsPerOp;
     }
-    require(store.rehashing(), "late owned shard really resizing");
-    const auto before = store.rehash_progress();
     ExLoop loop;
     loop.srv_ = &server;
     loop.self_ = &owner;
     loop.cached_now_ms_ = 1000;
     read_armed = 1;
     alarm(1);
-    require(loop.active_expire_cycle() != 0 && store.rehash_progress().cursor == before.cursor,
-            "an unvisited resize prevents parking, even before its first maintenance visit");
-    const uint32_t rounds = 2 * (before.old_capacity / 8);
-    for (uint32_t n = 0; n < rounds && store.rehashing(); n++)
-        require(loop.active_expire_cycle() != 0, "round-robin resize debt keeps idle owner awake");
-    require(!store.rehashing(),
-            "idle maintenance reaches every owned shard within its visit bound");
+    std::array<unsigned, count> missed{};
+    while (owed) {
+        std::array<uint32_t, count> before{};
+        for (unsigned i = 0; i < count; ++i) before[i] = shards[i].store().rehash_progress().cursor;
+        ExLoop::MaintenanceTurn turn(loop, false, false);
+        const auto work = loop.spend_maintenance();
+        require(work == std::min(owed, rounds::width), "one saturated shared grant");
+        owed -= work;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& s = shards[i].store();
+            if (!s.rehashing() || s.rehash_progress().cursor > before[i])
+                missed[i] = 0;
+            else
+                require(++missed[i] < 2, "saved cursor revisits every busy shard within two turns");
+        }
+    }
+    for (const auto& shard : shards)
+        require(!shard.store().rehashing(), "idle maintenance completes every resize");
     owner.shards().clear();
     alarm(0);
     std::puts("PASS maintenance idle owner with more shards than the visit budget");

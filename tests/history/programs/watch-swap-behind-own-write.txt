@@ -1,0 +1,11 @@
+# A client watches a key that is in neither database. A transaction writes that name in the other database and then swaps the two, so
+# the key is there now. The swap asked only for what others had finished, not for the write before it in its own transaction, and told
+# nobody that the key had changed. So the EXEC ran.
+# modes: strict default strict-epoll readlocal
+# tries: 300
+place 0:0 1:0 0:0 1:0
+databases 2
+c1 +0 WATCH k0
+c1 +400 MULTI ; SET k1 5 ; EXEC
+c2 +100 MULTI ; SET k2 7 ; SWAPDB 2 ; EXEC
+end

@@ -19,7 +19,6 @@ def main():
     for name in ('binary', 'oracle', 'cores', 'mode', 'engine'):
         p.add_argument('--' + name, required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--databases', type=int, choices=(1, 16), required=True)
     p.add_argument('--read-local', type=int, choices=(0, 1), required=True)
     p.add_argument('--output', type=Path, required=True)
@@ -45,7 +44,7 @@ def main():
                                        read_local=str(a.read_local), shards='16').items():
                     equal(observed[key], value, 'geometry '+key)
                 roles = list(topology(c).roles.values())
-                equal(sorted(roles), sorted(['io']*6+['ex']*2 if a.mode=='2s' else ['fused']*8),
+                equal(sorted(roles), sorted(['fused']*8),
                       'landing geometry')
                 with (a.output/'iterations.jsonl').open('w') as log:
                     for i in range(200):

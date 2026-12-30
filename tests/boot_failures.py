@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot failure witnesses. 'build' is offline; ONLY MAINLINE may use 'run'.
+"""Boot failure witnesses. 'build' is offline; ONLY maintainer may use 'run'.
 
 All instrumentation lives in copied sources under build/. Production has no
 test hook, environment switch, worker counter or added serving-loop branch.
@@ -326,9 +326,7 @@ def run(args):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     base = ['taskset', '-c', args.cores, str(args.binary.resolve()), '--bind', '127.0.0.1',
             '--thread-mode', args.mode, '--shards', '16', '--databases', str(args.databases),
-            '--read-local', str(args.read_local), '--reorder', str(args.reorder), '--net-io', args.net_io,
-            '--flip-auto', '0']
-    if args.mode == '2s': base += ['--ratio', '6:2']
+            '--read-local', str(args.read_local), '--reorder', str(args.reorder), '--net-io', args.net_io]
     cases = args.cases.split(',')
     results = []
     for case in cases:
@@ -378,7 +376,7 @@ def run(args):
             try:
                 if case in ('stop-loaded', 'stop-ready', 'ready-order'):
                     phase = 'Loaded' if case == 'stop-loaded' else 'Ready'
-                    predicate = (lambda s: len(events(s, 'activation-enter')) == (8 if args.mode == '1s' else 6)) \
+                    predicate = (lambda s: len(events(s, 'activation-enter')) == (8)) \
                         if case == 'ready-order' else (lambda s: bool(events(s, phase)))
                     wait_for(process, log, predicate, case)
                     process.terminate()
@@ -405,11 +403,11 @@ def main():
     b = sub.add_parser('build')
     b.add_argument('--output', type=Path, default=ROOT / 'build/cleanup-boot/live')
     sub.add_parser('self-test', help='serverless oracle controls only')
-    r = sub.add_parser('run', help='MAINLINE ONLY: starts real servers')
+    r = sub.add_parser('run', help='maintainer ONLY: starts real servers')
     r.add_argument('--binary', required=True, type=Path)
     r.add_argument('--output', required=True, type=Path)
     r.add_argument('--cores', default='0-7')
-    r.add_argument('--mode', choices=('1s', '2s'), required=True)
+    r.add_argument('--mode', choices=('1s',), required=True)
     r.add_argument('--read-local', type=int, choices=(0, 1), required=True)
     r.add_argument('--reorder', type=int, choices=(0, 1), default=0)
     r.add_argument('--databases', type=int, choices=(1, 4), default=1)

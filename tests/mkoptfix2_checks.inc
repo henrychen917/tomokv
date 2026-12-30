@@ -1,5 +1,5 @@
 // MKOPTFIX2: forced owner schedule of the prototype A claim-fallback convoy (32-key pipelined
-// MGET:MSET; docs/mkopt/fix2). Real production owners (Strict3: 8 fused loops, 16 shards, the IO
+// MGET:MSET). Real production owners (Strict3: 8 fused loops, 16 shards, the IO
 // on owner 7); every frame is dispatched by the production parser and every task runs through
 // ExLoopT::execute and the owners' production retry lanes, in an order this schedule chooses.
 //
@@ -16,7 +16,9 @@
 //   X0 = MULTI SET kz_0..kz_23 (shard A, owner 1) SET k3 (owner 3) EXEC: its A participant places
 //        write claims on every kz_i and waits for its owner-3 participant (never run until the end).
 //   F_i = MULTI SET kz_i (A) SET k4_i (owner 4) EXEC, i < K: both participants arrive; the A
-//        participant cannot place (X0's older write claim) and waits in owner 1's slow lane.
+//        participant cannot place (X0's older write claim) and stands in line on A.
+//   G = MSET unrelated keys on A and C3. Install G_A alone. The first blind record
+//        puts the F_i back in owner 1's slow lane. Leave G undecided until R and W finish.
 //   R = MGET ka kb (ka on A, kb on shard B of owner 2) fails two optimistic attempts (another
 //        connection writes ka between each wave's fragments) -> claim fallback E (E_A, E_B).
 //   E_A runs: arrives and waits for E_B's arrival. E_B runs: arrives (all arrived), places its read
@@ -107,17 +109,29 @@ static void mkoptfix2_slow_lane() {
     s.run(x_a);
     require(!last_done(x) && server.shard(A).has_watches(),
             "X0 placed its write claims on A and waits for its owner-3 participant");
-    // F_i: arrived; the A participant waits for X0's older claim in owner 1's slow lane.
+    // F_i: arrived. The A participant waits for X0's older claim off the poll lists.
     for (unsigned i = 0; i < K; ++i) {
         s.parse(*fill[i], {{"MULTI"}, {"SET", kz[i], "f"}, {"SET", k4[i], "f"}, {"EXEC"}});
         take();
         const Task f_4 = pick(*fill[i], C4, true), f_a = pick(*fill[i], A, true);
         s.run(f_4);
         s.run(f_a);
+        require(multi_owner_retry_node(f_a).line == &server.txn_retry_line(A),
+                "F_i parked on the quiet shard before its first blind record");
     }
+    auto& g = s.client();
+    const auto ga = mkoptfix2_key(server, A, "mk2-blind-a-");
+    const auto gc = mkoptfix2_key(server, C3, "mk2-blind-c-");
+    s.parse(g, {{"MSET", ga, "g", gc, "g"}});
+    take();
+    const Task g_a = pick(g, A, false), g_c = pick(g, C3, false);
+    s.run(g_a);
+    require(!last_done(g) && server.shard(A).store().atomic_may_have_blind_records(),
+            "unrelated MSET installed its first blind record on A");
+    owner1.service_multi_retries();
     require(slow_lane() >= K, "K transaction fragments parked in owner 1's slow lane");
     std::printf("ARMED witness owner 1 slow lane holds %u parked fragment(s)\n", slow_lane());
-    // R: two failed optimistic attempts hand it to its claim fallback.
+    // R: its failed optimistic attempts hand it to its claim fallback.
     s.parse(p, {{"MGET", ka, kb}});
     require(p.rob().dispatch_id() == 1, "R dispatched");
     take();
@@ -186,20 +200,22 @@ static void mkoptfix2_slow_lane() {
     require(last_done(p) && last_done(w),
             "a claim fallback participant waiting before placement MUST be polled every owner pass");
     std::printf("ARMED mkoptfix2 E and W done after %u owner pass(es) (limit %u)\n", passes, PASSES);
-    // One instant: E read under its read claims after q's second write, before W installed kb.
+    // One instant: E read under its read claims after q's last write, before W installed kb.
     Op& reader = p.rob().at(0);
     strict3mget_reply(s, p, reader);
     const std::string reply(reader.reply.data(), reader.reply.size());
-    require(reply == "*2\r\n$2\r\nq2\r\n$-1\r\n", "R reads ka = q2 and kb absent (one instant)");
+    require(reply == "*2\r\n$2\r\n" + values[(waves - 1) % 2] + "\r\n$-1\r\n",
+            "R reads q's last value of ka and kb absent (one instant)");
     require(s.retire(p) == 1, "R retires");
-    // Let X0 and every F_i finish (all owners), then check their writes.
+    // Let G, X0 and every F_i finish (all owners), then check their writes.
+    s.run(g_c);
     for (unsigned round = 0; round < 512; ++round) {
-        bool all = last_done(x) && last_done(w);
+        bool all = last_done(x) && last_done(w) && last_done(g);
         for (auto* c : fill) all &= last_done(*c);
         if (all) break;
         strict3mget_pump(s, 1);
     }
-    bool all = last_done(x) && last_done(w);
+    bool all = last_done(x) && last_done(w) && last_done(g);
     for (auto* c : fill) all &= last_done(*c);
     require(all, "X0, every F_i and W complete once X0's owner-3 participant runs");
     auto& check = s.client();
@@ -214,7 +230,7 @@ static void mkoptfix2_slow_lane() {
 // MKOPTFIX2 part 2 (row 'mkoptfix2-older'): the claim fallback waits until every older op of its
 // connection is Done. Connection p: W0 = MSET w0c w0d (owners 3, 4; never run until the end, so
 // unperformed), W1 = MSET w1a w1c (owners 1, 3; deferred at the write gate behind W0), R = MGET ka kb
-// (owners 1, 2; two failed optimistic attempts -> claim fallback E), R2 = MGET ka2 kb2 (a younger
+// (owners 1, 2; failed optimistic attempts -> claim fallback E), R2 = MGET ka2 kb2 (a younger
 // lean reader on other keys; it passes R's hold). Unfixed (TOMO_MKOPTFIX2_NC_NO_WAIT), E dispatches
 // at once; its fragment on shard A is deferred behind W1 (a tagged fragment touches its whole shard
 // and W1 has a key on A), and R2's fragment on A queues behind that deferred fragment, so R2 cannot
@@ -267,7 +283,7 @@ static void mkoptfix2_older() {
     s.run(w1_a);
     require(!done(W1) && s.f.loops[O1].strict_has_gated(), "W1 deferred at the write gate behind W0 on owner 1");
     std::puts("ARMED witness W0 unperformed; W1 deferred at the write gate behind it on owner 1");
-    // R: two failed optimistic attempts.
+    // R: every optimistic attempt fails.
     std::array<std::string, 2> values{"q1", "q2"};
     auto lane_pending = [&] { return server.multi_retry_lane(s.f.io_id).head.load() != nullptr; };
     unsigned waves = 0;
@@ -336,8 +352,9 @@ static void mkoptfix2_older() {
     require(done(W0) && done(W1) && done(R), "W0, W1 and R complete once W0 runs");
     Op& reader = p.rob().at(R);
     strict3mget_reply(s, p, reader);
-    require(std::string(reader.reply.data(), reader.reply.size()) == "*2\r\n$2\r\nq2\r\n$-1\r\n",
-            "R reads ka = q2 and kb absent (one instant)");
+    require(std::string(reader.reply.data(), reader.reply.size()) ==
+                "*2\r\n$2\r\n" + values[(waves - 1) % 2] + "\r\n$-1\r\n",
+            "R reads q's last value of ka and kb absent (one instant)");
     Op& second = p.rob().at(R2);
     strict3mget_reply(s, p, second);
     require(std::string(second.reply.data(), second.reply.size()) == "*2\r\n$-1\r\n$-1\r\n",

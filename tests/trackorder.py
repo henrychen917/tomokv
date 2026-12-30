@@ -126,7 +126,6 @@ def main():
     p.add_argument('--oracle', type=Path, required=True)
     p.add_argument('--cores', required=True)
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     os.environ['LC_ALL'] = 'C'
@@ -144,15 +143,13 @@ def main():
     (args.output / 'oracle.json').write_text(json.dumps(expected, indent=2) + '\n')
     failures = 0
     summary = []
-    for databases, mode, engine, atomic in itertools.product((1, 16), ('1s', '2s'), ('epoll', 'uring'), (0, 1)):
-        for read_local in (0, 1) if mode == '1s' else (0,):
+    for databases, mode, engine, atomic in itertools.product((1, 16), ('1s',), ('epoll', 'uring'), (0, 1)):
+        for read_local in (0, 1):
             label = f'db{databases}-{mode}-{engine}-a{atomic}-rl{read_local}'
             dest = args.output / label
             flags = ['--shards', 16, '--thread-mode', mode, '--net-io', engine,
                      '--atomic', atomic, '--read-local', read_local,
-                     '--key-lb', 0, '--client-lb', 0, '--flip-auto', 0]
-            if mode == '2s':
-                flags += ['--ratio', args.ratio]
+                     '--key-lb', 0, '--client-lb', 0]
             rows = []
             with server(args.binary, args.cores, args.port, dest, flags, databases=databases) as (admin, _):
                 observed = info(admin, 'server')

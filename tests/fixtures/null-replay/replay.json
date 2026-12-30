@@ -1,0 +1,52 @@
+{
+  "artifacts": [
+    {
+      "compressed_sha256": "77b6951017296a90e519e7f195fd4e9b6baa6f29be6a1630726fa12feecb8849",
+      "path": "workloads.json.gz",
+      "sha256": "1adfe8094f7a7dfe6834ce7d4a37d109520c052e248651bb757185c5b6ef88d8"
+    },
+    {
+      "compressed_sha256": "ce72bae923b295862f98fa544428669a0272cda45d6b61ae8e2c7be5d0402c1c",
+      "path": "calibration.json.gz",
+      "sha256": "198c1f1e0bfd3ab151d775d334dcde405090caef7983ae6a463e288619fef64d"
+    },
+    {
+      "compressed_sha256": "044fa3658062136c0bf2632886553fd38ec3af16cace20ba77556ed83bc9b091",
+      "path": "controls.json.gz",
+      "sha256": "19401d0be804a5dc2e901a97380f6d62afd0961b8312aba1ef90eb553eabe10a"
+    }
+  ],
+  "campaign": {
+    "compressed_sha256": "214aa56dfcd388fc26ed01621071a2dec59687215838aa3f69e279714ce0f720",
+    "path": "campaign.json.gz",
+    "sha256": "01797e4e142a351a8e825b1b4db8fd1860b03efb346b3b29c7020038cc95e477"
+  },
+  "cycles_op_resolution": "UNPROVEN",
+  "full_gate_receipt": false,
+  "historical_publication": true,
+  "independent_resolution": "PENDING HOLDOUT",
+  "instrument_path": "instrument.json",
+  "instrument_sha256": "3dcdaa497a4f1e2a670342e17daa27bb9c36e9a2cbc633196d134d85b65efb9a",
+  "inventory": {
+    "sha256": "d5c2b906668e4f49b4e6bed7aeee7c9610dadae3a239e333a9a2fd0f43dc1350",
+    "total_cells": 181
+  },
+  "kind": "offline-replay-fixture",
+  "promotion": {
+    "campaign_sha256": "b813f9d4cb612ff0458bf1d1f5ef5895db665dfa6e978796a12abd271df4a61b",
+    "cycles_op_resolution": "UNPROVEN",
+    "independent_resolution": "PENDING HOLDOUT",
+    "instrument_sha256": "3dcdaa497a4f1e2a670342e17daa27bb9c36e9a2cbc633196d134d85b65efb9a",
+    "kind": "standing-null-promotion",
+    "promoted_at": 1790972809.3538356,
+    "source_path": "source.json.gz",
+    "source_sha256": "081be533c625fdbc22b071acd809e4006f33ae522dfc2a9a6ca09b18e32cbb93"
+  },
+  "schema": 1,
+  "source": {
+    "compressed_sha256": "fcde2e90116908cbe64478ef37d84d630803761773796230c8e5260b06078e0e",
+    "path": "source.json.gz",
+    "sha256": "081be533c625fdbc22b071acd809e4006f33ae522dfc2a9a6ca09b18e32cbb93"
+  },
+  "expected_null_sha256": "c57d2eaa76cbb844a824fe595ad8e321095ad5f9a93b89b12233925698b18ea7"
+}

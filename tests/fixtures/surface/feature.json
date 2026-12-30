@@ -1,0 +1,546 @@
+[
+  {
+    "c1_ordinal": 1406,
+    "label": "feature fused rl=0 client-lb=0 reorder=0 boot",
+    "boot_control": 1406,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1407,
+    "label": "feature fused rl=0 client-lb=0 reorder=0 reject obsolete controller option",
+    "boot_control": 1406,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1408,
+    "label": "feature fused rl=0 client-lb=0 reorder=1 boot",
+    "boot_control": 1408,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1409,
+    "label": "feature fused rl=0 client-lb=0 reorder=1 reject obsolete controller option",
+    "boot_control": 1408,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1410,
+    "label": "feature fused rl=0 client-lb=1 reorder=0 boot",
+    "boot_control": 1410,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1411,
+    "label": "feature fused rl=0 client-lb=1 reorder=0 reject obsolete controller option",
+    "boot_control": 1410,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1412,
+    "label": "feature fused rl=0 client-lb=1 reorder=1 boot",
+    "boot_control": 1412,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1413,
+    "label": "feature fused rl=0 client-lb=1 reorder=1 reject obsolete controller option",
+    "boot_control": 1412,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "0",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1414,
+    "label": "feature fused rl=1 client-lb=0 reorder=0 boot",
+    "boot_control": 1414,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1415,
+    "label": "feature fused rl=1 client-lb=0 reorder=0 reject obsolete controller option",
+    "boot_control": 1414,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "0",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1416,
+    "label": "feature fused rl=1 client-lb=0 reorder=1 boot",
+    "boot_control": 1416,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1417,
+    "label": "feature fused rl=1 client-lb=0 reorder=1 reject obsolete controller option",
+    "boot_control": 1416,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "0",
+        "--reorder",
+        "1",
+        "--atomic",
+        "1",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1418,
+    "label": "feature fused rl=1 client-lb=1 reorder=0 boot",
+    "boot_control": 1418,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1419,
+    "label": "feature fused rl=1 client-lb=1 reorder=0 reject obsolete controller option",
+    "boot_control": 1418,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "0",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "0",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  },
+  {
+    "c1_ordinal": 1420,
+    "label": "feature fused rl=1 client-lb=1 reorder=1 boot",
+    "boot_control": 1420,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1"
+      ]
+    ],
+    "error": null
+  },
+  {
+    "c1_ordinal": 1421,
+    "label": "feature fused rl=1 client-lb=1 reorder=1 reject obsolete controller option",
+    "boot_control": 1420,
+    "argv": [
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "0"
+      ],
+      [
+        "--thread-mode",
+        "fused",
+        "--shards",
+        "16",
+        "--read-local",
+        "1",
+        "--client-lb",
+        "1",
+        "--reorder",
+        "1",
+        "--atomic",
+        "0",
+        "--key-lb",
+        "1",
+        "--flip-auto",
+        "1"
+      ]
+    ],
+    "error": "unknown argument '--flip-auto' (see --help)"
+  }
+]

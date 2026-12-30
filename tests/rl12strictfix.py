@@ -49,7 +49,7 @@ def units(a,out):
     for flavor,target in UNITS.items():
         cmd=(['setarch','x86_64','-R'] if flavor=='tsan' else [])+['taskset','-c',a.cores,str(ROOT/target),'rl12strictfix']
         row=run(out,flavor,cmd)
-        if row['armed']!=55: row['status']='FAIL'
+        if row['armed'] != 11 * 2 * 2: row['status']='FAIL'
         rows.append(row)
     return rows
 
@@ -60,7 +60,7 @@ def negative(a,out):
         binary=build(kind,a.build_cores,a.jobs,cached_only=a.no_build)
         cases=('f2-wb0','f2-wb1') if kind=='f2' else ('f3','f3-default') if kind=='f3' else (kind,)
         for case in cases:
-            for arm,local in [('plain',0),('plain',1),('r7',0),('r7',1),('split',0)]:
+            for arm,local in [('plain',0),('plain',1),('r7',0),('r7',1)]:
                 label=f'negative-control-{case}-{arm}-rl{local}'
                 rows.append(run(out,label,['taskset','-c',a.cores,binary,
                     f'rl12strictfix-{case}-{arm}-rl{local}'],1,WITNESSES[kind],60))
@@ -75,12 +75,11 @@ def live(a,out):
     names=a.config or STRICT_CONFIGS
     for name in names:
         cfg=config(name)
-        for policy in (0,1,2):
-            label=name+'-wb'+str(policy);cell=out/label;cell.mkdir(parents=True,exist_ok=True)
-            with boot(a.binary,a.port,a.cores,cell,**cfg,tsan=a.tsan,
-                      extra=('--strict-order','1','--databases','1','--wb-policy',str(policy))):
-                rows.append(run(cell,'wire',['taskset','-c',a.client_cores,sys.executable,
-                    ROOT/'tests/rl12strictfix_live.py','--port',a.port,'--rounds',a.rounds],timeout=180))
+        cell=out/name;cell.mkdir(parents=True,exist_ok=True)
+        with boot(a.binary,a.port,a.cores,cell,**cfg,tsan=a.tsan,
+                  extra=('--strict-order','1','--databases','1')):
+            rows.append(run(cell,'wire',['taskset','-c',a.client_cores,sys.executable,
+                ROOT/'tests/rl12strictfix_live.py','--port',a.port,'--rounds',a.rounds],timeout=180))
     return rows
 
 

@@ -17,7 +17,7 @@ def probe(run, mode, label, extra):
             run.check(label + ' no extra keys', c.cmd('DBSIZE'), 1)
     original = run.binary
     mutant = run.path / ('count-zero-' + label)
-    run.rows[label + '-fault-control'] = zero_hll_count(Path(os.environ.get('GATE_SPLIT_BINARY', original)) if mode == '2s' and not run.oracle else original, mutant, run.oracle)
+    run.rows[label + '-fault-control'] = zero_hll_count(original, mutant, run.oracle)
     run.binary = mutant
     try:
         with Server(run, label + '-fault', mode, extra=extra) as server, server.client() as c:

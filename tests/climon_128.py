@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""SV1 MAINLINE live proof. Attach only to a disposable 1s boot with >64 IO owners.
+"""SV1 maintainer live proof. Attach only to a disposable 1s boot with >64 IO owners.
 
-Default client balancing stays off. With incoming-CPU placement enabled, run the client in an
+Boot with --client-lb 0, so that connections stay on their workers. With incoming-CPU placement enabled, run the client in an
 L3 domain without a server IO so hash fallback can reach both owner-mask words. Owner geometry
 is witnessed, never assumed; fresh connections are retried at most 16 times if an owner moves
 before the disarm window is established.
@@ -100,7 +100,7 @@ def main():
         row = info(writer, 'SERVER')
         require(row['thread_mode'] == '1s' and int(row['fused_threads']) > 64,
                 'requires witnessed 1s geometry with more than 64 IO owners')
-        require(writer.must('CONFIG', 'GET', 'client-lb')[1] == b'0', 'default client balancing stays off')
+        require(writer.must('CONFIG', 'GET', 'client-lb')[1] == b'0', 'needs --client-lb 0: connections stay on their workers')
         for kind in ('write', 'flush', 'expiry'):
             witness(args, writer, kind)
     finally:

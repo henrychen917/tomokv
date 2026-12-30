@@ -34,7 +34,9 @@ static void snapstall11_cycle(unsigned databases) {
     const int32_t s3 = a_shards[1]->id();
     const int32_t t = f.server.thread(f.destination).shards().front()->id();
     const std::string k1 = f.key(s1), k3 = f.key(s3), x = f.key(t);
-    require(command(f, client, {Slice("SET"), slice(k1), Slice("k1-old")}) == "+OK\r\n" &&
+    // Many frames long: its pre-image takes many owner passes, and W waits for it in the backlog.
+    const std::string old_value(900'000, 'k');
+    require(command(f, client, {Slice("SET"), slice(k1), slice(old_value)}) == "+OK\r\n" &&
                 command(f, client, {Slice("SET"), slice(k3), Slice("k3-old")}) == "+OK\r\n" &&
                 command(f, client, {Slice("SET"), slice(x), Slice("x-old")}) == "+OK\r\n",
             "seed the connection's keys");

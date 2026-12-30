@@ -90,7 +90,9 @@ def run():
         added = {b"asking", b"readonly", b"readwrite", b"restore-asking"}
         expect("all four inventory rows listed", added <= name_set, True)
         # The first lane contributed four rows; the follow-on PFDEBUG lane contributes one more.
-        expect("COMMAND COUNT includes MOVE and SWAPDB", c.cmd("COMMAND", "COUNT"), 245)
+        expect("COMMAND COUNT includes MOVE and SWAPDB", c.cmd("COMMAND", "COUNT"), 244)
+        expect("MOVE and SWAPDB in COMMAND LIST", {b"move", b"swapdb"} <= name_set, True)
+        expect("FLIP absent from COMMAND LIST", b"flip" in name_set, False)
         info = c.cmd("COMMAND", "INFO", "ASKING", "READONLY", "READWRITE",
                      "RESTORE-ASKING")
         routing = [(row[0], row[1], row[3], row[4], row[5]) for row in info]

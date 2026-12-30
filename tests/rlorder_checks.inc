@@ -42,13 +42,7 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     command_bind_server(&f.server);
     std::string error;
     require(acl_initialize(f.server, f.server.cfg(), error), "rlorder default ACL");
-    if (r7 && !f.server.reorder_learning()) {
-        // What Server::init allocates for --reorder 1: the parser's learner, every command known.
-        f.server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(f.server.nthreads());
-        for (unsigned i = 0; i < command_registry_size(); ++i)
-            if (const auto* spec = command_registry_at(i))
-                f.server.reorder_learn_storage_->register_command(*spec);
-    }
+    require(f.server.reorder_learning(), "shared owner cost table from Server::init");
     auto& reader = f.loops[f.io_id];
     if (read_local) {
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
@@ -70,7 +64,6 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         f.io.fused_executor_ = &reader;
         f.io.refresh_notify_config();
         f.server.thread(f.io_id).set_read_local_lane_active(true);
-        f.server.thread(f.io_id).publish_read_local_tick(f.server.read_local_epoch());
         if (r7)
             reader.bind_read_local_demotion(
                 &f.io, [](void* p, Client* c, const uint64_t* ids,
@@ -103,6 +96,11 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     const std::string x = same[0], y = same[1], c_key = same[2];
 
     std::vector<std::unique_ptr<Client>> clients;
+    // The catalog outlives this server; the next one uses the same connection numbers.
+    struct Leave {
+        std::vector<std::unique_ptr<Client>>& all;
+        ~Leave() { for (auto& c : all) command_client_disconnected(c.get()); }
+    } leave{clients};
     auto connect = [&](uint64_t id) -> Client& {
         clients.push_back(std::make_unique<Client>(-1));
         Client& c = *clients.back();
@@ -127,7 +125,7 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         c.commit_read(text.size());
     };
     auto parse = [&](Client& c) {
-        for (unsigned pass = 0; pass < 8 && c.rpos() != c.rlen(); ++pass) {
+        for (unsigned pass = 0; pass < 8 && c.has_input(); ++pass) {
             if (r7)
                 (void)f.io.r7_parse_and_dispatch<false, kGenthreadIfidBatchOps>(&c);
             else
@@ -135,15 +133,23 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         }
         require(c.rpos() == c.rlen(), "rlorder the whole pipeline parses");
     };
-    auto owners = [&] {
+    // S1 also services the worker's own local lane during drain_tasks.
+    // Visiting the remote owner alone leaves the reader's IO unscheduled.
+    auto owners = [&](bool remote_only = false) {
         for (int round = 0; round < 4; ++round)
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
+                if (remote_only && tid != f.server.worker_of_shard(sid)) continue;
                 f.loops[tid].service_multi_retries();
                 f.loops[tid].service_atomic_deferred();
                 f.loops[tid].service_xshard_retries();
                 if (f.loops[tid].xshard_retries_.empty())
                     f.loops[tid].service_ordered_deferred();
                 f.loops[tid].drain_tasks(true);
+                // Large GETRANGE replies pause on the owner. Finish its slices even when
+                // the reader's IO is deliberately withheld during the remote-only turn.
+                auto& owner = f.loops[tid];
+                while (owner.long_yield_pending_ && !owner.long_yield_pending_->empty())
+                    require(owner.long_yield_rotation(false, true) == 1, "rlorder owner slice progress");
                 f.loops[tid].flush_xshard_commits();
             }
     };
@@ -271,7 +277,7 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         input(r, wire({"GET", x}) + wire({"GETRANGE", x, "0", "-1"})); parse(r);
         first_index = 0; second_index = 1; expected = 2;
         require(!r.rob().has_pending_read_local(), "rlkey planner must move the older same-key read");
-        owners(); set(x, value("new", x)); lane();
+        owners(true); set(x, value("new", x)); lane();
     } else if (klass == "write-then-read") {
         second_read_key = x;
         input(r, wire({"SET", x, value("new", x)}) + wire({"GET", x})); parse(r);
@@ -319,7 +325,8 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         second_index = 1;
         expected = 2;
         // The owner (another CPU) runs before the IO drains its lane.
-        owners();
+        owners(true);
+        require(r.rob().has_pending_read_local() == read_local, "rlorder remote owner precedes IO");
         writer_pair(x, y);
         lane();
     } else if (klass == "write-demotes-read") {
@@ -328,7 +335,8 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
         first_index = 0;
         second_index = 1;
         expected = 3;
-        owners();
+        owners(true);
+        require(r.rob().has_pending_read_local() == read_local, "rlorder remote owner precedes IO");
         writer_pair(x, y);
         lane();
     } else {
@@ -415,6 +423,7 @@ static void rlorder_cycle(const std::string& klass, const std::string& arm, uint
     if (hash_case)
         for (uint32_t sid = 0; sid < f.server.nshards(); ++sid)
             f.server.shard(sid).store().hash_view_clear_all();
+    if (read_local) f.leave_read_local();
     if (read_local)
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
             f.loops[tid].read_local_impl().deferred.drain_shutdown();

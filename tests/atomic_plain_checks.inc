@@ -1,5 +1,6 @@
 // AT1/AT2: drive production phases at the exact lost-update interleavings. Included by the
 // existing serverless owner harness; no listeners, workers, timers or test-only store logic.
+#include "v13_children_owner.h"
 namespace {
 struct PlainScatterRun {
     Server& server;
@@ -12,7 +13,7 @@ struct PlainScatterRun {
     PlainScatterRun(Server& s, std::vector<std::string> args)
         : server(s), request(std::move(args)) {
         // EXEC force-admits at atomic 0 too. Retain its activity while PREPARE samples a cut.
-        require(server.atomic_try_admit(0, admission, true), "EXEC activity admitted");
+        require(server.atomic_try_admit(0, admission, 1, true), "EXEC activity admitted");
         client.set_id(777);
         ScatterDispatch dispatch;
         require(xshard_prepare(server, request.op, pool, 0, client.id(), dispatch) ==
@@ -65,7 +66,36 @@ void plain_scatter_check(Server& server, const std::string& verb) {
         const auto seeded = verb == "LMPOP" ? local(server, {"RPUSH", b, "old"})
                                             : local(server, {"ZADD", b, "1", "old"});
         require(seeded == ":1\r\n", "seed pop choice");
-        command = {verb, "2", a, b, verb == "LMPOP" ? "LEFT" : "MIN"};
+        // LMPOP and ZMPOP take claims even at atomic=0. The empty first key stays
+        // claimed while another client appends to the candidate on the second owner.
+        Fanout run(server, {verb, "2", a, b, verb == "LMPOP" ? "LEFT" : "MIN"});
+        require(run.state->atomic_group && run.state->atomic_pop && run.state->key_count == 2,
+                "AT1 armed: pop has its own atomic group");
+        run.first(0);
+        run.one(0, [](const Task&, ScriptPhase) {});
+        require(!run.final && (run.state->group_attempt()->pop_empty.load() & 1) &&
+                    !server.shard(0).watch_write_ready(slice(a)),
+                "AT1 first owner protects the empty prefix");
+        auto& store = server.shard(1).store();
+        const auto hash = FlatStore::hash_key(slice(b));
+        const auto cut = server.atomic_snapshot();
+        require(store.atomic_script_pin(hash, slice(b)), "target intent pinned");
+        const auto late = verb == "LMPOP" ? local(server, {"RPUSH", b, "kept"}, 888)
+                                          : local(server, {"ZADD", b, "2", "kept"}, 888);
+        require(late == (verb == "LMPOP" ? ":2\r\n" : ":1\r\n") &&
+                    store.atomic_has_record(hash, slice(b)) && server.atomic_snapshot() > cut,
+                "AT1 newer version acknowledged between pop visits");
+        store.atomic_script_unpin(hash, slice(b));
+        run.run([](const Task&, ScriptPhase) {});
+        const auto reply = run.retire();
+        require(reply.find("$3\r\nold\r\n") != std::string::npos &&
+                    reply.find("kept") == std::string::npos,
+                "pop consumes the selected old element");
+        const auto remaining =
+            local(server, {verb == "LMPOP" ? "LRANGE" : "ZRANGE", b, "0", "-1"}, 999);
+        require(remaining == "*1\r\n$4\r\nkept\r\n", "AT1 pop preserves the acknowledged write");
+        std::printf("  PASS AT1 %s\n", verb.c_str());
+        return;
     } else {
         command = verb == "MSET" ? std::vector<std::string>{verb, a, "new", b, "new"}
                                  : std::vector<std::string>{verb, a, b};
@@ -77,14 +107,10 @@ void plain_scatter_check(Server& server, const std::string& verb) {
     // A transaction's retained record or a script intent forces the same plain-write branch.
     // Pin only after PREPARE so no global script guard changes the non-atomic classification.
     require(store.atomic_script_pin(hash, slice(b)), "target intent pinned");
-    const auto late = verb == "SMOVE"   ? local(server, {"SADD", b, "kept"}, 888)
-                      : verb == "ZMPOP" ? local(server, {"ZADD", b, "2", "kept"}, 888)
-                      : blind           ? local(server, {"SET", b, "kept"}, 888)
-                                        : local(server, {"RPUSH", b, "kept"}, 888);
-    require(late == (blind             ? "+OK\r\n"
-                     : verb == "LMPOP" ? ":2\r\n"
-                                       : ":1\r\n"),
-            "late write acknowledged");
+    const auto late = verb == "SMOVE" ? local(server, {"SADD", b, "kept"}, 888)
+                      : blind         ? local(server, {"SET", b, "kept"}, 888)
+                                      : local(server, {"RPUSH", b, "kept"}, 888);
+    require(late == (blind ? "+OK\r\n" : ":1\r\n"), "late write acknowledged");
     require(
         store.atomic_has_record(hash, slice(b)) && server.atomic_snapshot() > run.state->snapshot,
         "AT1 armed: acknowledged target version is newer than PREPARE");
@@ -93,14 +119,9 @@ void plain_scatter_check(Server& server, const std::string& verb) {
         require(local(server, {"SISMEMBER", b, "kept"}, 999) == ":1\r\n",
                 "AT1: SMOVE preserves the acknowledged destination write");
     } else if (!blind) {
-        const auto members = verb == "ZMPOP" ? local(server, {"ZRANGE", b, "0", "-1"}, 999)
-                                             : local(server, {"LRANGE", b, "0", "-1"}, 999);
+        const auto members = local(server, {"LRANGE", b, "0", "-1"}, 999);
         require(members.find("$4\r\nkept\r\n") != std::string::npos,
                 "AT1: phase-two RMW preserves the acknowledged write");
-        if (pop)
-            require(
-                run.state->result && run.state->result->members == std::vector<std::string>{"old"},
-                "pop consumes the selected old element");
     } else if (verb == "MSET") {
         require(local(server, {"GET", b}, 999) == "$3\r\nnew\r\n", "MSET replacement wins");
     } else {
@@ -112,10 +133,12 @@ void plain_scatter_check(Server& server, const std::string& verb) {
 }
 
 void plain_blocking_check(Server& server) {
-    for (const auto& [kind, command] :
-         {std::pair{BlockingKind::Blpop, "BLPOP"}, {BlockingKind::Brpop, "BRPOP"},
-          {BlockingKind::Blmpop, "BLMPOP"}, {BlockingKind::Bzpopmin, "BZPOPMIN"},
-          {BlockingKind::Bzpopmax, "BZPOPMAX"}, {BlockingKind::Bzmpop, "BZMPOP"}}) {
+    for (const auto& [kind, command] : {std::pair{BlockingKind::Blpop, "BLPOP"},
+                                        {BlockingKind::Brpop, "BRPOP"},
+                                        {BlockingKind::Blmpop, "BLMPOP"},
+                                        {BlockingKind::Bzpopmin, "BZPOPMIN"},
+                                        {BlockingKind::Bzpopmax, "BZPOPMAX"},
+                                        {BlockingKind::Bzmpop, "BZMPOP"}}) {
         const auto key = key_on(server, 0, ("wake-" + std::to_string(int(kind))).c_str());
         auto& shard = server.shard(0);
         auto& store = shard.store();
@@ -192,6 +215,60 @@ void plain_blocking_check(Server& server) {
     std::printf("  PASS AT2 six blocking pop kinds, atomic=%u\n", server.cfg().atomic);
 }
 
+// A read that comes alone keeps no version for itself. Until its owner gets to it, others can write
+// the key and versions can go: also one between an older one that has to stay and a newer one. The
+// read must not find less than what everybody could see when it came.
+void plain_lone_read_check(Server& server) {
+    for (unsigned i = 0; i < server.nthreads(); ++i)
+        require(server.thread(i).init_task_inbox_local_fused(), "owner inbox");
+    const auto key = key_on(server, 0, "lone-a"), other = key_on(server, 1, "lone-b");
+    auto& shard = server.shard(0);
+    const auto get = [&](const char* command, uint64_t cut) {
+        Request r({command, key});
+        r.op.shard = 0;
+        r.op.hash = FlatStore::hash_key(slice(key));
+        if (!std::strcmp(command, "MGET")) r.op.mark_local_xshard();
+        r.op.set_read_cut(cut);
+        shard.set_cached_now_ms(now_realtime_ms());
+        PlainForeignReadScope scope;
+        require(xshard_plain_prepare(server, shard, r.op, 999, scope), "read prepared");
+        r.op.spec->handler(shard, r.op);
+        xshard_plain_finish(shard, scope);
+        return r.reply();
+    };
+    const auto mset = [&](const char* value) {
+        Fanout run(server, {"MSET", key, value, other, value});
+        run.run([](const Task&, ScriptPhase) {});
+        run.retire(false);
+    };
+    require(local(server, {"SET", key, "base"}) == "+OK\r\n", "seed");
+    // Somebody's MSET has been here and is not through on the other shard, so its version has to stay.
+    Fanout open(server, {"MSET", key, "open", other, "open"});
+    open.first(0);
+    open.one(0, [](const Task&, ScriptPhase) {});
+    require(!open.final, "an open MSET");
+    for (int i = 0; i < 20; ++i) mset("one");  // a pile: the owner looks into the middle of it, too
+    const uint64_t came = server.atomic_snapshot();
+    require(get("GET", came) == "$3\r\none\r\n", "the read before anything is cleaned");
+    mset("two");
+    for (int i = 0; i < 4; ++i) xshard_cleanup_shard(server, shard, UINT32_MAX);
+    require(shard.store().atomic_live_records() == 2, "only the open version and the newest are left");
+    for (const bool beginning : {false, true}) {
+        // Another worker's read begins just then. It says first at which cut, and looks afterwards whether that one is still whole.
+        if (beginning) server.publish_atomic_read_floor(1, came + 1);
+        for (const char* command : {"GET", "MGET"}) {
+            const auto found = get(command, came);
+            require(found.find("two") != std::string::npos || found.find("one") != std::string::npos,
+                    ("a read finds less than what was there when it came: " + found).c_str());
+        }
+    }
+    server.publish_atomic_read_floor(1, UINT64_MAX);
+    open.run([](const Task&, ScriptPhase) {});
+    open.retire(false);
+    require(tidy(server), "nothing is left");
+    std::printf("  PASS a read that comes alone, atomic=%u\n", server.cfg().atomic);
+}
+
 void atomic_plain_checks(Server& server, const std::string& name) {
     const bool all = name == "plain_0" || name == "plain_1";
     const auto selection = all ? std::string{} : name.substr(6, name.size() - 8);
@@ -200,7 +277,13 @@ void atomic_plain_checks(Server& server, const std::string& name) {
         plain_blocking_check(server);
         ran = true;
     }
+    if (server.cfg().atomic && (all || selection == "lone")) {
+        plain_lone_read_check(server);
+        ran = true;
+    }
     if (server.cfg().atomic == 0) {
+        for (unsigned i = 0; i < server.nthreads(); ++i)
+            require(server.thread(i).init_task_inbox_local_fused(), "pop owner inbox");
         for (const char* verb :
              {"SMOVE", "LMOVE", "RPOPLPUSH", "LMPOP", "ZMPOP", "MSET", "DEL", "UNLINK"})
             if (all || selection == verb) {

@@ -5,10 +5,9 @@ Owns one loopback server at a time; requires an explicit binary, CPU set, port a
 output directory under build/. Run the caller on the desired client CPUs. Example:
   taskset -c 124-127 python3 tests/busyrecv.py --binary build/busyrecv/tomokv \
     --cores 120 --mode 1s --port 23010 --output build/busyrecv/live-1s
-For 2s use at least three cores and --ratio 2:2 (four cores). Both executor-run
-and IO-front EVAL/FCALL are checked; front cases place the killer on the script's
-IO thread and declare keys on distinct executors. A BUSY reply, receive counters
-and the busy-pass counter are mandatory witnesses, never reasons to skip a case.
+The killer and witness share the script's worker. Cold and primed connections
+both use the multishot ring. The half-close must reach a receive terminal.
+busyrecv-unit also injects terminal completions before the kill is received.
 No gate rows are registered here. Rates are not performance measurements.
 """
 
@@ -90,15 +89,15 @@ class Conn:
         self.close()
 
 
-def info(port):
-    with Conn(port) as c:
-        text = c.call('INFO', 'ALL').decode()
+def info(c):
+    text = c.call('INFO', 'ALL').decode()
     return dict(line.split(':', 1) for line in text.splitlines()
                 if line and not line.startswith('#') and ':' in line)
 
 
-def count(snapshot, suffix):
-    return int(snapshot['net_io_recv_' + suffix])
+def received(snapshot, tid):
+    row = snapshot[f'recv_multishot_thread_{tid}']
+    return {k: int(v) for k, v in (item.split('=') for item in row.split(','))}
 
 
 def free_port(port):
@@ -119,11 +118,7 @@ class Server:
                 '--port', str(args.port), '--dir', str(data_dir), '--save', '',
                 '--appendonly', 'no', '--protected-mode', 'no', '--net-io', 'uring',
                 '--thread-mode', args.mode, '--shards', '16', '--databases', str(args.databases),
-                '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0',
-                '--enable-debug-command', 'yes']
-        argv += ['--uring-recv-ring', str(args.uring_recv_ring), '--pass-requests', str(args.pass_requests)]
-        if args.mode == '2s':
-            argv += ['--ratio', args.ratio]
+                '--key-lb', '0', '--client-lb', '0', '--enable-debug-command', 'yes']
         argv += args.extra  # recvstall: engine flags such as --strict-order 1
         (self.directory / 'argv.json').write_text(json.dumps(argv) + '\n')
         self.log = (self.directory / 'server.log').open('w')
@@ -142,10 +137,12 @@ class Server:
             except (OSError, EOFError):
                 require(time.monotonic() < deadline, 'server did not boot')
                 time.sleep(0.05)
-        snapshot = info(self.args.port)
-        require(snapshot['net_io'] == 'uring', 'unexpected engine fallback')
-        require(count(snapshot, 'multishot_threads') > 0, 'multishot receive is unavailable')
         with Conn(self.args.port) as c:
+            snapshot = info(c)
+            require(snapshot['net_io'] == 'uring', 'unexpected engine fallback')
+            require(int(snapshot['net_io_recv_multishot_threads']) > 0, 'multishot receive is unavailable')
+            require(not any(k.startswith('net_io_recv_adaptive_') for k in snapshot),
+                    'retired adaptive receive counters returned')
             require(c.call('CONFIG', 'SET', 'lua-time-limit', 10) == b'OK', 'set Lua limit')
             require(c.call('FUNCTION', 'LOAD', 'REPLACE', LIBRARY) == b'busyrecv', 'load function')
 
@@ -217,15 +214,14 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
             tid = script.call('DEBUG', 'IO-THREAD')
             killer = same_io(args.port, tid, stack)
             witness = same_io(args.port, tid, stack)
-            before_prime = info(args.port)
+            # Sample the same worker on a persistent connection. Opening and
+            # closing INFO clients here could supply a false terminal.
             if receive == 'primed':
                 value = b'p' * 65536
                 for _ in range(2):
-                    require(killer.call('ECHO', value) == value, 'single-shot priming echo')
-            before = info(args.port)
-            if receive == 'primed':
-                require(count(before, 'adaptive_single_recvs') >
-                        count(before_prime, 'adaptive_single_recvs'), 'single-shot never primed')
+                    require(killer.call('ECHO', value) == value, 'priming echo')
+            before = info(witness)
+            initial = received(before, tid)
             body = ('EVAL', SPIN, len(keys), *keys) if kind == 'eval' else (
                 'FCALL', 'busyrecv_spin', len(keys), *keys)
             script.send(*body)
@@ -234,7 +230,7 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                 require(time.monotonic() < deadline, 'Lua busy window never opened')
                 time.sleep(0.005)
             # This exact connection receives the large command only AFTER the BUSY witness.
-            require(busy_reply(killer, 'ECHO', b'x' * (16384 if receive in ('adapt', 'multishot') else 1)),
+            require(busy_reply(killer, 'ECHO', b'x' * (16384 if receive == 'multishot' else 1)),
                     'killer did not receive BUSY')
             control = ('SHUTDOWN', 'NOSAVE') if shutdown else (
                 'SCRIPT' if kind == 'eval' else 'FUNCTION', 'KILL')
@@ -250,23 +246,7 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                            if line.startswith('shutdown_report ')]
                 require(len(reports) == 1, 'missing shutdown receive witnesses')
                 threads = json.loads(reports[0].split(' ', 1)[1])['threads']
-                deltas = {}
-                for group, field, suffix in (
-                        ('recv_adaptive', 'to_single', 'adaptive_to_single'),
-                        ('recv_adaptive', 'single_recvs', 'adaptive_single_recvs'),
-                        ('recv_multishot', 'cancels', 'multishot_cancels'),
-                        ('recv_multishot', 'completions', 'multishot_completions')):
-                    deltas[suffix] = sum(t[group][field] for t in threads if group in t) - count(before, suffix)
-                result['counters'] = deltas
-                if receive == 'adapt':
-                    require(deltas['adaptive_to_single'] > 0 and deltas['multishot_cancels'] > 0,
-                            'shutdown never exercised adaptive cancellation')
-                elif receive == 'primed':
-                    require(deltas['adaptive_single_recvs'] >= 2,
-                            'BUSY and SHUTDOWN did not both use single-shot')
-                else:
-                    require(deltas['multishot_completions'] > 0 and deltas['adaptive_to_single'] == 0,
-                            'busy shutdown did not use always-multishot')
+                final = next(t['recv_multishot'] for t in threads if t['tid'] == tid)
             else:
                 require(killer.read() == b'OK', 'KILL reply')
                 try:
@@ -284,24 +264,16 @@ def exercise(args, kind, receive, front=False, shutdown=False, half_close=False)
                         raise AssertionError('half-closed killer never drained to EOF')
                 else:
                     require(killer.call('PING') == b'PONG', 'killer connection lost alignment')
-                after = info(args.port)
-                result['counters'] = {k: int(after[k]) - int(before[k]) for k in before
-                                      if k.startswith('net_io_recv_') or k == 'script_busy_passes'}
-                if receive == 'adapt':
-                    require(count(after, 'adaptive_to_single') > count(before, 'adaptive_to_single'),
-                            'adaptive switch never happened')
-                    require(count(after, 'multishot_cancels') > count(before, 'multishot_cancels'),
-                            'multishot cancellation never happened')
-                if receive == 'multishot':
-                    require(count(after, 'multishot_completions') > count(before, 'multishot_completions'),
-                            'no multishot input during busy service')
-                    require(count(after, 'adaptive_to_single') == 0, 'always-multishot switched')
-                else:
-                    require(count(after, 'adaptive_single_recvs') > count(before, 'adaptive_single_recvs'),
-                            'no single-shot receive after switching')
-                if args.mode == '1s' or front:
-                    require(int(after['script_busy_passes']) > int(before['script_busy_passes']),
-                            'script did not enter the restricted IO service')
+                after = info(witness)
+                final = received(after, tid)
+                require(int(after['script_busy_passes']) > int(before['script_busy_passes']),
+                        'script did not enter the restricted IO service')
+            deltas = {k: final[k] - initial[k] for k in ('completions', 'bytes', 'ends')}
+            result['counters'] = deltas
+            require(deltas['completions'] > 0 and deltas['bytes'] > 0,
+                    'no multishot input on the busy worker')
+            if half_close:
+                require(deltas['ends'] > 0, 'half-close never ended a multishot receive')
             result.update(status='PASS', control_seconds=time.monotonic() - started,
                           busy_observed=True, io_thread=tid)
     except BaseException as error:
@@ -326,18 +298,11 @@ def main():
     parser.add_argument('--cores', required=True)
     parser.add_argument('--data-dir', '--scratch', dest='data_dir', type=Path,
                         help='optional server data directory inside this worktree (default: output directory)')
-    # This regression's adaptive/primed witnesses exercise the explicit legacy arm.
-    # The product defaults are -1; select both -1 with --receive multishot to cover them.
-    parser.add_argument('--uring-recv-ring', type=int, default=0,
-                        help='explicit receive policy (default: 0, legacy regression arm)')
-    parser.add_argument('--pass-requests', type=int, default=0,
-                        help='explicit pass policy (default: 0, legacy regression arm)')
-    parser.add_argument('--mode', choices=('1s', '2s'), required=True)
-    parser.add_argument('--ratio', default='2:2')
+    parser.add_argument('--mode', choices=('1s',), required=True)
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--databases', type=int, choices=(1, 16), default=1)
-    parser.add_argument('--receive', nargs='+', choices=('adapt', 'primed', 'multishot'), default=['adapt', 'primed'])
+    parser.add_argument('--receive', nargs='+', choices=('primed', 'multishot'), default=['multishot', 'primed'])
     parser.add_argument('--kinds', nargs='+', choices=('eval', 'fcall'), default=['eval', 'fcall'])
     parser.add_argument('--kill-only', action='store_true', help='omit shutdown and half-close cases')
     parser.add_argument('--skip-shutdown', action='store_true',
@@ -347,8 +312,6 @@ def main():
     if args.data_dir:
         args.data_dir = args.data_dir.resolve()
         require(args.data_dir.is_relative_to(ROOT), 'server data must be inside this worktree')
-    require(not args.uring_recv_ring or args.receive == ['multishot'],
-            'always-multishot needs --receive multishot; adaptive witnesses are inapplicable')
     args.binary = args.binary.resolve()
     args.output = args.output.resolve()
     require(args.binary.is_file(), 'missing binary')
@@ -360,7 +323,7 @@ def main():
         raise KeyboardInterrupt('termination requested')
     signal.signal(signal.SIGTERM, interrupted)
     results = []
-    for front in ([False, True] if args.mode == '2s' else [False]):
+    for front in ([False]):
         for kind in args.kinds:
             for receive in args.receive:
                 cases = [(False, False)] if args.kill_only else [(False, False), (False, True), (True, False)]

@@ -10,13 +10,11 @@ import perfex_checks as check
 
 def inventory():
     names = []
-    for ns in ('tomo', 'tomo_db0'):
-        names.append(f'{ns}::ExLoopT<false>::run()')
+    for ns in ('tomo', 'tomo_db0', 'tomo_strict', 'tomo_strict_db0'):
         for name in ('run_loop', 'r7_run_loop'):
-            for unix in ('false', 'true'):
-                for tls in ('false', 'true'):
-                    for ep in ('false', 'true'):
-                        names.append(f'void {ns}::IoLoop::{name}<{unix}, {tls}, {ep}, true>()')
+            for tls in ('false', 'true'):
+                for ep in ('false', 'true'):
+                    names.append(f'void {ns}::IoLoop::{name}<true, {tls}, {ep}, true>()')
     return [(n * 16, 16, name) for n, name in enumerate(names)]
 
 
@@ -24,9 +22,14 @@ class ClockControls(unittest.TestCase):
     def test_inventory_fails_closed(self):
         rows = inventory()
         with patch.object(check, 'symbols', return_value=rows):
-            self.assertEqual(len(check.clock_inventory('unused')), 34)
-        for bad in (rows[1:], rows[:-1], rows + [rows[0]],
-                    rows + [(999, 16, 'tomo::ExLoopT<true>::run()')]):
+            self.assertEqual(len(check.clock_inventory('unused')), 32)
+        for i, (_, _, name) in enumerate(rows):
+            with self.subTest(missing=name), patch.object(check, 'symbols', return_value=rows[:i] + rows[i+1:]):
+                with self.assertRaisesRegex(AssertionError, 'inventory changed'):
+                    check.clock_inventory('unused')
+        wrong = rows[0][2].replace('<true,', '<false,')
+        for bad in ([(0, 16, wrong)] + rows[1:], rows + [rows[0]],
+                    rows + [(999, 16, 'tomo::ExLoop::run()')]):
             with self.subTest(inventory=bad), patch.object(check, 'symbols', return_value=bad):
                 with self.assertRaisesRegex(AssertionError, 'inventory changed'):
                     check.clock_inventory('unused')
@@ -101,11 +104,11 @@ class BatchControls(unittest.TestCase):
         rows = []
         for ns in ('tomo', 'tomo_db0'):
             for prefix in ('', 'r7_'):
-                for fused in (('false', 'true') if not prefix else ('true',)):
+                for fused in ('true',):
                     rows.append((len(rows) * 16, 16,
-                        f'unsigned int {ns}::ExLoopT<{fused}>::{prefix}drain_tasks<32u, false>(bool)'))
+                        f'unsigned int {ns}::ExLoop::{prefix}drain_tasks<32u, false>(bool)'))
                 rows.append((len(rows) * 16, 16,
-                    f'unsigned int {ns}::ExLoopT<true>::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)'))
+                    f'unsigned int {ns}::ExLoop::{prefix}drain_tasks_read_local_interleaved<false>(bool, bool&)'))
         with patch.object(check, 'instructions', return_value=[(0, 'ret', '')]), contextlib.redirect_stdout(io.StringIO()):
             with patch.object(check, 'symbols', return_value=rows):
                 check.batch_check('unused')

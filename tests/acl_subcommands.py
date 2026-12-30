@@ -49,8 +49,7 @@ def run(a):
             commands = target.cmd('COMMAND')
             children = [child for row in commands for child in row[9]]
             reference_names = {row[0] for row in oracle.cmd('COMMAND')}
-            # FLIP is TomoKV-specific: it has no Redis command-permission oracle.
-            assert {row[0] for row in commands if row[0] not in reference_names} == {b'flip'}
+            assert {row[0] for row in commands if row[0] not in reference_names} == set()
             leaves = [row for row in commands if not row[9] and row[0] in reference_names] + children
             cases += [(('+' + child[0].decode()),) for child in children]
             cases += [('+@all', '-' + child[0].decode()) for child in children]

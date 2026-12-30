@@ -78,7 +78,7 @@ def write_window(host, port, ctl, setup, frames, expected, inflight):
             held = d.get("read_local_fallback_inflight_write", 0)
             # Read-order fix 72884f6066 (rlorder F2): reads the fence sends to the owner are
             # also read_local_fallbacks; they are not the "other fallback" this check rejects.
-            other = d.get("read_local_fallbacks", 0) - d.get("read_local_fallback_order_fence", 0)
+            other = d.get("read_local_fallbacks", 0)
             if held >= inflight or other != held:
                 return d, replies
             # The owner can finish before the parser reaches a younger GET.
@@ -172,6 +172,8 @@ def deletes(host, port):
     try:
         expect(_lib.info(ctl, "server")["read_local"], "1", "armed server")
         fence_keys = _lib.info(ctl, "stats")
+        for key in FENCE_COUNTERS:
+            expect(key in fence_keys, False, "retired " + key)
         ctl.must("CONFIG", "SET", "notify-keyspace-events", "")
         ctl.must("SET", "rlfix:arm", "armed")
         # Read keys must avoid the write shards: a concurrent owner deletion can
@@ -187,7 +189,8 @@ def deletes(host, port):
         for key in keys:
             ctl.must("SET", key, key)
         for command in ("DEL", "UNLINK", "dEl", "uNlInK"):
-            for broad in (False, True):
+            # A delete over two shards has no reads beside it: they wait for it and then run locally.
+            for broad in (False,):
                 write = (command, a, b) if broad else (command, a)
                 frames = [("GET", key) for key in keys[:3]]
                 frames += [write, ("GET", keys[3]), ("GET", a)]
@@ -200,16 +203,13 @@ def deletes(host, port):
                 # an independent connection's eventual view of the deletion.
                 # A precise deletion preserves all four disjoint local reads.
                 # Broad multi-key deletion still has the existing conservative conflict.
-                fence = d.get(FENCE_COUNTERS[0], 0)
-                expect(fence, 0, "retired connection-wide fence")
-                expect(d.get(FENCE_COUNTERS[1], 0), 0, "retired fence opens")
                 if not broad:
                     expect(d.get("read_local_hits", 0), 4, "four disjoint local reads")
                     expect(d.get("read_local_keyspace_hits", 0), 4, "four local hits")
                 counted(d, {**({"read_local_hits": 0,
                                 "read_local_keyspace_hits": 0} if broad else {}),
                             "read_local_keyspace_misses": 0,
-                            "read_local_fallbacks": 5 if broad else 1 + fence,
+                            "read_local_fallbacks": 5 if broad else 1,
                             "read_local_fallback_inflight_write": 5 if broad else 1,
                             "read_local_write_ring_records": 0 if broad else 1,
                             "keyspace_hits": 4, "keyspace_misses": 1})

@@ -1,16 +1,12 @@
 // eviction.h — maxmemory policy names shared by boot/config parsing and the owner-local store.
 // Header-only conversions own no policy state. Parsing accepts case-insensitive names and leaves
-// the output unchanged on failure. kLruClockShift sets 256-second buckets; executor/fused loops
-// mask the shifted time to the five-bit clock passed to FlatStore.
+// the output unchanged on failure.
 #pragma once
 
 #include <cstdint>
 #include <string_view>
 
 namespace tomo {
-
-// Fixed five-bit LRU clock: 256-second buckets, wrapping after 8192 seconds.
-inline constexpr uint32_t kLruClockShift = 8;
 
 enum class MaxmemoryPolicy : uint8_t {
     NoEviction,
@@ -88,4 +84,7 @@ inline constexpr bool maxmemory_policy_is_volatile(MaxmemoryPolicy policy) {
            policy == MaxmemoryPolicy::VolatileLfu || policy == MaxmemoryPolicy::VolatileTtl;
 }
 
+inline constexpr uint8_t local_touch_policy(MaxmemoryPolicy p) {
+    return maxmemory_policy_is_lru(p) ? 1 : maxmemory_policy_is_lfu(p) ? 2 : 0;
+}
 }  // namespace tomo

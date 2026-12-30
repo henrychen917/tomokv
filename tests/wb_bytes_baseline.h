@@ -17,11 +17,9 @@ bool multi_wb_prefix_hold(Client&);
 }
 #endif
 namespace tomo::wb_original {
-// Small-pipeline cutoff; this policy constant is independent of batch and reply sizes. Its
-// selection evidence is recorded in `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:docs/decisions/readability-a7.md`.
+// Small-pipeline cutoff; this policy constant is independent of batch and reply sizes.
 inline constexpr unsigned /* TOMO_TOOL_BIND kSmallPipe */ kSmallPipe = 16;
-// Maximum counted visits before a small pipeline falls back to the half-prefix rule. Its
-// selection evidence is recorded in `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:docs/decisions/readability-a7.md`.
+// Maximum counted visits before a small pipeline falls back to the half-prefix rule.
 inline constexpr unsigned /* TOMO_TOOL_BIND kCompleteVisits */ kCompleteVisits = 3;
 // Copied into IoLoop padding during init; no allocation or per-visit configuration lookup.
 struct Settings {
@@ -67,7 +65,7 @@ struct IdleWindow {
 inline constexpr std::ratio<1, 2> kPolicyFraction{};
 
 // Cold artifact selector: only the default 0/1 policy, no detector/probe bits.
-// `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:tools/archive/tools/wbland_artifacts.py` patches this immediate for the frozen pol0 arm.
+// The control patches this immediate for the frozen pol0 arm.
 __attribute__((noinline, noclone)) inline int default_policy() {
     int policy;
     asm volatile("mov $1, %0" : "=a"(policy));

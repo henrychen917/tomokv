@@ -222,9 +222,35 @@ def split_build_view(source):
     return Source(text, getattr(source, 'aliases', None))
 
 
-def read(path):
+# Resolve only K0's named selectors, never arbitrary C++ conditional arms.
+# Keep the legacy logical source view for fixtures that patch a copied parent.
+SITE = re.compile(r'^#define (TOMO_V13_\w+)\n#include "((?:(?:cc|h|inc|\.\.)/)?v13_\w+\.inc)"\n#undef \1\n', re.M)
+BRANCH = re.compile(r'^#(?:if|elif) defined\((TOMO_V13_\w+)\)\n', re.M)
+
+
+def expand_sites(path, text, active=(), *, origins=None):
+    if origins is not None:
+        origins.add(path.resolve())
+
+    def include(match):
+        key, name = match.groups()
+        if key in active:
+            raise ValueError(f'{path}: recursive inclusion site {key}')
+        child = path.parent / name
+        content = child.read_text()
+        tail = f'#else\n#error "Missing inclusion site for {child.name}"\n#endif\n'
+        if not content.endswith(tail):
+            raise ValueError(f'{child}: missing selector terminator')
+        parts = BRANCH.split(content.removesuffix(tail))
+        if parts[1::2].count(key) != 1:
+            raise ValueError(f'{child}: missing or duplicate inclusion site {key}')
+        return expand_sites(child, parts[parts.index(key) + 1], active + (key,), origins=origins)
+    return SITE.sub(include, text)
+
+
+def read(path, *, origins=None):
     path = Path(path)
-    text = path.read_text()
+    text = expand_sites(path, path.read_text(), origins=origins)
     manifest = Path(__file__).with_name('source_anchors.json')
     if manifest.exists():
         for suffix, markers in json.loads(manifest.read_text()).items():
@@ -235,6 +261,27 @@ def read(path):
     root = next((parent for parent in path.resolve().parents
                  if (parent / 'src').is_dir()), None)
     return Source(text, source_aliases(root) if root else None)
+
+
+def physical_anchor(path, anchor, count=1):
+    """Verify the logical match and locate its unique editable source file.
+
+    A copied parent must keep its selectors. Flattening them duplicates the
+    assertion sites and moves R7 markers away from their physical bindings.
+    """
+    origins = set()
+    logical = read(path, origins=origins)
+    hits = logical.count(anchor)
+    if hits != count:
+        raise ValueError(f'{path}: expected {count} anchors, found {hits}: {anchor[:80]}')
+    matches = []
+    for file in origins:
+        source = Source(file.read_text(), logical.aliases)
+        if source.count(anchor):
+            matches.append((file, source))
+    if len(matches) != 1 or matches[0][1].count(anchor) != count:
+        raise ValueError(f'{path}: no unique physical source for anchor {anchor[:80]}')
+    return matches[0]
 
 
 def function_span(source, name):
@@ -367,10 +414,119 @@ def rename_symbol(name, aliases):
     return ''.join(parts)
 
 
+@lru_cache(maxsize=8)
+def extracted_assertion_scopes(root):
+    """Recover scopes lost by scanning a parent or extracted .inc on its own.
+
+    Use the same assertion parser on the parent with K0 includes expanded.
+    Join on the stable assertion id. Never guess a class from a filename.
+    """
+    fragments = list((root / 'src').rglob('v13_*.inc'))
+    if not fragments:
+        return {}
+    import assert_map
+
+    @dataclass
+    class Parent:
+        path: Path
+
+        def relative_to(self, base):
+            return self.path.relative_to(base)
+
+        def read_text(self):
+            return expand_sites(self.path, self.path.read_text())
+
+    # The selector can contain a scope boundary while its assertion remains
+    # in the parent (e.g. multi.inc). Join both physical origins by stable ID.
+    parents = [path for path in assert_map.production_paths(root)
+               if not path.name.startswith('v13_') and SITE.search(path.read_text())]
+    physical = {}
+    for path in fragments + parents:
+        if 'TOMO_ASSERT' not in path.read_text():
+            continue
+        for site in assert_map.scan_file(path, root):
+            if site.id in physical:
+                raise ValueError(f'duplicate extracted assertion {site.id}')
+            physical[site.id] = site.function
+    names = {}
+    for path in parents:
+        for site in assert_map.scan_file(Parent(path), root):
+            if site.id not in physical:
+                continue
+            bare = physical.pop(site.id)
+            if site.function != bare and not site.function.endswith('::' + bare):
+                raise ValueError(f'inconsistent function for assertion {site.id}')
+            if names.setdefault(bare, site.function) != site.function:
+                raise ValueError(f'ambiguous extracted assertion scope for {bare}')
+    if physical:
+        raise ValueError(f'unresolved extracted assertion scopes: {physical}')
+    return names
+
+
 def canonical_symbol(name, root=None):
-    return rename_symbol(name, source_aliases(root or Path(__file__).resolve().parents[1]))
+    root = root or Path(__file__).resolve().parents[1]
+    if not name.startswith('_Z') and all(part.isidentifier() for part in name.split('::')):
+        name = extracted_assertion_scopes(root).get(name, name)
+    return rename_symbol(name, source_aliases(root))
 
 
 def actual_symbol(name):
     aliases = source_aliases(Path(__file__).resolve().parents[1])
     return rename_symbol(name, {stable: current for current, stable in aliases.items()})
+
+def class_span(source, name):
+    """Bounds including the closing semicolon of one named class definition."""
+    matches = Source(source).spans('class ' + name + ' {')
+    if len(matches) != 1:
+        raise ValueError(f'{name}: expected one class definition')
+    start, opening = matches[0]
+    depth = 1
+    for token in lex(str(source)):
+        if token.start < opening:
+            continue
+        if not depth:
+            if token.text == ';':
+                return start, token.end
+            break
+        depth += (token.text == '{') - (token.text == '}')
+    raise ValueError(f'incomplete class definition: {name}')
+
+
+def continuations(text):
+    """Return the original expressions guarded by K0 continuation adapters.
+
+    For the legacy source controls only. R7 emission and event verification
+    always see the calls. Use token offsets so a comma in a nested call,
+    a template argument or a literal cannot truncate the continuation.
+    """
+    if not re.search(r'\bV13_\w+\(', text):
+        return text
+    words = lex(text)
+    out = []
+    start = i = 0
+    while i + 1 < len(words):
+        token = words[i]
+        if not token.text.startswith('V13_') or words[i+1].text != '(':
+            i += 1
+            continue
+        out.append(text[start:token.start])
+        depth, body, commas = 1, None, 0
+        i += 2
+        while depth and i < len(words):
+            word = words[i].text
+            if word == ',' and depth == 1:
+                commas += 1
+                if commas == 2:
+                    body = i + 1
+            depth += (word == '(') - (word == ')')
+            i += 1
+        if depth or body is None or body >= i-1:
+            raise ValueError(f'incomplete adapter {token.text}')
+        out.append(continuations(text[words[body].start:words[i-1].start]))
+        start = words[i-1].end
+    return Source(''.join(out) + text[start:], getattr(text, 'aliases', None))
+
+
+def original(path):
+    """Source view for a fixture mutating the guarded action, not the adapter."""
+    return continuations(read(path))

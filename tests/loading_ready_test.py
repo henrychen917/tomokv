@@ -2,7 +2,7 @@
 """Serverless readiness controls; today's TomoKV never sends LOADING.
 
 The original eight GT13 cases retain mocked LOADING peers to lock compatibility.
-The additional controls cover mainline PONG, a single deadline, and strict errors.
+The additional controls cover immediate PONG, a single deadline, and strict errors.
 No server, listener, or socket is started.
 """
 import errno
@@ -94,20 +94,20 @@ class Readiness(unittest.TestCase):
                 _lib.wait_ready('127.0.0.1', 1, process=proc)
 
     def test_dead_child_preserves_owned_log_diagnostic(self):
-        from feature_gate import FUSED_FLIP_REFUSAL
+        from feature_gate import REFUSAL
         proc = Mock(pid=123)
         proc.poll.return_value = 1
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'server.log'
-            for diagnostic in (FUSED_FLIP_REFUSAL, 'unrelated boot failure'):
+            for diagnostic in (REFUSAL[0], 'unrelated boot failure'):
                 log.write_text(diagnostic + '\n')
                 with patch.object(_lib, 'Conn') as connect:
                     with self.assertRaises(RuntimeError) as caught:
                         _lib.wait_ready('127.0.0.1', 1, process=proc, log_path=log)
                 self.assertIn('status 1', str(caught.exception))
                 self.assertIn(diagnostic, str(caught.exception))
-                self.assertEqual(FUSED_FLIP_REFUSAL in str(caught.exception),
-                                 diagnostic == FUSED_FLIP_REFUSAL)
+                self.assertEqual(REFUSAL[0] in str(caught.exception),
+                                 diagnostic == REFUSAL[0])
                 connect.assert_not_called()
 
     def test_public_reader_accepts_wire_fake_without_private_transport(self):
@@ -121,7 +121,7 @@ class Readiness(unittest.TestCase):
 class DeadlineAndIdentity(unittest.TestCase):
     conn = Readiness.conn
 
-    def test_mainline_pong_needs_no_loading_phase(self):
+    def test_immediate_pong_needs_no_loading_phase(self):
         peer = self.conn(b'PONG')
         with patch.object(_lib, 'Conn', return_value=peer):
             self.assertIs(_lib.wait_ready('127.0.0.1', 1), peer)
@@ -152,7 +152,7 @@ class DeadlineAndIdentity(unittest.TestCase):
                 connect.assert_called_once()
                 peer.close.assert_called_once()
 
-    def test_connection_refusal_then_mainline_pong(self):
+    def test_connection_refusal_then_immediate_pong(self):
         ready = self.conn(b'PONG')
         with patch.object(_lib, 'Conn', side_effect=[ConnectionRefusedError(), ready]):
             self.assertIs(_lib.wait_ready('127.0.0.1', 1, timeout=1), ready)

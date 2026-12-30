@@ -13,27 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--case',required=True,choices=('broad','observe','multidb','migration','flip'))
+    p.add_argument('--case',required=True,choices=('broad','observe','multidb','migration'))
     p.add_argument('--binary',required=True);p.add_argument('--output',required=True)
     p.add_argument('--port',type=int,required=True);p.add_argument('--cores',default='0-7')
     p.add_argument('--client-cores',default='8-15');p.add_argument('--smoke',action='store_true')
     p.add_argument('--keep-going',action='store_true',help='retain failures and boot each remaining independent cell')
     a=p.parse_args();out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
     configs=[dict(engine=net,atomic=at,reorder=ro,strict=so)
-             for net in ('epoll','uring') for at in (0,1) for ro in ((0,) if a.case=='flip' else (0,1))
+             for net in ('epoll','uring') for at in (0,1) for ro in (0,1)
              for so in (0,1) if not (so and not at)]
-    if a.case == 'flip':
-        # FLIP is split mode only and the strict engine is fused-only (strict6single): a strict
-        # FLIP cell is not a valid mode, as a1ebf5e74e found for broad. 504a9967e1 already refused
-        # these boots ('tomokv-strict requires --thread-mode 1s'; docs/splitout baseline-rl12-flip);
-        # the refusal is asserted by the broad case and by strict_order_lane's 2s configurations.
-        configs = [cfg for cfg in configs if not cfg['strict']]
     if a.case == 'broad':
-        # The strict executable is fused-only: strict 2s is not a valid mode. Its boot
-        # refusal is asserted below with the other unsupported 2s settings.
         configs = [dict(**cfg, mode=mode, read_local=local, databases=db)
-                   for cfg in configs for mode, local in (('1s', 0), ('1s', 1), ('2s', 0))
-                   for db in (1, 16) if not (mode == '2s' and (cfg['reorder'] or cfg['strict']))]
+                   for cfg in configs for mode, local in (('1s', 0), ('1s', 1))
+                   for db in (1, 16)]
     if a.smoke: configs=[dict(engine='epoll',atomic=1,reorder=0,strict=so) for so in (0,1)]
     rows=[]
     for cfg in configs:
@@ -43,8 +35,8 @@ def main():
         extra=['--strict-order',str(cfg['strict']),'--databases',str(cfg.get('databases', 16 if a.case=='multidb' else 1))]
         if a.case=='migration':extra += ['--key-lb','1']
         boot_cfg={k:v for k,v in cfg.items() if k not in ('strict', 'databases')}
-        boot_cfg.setdefault('mode', '2s' if a.case=='flip' else '1s')
-        boot_cfg.setdefault('read_local', 0 if a.case=='flip' else 1)
+        boot_cfg.setdefault('mode', '1s')
+        boot_cfg.setdefault('read_local', 1)
         attempts=3 if a.case=='migration' else 1
         for attempt in range(1,attempts+1):
             trial=out/(name if attempt==1 else name+'-rearm-'+str(attempt));trial.mkdir(exist_ok=True)
@@ -73,15 +65,13 @@ def main():
                 if not a.keep_going:return 1
                 break
     if a.case == 'broad' and not a.smoke:
-        for flag, message, extra in [('--read-local', '--read-local 1 requires --thread-mode 1s', []),
-                                     ('--reorder', '--reorder 1 requires --thread-mode 1s', []),
-                                     # splitout: strict boots stay on tomokv, which has no split mode.
-                                     ('--strict-order', '--thread-mode 2s is unavailable: tomokv is '
-                                      'fused (1s) only', ['--atomic', '1'])]:
+        for flag in ('--read-local', '--reorder', '--strict-order'):
+            message = '--thread-mode wants 1s or fused'
+            extra = ['--atomic', '1']
             name = 'unsupported-2s-' + flag[2:]
             trial = out/name; trial.mkdir(exist_ok=True)
             cmd = ['taskset', '-c', a.cores, a.binary, '--port', str(a.port),
-                   '--thread-mode', '2s', '--shards', '16', '--ratio', '6:2', flag, '1', *extra]
+                   '--thread-mode', '2s', '--shards', '16', flag, '1', *extra]
             with (trial/'refusal.log').open('w') as log:
                 proc = subprocess.Popen(cmd, cwd=trial, env={**os.environ, 'LC_ALL':'C'},
                                         stdout=log, stderr=subprocess.STDOUT)

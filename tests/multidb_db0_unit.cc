@@ -18,7 +18,7 @@ void multidb_db0_probeadapter_checks() { probeadapter::states(0); }
 void multidb_db0_unit() {
     multidb_db0_probeadapter_checks();
     static_assert(kSingleDatabase && sizeof(KeyIdentity) == 4);
-    static_assert(sizeof(Slice) == 16 && sizeof(Op) == 384 && sizeof(Client) == 1984);
+    static_assert(sizeof(Slice) == 16 && sizeof(Op) == 384 && sizeof(Client) == 2048);
     static_assert(sizeof(ThreadCtx) == 1408 && sizeof(Shard) == 1440 && sizeof(FlatStore) == 944);
     static_assert(sizeof(Rob<64>) == 192 && sizeof(AtomicEntry) == 144 && sizeof(Config) == 624);
     require(Config{}.databases == 16,
@@ -48,7 +48,7 @@ void multidb_db0_unit() {
                        &cache.blocks});
         }
         for (unsigned length : {0, 1, 24, 254, 255, 256, 4096}) {
-            const std::string key(length, '\0'), value(128, 'v');
+            const std::string key(length, '\0'), value(2 * kEmbedMaxDefault, 'v');
             for (const std::string verb : {"SET", "GET"}) {
                 std::vector<std::string> args{verb, key};
                 if (verb == "SET") args.push_back(value);
@@ -65,7 +65,9 @@ void multidb_db0_unit() {
                 op.mark_no_borrow();
                 op.spec->handler(shard, op);
                 require(std::string(op.reply.data(), op.reply.size()) ==
-                            (verb == "SET" ? "+OK\r\n" : "$128\r\n" + value + "\r\n"),
+                            (verb == "SET"
+                                 ? "+OK\r\n"
+                                 : "$" + std::to_string(value.size()) + "\r\n" + value + "\r\n"),
                         "exact reply");
             }
             Slice name(key.data(), key.size());
@@ -73,9 +75,12 @@ void multidb_db0_unit() {
             auto* object = shard.store().find(hash, name);
             require(object && object->key().key_eq(name) && object->key_namespace() == 0,
                     "legacy key decoder");
-            require(kvobj_request_size(object) ==
-                        sizeof(KvObj) + length + value.size() + (length >= 255 ? 4 : 0),
-                    "legacy allocation geometry");
+            // No boot prices in this fixture. The header ends in a pointer
+            // and the nonempty payload has a separate allocation.
+            const size_t request = sizeof(KvObj) + length + (length >= 255 ? 4 : 0) + sizeof(void*);
+            require(object->encoding() == Enc::Extern && kvobj_request_size(object) == request &&
+                        kvobj_size(object) == good_size(request) + good_size(value.size()),
+                    "unpriced DB0 header and payload geometry");
             if (armed) {
                 const auto probe = probeadapter::probe(shard.store(), hash, name, "db0 identity");
                 require(

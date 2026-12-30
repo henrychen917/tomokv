@@ -68,7 +68,7 @@ def watch_effects(admin):
 
 def prebuilt_watch_effects(admin, target):
     """WATCH must select the notifying form of a remote prebuilt SET."""
-    from rel11_encoding import WATCH_ENCODINGS, embed_state
+    from rel11_encoding import WATCH_ENCODINGS, embed_state, encoding as layout
     assert admin.must("SELECT", 0) == b"OK"
     if target:
         key, sibling, shard = same_shard_pair(admin, "wave7:prebuilt")
@@ -136,16 +136,18 @@ def prebuilt_watch_effects(admin, target):
                         assert writer.must("GET", sibling) == b"untouched"
                         if case in ("sibling", "replace", "get"):
                             encoding = writer.must("OBJECT", "ENCODING", key)
-                            assert encoding == WATCH_ENCODINGS[size][int(target)], (size, case, encoding)
+                            expected_encoding = (layout(server, len(key), size) if target
+                                                 else WATCH_ENCODINGS[size][0])
+                            assert encoding == expected_encoding, (size, case, encoding, expected_encoding)
                             if target:
-                                # Every successful owner-side construction >192 B is
+                                # Every successful noninteger owner construction is
                                 # counted by FlatStore::record_string_build. A remote
                                 # fused prebuild is made in l4prebuild_prepare_set and
                                 # installed directly, bypassing those counters. The
                                 # old value is only three bytes, so reuse cannot make
                                 # a normal construction look like that bypass.
                                 builds = sum(after[name] - before[name] for name in
-                                             ("external", "embedded_free", "embedded_budget"))
+                                             ("external", "embedded_free"))
                                 expected_builds = 0 if mode == "1s" and not read_local and size > 8192 else 1
                                 assert builds == expected_builds, ("prebuilt owner-build counter", mode,
                                                                    size, case, builds, before, after)
@@ -189,7 +191,7 @@ def selected_fields(c):
     for resp in (2, 3):
         c.must("HELLO", resp)
         for section in ("server", "clients", "memory", "persistence", "stats", "replication",
-                        "commandstats", "cluster", "keyspace", "writeback", "lb", "flipctl"):
+                        "commandstats", "cluster", "keyspace", "writeback", "lb"):
             body = c.must("INFO", section)
             for owner, names in fields.items():
                 for name in names:

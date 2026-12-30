@@ -1,0 +1,7 @@
+# A read of two keys behind an own write on one of them, the own write on top of a foreign MSET: half of the MSET is seen.
+# modes: default
+# tries: 1500
+# open: an own version brings the group with it that it stands on
+place 0:0 1:0
+c1 +0 MSET k0 1 k1 1
+c2 +0 INCRBY k0 1 ; MGET k0 k1

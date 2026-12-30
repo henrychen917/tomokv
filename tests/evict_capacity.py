@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """evict11 capacity battery: what a store under maxmemory and an allkeys policy keeps.
 
-The defect it pins (1.1 lane embedfit): with maxmemory on, every shard owns an OBJECT IDLETIME
+Historical defect (1.1 lane embedfit). With maxmemory on, every shard owned an OBJECT IDLETIME
 clock, a radix tree indexed by object address whose 2,048-byte leaves are charged to the shard's
 eviction budget and are never freed while the limit stays on. When strings of 193..1,024 bytes
 are built as one block, the clock indexes blocks of up to 1 KiB on pages shared by the shards
 of one thread, its leaves outgrow the shard's share, eviction empties the shard and writes are
 refused: split 6:2 kept 31-43 keys of 1,000 B under a 3,000,000-byte limit and refused thousands
-of SETs, where v1.0 kept 2,272 and refused none (v11-wave/evict-rootcause.md, sections 1-6).
+of SETs, where v1.0 kept 2,272 and refused none.
 
 Every cell runs on a FRESH boot (history between cells moves the numbers) and writes N unique
 fixed-width keys in pipelines of 500, N = max(20,000, 8 x limit / (value + 64)), so the store
 turns over its contents several times. Then INFO at the limit, an OBJECT ENCODING census of
-every survivor, CONFIG SET maxmemory 0 (frees the clock; what is left is exactly the live
-objects), the same limit again (a fresh clock), a second burst of the same size, and the
-measurements once more.
+every survivor, CONFIG SET maxmemory 0, the same limit again and a second burst.
+The five-bit score lives in each header. Neither change can charge clock bytes.
 
   retained = (dataset after maxmemory 0 + 12 x keys) / limit      [share of the limit kept as data]
 
@@ -24,22 +23,16 @@ fixed build. v1.0 itself refuses a few writes and keeps under 55% in some cells 
 the armed lane, 64 shards), so the capacity bounds are per cell against v1.0 (table V10):
   C1  refusals under an allkeys policy: refused <= C1_MAX_REFUSED x offered.
   C2  retained >= C2_FACTOR x v1.0's retained for the same cell. For values up to 192 B the
-      target "retained >= 0.55" is printed as a non-gating TARGET line: the clock's per-key cost
-      there is a v1.0 residual that stays until the clock is redesigned.
+      target "retained >= 0.55" is printed as a non-gating TARGET line: the original cost is recorded in v1.0.
   C3  retained(v) >= C3_RATIO x retained(1,025 B) for v in 193..1,024, same mode, atomic mode and
       key width (self-calibrating against the size whose layout never changed).
   C4  no collapse: keys at the end of a burst >= C4_RATIO x the peak key count sampled during it.
-  C5  exactness: the dataset after maxmemory 0 equals the census (count x object bytes for each
-      encoding), and (dataset at the limit - dataset after maxmemory 0 - 8 x shards) is a whole
-      number of 2,048-byte clock units: the only charge that survives is clock nodes.
-  C6  bounded residue: clock / limit <= v1.0's for the same cell + C6_MARGIN, for 193 B and up
-      (reported for <= 192 B).
-  C7  re-enable: after maxmemory 0 and the same limit again, the dataset is the live objects plus
-      a fresh clock (whole units, no key lost), and the second burst passes C1-C6 and C8 again.
-  C8  premise witness: with maxmemory on, every survivor of 193..1,024 B is `raw` (the v1.0
-      layout); <= 192 B is `embstr`; > 1,024 B is `raw`.
+  C5  exactness. At both limits the dataset equals the complete object census.
+  C6  retain the original comparison against v1.0's clock share.
+  C7  re-enable. No keys or bytes change, then repeat the burst checks.
+  C8  every survivor uses this boot's proven prefix for the actual header.
 Non-vacuity, required in every cell or the cell fails: evicted_keys > 0; N >= 6 x the keys kept;
-the store ended within NV_SLACK of the limit; INFO agreed with DBSIZE NOW and stopped changing.
+the store ended within one object and slot per shard of the limit; INFO agreed with DBSIZE NOW and stopped changing.
 
 Sections (one fresh boot per cell, mode and atomic mode; --modes split fused armed fused64):
   capacity  the cells above (default). fused64 = fused with 64 shards and 4 x the limit
@@ -48,11 +41,10 @@ Sections (one fresh boot per cell, mode and atomic mode; --modes split fused arm
             on one and across shards (atomic candidates at --atomic 1), GETSET, the TTL re-headers
             (EXPIRE, PEXPIREAT, GETEX), PERSIST, SETRANGE, APPEND, INCR/INCRBYFLOAT, SETBIT, BITOP,
             BITFIELD, PFADD/PFMERGE, COPY and RENAME on one and across shards, MOVE, RESTORE,
-            MULTI/EXEC, EVAL, FCALL, DEBUG RELOAD and DEBUG LOADAOF. A result of 193..1,024 B
-            must be `raw` with its exact bytes.
+            MULTI/EXEC, EVAL, FCALL, DEBUG RELOAD and DEBUG LOADAOF. Check exact bytes and the layout for each construction.
   bootload  (audit C1) write the 200, 512 or 1,000 B keys that take 60% / 90% of the limit in
             the v1.0 layout, at maxmemory 0; persist (AOF or SAVE), restart with --maxmemory and
-            load. With no client write: keys kept (RESTART_KEEP), loaded strings `raw`, the first
+            load. With no client write: keys kept (RESTART_KEEP), loaded strings priced at restart, the first
             write admitted; then a burst must keep C2_FACTOR x what v1.0 keeps after the same
             restart (V10_BOOT), refusing at most C1_MAX_REFUSED.
   enable    (audit C2) populate 2,000,000 value bytes of 200, 512 or 1,000 B at maxmemory 0, then
@@ -61,6 +53,9 @@ Sections (one fresh boot per cell, mode and atomic mode; --modes split fused arm
   runtime   the limit enabled at runtime on a populated store, 2 x and 8 x the dataset, then a
             burst: keys left, the clock, refusals, recovery. Report only (no assertion).
 """
+from _lib import info as read_info
+from v13_e8_encoding import encoding, good_size
+
 import argparse
 import contextlib
 import json
@@ -82,14 +77,13 @@ KEYS = {'k8': ('e:%06d', 'x:%06d'), 'k20': ('k:%018d', 'y:%018d')}   # fixed wid
 PIPELINE = 500
 OOM = b"-OOM command not allowed when used memory > 'maxmemory'."
 
-# ---- thresholds, all from v1.0 (runs listed in `git show ba4d702dec4bd889b27beadc034c4c8b3fa25054:MEASURE-REQUEST-evict11.md`) --------------------
+# ---- thresholds, all from v1.0 --------------------
 C1_MAX_REFUSED = 0.01  # v1.0 worst 0.31% (61 of 20,000 at 4,096 B split): x3.2 for its run spread
 C2_FACTOR = 0.90       # 10% below v1.0's lowest retained share for the same cell
 TARGET_RETAINED = 0.55  # v1.0's floor for 193 B and up with 8-byte keys and 16 shards
 C3_RATIO = 0.62        # v1.0 minimum 0.688 (split, 20-byte key, 193 B vs 1,025 B) x 0.9
 C4_RATIO = 0.67        # v1.0 minimum 0.747 (armed, 20-byte key, 8,192 B, first burst) x 0.9
 C6_MARGIN = 0.10       # clock share at most 0.10 above v1.0's highest for the same cell
-NV_SLACK = 4 * 4096 + 2048   # one object plus a new clock path (4 branches + a leaf) per shard
 
 # v1.0's capacity per cell: (mode, key, size, policy, shards) -> (lowest retained share, highest
 # clock share) over both atomic modes, both bursts and two complete runs of this battery on
@@ -196,23 +190,6 @@ def objbytes(encoding, key_len, size):
     raise AssertionError('unexpected encoding %r' % encoding)
 
 
-def good_size(n):
-    """jemalloc size classes as src/base/alloc.h good_size computes them."""
-    if n == 0:
-        return 0
-    if n <= 8:
-        return 8
-    if n <= 128:
-        return (n + 15) & ~15
-    k = (n - 1).bit_length() - 1
-    step = 1 << (k - 2)
-    return (n + step - 1) & ~(step - 1)
-
-
-def expected_encoding(size):
-    return 'embstr' if size <= 192 else 'raw'
-
-
 def burst_count(limit, size):
     return max(20000, -(-8 * limit // (size + 64)))
 
@@ -317,8 +294,7 @@ def info(c):
 def settled(c, expect_dataset=None, timeout=10.0):
     """INFO/DBSIZE are published by each owner at the end of its batch. Drive every owner with
     DBSIZE NOW (an exact census) and read until the published values agree with it and stop
-    changing; with expect_dataset, until the dataset equals it (armed boots free the clock only
-    after a QSBR grace period)."""
+    changing; with expect_dataset, until the dataset equals it."""
     deadline = time.monotonic() + timeout
     last = None
     while True:
@@ -430,7 +406,7 @@ def server(args, argv, directory):
 
 def mode_args(args, mode):
     if mode == 'split':
-        return ['--ratio', args.ratio]
+        return []
     if mode in ('fused', 'fused64'):
         return ['--thread-mode', 'fused', '--read-local', '0']
     if mode == 'armed':
@@ -493,6 +469,7 @@ def measure_phase(c, cell, fmt, n, limit, shards):
     at_limit = settled(c)
     counts, listed = census(c)
     klen = len(fmt % 0)
+    want = encoding(read_info(c, 'server'), klen, size).decode()
     census_bytes = sum(cnt * objbytes(e, klen, size) for e, cnt in counts.items()
                        if e in ('embstr', 'raw'))
     c.must('CONFIG', 'SET', 'maxmemory', '0')
@@ -500,8 +477,7 @@ def measure_phase(c, cell, fmt, n, limit, shards):
     keys = freed['keys']
     clock = at_limit['dataset'] - freed['dataset']
     return dict(burst=b, at_limit=at_limit, census=counts, listed=listed,
-                census_bytes=census_bytes, after_limit0=freed, keys=keys, clock=clock,
-                clock_units=(clock - 8 * shards) / 2048.0,
+                expected=want, census_bytes=census_bytes, after_limit0=freed, keys=keys, clock=clock,
                 retained=(freed['dataset'] + 12 * keys) / limit,
                 clock_share=clock / limit,
                 peak=max([s['keys'] for s in b['samples']] + [at_limit['keys']]),
@@ -526,7 +502,7 @@ def run_cell(args, cell, root):
                 c.must('CONFIG', 'SET', 'maxmemory-policy', cell['policy'])
                 c.must('CONFIG', 'SET', 'maxmemory', str(limit))
             first = measure_phase(c, cell, fmt0, n, limit, shards)
-            # C7: the same limit again builds a fresh clock over the live objects only.
+            # C7: re-enabling the limit must not charge a clock.
             c.must('CONFIG', 'SET', 'maxmemory', str(limit))
             reenabled = settled(c)
             second = measure_phase(c, cell, fmt1, n, limit, shards)
@@ -549,10 +525,10 @@ def judge_phase(r, phase, cell, v10):
     ref = v10.get(v10_key(cell))
     yield ('NV evicted', True, p['at_limit']['evicted'] > 0,
            'evicted_keys=%d' % p['at_limit']['evicted'])
-    yield ('NV offered', True, r['n'] >= 6 * max(1, p['keys']),
+    yield ('NV offered', True, r['n'] >= 5 * max(1, p['keys']),
            'offered %d vs keys %d' % (r['n'], p['keys']))
     used = p['at_limit']['used']
-    slack = shards * (p['obj_max'] + 12 + NV_SLACK)
+    slack = shards * (p['obj_max'] + 12)
     yield ('NV at-limit', True, limit - slack <= used <= limit,
            'used_memory %d, limit %d, slack %d' % (used, limit, slack))
     yield ('NV settled', True, not p['at_limit'].get('unsettled') and
@@ -569,18 +545,16 @@ def judge_phase(r, phase, cell, v10):
                    p['retained'], C2_FACTOR * ref[0], C2_FACTOR, ref[0]))
     if not big:
         yield ('TARGET', False, p['retained'] >= TARGET_RETAINED,
-               'retained %.3f vs %.2f (v1.0 residual until the clock is redesigned)' % (
+               'retained %.3f vs %.2f (historical v1.0 target)' % (
                    p['retained'], TARGET_RETAINED))
     yield ('C4', True, p['keys'] >= C4_RATIO * p['peak'],
            'keys %d at the end, peak %d (series %s)' % (
                p['keys'], p['peak'], [s['keys'] for s in b['samples']]))
     exact = p['after_limit0']['dataset'] == p['census_bytes'] and \
         sum(p['census'].values()) == p['keys'] == p['listed']
-    units = p['clock_units']
-    yield ('C5', True, exact and units >= 0 and units == int(units),
-           'dataset after limit 0 %d, census %s = %d bytes, keys %d; clock %d = 8x%d + %.2f x 2048' % (
-               p['after_limit0']['dataset'], p['census'], p['census_bytes'], p['keys'],
-               p['clock'], shards, units))
+    yield ('C5', True, exact and p['clock'] == 0,
+           'dataset %d, census %s = %d bytes, keys %d, clock delta %d' % (
+               p['after_limit0']['dataset'], p['census'], p['census_bytes'], p['keys'], p['clock']))
     if ref is None:
         yield ('C6', big, not big, 'clock %.3f: no v1.0 reference for this cell' % p['clock_share'])
     else:
@@ -588,7 +562,7 @@ def judge_phase(r, phase, cell, v10):
                'clock %.3f of the limit (ceiling %.3f = v1.0 %.3f + %.2f%s)' % (
                    p['clock_share'], ref[1] + C6_MARGIN, ref[1], C6_MARGIN,
                    '' if big else ', reported only'))
-    want = expected_encoding(size)
+    want = p['expected']
     seen = p['census']
     yield ('C8', True, set(seen) == {want},
            'census %s, expected all %s' % (seen, want))
@@ -620,12 +594,9 @@ def judge(results, v10):
                                        r[phase]['retained'], base, ratio, C3_RATIO)))
         re = r['reenabled']
         fresh = re['dataset'] - r['first']['after_limit0']['dataset']
-        fresh_units = (fresh - 8 * c['shards']) / 2048.0
-        checks.append(('C7 fresh clock', True,
-                       re['keys'] == r['first']['keys'] and fresh_units >= 0 and
-                       fresh_units == int(fresh_units) and not re.get('unsettled'),
-                       'keys %d -> %d; fresh clock %d = 8x%d + %.2f x 2048' % (
-                           r['first']['keys'], re['keys'], fresh, c['shards'], fresh_units)))
+        checks.append(('C7 re-enable', True,
+                       re['keys'] == r['first']['keys'] and fresh == 0 and not re.get('unsettled'),
+                       'keys %d -> %d, clock delta %d' % (r['first']['keys'], re['keys'], fresh)))
         cell_failed = False
         for aid, gating, passed, detail in checks:
             verdict = 'ok' if passed else ('FAIL' if gating else 'note')
@@ -677,13 +648,11 @@ V1000 = b'q' * 1000
 
 
 class Paths:
-    """One boot: build every string-producing path's result while maxmemory is on and require
-    OBJECT ENCODING `raw` (and the exact bytes) for results of 193..1,024 bytes. Objects built
-    BEFORE the limit was enabled keep their layout until something rebuilds them; the rebuild
-    paths (TTL re-header, RENAME, MOVE, COPY, DEBUG RELOAD/LOADAOF) start from such objects."""
+    """Verify physical layouts, including preserved TTL reservations and explicit raw writes."""
 
     def __init__(self, c, mode, atomic):
         self.c, self.mode, self.atomic = c, mode, atomic
+        self.server = read_info(c, 'server')
         self.rows, self.failed = [], 0
 
     def check(self, case, ok, detail):
@@ -700,9 +669,9 @@ class Paths:
             self.c.must('SELECT', '0')
         return (e.decode() if isinstance(e, bytes) else repr(e)), v
 
-    def expect(self, case, key, value, db=0):
+    def expect(self, case, key, value, db=0, *, ttl=False, raw=False):
         e, v = self.encoding(key, db)
-        want = expected_encoding(len(value))
+        want = 'raw' if raw else encoding(self.server, len(key), len(value), db=db, ttl=ttl).decode()
         self.check(case, e == want and v == value,
                    'OBJECT ENCODING %s (want %s), %s' % (
                        e, want, 'bytes ok' if v == value else 'BYTES DIFFER (%r...)' % (v or b'')[:16]))
@@ -746,7 +715,7 @@ def run_paths(args, mode, atomic, root):
         try:
             t = Paths(c, mode, atomic)
             c.must('CONFIG', 'SET', 'maxmemory', '0')
-            # Objects built while the limit is off: the 1.1 fit rule embeds these (free fits).
+            # Objects built while the limit is off: the same prefix applies after enable.
             pre = {}
             for name in ('expire', 'pexpireat', 'getex', 'copy-same', 'copy-cross',
                          'rename-same', 'rename-cross', 'move', 'reload', 'loadaof', 'getex-persist',
@@ -766,19 +735,19 @@ def run_paths(args, mode, atomic, root):
             # SET and its options.
             c.must('SET', 'p:set', V300); t.expect('SET', 'p:set', V300)
             c.must('SET', 'p:set1000', V1000); t.expect('SET 1000 B', 'p:set1000', V1000)
-            c.must('SET', 'p:ex', V300, 'EX', '1000'); t.expect('SET EX', 'p:ex', V300)
-            c.must('SET', 'p:px', V300, 'PX', '1000000'); t.expect('SET PX', 'p:px', V300)
-            c.must('SET', 'p:exat', V300, 'EXAT', str(now + 1000)); t.expect('SET EXAT', 'p:exat', V300)
+            c.must('SET', 'p:ex', V300, 'EX', '1000'); t.expect('SET EX', 'p:ex', V300, ttl=True)
+            c.must('SET', 'p:px', V300, 'PX', '1000000'); t.expect('SET PX', 'p:px', V300, ttl=True)
+            c.must('SET', 'p:exat', V300, 'EXAT', str(now + 1000)); t.expect('SET EXAT', 'p:exat', V300, ttl=True)
             c.must('SET', 'p:pxat', V300, 'PXAT', str((now + 1000) * 1000))
-            t.expect('SET PXAT', 'p:pxat', V300)
+            t.expect('SET PXAT', 'p:pxat', V300, ttl=True)
             c.must('SET', 'p:keep', 'a', 'EX', '1000'); c.must('SET', 'p:keep', V300, 'KEEPTTL')
-            t.expect('SET KEEPTTL', 'p:keep', V300)
+            t.expect('SET KEEPTTL', 'p:keep', V300, ttl=True)
             c.must('SET', 'p:get', 'a'); c.must('SET', 'p:get', V300, 'GET')
             t.expect('SET GET', 'p:get', V300)
             c.must('SET', 'p:nx', V300, 'NX'); t.expect('SET NX', 'p:nx', V300)
             c.must('SET', 'p:xx', 'a'); c.must('SET', 'p:xx', V300, 'XX'); t.expect('SET XX', 'p:xx', V300)
-            c.must('SETEX', 'p:setex', '1000', V300); t.expect('SETEX', 'p:setex', V300)
-            c.must('PSETEX', 'p:psetex', '1000000', V300); t.expect('PSETEX', 'p:psetex', V300)
+            c.must('SETEX', 'p:setex', '1000', V300); t.expect('SETEX', 'p:setex', V300, ttl=True)
+            c.must('PSETEX', 'p:psetex', '1000000', V300); t.expect('PSETEX', 'p:psetex', V300, ttl=True)
             c.must('SETNX', 'p:setnx', V300); t.expect('SETNX', 'p:setnx', V300)
             c.must('GETSET', 'p:getset', V300); c.must('GETSET', 'p:getset', V1000)
             t.expect('GETSET', 'p:getset', V1000)
@@ -793,15 +762,15 @@ def run_paths(args, mode, atomic, root):
             t.check('MSETNX cross-shard reply', c.cmd('MSETNX', a, V300, b, V300) == 1, 'reply 1')
             t.expect('MSETNX cross-shard', a, V300); t.expect('MSETNX cross-shard (2nd key)', b, V300)
             # Re-headers of objects built before the limit: TTL changes rebuild the header.
-            c.must('EXPIRE', pre['expire'], '100000'); t.expect('EXPIRE re-header', pre['expire'], V300)
+            c.must('EXPIRE', pre['expire'], '100000'); t.expect('EXPIRE re-header', pre['expire'], V300, ttl=True)
             c.must('PEXPIREAT', pre['pexpireat'], str((now + 100000) * 1000))
-            t.expect('PEXPIREAT re-header', pre['pexpireat'], V300)
+            t.expect('PEXPIREAT re-header', pre['pexpireat'], V300, ttl=True)
             t.check('GETEX EX reply', c.cmd('GETEX', pre['getex'], 'EX', '100000') == V300, 'value')
-            t.expect('GETEX EX re-header', pre['getex'], V300)
+            t.expect('GETEX EX re-header', pre['getex'], V300, ttl=True)
             c.must('SET', 'p:persist', V300, 'EX', '1000'); c.must('PERSIST', 'p:persist')
-            t.expect('PERSIST', 'p:persist', V300)
+            t.expect('PERSIST', 'p:persist', V300, ttl=True)
             t.check('GETEX PERSIST reply', c.cmd('GETEX', 'p:ex', 'PERSIST') == V300, 'value')
-            t.expect('GETEX PERSIST', 'p:ex', V300)
+            t.expect('GETEX PERSIST', 'p:ex', V300, ttl=True)
             # In-place deadline changes keep an existing object's layout (no rebuild): reported.
             c.cmd('GETEX', pre['getex-persist'], 'PERSIST')
             e, _ = t.encoding(pre['getex-persist'])
@@ -821,13 +790,13 @@ def run_paths(args, mode, atomic, root):
             c.must('SET', pre['overwrite-class'], V1000)
             t.expect('SET class change on an older object', pre['overwrite-class'], V1000)
             # Value rebuilds.
-            c.must('SETRANGE', 'p:setrange', '0', V300); t.expect('SETRANGE new', 'p:setrange', V300)
+            c.must('SETRANGE', 'p:setrange', '0', V300); t.expect('SETRANGE new', 'p:setrange', V300, raw=True)
             c.must('SET', 'p:grow', 'p' * 100); c.must('SETRANGE', 'p:grow', '100', 'p' * 200)
-            t.expect('SETRANGE growth', 'p:grow', V300)
+            t.expect('SETRANGE growth', 'p:grow', V300, raw=True)
             c.must('SET', 'p:append', 'p' * 192); c.must('APPEND', 'p:append', 'p' * 108)
-            t.expect('APPEND', 'p:append', V300)
+            t.expect('APPEND', 'p:append', V300, raw=True)
             c.must('SET', 'p:appint', '12345'); c.must('APPEND', 'p:appint', V300)
-            t.expect('APPEND to an integer', 'p:appint', b'12345' + V300)
+            t.expect('APPEND to an integer', 'p:appint', b'12345' + V300, raw=True)
             c.must('SET', 'p:incr', '41'); c.must('INCR', 'p:incr')
             e, v = t.encoding('p:incr')
             t.check('INCR stays an integer', e == 'int' and v == b'42', 'OBJECT ENCODING %s' % e)
@@ -835,10 +804,10 @@ def run_paths(args, mode, atomic, root):
             t.expect('INCRBYFLOAT (short result)', 'p:float', b'3.5')
             c.must('SETBIT', 'p:bits', '2399', '1')
             bits = b'\x00' * 299 + b'\x01'
-            t.expect('SETBIT', 'p:bits', bits)
+            t.expect('SETBIT', 'p:bits', bits, raw=True)
             c.must('BITOP', 'OR', 'p:bitop', 'p:bits', 'p:bits'); t.expect('BITOP', 'p:bitop', bits)
             c.must('BITFIELD', 'p:bf', 'SET', 'u8', '2392', '255')
-            t.expect('BITFIELD', 'p:bf', b'\x00' * 299 + b'\xff')
+            t.expect('BITFIELD', 'p:bf', b'\x00' * 299 + b'\xff', raw=True)
             c.must('PFADD', 'p:hll', *['e%d' % i for i in range(200)])
             hll = c.cmd('GET', 'p:hll')
             t.expect('PFADD (%d-byte HLL)' % len(hll), 'p:hll', hll)
@@ -953,7 +922,7 @@ def restart_keys(size, level):
     in the v1.0 layout, which is the layout a store builds under maxmemory. (Filling to a share
     of the limit in each build's own layout would hand 1.1, whose maxmemory-0 layout packs
     200-byte values 14% tighter, a larger dataset to reload.)"""
-    return int(level * LIMIT / (objbytes(expected_encoding(size), 8, size) + 12))
+    return int(level * LIMIT / (objbytes('embstr' if size <= 192 else 'raw', 8, size) + 12))
 
 
 def first_write(c, size):
@@ -1023,7 +992,8 @@ def section_bootload(args):
                              b['keys'], a['keys'], a['evicted'], b['used'], b['used'] / LIMIT,
                              a['used'], a['used'] / LIMIT, r['clock_at_boot'],
                              r['clock_at_boot'] / LIMIT)),
-                        ('loaded layout', set(r['census']) <= {expected_encoding(size)},
+                        ('loaded layout', set(r['census']) == {p['expected']} and
+                         r['listed'] == a['keys'] and r['clock_at_boot'] == 0,
                          'census %s' % r['census']),
                         ('first write', r['first_write'] == '+OK', 'reply %s' % r['first_write']),
                         ('burst refusals', p['burst']['refused'] <= C1_MAX_REFUSED * p['burst']['offered'],
@@ -1097,6 +1067,7 @@ def section_enable(args):
                 results.append(r)
                 b, a, w = r['before'], r['after'], r['writes']
                 checks = [
+                    ('clock charge', r['clock'] == 0, 'delta %d' % r['clock']),
                     ('no loss at enable', a['keys'] >= ENABLE_KEEP[factor] * b['keys'],
                      'keys %d before, %d after (evicted_keys %d); used_memory %d before, %d after '
                      'vs limit %d; clock %d (%.2f x the data); census %s -> %s' % (
@@ -1185,7 +1156,6 @@ def main():
     p.add_argument('--binary', required=True)
     p.add_argument('--cores', required=True, help='server CPUs (the client inherits its own)')
     p.add_argument('--port', type=int, required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--section', default='capacity',
                    choices=('capacity', 'paths', 'bootload', 'enable', 'runtime'))

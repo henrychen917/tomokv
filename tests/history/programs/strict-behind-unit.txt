@@ -1,0 +1,11 @@
+# Strict order: a write behind a script or transaction that is decided and that nobody can see yet (c4 holds the prefix). It took no
+# version and was seen at once, before the command that it had come behind. Three commands in a circle, also in 1.2.1.
+# modes: strict strict-epoll strict-all
+# tries: 1500
+place 0:0 1:0 2:1 3:2
+hook ATOMIC-COMMIT-DELAY 346
+start SET k0 529 ; SET k1 538
+c1 +0 EVAL @incr 1 k1 1
+c2 +0 MGET k1 k0
+c3 +0 EVAL @some 2 k1 k0 39
+c4 +0 MSET k2 11 k3 12 ; MSET k2 13 k3 14

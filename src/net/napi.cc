@@ -1,6 +1,7 @@
-// CPU-directed reuseport and NAPI busy polling, opt-in at boot. All policy and
-// kernel ABI compatibility live here; hot request/response paths are untouched.
+// CPU-directed reuseport and per-worker placement observations.
 #include "napi.h"
+#include "../base/geometry.h"
+#include "../core/hw_facts.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,88 +13,39 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <sched.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+
+namespace tomokv_hw { const Facts& facts() __attribute__((weak)); }
 
 namespace tomo {
 namespace {
-// Use private ABI types: liburing 2.5 lacks these declarations; the zeroed
-// padding/resv also selects Linux 7.0's backwards-compatible dynamic tracking.
-struct UringNapi {
-    uint32_t busy_poll_to;
-    uint8_t prefer_busy_poll, pad[3];
-    uint64_t resv;
-};
-struct EpollParams {
-    uint32_t busy_poll_usecs;
-    uint16_t busy_poll_budget;
-    uint8_t prefer_busy_poll, pad;
-};
-static_assert(sizeof(UringNapi) == 16 && sizeof(EpollParams) == 8);
-constexpr unsigned kRegisterNapi = 27;
-constexpr unsigned long kEpollSetParams = _IOW(0x8a, 1, EpollParams);
-constexpr unsigned long kEpollGetParams = _IOR(0x8a, 2, EpollParams);
-
 struct alignas(64) IoStats {
-    std::atomic<int> cpu{-1}, registration_errno{0};
-    std::atomic<uint32_t> busy_poll_us{0}, prefer{0}, registered{0};
+    std::atomic<int> cpu{-1};
     std::atomic<uint64_t> same_cpu{0}, same_l3{0}, other{0};
     std::atomic<uint64_t> incoming_cpu_errors{0}, incoming_napi_errors{0}, with_napi{0};
     std::atomic<int> last_cpu{-1};
     std::atomic<uint32_t> last_napi{0};
 };
-std::array<IoStats, 128> io_stats;
+std::array<IoStats, kMaxThreads> io_stats;
 
-bool read_sysfs(const char* path, char* buffer, size_t capacity) {
-    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    ssize_t size;
-    do { size = ::read(fd, buffer, capacity - 1); } while (size < 0 && errno == EINTR);
-    ::close(fd);
-    if (size <= 0 || size == static_cast<ssize_t>(capacity - 1)) return false;
-    buffer[size] = '\0';
-    return true;
-}
-
-// Full machine topology, deliberately not intersected with server affinity:
-// NIC CPUs and SMT siblings outside taskset still need a same-L3 fallback.
-const std::array<int, CPU_SETSIZE>& full_l3() {
-    static std::array<int, CPU_SETSIZE> result;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        result.fill(-1);
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-            if (result[cpu] >= 0) continue;
-            for (unsigned index = 0; index < 16; ++index) {
-                char path[160], list[8192];
-                std::snprintf(path, sizeof(path),
-                    "/sys/devices/system/cpu/cpu%d/cache/index%u/level", cpu, index);
-                if (!read_sysfs(path, list, sizeof(list)) || std::strtol(list, nullptr, 10) != 3)
-                    continue;
-                std::snprintf(path, sizeof(path),
-                    "/sys/devices/system/cpu/cpu%d/cache/index%u/shared_cpu_list", cpu, index);
-                if (!read_sysfs(path, list, sizeof(list))) continue;
-                const char* cursor = list;
-                while (*cursor) {
-                    char* end;
-                    long first = std::strtol(cursor, &end, 10), last = first;
-                    if (end == cursor) break;
-                    if (*end == '-') {
-                        cursor = end + 1;
-                        last = std::strtol(cursor, &end, 10);
-                        if (end == cursor) break;
-                    }
-                    if (first < 0 || last < first || last >= CPU_SETSIZE) break;
-                    for (long peer = first; peer <= last; ++peer) result[peer] = cpu;
-                    if (*end != ',') break;
-                    cursor = end + 1;
-                }
-                break;
+// Include incoming NIC CPUs outside taskset. The hardware facts keep the original shared
+// lists, in addition to the intersection used to place each worker.
+const std::vector<int>& full_l3() {
+    static const auto result = [] {
+        std::vector<int> domains;
+        if (!hw::facts) return domains;
+        const auto& facts = hw::facts();
+        if (!facts.usable.empty()) domains.resize(size_t(facts.usable.back()) + 1, -1);
+        if (facts.locality_known()) {
+            for (const auto& cpu : facts.cpus) {
+                const auto& peers = cpu.l3()->shared;
+                if (domains.size() <= size_t(peers.back())) domains.resize(size_t(peers.back()) + 1, -1);
+                for (int peer : peers) domains[peer] = peers.front();
             }
         }
-    });
+        return domains;
+    }();
     return result;
 }
 
@@ -228,29 +180,9 @@ void napi_reassign_listeners(std::span<const NapiListenerOwner> owners) {
     }
 }
 
-void napi_init_io(unsigned tid, int cpu, int fd, bool epoll, uint32_t usecs, bool prefer) {
-    (void)full_l3();  // telemetry needs full L3 membership even with all knobs off
-    auto& stats = io_stats.at(tid);
-    stats.cpu.store(cpu);
-    stats.busy_poll_us.store(usecs);
-    stats.prefer.store(prefer);
-    if (!usecs) return;
-    int error = 0;
-    if (epoll) {
-        EpollParams params{usecs, 0, static_cast<uint8_t>(prefer), 0};
-        if (::ioctl(fd, kEpollSetParams, &params) != 0) error = errno;
-        else if (::ioctl(fd, kEpollGetParams, &params) != 0) error = errno;
-        else if (params.busy_poll_usecs != usecs || params.prefer_busy_poll != prefer)
-            error = EIO;
-    } else {
-        UringNapi params{usecs, static_cast<uint8_t>(prefer), {}, 0};
-        // register writes the PREVIOUS settings back to params; it is in/out.
-        if (::syscall(SYS_io_uring_register, fd, kRegisterNapi, &params, 1) < 0) error = errno;
-    }
-    stats.registration_errno.store(error);
-    stats.registered.store(!error);
-    if (error) std::fprintf(stderr, "net-busy-poll: t%u cpu%d %s registration: %s (%d)\n",
-                            tid, cpu, epoll ? "epoll" : "uring", std::strerror(error), error);
+void napi_init_io(unsigned tid, int cpu) {
+    (void)full_l3();
+    io_stats.at(tid).cpu.store(cpu);
 }
 
 NapiIncoming napi_incoming(int fd, bool tcp) {
@@ -268,16 +200,26 @@ NapiIncoming napi_incoming(int fd, bool tcp) {
 NapiAccept::NapiAccept(int fd, unsigned tid, bool tcp, const NapiIncoming* retained)
     : tid_(tid), incoming_(retained ? *retained : napi_incoming(fd, tcp)), tcp_(tcp) {}
 
+NapiLocality napi_locality(unsigned tid, int incoming) {
+    if (incoming < 0) return NapiLocality::Other;
+    const int cpu = io_stats.at(tid).cpu.load(std::memory_order_relaxed);
+    if (cpu < 0) return NapiLocality::Other;
+    if (incoming == cpu) return NapiLocality::Exact;
+    const auto& l3 = full_l3();
+    return size_t(incoming) < l3.size() && size_t(cpu) < l3.size() &&
+           l3[incoming] >= 0 && l3[incoming] == l3[cpu]
+        ? NapiLocality::SharedL3 : NapiLocality::Other;
+}
+
 NapiAccept::~NapiAccept() {
     if (!tcp_) return;
     auto& stats = io_stats.at(tid_);
     const auto& in = incoming_;
-    const int owner = stats.cpu.load(std::memory_order_relaxed);
-    const auto& l3 = full_l3();
-    if (!in.cpu_error && in.cpu >= 0 && in.cpu == owner) ++stats.same_cpu;
-    else if (!in.cpu_error && in.cpu >= 0 && in.cpu < CPU_SETSIZE && owner >= 0 &&
-             owner < CPU_SETSIZE && l3[in.cpu] >= 0 && l3[in.cpu] == l3[owner]) ++stats.same_l3;
-    else ++stats.other;
+    switch (napi_locality(tid_, cpu())) {
+    case NapiLocality::Exact: ++stats.same_cpu; break;
+    case NapiLocality::SharedL3: ++stats.same_l3; break;
+    case NapiLocality::Other: ++stats.other; break;
+    }
     if (in.cpu_error) ++stats.incoming_cpu_errors;
     if (in.napi_error) ++stats.incoming_napi_errors;
     if (!in.napi_error && in.napi_id) ++stats.with_napi;
@@ -289,11 +231,9 @@ void napi_info(std::string& body, unsigned tid, bool active) {
     const auto& s = io_stats.at(tid);
     char line[768];
     std::snprintf(line, sizeof(line),
-        "net_napi_thread_%u:cpu=%d,active=%u,registered=%u,errno=%d,busy_poll_us=%u,"
-        "prefer_busy_poll=%u,placed_same_cpu=%llu,placed_same_l3=%llu,placed_other=%llu,"
+        "net_napi_thread_%u:cpu=%d,active=%u,placed_same_cpu=%llu,placed_same_l3=%llu,placed_other=%llu,"
         "incoming_cpu_errors=%llu,incoming_napi_errors=%llu,with_napi=%llu,"
         "last_incoming_cpu=%d,last_napi_id=%u\r\n", tid, s.cpu.load(), active,
-        s.registered.load(), s.registration_errno.load(), s.busy_poll_us.load(), s.prefer.load(),
         (unsigned long long)s.same_cpu.load(), (unsigned long long)s.same_l3.load(),
         (unsigned long long)s.other.load(), (unsigned long long)s.incoming_cpu_errors.load(),
         (unsigned long long)s.incoming_napi_errors.load(), (unsigned long long)s.with_napi.load(),

@@ -30,7 +30,6 @@ struct CoreConcurrencyTest {
         IoLoop loop;
         loop.srv_ = server.get();
         loop.self_ = &server->thread(0);
-        loop.cache_writeback_config();
         std::string info;
         for (auto reason : {wb_rule::Reason::Complete, wb_rule::Reason::Half,
                             wb_rule::Reason::Units, wb_rule::Reason::Large,

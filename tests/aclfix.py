@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Round-4 ACL reproductions, with owned listeners and bounded state witnesses.
 
-Adapted from round4-read cmd-complex/{acl_probes,capacity_unrun,extended_probes}.py and
-server-atomics/t16_acl_wake.py. Each case is one gate row per thread mode; every expectation is
+Each case is one gate row per thread mode; every expectation is
 Redis 7.4.10's reply (run any case with --oracle against the vanilla binary). No rate measurement.
 
   sort          CC4.8   SORT_RO/SORT BY/GET option checks, their order and ACL LOG side effects
@@ -72,7 +71,7 @@ def command_stats(admin, name):
 
 
 def sort_case(admin, port, _args):
-    # Every expectation below is Redis 7.4.10's reply (`git show v1.0:docs/aclfix/oracle/sort`). sort.c parses
+    # Every expectation below is Redis 7.4.10's reply. sort.c parses
     # options left to right and answers its first error; a user without unrestricted key access
     # may not reach GET or a '*' BY pattern. Declared keys (the source, SORT's last STORE target)
     # are checked first, by the ordinary ACL check, and answer NOPERM.
@@ -118,7 +117,7 @@ def sort_case(admin, port, _args):
                 failures.append((command, arguments, got, want))
 
     def counted(label, before, issued, expected_rejected):
-        # Only ACL-relevant accounting: TomoKV's uncounted parser-error calls are not this lane's.
+        # Only ACL-relevant accounting: TomoKV's uncounted parser-error calls are not this change's.
         for name in names:
             calls, rejected = command_stats(admin, name)
             delta = (calls - before[name][0], rejected - before[name][1])
@@ -358,9 +357,7 @@ def listener(args):
                "--dir", str(args.output.resolve()), "--aclfile", str(args.aclfile)]
     if not args.oracle:
         command += ["--databases", str(args.databases), "--shards", "16", "--thread-mode", args.mode,
-                    "--read-local", "1" if args.mode == "1s" else "0"]
-        if args.mode == "2s":
-            command += ["--ratio", args.ratio]
+                    "--read-local", "1"]
     print(json.dumps({"command": command, "case": args.case}), flush=True)
     with (args.output / "server.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
@@ -398,8 +395,7 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--cores", required=True)
-    parser.add_argument("--mode", choices=("1s", "2s"), default="2s")
-    parser.add_argument("--ratio", default="6:2", help="2s io:ex ratio (the gate's GATE_RATIO)")
+    parser.add_argument("--mode", choices=('1s',), default='1s')
     parser.add_argument("--databases", type=int, choices=(1, 16), default=1)
     parser.add_argument("--capacity-seconds", type=float, default=45,
                         help="capacity case bound (raise only for sanitizer builds)")

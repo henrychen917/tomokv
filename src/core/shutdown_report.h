@@ -42,8 +42,7 @@ namespace tomo {
 // may allocate; the value itself provides no wait or failure recovery protocol.
 class ShutdownReport final {
 public:
-    enum class Mode : uint8_t { Split, Fused };
-    enum class ThreadRole : uint8_t { Io, Ex, Fused, Idle };
+    enum class ThreadRole : uint8_t { Fused, Idle };
 
     ShutdownReport(const ShutdownReport&) = delete;
     ShutdownReport& operator=(const ShutdownReport&) = delete;
@@ -134,7 +133,6 @@ private:
 
     ShutdownReport() = default;
 
-    Mode mode_ = Mode::Split;
     uint32_t thread_count_ = 0;
     bool recv_multishot_ = false;  // some IO thread registered a provided-buffer ring
     bool recv_adaptive_ = false;   // some IO thread switches connections adaptively
@@ -161,8 +159,6 @@ private:
 template <class IoLoops>
 ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
     ShutdownReport report;
-    report.mode_ = server.thread_mode() == ThreadMode::Fused ? ShutdownReport::Mode::Fused
-                                                             : ShutdownReport::Mode::Split;
     report.thread_count_ = server.nthreads();
     report.epoll_.enabled = server.cfg().net_io == NetIoEngine::Epoll;
     report.persistence_ = server.aof().persistence_report();
@@ -187,19 +183,9 @@ ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
         if (row.recv_multishot.enabled) report.recv_multishot_ = true;
         if (row.recv_multishot.adaptive) report.recv_adaptive_ = true;
         row.io_tenures = server.io_tenures(tid);
-        if (report.mode_ == ShutdownReport::Mode::Fused) {
+        {
             row.role = ShutdownReport::ThreadRole::Fused;
             report.work_.unified += signals.ops;
-        } else {
-            const Role role = server.thread(tid).role();
-            row.role = role == Role::Ifid ? ShutdownReport::ThreadRole::Io
-                       : role == Role::Ex ? ShutdownReport::ThreadRole::Ex
-                                          : ShutdownReport::ThreadRole::Idle;
-            // Split rollup charges lifetime-cumulative LoopSignals::ops to the
-            // final role: IO counts as dispatched, all other roles as executed.
-            // This is not exact across role tenures: exact per-tenure attribution
-            // would need new operation-path increments, which shutdown reporting must not add.
-            (role == Role::Ifid ? report.work_.dispatched : report.work_.executed) += signals.ops;
         }
 
         report.accept_.accepts += signals.accepts;
@@ -254,7 +240,9 @@ ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
                 if (flag) report.stuck_.flag_set++;
                 for (uint64_t id = client->rob().flush_id(), end = client->rob().dispatch_id();
                      id != end; id++) {
-                    switch (client->rob().at(id).state.load(std::memory_order_acquire)) {
+                    const Op* op = client->rob().materialized_at(id);
+                    if (!op) continue;
+                    switch (op->state.load(std::memory_order_acquire)) {
                         case OpState::Done:
                             report.stuck_.slots_done++;
                             break;
@@ -277,20 +265,19 @@ ShutdownReport collect_shutdown_report(Server& server, IoLoops& io_loops) {
 // Multishot receive row, printed only when some IO thread registered its buffer ring (so the
 // epoll report is unchanged). JSON mode emits a "recv_multishot" member plus a comma.
 inline void recv_multishot_print(const RecvMultishotSnapshot& s, bool json) {
-    std::printf(json ? "\"recv_multishot\":{\"enabled\":%llu,\"arms\":%llu,\"rearms\":%llu,"
-                       "\"completions\":%llu,\"bytes\":%llu,\"ends\":%llu,\"enobufs\":%llu,"
-                       "\"holds\":%llu,\"held\":%llu,\"held_hwm\":%llu,\"cancels\":%llu},"
-                     : "recv_multishot enabled=%llu arms=%llu rearms=%llu completions=%llu "
-                       "bytes=%llu ends=%llu enobufs=%llu holds=%llu held=%llu held_hwm=%llu "
-                       "cancels=%llu\n",
-                static_cast<unsigned long long>(s.enabled), static_cast<unsigned long long>(s.arms),
-                static_cast<unsigned long long>(s.rearms),
-                static_cast<unsigned long long>(s.completions),
-                static_cast<unsigned long long>(s.bytes), static_cast<unsigned long long>(s.ends),
-                static_cast<unsigned long long>(s.enobufs),
-                static_cast<unsigned long long>(s.holds), static_cast<unsigned long long>(s.held),
-                static_cast<unsigned long long>(s.held_hwm),
-                static_cast<unsigned long long>(s.cancels));
+    std::printf(
+        json ? "\"recv_multishot\":{\"enabled\":%llu,\"arms\":%llu,\"rearms\":%llu,"
+               "\"completions\":%llu,\"bytes\":%llu,\"ends\":%llu,\"enobufs\":%llu,"
+               "\"holds\":%llu,\"held\":%llu,\"held_hwm\":%llu,\"cancels\":%llu},"
+             : "recv_multishot enabled=%llu arms=%llu rearms=%llu completions=%llu "
+               "bytes=%llu ends=%llu enobufs=%llu holds=%llu held=%llu held_hwm=%llu "
+               "cancels=%llu\n",
+        static_cast<unsigned long long>(s.enabled), static_cast<unsigned long long>(s.arms),
+        static_cast<unsigned long long>(s.rearms), static_cast<unsigned long long>(s.completions),
+        static_cast<unsigned long long>(s.bytes), static_cast<unsigned long long>(s.ends),
+        static_cast<unsigned long long>(s.enobufs), static_cast<unsigned long long>(s.holds),
+        static_cast<unsigned long long>(s.held), static_cast<unsigned long long>(s.held_hwm),
+        static_cast<unsigned long long>(s.cancels));
 }
 
 // Adaptive receive row (switches between multishot and single-shot), printed only when some IO
@@ -306,10 +293,6 @@ inline void recv_adaptive_print(const RecvMultishotSnapshot& s, bool json) {
 
 inline const char* shutdown_thread_role_human(ShutdownReport::ThreadRole role) {
     switch (role) {
-        case ShutdownReport::ThreadRole::Io:
-            return "io";
-        case ShutdownReport::ThreadRole::Ex:
-            return "ex";
         case ShutdownReport::ThreadRole::Fused:
             return "uni";
         case ShutdownReport::ThreadRole::Idle:
@@ -320,10 +303,6 @@ inline const char* shutdown_thread_role_human(ShutdownReport::ThreadRole role) {
 
 inline const char* shutdown_thread_role_json(ShutdownReport::ThreadRole role) {
     switch (role) {
-        case ShutdownReport::ThreadRole::Io:
-            return "io";
-        case ShutdownReport::ThreadRole::Ex:
-            return "ex";
         case ShutdownReport::ThreadRole::Fused:
             return "fused";
         case ShutdownReport::ThreadRole::Idle:
@@ -363,7 +342,10 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
             std::printf("t%u ", row.tid);
             recv_multishot_print(row.recv_multishot, false);
         }
-        std::printf("%s%s", recv_ring_report(row.tid).c_str(), pass_requests_report(row.tid).c_str());
+        std::printf(
+            "%s%s", recv_ring_report(row.tid).c_str(),
+            pass_requests_report(row.tid, false, row.exec1s.io_enters + row.exec1s.ex_enters)
+                .c_str());
         if (report.recv_adaptive_) {
             std::printf("t%u ", row.tid);
             recv_adaptive_print(row.recv_multishot, false);
@@ -466,18 +448,7 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
     }
 
     const ShutdownReport::Accept& accept = report.accept_;
-    if (report.mode_ == ShutdownReport::Mode::Split) {
-        std::printf(
-            "shutdown: dispatched=%llu executed=%llu accepts=%llu accept_err=%llu "
-            "rearm=%llu sqe_starved=%llu notify_drop=%llu\n",
-            static_cast<unsigned long long>(report.work_.dispatched),
-            static_cast<unsigned long long>(report.work_.executed),
-            static_cast<unsigned long long>(accept.accepts),
-            static_cast<unsigned long long>(accept.errors),
-            static_cast<unsigned long long>(accept.rearms),
-            static_cast<unsigned long long>(accept.sqe_starved),
-            static_cast<unsigned long long>(accept.notify_drop));
-    } else {
+    {
         std::printf(
             "shutdown: unified_work=%llu accepts=%llu accept_err=%llu rearm=%llu"
             " sqe_starved=%llu notify_drop=%llu\n",
@@ -495,15 +466,10 @@ inline void print_shutdown_report_human(const ShutdownReport& report) {
 // record with stable field names. Stdio may block and errors are not propagated;
 // the guard, rather than this renderer, flushes the stream.
 inline void print_shutdown_report_json(const ShutdownReport& report) {
-    std::printf("shutdown_report {\"schema\":1,\"thread_mode\":\"%s\",\"work\":{",
-                report.mode_ == ShutdownReport::Mode::Fused ? "1s" : "2s");
-    if (report.mode_ == ShutdownReport::Mode::Fused) {
+    std::printf("shutdown_report {\"schema\":1,\"thread_mode\":\"%s\",\"work\":{", "1s");
+    {
         std::printf("\"kind\":\"fused\",\"unified\":%llu",
                     static_cast<unsigned long long>(report.work_.unified));
-    } else {
-        std::printf("\"kind\":\"split\",\"dispatched\":%llu,\"executed\":%llu",
-                    static_cast<unsigned long long>(report.work_.dispatched),
-                    static_cast<unsigned long long>(report.work_.executed));
     }
     std::printf("},\"threads\":[");
     for (uint32_t index = 0; index < report.thread_count_; index++) {
@@ -513,7 +479,9 @@ inline void print_shutdown_report_json(const ShutdownReport& report) {
         exec1s_print(row.exec1s, true);
         if (report.recv_multishot_) recv_multishot_print(row.recv_multishot, true);
         if (report.recv_adaptive_) recv_adaptive_print(row.recv_multishot, true);
-        std::printf("%s%s", recv_ring_report(row.tid, true).c_str(), pass_requests_report(row.tid, true).c_str());
+        std::printf("%s%s", recv_ring_report(row.tid, true).c_str(),
+                    pass_requests_report(row.tid, true, row.exec1s.io_enters + row.exec1s.ex_enters)
+                        .c_str());
         std::printf(
             "\"tid\":%u,\"role\":\"%s\",\"ops\":%llu,\"iterations\":%llu,"
             "\"busy_ns\":%llu,\"idle_ns\":%llu,\"cpu_ns\":%llu,"

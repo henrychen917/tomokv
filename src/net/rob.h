@@ -13,8 +13,8 @@
 // publication before worker access. Atomic frontiers also support ownership transfer.
 //
 // READ-BUFFER PINNING STILL FALLS OUT. argv Slices point into the connection's read buffer. Because
-// retirement is strictly in order, the oldest live op is always slot(flush_id) — so every byte
-// before that op's rbuf_off is dead. No refcounting, no generation numbers.
+// retirement is strictly in order, the oldest live op is always slot(flush_id). The connection
+// keeps the read buffer pinned until all referencing operations have retired.
 //
 // Slots materialize in contiguous chunks of eight on first acquisition. At 384 bytes per Op,
 // a 64-slot window is 24 KiB if fully materialized. A fresh depth-one connection allocates one
@@ -23,11 +23,16 @@
 // slots Free for reuse, and the destructor releases chunks; oversized Op buffers may shrink
 // during retirement. This bounds resident slot storage without scattering one allocation per Op.
 #pragma once
+#include "../base/geometry.h"
+#include "open_writes.h"
+#include "../base/owner_counter.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include "../exec/op.h"
+#include "client_storage.h"
 
 // A same-width jump occupies the ANDN site's instruction footprint to preserve the
 // read-local-off layout. The island inherits the emitting COMDAT
@@ -67,11 +72,10 @@ struct RobDrainCut {
 };
 inline thread_local RobDrainCut rob_drain_cut;
 
-// THE ROB WINDOW: the maximum number of ops one connection may have in flight. It lives here,
-// in the ROB's own header, because it is the ROB's bound and because the read-local write ring
-// below is sized FROM it -- one number, so the ring can never drift out of step with the window
-// its unreachability proof is written against. net/conn.h re-exports it by including this file.
-inline constexpr uint32_t kRobWindow = 64;  // max in-flight ops per connection
+// THE ROB WINDOW, kRobWindow in base/geometry.h: the maximum number of ops one connection may have in
+// flight. The read-local write ring below is sized FROM it -- one number, so the ring can never drift
+// out of step with the window its unreachability proof is written against. net/conn.h re-exports it by
+// including this file.
 
 // IO-owned buckets interpreted by ScatterArenaPool. Release and migration require
 // both empty; their exclusive ends name the last covered publications, not barriers.
@@ -88,75 +92,110 @@ static_assert(sizeof(PlainReadHold) == 8);
 // Counters embedded in ThreadCtx's ReadLocalStats and borrowed by Rob. The connection IO owner
 // updates them when arming, allocating a sidecar or committing a write record; adopt/migration
 // installs the owning thread's pointer. Unarmed write streams do not commit ring records, so the
-// write_ring_records counter can witness that property. Increments need no atomic publication
-// here; cross-thread observation is not established by this struct.
+// write_ring_records counter can witness that property. INFO reads the same published words.
 struct ReadLocalArmStats {
-    uint64_t arms = 0;                // connections a local read armed
-    uint64_t sidecars = 0;            // RYOW write-ring sidecars allocated (never at accept)
-    uint64_t write_ring_records = 0;  // writes committed into the RYOW write ring
+    OwnerCounter arms{};                // connections a local read armed
+    OwnerCounter sidecars{};            // RYOW write-ring sidecars allocated (never at accept)
+    OwnerCounter write_ring_records{};  // writes committed into the RYOW write ring
 };
 
-// Write-history sidecar allocated on a write after read-local arming, owned and deleted by Rob.
-// The connection IO/read-local role serializes access; ids are generations, not publications.
-// Retirement is lazy: flush_id passing an entry is its removal fence, and stale entries can cause
-// conservative conflicts. prepare_read_local reports allocation failure and mark_current_write
-// falls back to unarmed tracking; no reader retry or lock is introduced here.
+// IO-owned. Slot i in the sidecar is always ROB slot i. Only connections that
+// both read locally and write need this allocation.
 struct alignas(64) ReadLocalRobState {
-    // SIZED TO THE ROB WINDOW, WHICH MAKES CAPACITY OVERFLOW UNREACHABLE. A ring entry is removed
-    // by retirement, so every live entry names an op in [flush_id, dispatch_id) -- distinct ids in
-    // a window that is at most kRobWindow wide. Insertion prunes first, and the write being
-    // inserted holds one of those ids itself, so after the prune
-    // write_count <= in_flight - 1 <= kRobWindow - 1. Rob asserts kWriteRingCapacity >= Capacity,
-    // which supplies the bound independently of workload measurements.
     static constexpr uint32_t kWriteRingCapacity = kRobWindow;
-    // A POLICY BOUND, NOT THE RING'S. How many keys a single blind MSET may name and still take a
-    // precise ring slot instead of a conservative generation: every probe that hits that slot walks
-    // the op's argv, so this trades demotions against walk length and has nothing to do with how
-    // many writes the ring can hold. This keyset policy bound is 16, separate from ring capacity.
-    static constexpr uint32_t kMaxPreciseKeysetKeys = 16;
-    static_assert((kWriteRingCapacity & (kWriteRingCapacity - 1)) == 0);
-    static_assert(kWriteRingCapacity <= 64, "keyset/valid/wide slot bitmap width");
-    static_assert(kMaxPreciseKeysetKeys <= kWriteRingCapacity);
 
+    // The pending *read* summary may reject an intersection before the exact walk.
     static constexpr uint64_t keyset_filter(uint64_t hash) {
         return (uint64_t{1} << (hash & 63)) | (uint64_t{1} << ((hash >> 32) & 63));
     }
 
-    enum class PendingWrite : uint8_t { None, Hash, Keyset, Overflow };
-
-    struct WriteKey {
+    // A hash can belong to several writes, including the provisional slot.
+    // Only the ROB's published mask makes an entry visible to younger reads.
+    // A zero slot mask is an empty bucket, so even hash zero is representable.
+    struct Bucket {
         uint64_t hash = 0;
-        uint64_t op_id = 0;
+        uint64_t slots = 0;
     };
-
-    // INLINE REJECTION FILTER, slot for slot with the ring below. tags[i] is the low 16 bits of the
-    // hash in ring slot i; the Rob's valid_/wide_ bitmaps say which slots a probe must consider and
-    // which of those tag equality cannot speak for. Equal hashes have equal tags, so a miss over
-    // the valid non-wide slots PROVES no ring entry holds this hash -- the no-false-negative half
-    // of the RYOW contract. Everything else is one-sided: a stale bit or a tag collision only sends
-    // a probe down the exact conflict path.
-    //
-    // IT LIVES HERE RATHER THAN IN THE ROB because sixty-four 16-bit tags are 128 bytes and the Rob
-    // is locked at 192 with sixteen spare. It leads the struct so the probe's dereference lands on
-    // the first two lines of the allocation -- the lines an interleaved connection's own write
-    // frames keep hot -- and so a tag miss never touches the ring itself.
+    struct Descriptor {
+        uint64_t hash_or_count = 0;
+        std::unique_ptr<uint64_t[]> keys;
+    };
     uint16_t write_tags[kWriteRingCapacity]{};
+    Descriptor writes[kWriteRingCapacity];
+    uint64_t keyset_slots = 0;
+    std::unique_ptr<Bucket[]> table;
+    size_t capacity = 0;
+    size_t used = 0;
 
-    uint64_t pending_hash = 0;
-    uint64_t pending_op_id = 0;
-    uint64_t overflow_through = 0;
-    uint64_t write_keyset_slots = 0;
-    uint8_t write_head = 0;
-    uint8_t write_count = 0;
-    PendingWrite pending_write = PendingWrite::None;
-    bool overflow = false;
-    WriteKey write_ring[kWriteRingCapacity]{};
+    size_t locate(uint64_t hash) const {
+        size_t i = hash & (capacity - 1);
+        while (table[i].slots && table[i].hash != hash) i = (i + 1) & (capacity - 1);
+        return i;
+    }
+
+    // At most half full, including the entire staged set. Grow before
+    // installing any bits so a failed allocation cannot lose an older write.
+    bool reserve(uint32_t count) {
+        if (count > SIZE_MAX - used) return false;
+        const size_t need = used + count;
+        if (need <= capacity / 2) return true;
+        size_t next = capacity ? capacity : 1;
+        while (next / 2 < need) {
+            if (next > PTRDIFF_MAX / sizeof(Bucket) / 2) return false;
+            next *= 2;
+        }
+        std::unique_ptr<Bucket[]> grown(new (std::nothrow) Bucket[next]);
+        if (!grown) return false;
+        table.swap(grown);
+        std::swap(capacity, next);
+        for (size_t i = 0; i < next; ++i)
+            if (grown[i].slots) table[locate(grown[i].hash)] = grown[i];
+        return true;
+    }
+
+    void insert(uint64_t hash, uint64_t bit) {
+        Bucket& entry = table[locate(hash)];
+        if (!entry.slots) ++used;
+        entry.hash = hash;
+        entry.slots |= bit;
+    }
+
+    // Close a hole only with an entry whose probe chain crosses it. No
+    // tombstones accumulate when the pipeline stays nonempty across wraps.
+    void remove(uint64_t hash, uint64_t bit) {
+        size_t hole = locate(hash);
+        if (!(table[hole].slots & bit)) return;  // duplicate argument
+        table[hole].slots &= ~bit;
+        if (table[hole].slots) return;
+        --used;
+        const size_t mask = capacity - 1;
+        for (size_t i = (hole + 1) & mask; table[i].slots; i = (i + 1) & mask) {
+            const size_t start = table[i].hash & mask;
+            if (((hole - start) & mask) < ((i - start) & mask)) {
+                table[hole] = table[i];
+                hole = i;
+            }
+        }
+        table[hole].slots = 0;
+    }
+
+    void release_keysets(uint64_t slots) {
+        keyset_slots &= ~slots;
+        if (!keyset_slots) {
+            table.reset();
+            capacity = used = 0;
+        }
+        while (slots) {
+            const unsigned i = __builtin_ctzll(slots);
+            auto& write = writes[i];
+            if (keyset_slots)
+                for (uint64_t j = 0; j < write.hash_or_count; ++j)
+                    remove(write.keys[j], uint64_t{1} << i);
+            write.keys.reset();
+            slots &= slots - 1;
+        }
+    }
 };
-static_assert(alignof(ReadLocalRobState) >= 4, "read-local sidecar pointer uses its two low bits");
-// write_count is compared against the capacity and must be able to HOLD it, even though the
-// structural argument above says it never reaches it.
-static_assert(ReadLocalRobState::kWriteRingCapacity <= static_cast<uint32_t>(UINT8_MAX),
-              "write_head/write_count are uint8_t");
 // Lock the sidecar at 1216 bytes. It is allocated on the first write after read-local arming,
 // so pure-write, pure-read and idle connections do not need it. Its allocation size matters for
 // mixed read/write connections. The MGET latest-read fence belongs to Rob itself: a pure-MGET
@@ -201,7 +240,7 @@ static_assert(sizeof(ReadLocalPendingFilter) == 32, "fills the Rob's spare flush
 // shutdown can drain the ready prefix with rebound callbacks. Dispatched
 // executors complete Ops with release Done stores, acquired by drain before invoking its sink.
 // publish release-stores dispatch_; drain release-stores the final flush frontier. Full acquire
-// returns null, chunk allocation can throw, and sidecar allocation has an explicit false fallback.
+// or failed chunk allocation returns null, and sidecar allocation has an explicit false fallback.
 // Destruction requires all users of slots/sidecars to have finished; the caller fences that lifetime.
 template <uint32_t Capacity>
 class Rob {
@@ -218,6 +257,13 @@ public:
 #endif
 
     uint32_t in_flight() const { return static_cast<uint32_t>(dispatch_id() - flush_id()); }
+    // The number of the next first slot, for a window with nothing in it (Client::restart_slots).
+    uint64_t first_slot_ahead() const { return (dispatch_id() + kMask) & ~uint64_t{kMask}; }
+    // Owners read the retirement frontier alone, and only see it grow.
+    void restart(uint64_t id) {
+        dispatch_.store(id, std::memory_order_release);
+        flush_.store(id, std::memory_order_release);
+    }
     bool full() const { return in_flight() >= Capacity; }
     bool quiesced() const { return dispatch_id() == flush_id(); }
 
@@ -244,9 +290,50 @@ public:
     // acquire does not enable reply_code_ok_, so the ordinary split path uses byte replies.
     // WbEngine's Coded template specialization separately controls retirement of coded replies.
     template <bool Codes = false>
-    Op* acquire(uint8_t route_flags = 0) {
-        if (full()) return nullptr;
-        Op* op = slot(static_cast<uint32_t>(dispatch_id()) & kMask, true);
+    [[gnu::always_inline]] Op* acquire(uint8_t route_flags = 0) {
+        // Only the issuing IO advances dispatch. The window test and slot
+        // selection refer to the same attempt, even on a framing retry.
+        const auto id = dispatch_id();
+        if (static_cast<uint32_t>(id - flush_id()) >= Capacity) return nullptr;
+        return prepare_slot<Codes>(id, route_flags);
+    }
+
+    // Two commands ahead is as long as a line takes from another core. A slot that is still in use
+    // belongs to its owner and is left alone.
+    [[gnu::always_inline]] void warm_ahead(uint64_t id) const {
+        const uint64_t next = id + 2;
+        if (next - flush_id() >= Capacity) return;
+        const uint32_t index = static_cast<uint32_t>(next) & kMask;
+        if (const Op* chunk = chunks_[index / kChunkOps])
+            chunk[index % kChunkOps].warm_for_parser();
+    }
+
+    // The other places where a pass is about to work through the slots of many connections. Their
+    // lines come from the cores that wrote them last; asked for in advance, they come together.
+    // For the parser: input has arrived, and the next command takes the next slot.
+    [[gnu::always_inline]] void warm_next() const {
+        const auto index = static_cast<uint32_t>(dispatch_id()) & kMask;
+        if (const Op* chunk = chunks_[index / kChunkOps])
+            chunk[index % kChunkOps].warm_for_parser();
+    }
+    // For the sender: the reply that it looks at first.
+    [[gnu::always_inline]] void warm_reply() const {
+        const auto id = flush_.load(std::memory_order_relaxed);
+        if (id == dispatch_id()) return;
+        const auto index = static_cast<uint32_t>(id) & kMask;
+        chunks_[index / kChunkOps][index % kChunkOps].warm_reply_to_read();
+    }
+    // For an owner: the directory it finds a slot through.
+    [[gnu::always_inline]] void warm_directory() const { __builtin_prefetch(chunks_, 0, 3); }
+
+    // The IO's PassVisit already reserved [dispatch, end) inside the
+    // current window. No intervening dispatch or retirement is permitted.
+    template <bool Codes>
+    [[gnu::always_inline]] Op* prepare_slot(uint64_t id, uint8_t route_flags) {
+        Op* op = slot(static_cast<uint32_t>(id) & kMask, true);
+        if (!op) [[unlikely]]
+            return nullptr;
+        warm_ahead(id);
         op->reset<Codes>(route_flags);
         // Not `= Codes ? 1 : 0`: in split that is still a store per op, for a field that is
         // already zero and that nothing in that mode ever reads as anything else.
@@ -254,24 +341,23 @@ public:
         return op;
     }
 
-    // The armed parser owns local-read slot bits and write generations. Resolve the preceding
-    // candidate before recycling a position. The inline shell calls the out-of-line resolver only
-    // when mark_current_write has set the Staged sidecar tag; read_local_resolve_pending clears it.
-    // An armed connection with no staged write skips sidecar resolution entirely. Resolution on
-    // the next acquisition commits only if dispatch advanced and the candidate is still active,
-    // preserving publication order and excluding abandoned/refused-and-unpublished frames.
+    // A parser retry owns a fresh attempt. Production also cancels on leaving
+    // the attempt so no provisional table entries survive a park.
     __attribute__((always_inline)) Op* acquire_read_local(uint8_t route_flags = 0) {
-        if (__builtin_expect(read_local_state_staged(), false)) resolve_read_local_write();
+        if (__builtin_expect(staged_write_ != Write::None, false)) cancel_current_write();
         // One dispatch load serves the window test and the slot index. Only this connection's io
         // thread stores dispatch_ (see the header note), and nothing between the two uses stores
         // it, so the loaded value serves both uses without another snapshot.
         const uint64_t dispatch = dispatch_.load(std::memory_order_relaxed);
         if (static_cast<uint32_t>(dispatch - flush_id()) >= Capacity) return nullptr;
         const uint32_t index = static_cast<uint32_t>(dispatch) & kMask;
+        Op* op = slot(index, true);
+        if (!op) [[unlikely]]
+            return nullptr;
+        warm_ahead(dispatch);
         const uint64_t keep = ~(uint64_t{1} << index);
         read_local_pending_slots_ &= keep;
         read_local_owner_slots_ &= keep;
-        Op* op = slot(index, true);
         op->reset_read_local(route_flags);
         // The armed read-local parser enables codes, on fused batches
         // specialization; its writeback instantiation also enables coded replies.
@@ -279,34 +365,40 @@ public:
         return op;
     }
 
-    // Cold half of acquire_read_local: the previous frame staged a write candidate, so it must be
-    // resolved into the ring (or into an overflow generation) before this position is recycled.
-    __attribute__((noinline)) void resolve_read_local_write() {
-        ReadLocalRobState& state = read_local_state_required();
-        read_local_resolve_pending(state);
-        read_local_try_deactivate(state);
-    }
-
     // Publish the slot claimed by acquire(). RELEASE: everything written into the slot must be
     // visible to the consumer before it can observe the new dispatch_id. Separate from acquire()
     // because the parser may abandon a half-built op without advancing the ROB.
     void publish() {
+        if (__builtin_expect(staged_write_ != Write::None, false))
+            publish_current_write(dispatch_id());
 #if TOMO_STRICT_BUILD
         order::classify_local_completion(at(dispatch_id()));
 #endif
         dispatch_.store(dispatch_id() + 1, std::memory_order_release);
     }
 
+#if !TOMO_STRICT_BUILD
+    // Plain owner runs have neither staged local writes nor strict stamps.
+    void publish_points(uint64_t end) {
+        if (staged_write_ != Write::None || end - flush_id() > Capacity) std::abort();
+        dispatch_.store(end, std::memory_order_release);
+    }
+#endif
+
     // Undo the last publish(). Only legal while the op is still un-dispatched, i.e. no worker can
     // have marked it Done -- which is exactly the refused-dispatch path. Safe even if a sender has
     // already observed the higher dispatch_: it can only have seen the slot as not-Done and stopped,
     // because retirement never touches an op that is not Done.
-    void unpublish() { dispatch_.store(dispatch_id() - 1, std::memory_order_release); }
+    void unpublish() {
+        const uint64_t id = dispatch_id() - 1;
+        retire_writes(read_local_slot_bit(id));
+        dispatch_.store(id, std::memory_order_release);
+    }
 
     // The enabled parser marks a slot while its Task still belongs to the local lane. The fused
     // executor clears it only after the read has completed locally or has entered an ordinary
     // owner queue. Thus a later write can distinguish work that still needs venue demotion from an
-    // already-executed read without adding any hook to ordinary publish or retirement.
+    // already-executed read.
     // `keys` must cover every hash read_local_command_touches_hash() can report for this op: the
     // demotion planner's pre-check treats a filter miss as proof that no pending read overlaps.
     // `op_id` must be the current dispatch id -- the caller has just loaded it to name the op it
@@ -317,10 +409,10 @@ public:
         read_local_pending_filter_.merge(keys);
     }
 
-    // Point form. A marked read that is not an MGET reports exactly one hash to every predicate
-    // that consults this filter: read_local_command_touches_hash() takes its non-MGET/non-precise-
-    // MSET branch for such an op and compares op.hash alone, and the keyset overlap predicates use
-    // read.hash alone. Add that hash directly without merging three empty summary words.
+    // Point reads contribute one hash. Both read_local_collect() and
+    // read_local_command_touches_hash() use op.hash for every local read
+    // except MGET. Insert that hash directly so the pending summary covers
+    // exactly the same keys without merging three empty words.
     __attribute__((always_inline)) void mark_current_read_local_hash(uint64_t op_id,
                                                                      uint64_t hash) {
         mark_current_read_local_slot(op_id);
@@ -340,13 +432,10 @@ public:
         read_local_pending_filter_ = exact;
     }
 
-    // A local MGET is one command-wide latest-read fence: no younger frame may receive a read cut
-    // until this id either completes locally or is irrevocably transferred to the owner path. It
-    // lives on the Rob's own producer line rather than in the write-ring sidecar because it is a
-    // READ-side fence -- a connection that only ever sends MGETs must not have to allocate 1216
-    // bytes of write ring to hold one id.
+    // Only local reads can follow a queued MGET. Completion and transfer to
+    // owners take prefixes of this run, so its newest MGET covers all older
+    // ones. Keep the id here even on a connection with no write ring.
     void arm_current_local_mget_fence() {
-        if (local_mget_fence_id_ != UINT64_MAX) std::abort();
         local_mget_fence_id_ = dispatch_id();
     }
 
@@ -357,7 +446,7 @@ public:
         return false;
     }
 
-    bool pending_read_local(uint64_t op_id) const {
+    [[gnu::always_inline]] bool pending_read_local(uint64_t op_id) const {
         const uint64_t dispatch = dispatch_id();
         const uint64_t flush = flush_id();
         return read_local_id_active(op_id, dispatch, flush) &&
@@ -379,7 +468,8 @@ public:
     // while dispatch only grows and every lane op published below it, so a snapshot taken once per
     // chunk classifies each entry exactly as a fresh pair would. The mask clear retires the chunk's
     // completed prefix with one store; the ids of in-flight ops are distinct modulo the window.
-    bool pending_read_local(uint64_t op_id, uint64_t dispatch, uint64_t flush) const {
+    [[gnu::always_inline]] bool pending_read_local(uint64_t op_id, uint64_t dispatch,
+                                                   uint64_t flush) const {
         return read_local_id_active(op_id, dispatch, flush) &&
                (read_local_pending_slots_ &
                 (uint64_t{1} << (static_cast<uint32_t>(op_id) & kMask))) != 0;
@@ -411,7 +501,6 @@ public:
     // Owner-map emptiness is chunk-stable inside the drain: only this thread's parser and
     // demotion add owner slots and neither runs while a chunk executes.
     bool has_read_local_owner() const { return read_local_owner_slots_ != 0; }
-
     uint32_t collect_pending_read_local(uint64_t hash, bool hash_only, uint64_t* ids,
                                         uint32_t capacity) const {
         if (!read_local_pending_slots_) return 0;
@@ -504,129 +593,120 @@ public:
         read_local_owner_slots_ |= uint64_t{1} << (static_cast<uint32_t>(dispatch_id()) & kMask);
     }
 
-    // Stage a conservative write record before the parser enters ACL/special lowering. The next
-    // armed acquire is the commit point: an advanced dispatch id means this op published, while an
-    // unchanged id means dispatch was abandoned (including publish + refused-post + unpublish).
-    // Every write starts conservative. After arity and routing are known, ordinary point writes
-    // and bounded blind keysets may refine it; all other special/multi-key writes leave it broad.
-    void mark_current_write() {
-        // ARM ON DEMAND, THE WRITE HALF. Until a local read has armed this
-        // connection the ring records NOTHING: no sidecar, no prune, no descriptor, no Staged tag
-        // -- and so no resolve on the next frame either. The entire bookkeeping is one store of
-        // this write's id, into a word on the producer's own cache line that dispatch_ has already
-        // dirtied. A pure-write connection therefore pays a predicted-taken test and that store,
-        // without allocating a sidecar or prematurely creating a conservative generation.
-        if (__builtin_expect(read_local_arm_state_ == kReadLocalUnarmed, true)) {
-            read_local_unarmed_write_id_ = dispatch_id();
-            return;
-        }
-        // FIRST WRITE OF AN ARMED CONNECTION: this is where the sidecar is born. Read-only and
-        // idle connections never reach it, which is the whole point of not allocating at accept.
-        if (__builtin_expect(read_local_state_ == 0, false) && !prepare_read_local()) {
-            // Out of memory. Fall back to the unarmed contract, which is always safe: it records
-            // nothing and the next read that arrives while this write is live is demoted to the
-            // owner path. The next quiescent read re-arms and the next write retries the
-            // allocation, so the connection heals itself without a sticky failure flag.
-            read_local_arm_state_ = kReadLocalUnarmed;
-            read_local_unarmed_write_id_ = dispatch_id();
-            return;
-        }
-        read_local_state_activate();
-        ReadLocalRobState& state = read_local_state_required();
-        if (state.pending_write != ReadLocalRobState::PendingWrite::None) std::abort();
-        read_local_prune(state);
-        state.pending_op_id = dispatch_id();
-        state.pending_hash = 0;
-        state.pending_write = ReadLocalRobState::PendingWrite::Overflow;
-        read_local_state_ |= kReadLocalStateStaged;
+    enum class Write : uint32_t { None, Unarmed, All, Hash, Keyset };
+
+    // Reads over several keys that go to the owners wait for the commands under way that write one of them
+    // (own_writes_open, scatter_engine.inc). With local reads publish_current_write already
+    // marked the slots that can write before the first read. A read must never join that set.
+    bool keeps_write_record() const { return read_local_arm_state_ != kReadLocalUnarmed; }
+    void start_write_record() { (void)read_local_arm(); }
+    // Without local reads it is a list of its own, from the first such read on. Null: not kept, or no memory.
+    OpenWrites* open_writes() const {
+        return read_local_arm_state_ == kOpenWrites ? open_writes_ : nullptr;
+    }
+    OpenWrites* start_open_writes(uint64_t drawn) {
+        if (read_local_arm_state_ != kReadLocalUnarmed || read_local_state_) std::abort();
+        auto* open = new (std::nothrow) OpenWrites(dispatch_id(), drawn);
+        if (!open) return nullptr;
+        open_writes_ = open;
+        read_local_arm_state_ = kOpenWrites;
+        return open;
+    }
+
+    // A fresh slot is private until publish(). A failed sidecar allocation
+    // uses the same bounded fence as a write before the first local read.
+    bool mark_current_write() {
+        if (staged_write_ != Write::None) std::abort();
+        if (read_local_arm_state_ == kReadLocalUnarmed || !prepare_read_local())
+            staged_write_ = Write::Unarmed;
+        else
+            staged_write_ = Write::All;
+        return staged_write_ == Write::All;
     }
 
     bool refine_current_write_hash(uint64_t hash) {
-        // Nothing was staged on an unarmed connection, so there is nothing to refine. TRUE is the
-        // answer an unfilled ring gives, and it is the right one: the caller uses this only to
-        // decide whether the OP may claim exact-write status downstream (the eviction guard in
-        // ex_loop), a question about the command's keys that ring capacity never had a say in.
-        if (__builtin_expect(read_local_arm_state_ == kReadLocalUnarmed, true)) return true;
-        ReadLocalRobState& state = read_local_state_required();
-        if (state.pending_write != ReadLocalRobState::PendingWrite::Overflow ||
-            state.pending_op_id != dispatch_id())
-            std::abort();
-        // Once overflowed, every subsequently published write extends the conservative generation
-        // until that whole run drains. Do not start tracking precise hashes again in its middle.
-        if (state.overflow) return false;
-        state.pending_hash = hash;
-        state.pending_write = ReadLocalRobState::PendingWrite::Hash;
+        if (staged_write_ == Write::Unarmed) return true;
+        if (staged_write_ != Write::All) std::abort();
+        const unsigned i = dispatch_id() & kMask;
+        read_local_state_->writes[i].hash_or_count = hash;
+        read_local_state_->write_tags[i] = static_cast<uint16_t>(hash);
+        staged_write_ = Write::Hash;
         return true;
     }
 
-    // A bounded precise multi-key write occupies one ring slot, just like a point write. Its live
-    // ROB op owns the immutable key argv used by the conflict predicate, while the stored filter
-    // rejects almost every disjoint probe without rescanning argv. Wider keysets stay Overflow.
-    bool refine_current_write_keyset(uint64_t filter, uint32_t key_count) {
-        // The policy bound is a property of the COMMAND, so it is answered before the ring is
-        // consulted and its answer is the same armed or not.
-        if (!key_count || key_count > ReadLocalRobState::kMaxPreciseKeysetKeys || !filter)
-            return false;
-        // Unarmed stages nothing and answers as an armed connection without a conservative
-        // generation does. An armed connection inside an overflow generation returns false
-        // (no precise-write mark) until that generation retires.
-        if (__builtin_expect(read_local_arm_state_ == kReadLocalUnarmed, true)) return true;
-        ReadLocalRobState& state = read_local_state_required();
-        if (state.pending_write != ReadLocalRobState::PendingWrite::Overflow ||
-            state.pending_op_id != dispatch_id())
-            std::abort();
-        if (state.overflow) return false;
-        state.pending_hash = filter;
-        state.pending_write = ReadLocalRobState::PendingWrite::Keyset;
+    // Hash each argument once for both the pending-read precheck and the
+    // index. An allocation failure leaves just this slot all-keys. The caller
+    // then demotes all older local reads before posting this operation.
+    template <typename HashAt>
+    bool refine_current_write_keyset(uint32_t count, HashAt hash_at, bool& filter_miss) {
+        if (staged_write_ == Write::Unarmed) return false;
+        if (staged_write_ != Write::All || !count) std::abort();
+        auto& state = *read_local_state_;
+        auto& write = state.writes[dispatch_id() & kMask];
+        std::unique_ptr<uint64_t[]> keys(new (std::nothrow) uint64_t[count]);
+        if (!keys || !state.reserve(count)) return false;
+        const uint64_t bit = read_local_slot_bit(dispatch_id());
+        bool check = has_pending_read_local();
+        filter_miss = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t hash = hash_at(i);
+            keys[i] = hash;
+            if (check && read_local_pending_may_touch(hash)) {
+                filter_miss = false;
+                check = false;
+            }
+            state.insert(hash, bit);
+        }
+        write.hash_or_count = count;
+        write.keys = std::move(keys);
+        state.keyset_slots |= bit;
+        staged_write_ = Write::Keyset;
         return true;
     }
 
-    // Hash collisions deliberately conflict. The inline empty-state check avoids a sidecar and
-    // flush-frontier load for a connection without write history. Interleaved connections may keep
-    // older writes in flight while newer reads parse, so the tag filter rejects disjoint reads
-    // before the noinline exact walk, retired-prefix prune and descriptor scan. The Rob's own words
-    // select whether a sidecar tag sweep is needed; tag hits, staged/keyset slots and conservative
-    // generations require the exact path because tag equality cannot reject those hazards.
-    template <typename KeysetTouchesHash>
-    __attribute__((always_inline)) bool read_local_write_conflicts(
-        uint64_t hash, KeysetTouchesHash&& keyset_touches_hash) {
-        // ARM ON DEMAND, THE READ HALF. ONE predictable test, on a word this
-        // frame's acquire_read_local has already pulled into L1 with dispatch_, and nothing is
-        // evaluated behind it: a connection in steady state (armed, no arming generation left in
-        // flight) reads zero and proceeds to the probe below. The two nonzero states are unarmed
-        // and armed with pre-arming writes in flight; sidecar allocation failure can re-enter the
-        // unarmed state, and the next read repeats this bounded arming procedure.
-        if (__builtin_expect(read_local_arm_state_ != 0, false))
-            if (read_local_arm()) return true;
-        // One load of the sidecar word answers both hazards it names. A staged candidate is
-        // consulted directly by the exact walk and no ring slot describes it, so it is read off
-        // the same word rather than costing the write frame a store into the filter.
-        const uintptr_t state_word = read_local_state_;
-        if (state_word == 0 || (state_word & kReadLocalStateInactive) != 0) return false;
-        if ((state_word & kReadLocalStateStaged) == 0 &&
-            !read_local_write_tag_may_match(state_word, hash))
-            return false;
-        return read_local_write_conflicts_pending(
-            hash, static_cast<KeysetTouchesHash&&>(keyset_touches_hash));
+    const uint64_t* staged_keyset_hashes(uint32_t count) const {
+        if (staged_write_ != Write::Keyset) return nullptr;
+        const auto& write = read_local_state_->writes[dispatch_id() & kMask];
+        return write.hash_or_count == count ? write.keys.get() : nullptr;
     }
 
-    // False PROVES that no live write descriptor holds `hash`; true means "run the exact walk".
-    // Both words that can answer without touching the heap are read first: a live conservative
-    // generation forces the walk outright, and an empty valid_ ends the probe on the Rob's own
-    // cache line. Only a connection that really is carrying live precise writes reaches the tag
-    // mirror in the sidecar, and for such a connection those two lines are hot -- its own write
-    // frames wrote them.
-    __attribute__((always_inline)) bool read_local_write_tag_may_match(uintptr_t state_word,
-                                                                       uint64_t hash) const {
-        if (read_local_write_force_) return true;
+    bool staged_keyset_touches(uint64_t hash) const {
+        if (staged_write_ != Write::Keyset) std::abort();
+        const auto& state = *read_local_state_;
+        return state.table[state.locate(hash)].slots & read_local_slot_bit(dispatch_id());
+    }
+
+    void cancel_current_write() {
+        if (staged_write_ == Write::Keyset)
+            read_local_state_->release_keysets(read_local_slot_bit(dispatch_id()));
+        staged_write_ = Write::None;
+    }
+
+    // Tag equality is only a rejection filter for point slots. Check all
+    // keysets together with one hash probe, without reading live Op arguments.
+    __attribute__((always_inline)) bool read_local_write_conflicts(uint64_t hash) {
+        if (__builtin_expect(read_local_arm_state_ != 0, false) && read_local_arm()) return true;
         const uint64_t live = read_local_write_valid_;
         if (!live) return false;
-        // A live keyset slot stores a key filter, not a hash: no tag can reject it, and there is
-        // nothing to gain by finding out which one it is.
-        if (read_local_write_wide_ & live) return true;
-        const uint16_t* tags =
-            reinterpret_cast<const ReadLocalRobState*>(state_word & ~kReadLocalStateTagBits)
-                ->write_tags;
+        if (!read_local_write_wide_ && !read_local_write_tag_may_match(live, hash)) return false;
+        return read_local_write_conflicts_pending(hash);
+    }
+
+    // Direct ROB callers may also ask during a still-open attempt, before
+    // the next acquire cancels it. Never treat this as a published slot.
+    template <typename Touches>
+    bool read_local_write_conflicts(uint64_t hash, Touches&&) {
+        if (staged_write_ == Write::Hash &&
+            read_local_state_->writes[dispatch_id() & kMask].hash_or_count == hash)
+            return true;
+        if (staged_write_ == Write::Keyset && staged_keyset_touches(hash)) return true;
+        return staged_write_ == Write::All || staged_write_ == Write::Unarmed ||
+               read_local_write_conflicts(hash);
+    }
+
+    __attribute__((always_inline)) bool read_local_write_tag_may_match(uint64_t live,
+                                                                       uint64_t hash) const {
+        const uint16_t* tags = read_local_state_->write_tags;
         const uint16_t tag = static_cast<uint16_t>(hash);
         // Compare sixteen tags per group so the compiler can vectorize equality and the bit-weight
         // OR reduction. Drive groups from live bits, not capacity: ctz selects a nonempty group and
@@ -647,63 +727,44 @@ public:
         return false;
     }
 
-    // A write generation is active: prune the retired FIFO prefix, then scan descriptors, at most
-    // one per ROB window position. Hash entries compare directly; exact keysets ask the caller to
-    // inspect their still-live ROB argv. Overflow remains conservative until every write published
-    // during that overflow generation has retired. Staged candidates are checked before pruning.
-    template <typename KeysetTouchesHash>
-    __attribute__((noinline)) bool read_local_write_conflicts_pending(
-        uint64_t hash, KeysetTouchesHash&& keyset_touches_hash) {
-        ReadLocalRobState& state = read_local_state_required();
-        const bool has_keysets = state.pending_write == ReadLocalRobState::PendingWrite::Keyset ||
-                                 state.write_keyset_slots != 0;
-        const uint64_t probe_filter = has_keysets ? ReadLocalRobState::keyset_filter(hash) : 0;
-        // acquire_read_local normally resolves this first. Preserve the no-false-negative contract
-        // if a future armed caller probes without acquiring through that door.
-        if (state.pending_write == ReadLocalRobState::PendingWrite::Overflow) return true;
-        if (state.pending_write == ReadLocalRobState::PendingWrite::Hash &&
-            state.pending_hash == hash)
-            return true;
-        if (state.pending_write == ReadLocalRobState::PendingWrite::Keyset) {
-            if ((state.pending_hash & probe_filter) == probe_filter &&
-                keyset_touches_hash(at(state.pending_op_id), hash))
-                return true;
+    [[gnu::noinline]] bool read_local_write_conflicts_pending(uint64_t hash) const {
+        const auto& state = *read_local_state_;
+        const uint64_t wide = read_local_write_wide_;
+        if (wide) {
+            if (wide & ~state.keyset_slots) return true;
+            if (state.table[state.locate(hash)].slots & wide) return true;
         }
-        if (!state.overflow && state.write_count == 0) {
-            read_local_try_deactivate(state);
-            return false;
-        }
-        read_local_prune(state);
-        if (state.overflow) return true;
-        if (state.write_count == 0) {
-            read_local_try_deactivate(state);
-            return false;
-        }
-        for (uint32_t i = 0; i < state.write_count; i++) {
-            const uint32_t at = (static_cast<uint32_t>(state.write_head) + i) &
-                                (ReadLocalRobState::kWriteRingCapacity - 1);
-            if (state.write_keyset_slots & (uint64_t{1} << at)) {
-                if ((state.write_ring[at].hash & probe_filter) == probe_filter &&
-                    keyset_touches_hash(this->at(state.write_ring[at].op_id), hash))
-                    return true;
-            } else if (state.write_ring[at].hash == hash) {
-                return true;
-            }
+        uint64_t points = read_local_write_valid_ & ~wide;
+        if (wide && points && !read_local_write_tag_may_match(points, hash)) return false;
+        while (points) {
+            const unsigned i = __builtin_ctzll(points);
+            if (state.writes[i].hash_or_count == hash) return true;
+            points &= points - 1;
         }
         return false;
     }
+    // The local lane asks only for a yes or no. When that answer would stop an
+    // owner command, it needs every matching slot to check execution and tickets.
+    // Only published key sets count. A provisional write can share their table.
+    uint64_t read_local_matching_writes(uint64_t hash) const {
+        uint64_t hits = read_local_unarmed_slots_;
+        if (!read_local_write_valid_) return hits;
+        const auto& state = *read_local_state_;
+        const uint64_t wide = read_local_write_wide_;
+        hits |= wide & ~state.keyset_slots;
+        if (wide & state.keyset_slots) hits |= state.table[state.locate(hash)].slots & wide;
+        for (uint64_t points = read_local_write_valid_ & ~wide; points; points &= points - 1) {
+            const unsigned i = __builtin_ctzll(points);
+            if (state.writes[i].hash_or_count == hash) hits |= uint64_t{1} << i;
+        }
+        return hits;
+    }
 
-    // The RYOW write ring's sidecar. Called from the connection's own IO thread on the first
-    // write of an ARMED connection -- never at accept -- and directly by the
-    // unit test, which drives the ROB without a server. Returns false only on allocation failure;
-    // every caller has a safe unarmed fallback for that.
     bool prepare_read_local() {
         if (read_local_state_) return true;
         ReadLocalRobState* state = new (std::nothrow) ReadLocalRobState;
         if (!state) return false;
-        const uintptr_t ptr = reinterpret_cast<uintptr_t>(state);
-        if (ptr & kReadLocalStateTagBits) std::abort();
-        read_local_state_ = ptr | kReadLocalStateInactive;
+        read_local_state_ = state;
         if (read_local_arm_stats_) read_local_arm_stats_->sidecars++;
         return true;
     }
@@ -732,13 +793,15 @@ public:
     template <typename Sink>
     uint32_t drain(Sink&& sink) {
         const uint64_t dispatched = dispatch_.load(std::memory_order_acquire);
-        const uint64_t d = rob_drain_cut.rob == this ? std::min(dispatched, rob_drain_cut.end) : dispatched;
+        const uint64_t d =
+            rob_drain_cut.rob == this ? std::min(dispatched, rob_drain_cut.end) : dispatched;
         uint64_t f = flush_.load(std::memory_order_relaxed);
         uint32_t n = 0;
 #if TOMO_STRICT_BUILD
         // Consume this thread's strict authorization: every reply it admitted
         // must be classified and inside M when it actually retires here.
-        const order::RetireCut cut = order::retire_cut.rob == this ? order::retire_cut : order::RetireCut{};
+        const order::RetireCut cut =
+            order::retire_cut.rob == this ? order::retire_cut : order::RetireCut{};
         if (cut.rob) order::retire_cut = {};
 #endif
         while (f != d) {
@@ -758,7 +821,11 @@ public:
         }
         // One release store for the whole batch rather than one per op: the producer only needs to
         // learn the final position, and each store would otherwise bounce the line.
-        if (n) flush_.store(f, std::memory_order_release);
+        if (n) {
+            if (__builtin_expect(read_local_write_valid_ | read_local_unarmed_slots_, false))
+                retire_writes(active_slots_mask(f, f - n));
+            flush_.store(f, std::memory_order_release);
+        }
         return n;
     }
 
@@ -773,19 +840,59 @@ public:
     Op& at(uint64_t id) { return *slot(static_cast<uint32_t>(id) & kMask, false); }
     const Op& at(uint64_t id) const { return const_cast<Rob*>(this)->at(id); }
 
-    // Only the IO owner samples at quiescence; runtime dispatch leaves state Free.
+    // IO owns argv and the chunk directory, even for parked or abandoned
+    // frames. The worker's capacity publication is independent of OpState.
+    size_t allocated_bytes() const {
+        size_t bytes = client_storage::heap(read_local_state_ptr());
+        if (const OpenWrites* open = open_writes())
+            bytes += client_storage::heap(open) + open->bytes();
+        for (const Op* chunk : chunks_) {
+            if (!chunk) continue;
+            bytes += client_storage::array<Op>(kChunkOps);
+            for (unsigned i = 0; i < kChunkOps; ++i) {
+                bytes += chunk[i].argument_allocation();
+                const size_t cap = chunk[i].reply.cap();
+                if (cap > kInlineReply) bytes += client_storage::allocation(cap);
+            }
+        }
+        return bytes;
+    }
+
+    // Only the IO owner samples at quiescence. A dispatched slot may still be Free.
     size_t retained_reply_heap_bytes() const {
         if (!quiesced()) return 0;
         size_t bytes = 0;
-        for (auto* chunk : chunks_) if (chunk)
-            for (uint32_t i = 0; i < kChunkOps; ++i)
-                if (chunk[i].state.load(std::memory_order_acquire) == OpState::Free)
-                    bytes += chunk[i].reply.cap() > kInlineReply ? chunk[i].reply.cap() : 0;
+        for (auto* chunk : chunks_)
+            if (chunk)
+                for (uint32_t i = 0; i < kChunkOps; ++i)
+                    if (chunk[i].state.load(std::memory_order_acquire) == OpState::Free)
+                        bytes += chunk[i].reply.cap() > kInlineReply ? chunk[i].reply.cap() : 0;
         return bytes;
+    }
+    // IO owner, while nothing is under way: a retired slot keeps the heap of its reply for the next command.
+    // True if there was any.
+    bool release_reply_heaps() {
+        if (!quiesced()) return false;
+        bool released = false;
+        for (auto* chunk : chunks_)
+            if (chunk)
+                for (uint32_t i = 0; i < kChunkOps; ++i) {
+                    Op& op = chunk[i];
+                    if (op.state.load(std::memory_order_acquire) != OpState::Free ||
+                        op.reply.cap() <= kInlineReply)
+                        continue;
+                    // Retirement already dropped every argv heap. An unpublished slot can be Free
+                    // too, and shrink() must not take its argument storage from the parser.
+                    if (op.argument_allocation()) continue;
+                    op.shrink();
+                    released = true;
+                }
+        return released;
     }
     ~Rob() {
         for (uint32_t i = 0; i < kChunks; i++) delete[] chunks_[i];
         delete read_local_state_ptr();
+        delete open_writes();
     }
 
 private:
@@ -798,9 +905,16 @@ private:
     // an already materialized chunk and the publication that made its pointer visible.
     __attribute__((always_inline)) Op* slot(uint32_t idx, bool may_grow) {
         Op*& ch = chunks_[idx / kChunkOps];
-        // C++17 aligned array new preserves Op's 64-byte alignment (including its cookie).
-        if (!ch && may_grow) ch = new Op[kChunkOps];
+        if (may_grow && !ch) [[unlikely]] {
+            ch = allocate_chunk();
+            if (!ch) return nullptr;
+        }
         return &ch[idx % kChunkOps];
+    }
+
+    [[gnu::noinline]] static Op* allocate_chunk() {
+        // Keep array initialization and its failure path out of each acquisition.
+        return new (std::nothrow) Op[kChunkOps];
     }
 
     static constexpr uint64_t capacity_slots_mask() {
@@ -821,10 +935,7 @@ private:
         return mask & capacity_slots_mask();
     }
 
-    // THE STRUCTURAL BOUND THE RING IS SIZED BY. A ring entry lives exactly while its op is in
-    // flight, so the live entries name distinct ids inside a window at most Capacity wide, and both
-    // insertion prunes to that set first. The incoming op occupies its own window position,
-    // so there is always a free ring slot. Wide writes still start conservative generations.
+    // The fresh position cannot name any older live descriptor.
     static_assert(ReadLocalRobState::kWriteRingCapacity >= Capacity,
                   "the RYOW write ring must cover the whole ROB window");
     static_assert(ReadLocalRobState::kWriteRingCapacity <= 64, "valid_/wide_ slot bitmap width");
@@ -833,88 +944,22 @@ private:
     static constexpr uint32_t kTagLanes = 16;
     static_assert(ReadLocalRobState::kWriteRingCapacity % kTagLanes == 0);
 
-    // Two tag bits on the sidecar pointer, both owned by the connection's io thread.
-    //   Inactive  no write generation is live at all: pure-GET traffic never dereferences the heap.
-    //             read_local_write_conflicts tests the whole tagged word in its inline shell.
-    //             The MGET fence has a separate Rob word and does not keep write history active.
-    //   Staged    mark_current_write() has parked a candidate that no resolve has committed yet.
-    // Staged is a strict subset of "active": staging activates first, and deactivation is refused
-    // while a candidate is parked (read_local_try_deactivate tests pending_write == None).
-    static constexpr uintptr_t kReadLocalStateInactive = 1;
-    static constexpr uintptr_t kReadLocalStateStaged = 2;
-    static constexpr uintptr_t kReadLocalStateTagBits =
-        kReadLocalStateInactive | kReadLocalStateStaged;
-
-    // ARM-ON-DEMAND STATE, one word on the producer line, zero in the state
-    // an armed connection reaches after unrecorded writes retire. Allocation failure can reset
-    // arming, so either nonzero state may be revisited:
-    //   Unarmed   no local read has been seen. Writes record nothing but their newest id.
-    //   ArmFence  a read has armed the connection, but writes PUBLISHED BEFORE that arming are
-    //             still in flight and no descriptor describes them. Every read is demoted until
-    //             the newest of them retires -- which, retirement being in order, retires all of
-    //             them. This is the transient, and it is bounded by one ROB drain.
-    // This is separate from the sidecar's overflow generation: overflow is extended by every
-    // write published while it is active, so on
-    // an interleaved connection it would never end and no read would ever be served locally again.
-    // This fence is fixed at arming and is never extended; writes published after arming take
-    // ordinary ring slots underneath it and are exact the moment it lifts.
+    // A pre-arm write costs one slot bit, no sidecar. Freeze that set on
+    // the first read. Later writes get their own descriptors immediately.
     static constexpr uint32_t kReadLocalUnarmed = 1;
     static constexpr uint32_t kReadLocalArmFence = 2;
+    static constexpr uint32_t kOpenWrites =
+        3;  // no local reads in this server: the sidecar is open_writes_
 
-    // Cold half of the probe's arming gate. Returns true when this read must take the OWNER path:
-    // the connection is carrying writes that no descriptor describes. The owner path preserves
-    // per-key order by construction (a read and a write of one key share one owner queue), so
-    // demoting here is exactly as strong as the ring would have been -- it just costs a task.
-    __attribute__((noinline)) bool read_local_arm() {
-        // Both pre-arming writes and sidecar allocation failure can leave unrecorded writes
-        // (mark_current_write resets to Unarmed on failure). An active unrecorded write enters
-        // ArmFence here; the caller counts the resulting read_local_fallback_arm_transient.
-        const uint64_t dispatch = dispatch_.load(std::memory_order_relaxed);
-        const uint64_t flush = flush_id();
-        if (read_local_arm_state_ == kReadLocalUnarmed) {
-            if (read_local_arm_stats_) read_local_arm_stats_->arms++;
-            if (read_local_id_active(read_local_unarmed_write_id_, dispatch, flush)) {
-                // Writes are in flight and unrecorded: freeze the newest of them as the fence.
-                read_local_arm_state_ = kReadLocalArmFence;
-                return true;
-            }
-            read_local_unarmed_write_id_ = UINT64_MAX;
-            read_local_arm_state_ = 0;
-            return false;
-        }
-        if (read_local_id_active(read_local_unarmed_write_id_, dispatch, flush)) return true;
-        read_local_unarmed_write_id_ = UINT64_MAX;
-        read_local_arm_state_ = 0;
-        return false;
+    [[gnu::noinline]] bool read_local_arm() {
+        if (read_local_arm_state_ == kReadLocalUnarmed && read_local_arm_stats_)
+            read_local_arm_stats_->arms++;
+        read_local_arm_state_ = read_local_unarmed_slots_ ? kReadLocalArmFence : 0;
+        return read_local_unarmed_slots_ != 0;
     }
 
     ReadLocalRobState* read_local_state_ptr() const {
-        return reinterpret_cast<ReadLocalRobState*>(read_local_state_ & ~kReadLocalStateTagBits);
-    }
-    // "resolve_read_local_write() has work": exactly mark_current_write()'s parked candidate.
-    bool read_local_state_staged() const {
-        return (read_local_state_ & kReadLocalStateStaged) != 0;
-    }
-    void read_local_state_activate() {
-        if (!read_local_state_) std::abort();
-        read_local_state_ &= ~kReadLocalStateInactive;
-    }
-    ReadLocalRobState& read_local_state_required() {
-        ReadLocalRobState* state = read_local_state_ptr();
-        if (!state) std::abort();
-        return *state;
-    }
-    const ReadLocalRobState& read_local_state_required() const {
-        const ReadLocalRobState* state = read_local_state_ptr();
-        if (!state) std::abort();
-        return *state;
-    }
-    // Inactive means no write-history hazard remains. local_mget_fence_pending tests the separate
-    // Rob read-fence word without consulting this sidecar, so an MGET need not keep it active.
-    void read_local_try_deactivate(const ReadLocalRobState& state) {
-        if (!state.overflow && state.write_count == 0 &&
-            state.pending_write == ReadLocalRobState::PendingWrite::None)
-            read_local_state_ |= kReadLocalStateInactive;
+        return read_local_arm_state_ == kOpenWrites ? nullptr : read_local_state_;
     }
 
     // Slot half shared by both mark_current_read_local forms.
@@ -932,161 +977,58 @@ private:
         return op_id - flush < dispatch - flush;
     }
 
-    void read_local_prune(ReadLocalRobState& state) {
-        if (!state.overflow && state.write_count == 0) return;
-        read_local_prune(state, dispatch_id(), flush_id());
-    }
-
-    // Retirement is the ring's only removal fence, and it is also the filter's: a slot leaves
-    // valid_ in the same statement that leaves the FIFO, so the filter can never claim absence
-    // for a descriptor the exact walk would still consult.
-    void read_local_prune(ReadLocalRobState& state, uint64_t dispatch, uint64_t flush) {
-        if (state.overflow) {
-            if (read_local_id_active(state.overflow_through, dispatch, flush)) return;
-            state.overflow = false;
-            state.write_head = 0;
-            state.write_count = 0;
-            state.write_keyset_slots = 0;
-            read_local_write_leave_overflow();
+    // Publish only an actual dispatch. IO-local errors (including rejected
+    // scatter grammar and queued MULTI children) already carry Done here.
+    [[gnu::noinline]] void publish_current_write(uint64_t id) {
+        if (at(id).state.load(std::memory_order_relaxed) == OpState::Done) {
+            cancel_current_write();
             return;
         }
-        uint64_t retired_slots = 0;
-        while (state.write_count &&
-               !read_local_id_active(state.write_ring[state.write_head].op_id, dispatch, flush)) {
-            state.write_keyset_slots &= ~(uint64_t{1} << state.write_head);
-            retired_slots |= uint64_t{1} << state.write_head;
-            state.write_head = static_cast<uint8_t>((state.write_head + 1) &
-                                                    (ReadLocalRobState::kWriteRingCapacity - 1));
-            state.write_count--;
-        }
-        if (!state.write_count) {
-            state.write_head = 0;
-            state.write_keyset_slots = 0;
-            read_local_write_reset_slots();  // overflow is false here, so force_ is already 0
-            return;
-        }
-        // One pair of stores for the whole retired prefix rather than a pair per slot: the loop
-        // above is the only producer of these bits and it pops a contiguous run.
-        if (retired_slots) {
-            read_local_write_valid_ &= ~retired_slots;
-            read_local_write_wide_ &= ~retired_slots;
-        }
-    }
-
-    // Drop every per-slot bit. The force flag is not a slot; the two helpers below own it, and it
-    // deliberately keeps its own word so that clearing the slots can never disturb it.
-    void read_local_write_reset_slots() {
-        read_local_write_valid_ = 0;
-        read_local_write_wide_ = 0;
-    }
-
-    // THE FILTER'S COMPLETENESS RULE: the force bit is set exactly while a conservative generation
-    // is live. That generation is the one hazard with no ring slot and therefore no tag that could
-    // reject it -- its member hashes were discarded when the ring overflowed. (The other slotless
-    // hazard, a staged candidate, is read straight off the sidecar word by the probe shell, so it
-    // never touches this bit.) The bit therefore moves ONLY where state.overflow itself moves: the
-    // enter/leave helpers below, called at overflow transitions including read_local_prune.
-    // Clearing it speculatively during resolve would let an abandoned write cancel an active
-    // generation and produce a false no-conflict result (tests/read_local_write_ring_unit.cc case 8).
-    void read_local_write_enter_overflow() {
-        read_local_write_reset_slots();
-        read_local_write_force_ = 1;
-    }
-    void read_local_write_leave_overflow() {
-        read_local_write_reset_slots();
-        read_local_write_force_ = 0;
-    }
-
-    // The ONLY consumer of a staged candidate, and therefore the only place the Staged tag is
-    // cleared. Every early return below leaves pending_write == None, so tag and field stay in
-    // lockstep on all paths (the invariant acquire_read_local's gate rests on).
-    void read_local_resolve_pending(ReadLocalRobState& state) {
-        read_local_state_ &= ~kReadLocalStateStaged;
-        read_local_resolve_pending_body(state);
-    }
-
-    void read_local_resolve_pending_body(ReadLocalRobState& state) {
-        using PendingWrite = ReadLocalRobState::PendingWrite;
-        if (state.pending_write == PendingWrite::None) return;
-        const uint64_t dispatch = dispatch_id();
-        const uint64_t flush = flush_id();
-        const uint64_t op_id = state.pending_op_id;
-        const PendingWrite pending = state.pending_write;
-        const uint64_t hash = state.pending_hash;
-        state.pending_write = PendingWrite::None;
-
-        // The op either never published / was unpublished, or published and already retired before
-        // another frame on this connection could be considered. Neither can constrain that frame.
-        if (!read_local_id_active(op_id, dispatch, flush)) return;
-
-        read_local_prune(state, dispatch, flush);
-        if (state.overflow || pending == PendingWrite::Overflow) {
-            const bool entering = !state.overflow;
-            state.overflow = true;
-            state.overflow_through = op_id;
-            state.write_head = 0;
-            state.write_count = 0;
-            state.write_keyset_slots = 0;
-            if (entering) read_local_write_enter_overflow();
-            return;
-        }
-
-        const uint32_t tail = (static_cast<uint32_t>(state.write_head) + state.write_count) &
-                              (ReadLocalRobState::kWriteRingCapacity - 1);
-        state.write_ring[tail] = ReadLocalRobState::WriteKey{hash, op_id};
-        // Count write-ring records at the commit point so INFO can distinguish recording from
-        // unarmed streams that remember a newest write id without inserting a ring entry.
-        if (read_local_arm_stats_) read_local_arm_stats_->write_ring_records++;
-        // The filter slot is written in the same breath as the ring slot. A Keyset descriptor
-        // stores a key FILTER, not a hash, so tag equality cannot speak for it: it joins wide_
-        // and a tag-only rejection cannot skip its exact keyset check.
-        state.write_tags[tail] = static_cast<uint16_t>(hash);
-        read_local_write_valid_ |= uint64_t{1} << tail;
-        if (pending == PendingWrite::Keyset) {
-            state.write_keyset_slots |= uint64_t{1} << tail;
-            read_local_write_wide_ |= uint64_t{1} << tail;
+        const uint64_t bit = read_local_slot_bit(id);
+        if (staged_write_ == Write::Unarmed) {
+            read_local_unarmed_slots_ |= bit;
+            read_local_arm_state_ = kReadLocalUnarmed;
         } else {
-            state.write_keyset_slots &= ~(uint64_t{1} << tail);
-            read_local_write_wide_ &= ~(uint64_t{1} << tail);
+            read_local_write_valid_ |= bit;
+            if (staged_write_ != Write::Hash) read_local_write_wide_ |= bit;
+            if (read_local_arm_stats_) ++read_local_arm_stats_->write_ring_records;
         }
-        state.write_count++;
+        staged_write_ = Write::None;
     }
 
+    [[gnu::noinline]] void retire_writes(uint64_t slots) {
+        read_local_unarmed_slots_ &= ~slots;
+        if (!read_local_unarmed_slots_ && read_local_arm_state_ == kReadLocalArmFence)
+            read_local_arm_state_ = 0;
+        read_local_write_valid_ &= ~slots;
+        if (read_local_write_wide_ & slots) {
+            read_local_write_wide_ &= ~slots;
+            const uint64_t sets = read_local_state_->keyset_slots & slots;
+            if (sets) read_local_state_->release_keysets(sets);
+        }
+    }
     Op* chunks_[kChunks] = {};
     // Dispatch and retirement frontiers occupy separate cache lines. The current IO owner writes
     // both; read-local metadata fills their respective trailing space as documented below.
     alignas(64) std::atomic<uint64_t> dispatch_{0};
-    // CONTROL WORDS for the armed RYOW write ring; the tag mirror they select over lives in the
-    // sidecar (ReadLocalRobState::write_tags), because a slot per ROB window position is 128 bytes
-    // and this line has sixteen to spare. valid_ bit i says ring slot i holds a descriptor a probe
-    // must consider; wide_ bit i says slot i cannot be rejected by tag equality (a precise-keyset
-    // entry, whose stored word is a key filter, not a hash). force_ is not a slot: it forces the
-    // exact path outright while a conservative generation is live, the one hazard with no ring slot
-    // and therefore no tag that could reject it. These words fit in dispatch_'s trailing space
-    // within the 192-byte layout lock; an empty write history is answered from this line alone.
+    // Only published descriptors appear in these masks. Wide slots are
+    // either keysets or all keys. Staging reuses the old force word.
     uint64_t read_local_write_valid_ = 0;
     uint64_t read_local_write_wide_ = 0;
-    uint32_t read_local_write_force_ = 0;
-    // ARM-ON-DEMAND, and the MGET latest-read fence, in the same trailing padding. All four are
-    // parser-owned, all four are read or written by the frame that has just stored dispatch_, and
-    // together they leave eight bytes for plain_hold_ at the line's tail. The 192-byte Rob lock
-    // below covers the complete line without another per-connection allocation.
+    Write staged_write_ = Write::None;
     uint32_t read_local_arm_state_ = kReadLocalUnarmed;
-    // While unarmed: the newest write this connection has published, and the only thing recorded
-    // about it. At arming it becomes the transient's fence and stops being written. UINT64_MAX is
-    // "none", the same never-active sentinel the MGET fence uses.
-    uint64_t read_local_unarmed_write_id_ = UINT64_MAX;
+    uint64_t read_local_unarmed_slots_ = 0;
     uint64_t local_mget_fence_id_ = UINT64_MAX;
     ReadLocalArmStats* read_local_arm_stats_ = nullptr;
     PlainReadHold plain_hold_;  // the dispatch line's existing eight-byte tail
     alignas(64) std::atomic<uint64_t> flush_{0};
-    // Venue-pending and owner-tail bitmaps distinguish work that a write must still demote from
-    // work already sequenced on ordinary owner queues. The sidecar pointer's low alignment bit
-    // means no write generation is active, so pure GETs do not dereference heap state. All three
-    // words remain inside flush_'s established trailing padding.
+    // Pending local reads and earlier owner routes are independent of writes.
     uint64_t read_local_pending_slots_ = 0;
     uint64_t read_local_owner_slots_ = 0;
-    uintptr_t read_local_state_ = 0;
+    union {
+        ReadLocalRobState* read_local_state_ = nullptr;
+        OpenWrites* open_writes_;  // kOpenWrites
+    };
     // Superset of the pending reads' key hashes (see ReadLocalPendingFilter). It completes flush_'s
     // cache line: the parser that marks/probes it already owns that line for the bitmaps above.
     ReadLocalPendingFilter read_local_pending_filter_;

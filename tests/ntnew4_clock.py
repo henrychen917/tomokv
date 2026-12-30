@@ -254,7 +254,7 @@ def clock_check(args):
                 "frozen realtime window did not open")
         # Let any preceding command batch finish before arming an idle pass.
         time.sleep(.06)
-        targets = [boot[tid][1] for tid in topo.owners] if args.mode == "2s" else [boot[owner][1]]
+        targets = [boot[owner][1]]
         require(boot[io[0]][1] not in targets, "probe IO thread would be held")
         for cpu in targets:
             require(0 <= cpu < 1024, "CPU outside shim mask")
@@ -311,7 +311,7 @@ def main():
     parser.add_argument("--clock-file", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int)
-    parser.add_argument("--mode", choices=("1s", "2s"))
+    parser.add_argument("--mode", choices=('1s',))
     parser.add_argument("--server-log", type=Path)
     args = parser.parse_args()
     if args.action == "prepare":

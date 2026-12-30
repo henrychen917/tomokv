@@ -94,6 +94,8 @@ struct NetcmdRegression {
         f.io.receive_tls_end(&client);
         T::require(f.server.thread(f.io_id).sig().tls_input_drains == 1,
                    "terminal TLS drain counted once");
+        T::require(client.in_active() && client.rob().quiesced(), "TLS input queued for active pass");
+        f.io.template parse_and_dispatch<true, Fused ? kGenthreadIfidBatchOps : 0>(&client);
         T::require(client.rob().dispatch_id() > 0 && client.rpos() < client.rlen(),
                    "bounded admission leaves suffix");
         client.append_fill("+unread\r\n", 9);

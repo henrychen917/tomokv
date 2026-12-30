@@ -11,6 +11,6 @@ void geo_store_preserve_metadata(Shard& shard, Slice key, uint64_t hash, KvObj* 
     if (previous && shard.store().deadline(hash, previous) >= 0 &&
         shard.store().watch_deadline(hash, key) < 0)
         previous = nullptr;
-    TOMO_ZSET_COPY_EVICTION_META(object, previous ? previous->eviction_meta() : 0);
+    TOMO_ZSET_COPY_EVICTION_META(object, previous ? shard.store().eviction_score(previous) : 0);
 }
 }  // namespace tomo

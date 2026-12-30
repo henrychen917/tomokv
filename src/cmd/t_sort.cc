@@ -47,10 +47,10 @@ int sort_binary_compare(Slice a, Slice b) {
     return a.n < b.n ? -1 : 1;
 }
 
-// Numeric SORT is the bare strtod again, but with sortCommand's extra ERANGE test, so "" sorts as
-// zero and " 5" as five while a subnormal is refused. See src/base/numeric.h.
+// Redis 8 SORT validates the entire weight with the score grammar. A missing
+// BY value still sorts as zero, but a present empty value is a conversion error.
 bool sort_number(const std::string& text, double& number) {
-    return parse_double_sortable(Slice(text.data(), static_cast<uint32_t>(text.size())), number);
+    return parse_double_strict(Slice(text), number);
 }
 
 // One weighted row.  `weight_present` is the reference's NULL: a BY pattern whose key is missing,
@@ -58,8 +58,7 @@ bool sort_number(const std::string& text, double& number) {
 struct SortItem {
     uint32_t index = 0;  // position in the caller's `elements`, for stable ties
     double score = 0;
-    std::string weight;
-    bool weight_present = false;
+    const std::string* weight = nullptr;  // null is the reference's NULL
 };
 
 }  // namespace
@@ -87,27 +86,19 @@ void sort_locale_install(void* prepared) {
 void sort_pattern_parse(Slice pattern, SortPattern& out) {
     out = SortPattern{};
     out.raw = pattern;
-    out.self = pattern.n == 1 && pattern.p[0] == '#';
-    const char* star =
-        pattern.n ? static_cast<const char*>(std::memchr(pattern.p, '*', pattern.n)) : nullptr;
-    if (!star) return;
+    const auto tokens = sort_pattern_tokens(pattern);
+    out.self = tokens == "#";
+    const auto star = tokens.find('*');
+    if (star == std::string_view::npos) return;
     out.has_star = true;
-    out.prefix = Slice(pattern.p, static_cast<uint32_t>(star - pattern.p));
-    const char* tail = star + 1;
-    const uint32_t tail_len = static_cast<uint32_t>(pattern.p + pattern.n - tail);
-    // "->" is a field separator only when it begins AFTER the '*' and has a non-empty tail;
-    // otherwise it is ordinary key bytes.  Verified against the reference in both directions.
-    const char* arrow = nullptr;
-    for (uint32_t i = 0; tail_len >= 2 && i + 2 < tail_len; i++)
-        if (tail[i] == '-' && tail[i + 1] == '>') {
-            arrow = tail + i;
-            break;
-        }
-    if (arrow) {
-        out.suffix = Slice(tail, static_cast<uint32_t>(arrow - tail));
-        out.field = Slice(arrow + 2, static_cast<uint32_t>(pattern.p + pattern.n - (arrow + 2)));
+    const auto raw = pattern.sv();
+    out.prefix = Slice(raw.substr(0, star));
+    const auto arrow = tokens.find("->", star + 1);
+    if (arrow != std::string_view::npos && arrow + 2 < tokens.size()) {
+        out.suffix = Slice(raw.substr(star + 1, arrow - star - 1));
+        out.field = Slice(raw.substr(arrow + 2));
     } else {
-        out.suffix = Slice(tail, tail_len);
+        out.suffix = Slice(raw.substr(star + 1));
     }
 }
 
@@ -119,128 +110,139 @@ bool sort_pattern_key(const SortPattern& pattern, Slice element, std::string& ke
     return true;
 }
 
-SortStatus sort_run(const SortSpec& spec, const SortResolved* resolved,
-                    std::vector<std::string>& elements, std::vector<std::string>& values,
-                    std::vector<uint8_t>& present) {
+LongWork sort_rows(const SortSpec& spec, SortResolved* resolved, std::vector<std::string>& elements,
+                   std::vector<std::string>& values, std::vector<uint8_t>& present,
+                   SortStatus& status) {
     values.clear();
     present.clear();
-    try {
-        // THE DETERMINISM RULE.  A set has no order of its own, so the reference refuses to let an
-        // unordered dump become durable: BY <no-star> over a SET that is being STOREd is forced
-        // back to an alphabetic sort.  (The reference applies the same rule to a SORT issued from
-        // a script; SORT is not callable from scripts here, so that half has no site.)
-        bool dontsort = spec.dontsort;
-        bool alpha = spec.alpha;
-        bool by_lookup = spec.by_given && spec.by.has_star;
-        if (dontsort && spec.source_is_set && spec.store) {
-            dontsort = false;
-            alpha = true;
-            by_lookup = false;
-        }
-
-        SortLocale locale(alpha && !spec.store && !dontsort);
-        std::vector<SortItem> items;
-        items.reserve(elements.size());
-        for (uint32_t i = 0; i < elements.size(); i++) {
-            SortItem item;
-            item.index = i;
-            if (!dontsort) {
-                if (by_lookup) {
-                    item.weight_present = resolved && resolved->by_values && resolved->by_present &&
-                                          i < resolved->by_values->size() &&
-                                          i < resolved->by_present->size() &&
-                                          (*resolved->by_present)[i];
-                    if (item.weight_present) item.weight = (*resolved->by_values)[i];
-                } else {
-                    item.weight = elements[i];
-                    item.weight_present = true;
-                }
-                if (!alpha) {
-                    // A missing weight is zero, exactly as the reference leaves its initialised
-                    // score untouched; only a PRESENT non-numeric weight is an error.
-                    if (item.weight_present && !sort_number(item.weight, item.score))
-                        return SortStatus::ConversionError;
-                }
-            }
-            items.push_back(std::move(item));
-        }
-
-        if (!dontsort) {
-            // Ties: the reference falls back to comparing the ELEMENTS for a numeric sort and
-            // leaves alphabetic BY ties to its sort algorithm.  stable_sort makes the second case
-            // reproducible (input order) instead of implementation-defined.
-            auto compare = [&](const SortItem& a, const SortItem& b) {
-                int cmp = 0;
-                if (!alpha) {
-                    if (a.score < b.score)
-                        cmp = -1;
-                    else if (a.score > b.score)
-                        cmp = 1;
-                    else
-                        cmp = sort_binary_compare(
-                            Slice(elements[a.index].data(),
-                                  static_cast<uint32_t>(elements[a.index].size())),
-                            Slice(elements[b.index].data(),
-                                  static_cast<uint32_t>(elements[b.index].size())));
-                } else if (!a.weight_present || !b.weight_present) {
-                    // NULL sorts before every present weight; two NULLs compare equal.
-                    cmp = a.weight_present ? 1 : (b.weight_present ? -1 : 0);
-                } else if (spec.store) {
-                    cmp = sort_binary_compare(
-                        Slice(a.weight.data(), static_cast<uint32_t>(a.weight.size())),
-                        Slice(b.weight.data(), static_cast<uint32_t>(b.weight.size())));
-                } else {
-                    cmp = strcoll_l(a.weight.c_str(), b.weight.c_str(), locale.value);
-                }
-                return spec.descending ? cmp > 0 : cmp < 0;
-            };
-            std::stable_sort(items.begin(), items.end(), compare);
-        } else if (spec.descending && !spec.source_is_set) {
-            // With ordering suppressed the reference still honours DESC for the two types that
-            // HAVE an order of their own (list insertion order, sorted-set score order) and
-            // ignores it for a set.
-            std::reverse(items.begin(), items.end());
-        }
-
-        const int64_t size = static_cast<int64_t>(items.size());
-        const int64_t start = std::min<int64_t>(std::max<int64_t>(spec.offset, 0), size);
-        const int64_t wanted = std::min<int64_t>(std::max<int64_t>(spec.count, -1), size);
-        const int64_t end = wanted < 0 ? size : std::min<int64_t>(size, start + wanted);
-        const size_t rows = static_cast<size_t>(std::max<int64_t>(end - start, 0));
-        const size_t per_row = spec.gets.empty() ? 1 : spec.gets.size();
-        values.reserve(rows * per_row);
-        present.reserve(rows * per_row);
-        for (int64_t i = start; i < end; i++) {
-            std::string& element = elements[items[i].index];
-            if (spec.gets.empty()) {
-                values.push_back(std::move(element));
-                present.push_back(1);
-                continue;
-            }
-            for (size_t get = 0; get < spec.gets.size(); get++) {
-                const SortPattern& pattern = spec.gets[get];
-                if (pattern.self) {
-                    values.push_back(element);
-                    present.push_back(1);
-                    continue;
-                }
-                std::string value;
-                const size_t flat = static_cast<size_t>(items[i].index) * spec.gets.size() + get;
-                const bool found = pattern.has_star && resolved && resolved->get_values &&
-                                   resolved->get_present && flat < resolved->get_values->size() &&
-                                   flat < resolved->get_present->size() &&
-                                   (*resolved->get_present)[flat];
-                if (found) value = (*resolved->get_values)[flat];
-                values.push_back(std::move(value));
-                present.push_back(found ? 1 : 0);
-            }
-        }
-        return SortStatus::Ok;
-    } catch (const std::bad_alloc&) {
-        values.clear();
-        present.clear();
-        return SortStatus::Oom;
+    status = SortStatus::Ok;
+    // THE DETERMINISM RULE.  A set has no order of its own, so the reference refuses to let an
+    // unordered dump become durable: BY <no-star> over a SET that is being STOREd is forced
+    // back to an alphabetic sort.  (The reference applies the same rule to a SORT issued from
+    // a script; SORT is not callable from scripts here, so that half has no site.)
+    bool dontsort = spec.dontsort;
+    bool alpha = spec.alpha;
+    bool by_lookup = spec.by_given && spec.by.has_star;
+    if (dontsort && spec.source_is_set && spec.store) {
+        dontsort = false;
+        alpha = true;
+        by_lookup = false;
     }
+
+    SortLocale locale(alpha && !spec.store && !dontsort);
+    std::vector<SortItem> items;
+    items.reserve(elements.size());
+    uint64_t left = co_await slices::Gather;
+    const auto item = [&](uint32_t i) {
+        SortItem row;
+        row.index = i;
+        if (!dontsort) {
+            if (!by_lookup)
+                row.weight = &elements[i];
+            else if (resolved && i < resolved->by_present.size() && resolved->by_present[i])
+                row.weight = &resolved->by_values[i];
+            // A missing weight is zero, exactly as the reference leaves its initialised
+            // score untouched; only a PRESENT non-numeric weight is an error.
+            if (!alpha && row.weight && !sort_number(*row.weight, row.score)) return false;
+        }
+        items.push_back(row);
+        return true;
+    };
+    while (items.size() < elements.size()) {
+        const uint64_t n = std::min<uint64_t>(left, elements.size() - items.size());
+        for (uint64_t i = 0; i < n; ++i)
+            if (!item(static_cast<uint32_t>(items.size()))) {
+                status = SortStatus::ConversionError;
+                co_return;
+            }
+        left = co_await Units{n};
+    }
+
+    if (!dontsort) {
+        // Ties: the reference falls back to comparing the ELEMENTS for a numeric sort and
+        // leaves alphabetic BY ties to its sort algorithm.  A stable sort makes the second case
+        // reproducible (input order) instead of implementation-defined.
+        const auto text = [](const std::string& s) {
+            return Slice(s.data(), static_cast<uint32_t>(s.size()));
+        };
+        const auto less = [&](const SortItem& a, const SortItem& b) {
+            int cmp = 0;
+            if (!alpha) {
+                cmp = a.score < b.score ? -1
+                      : a.score > b.score
+                          ? 1
+                          : sort_binary_compare(text(elements[a.index]), text(elements[b.index]));
+            } else if (!a.weight || !b.weight) {
+                // NULL sorts before every present weight; two NULLs compare equal.
+                cmp = a.weight ? 1 : (b.weight ? -1 : 0);
+            } else if (spec.store) {
+                cmp = sort_binary_compare(text(*a.weight), text(*b.weight));
+            } else {
+                cmp = strcoll_l(a.weight->c_str(), b.weight->c_str(), locale.value);
+            }
+            return spec.descending ? cmp > 0 : cmp < 0;
+        };
+        co_await stable_sort_in_slices(items, less, alpha ? slices::Collate : slices::Merge);
+    } else if (spec.descending && !spec.source_is_set) {
+        // With ordering suppressed the reference still honours DESC for the two types that
+        // HAVE an order of their own (list insertion order, sorted-set score order) and
+        // ignores it for a set.
+        left = co_await slices::Merge;
+        for (size_t i = 0; i < items.size() / 2;) {
+            const size_t end = i + std::min<uint64_t>(left, items.size() / 2 - i);
+            const uint64_t n = end - i;
+            for (; i < end; ++i) std::swap(items[i], items[items.size() - 1 - i]);
+            left = co_await Units{n};
+        }
+    }
+
+    const int64_t size = static_cast<int64_t>(items.size());
+    const int64_t start = std::min<int64_t>(std::max<int64_t>(spec.offset, 0), size);
+    const int64_t wanted = std::min<int64_t>(std::max<int64_t>(spec.count, -1), size);
+    const int64_t end = wanted < 0 ? size : std::min<int64_t>(size, start + wanted);
+    const size_t rows = static_cast<size_t>(std::max<int64_t>(end - start, 0));
+    const size_t per_row = spec.gets.empty() ? 1 : spec.gets.size();
+    if (rows > values.max_size() / per_row) throw std::bad_alloc();
+    if (resolved && !spec.gets.empty()) resolved->page.reserve(rows);
+    values.reserve(rows * per_row);
+    present.reserve(rows * per_row);
+    left = co_await slices::Gather;
+    const auto project = [&](const SortItem& row) {
+        std::string& element = elements[row.index];
+        if (spec.gets.empty()) {
+            values.push_back(std::move(element));
+            present.push_back(1);
+            return;
+        }
+        if (resolved) resolved->page.push_back(row.index);
+        for (const SortPattern& pattern : spec.gets) {
+            if (pattern.self)
+                values.push_back(element);
+            else
+                values.emplace_back();
+            present.push_back(pattern.self);
+        }
+    };
+    for (int64_t i = start; i < end;) {
+        const int64_t stop =
+            i + static_cast<int64_t>(std::min<uint64_t>(left, static_cast<uint64_t>(end - i)));
+        const uint64_t n = static_cast<uint64_t>(stop - i) * per_row;
+        for (; i < stop; ++i) project(items[i]);
+        left = co_await Units{n};
+    }
+    if (items.capacity() * sizeof(SortItem) >= freed_to_system()) co_await give_back(items);
+}
+
+SortStatus sort_run(const SortSpec& spec, SortResolved* resolved,
+                    std::vector<std::string>& elements, std::vector<std::string>& values,
+                    std::vector<uint8_t>& present) try {
+    SortStatus status = SortStatus::Ok;
+    run_to_end(slices::Gather, sort_rows(spec, resolved, elements, values, present, status));
+    return status;
+} catch (const std::bad_alloc&) {
+    values.clear();
+    present.clear();
+    return SortStatus::Oom;
 }
 
 }  // namespace tomo

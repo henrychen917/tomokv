@@ -241,7 +241,7 @@ def boot_pair(args):
                         "--databases", "1", "--shards", "16", "--thread-mode", args.mode,
                         "--net-io", args.engine, "--save", "", "--appendonly", "no",
                         "--dir", args.target_dir, "--atomic", str(args.atomic)] +
-                       (["--ratio", args.ratio] if args.mode == "2s" else [])),
+                       ([])),
             ("oracle", ["taskset", "-c", args.cores, args.oracle_bin,
                         "--port", str(args.oracle_port), "--bind", args.host,
                         "--dir", args.oracle_dir,
@@ -406,11 +406,10 @@ def main():
     parser.add_argument("--boot", action="store_true")
     parser.add_argument("--target-bin", default="build/tomokv")
     parser.add_argument("--oracle-bin",
-                        default="/tmp/claude-1000/redis74/src/redis-server")
+                        default="/opt/redis74/src/redis-server")
     parser.add_argument("--cores", default="0-7")
-    parser.add_argument("--mode", choices=("1s", "2s"), default="2s")
+    parser.add_argument("--mode", choices=('1s',), default='1s')
     parser.add_argument("--engine", choices=("epoll", "uring"), default="uring")
-    parser.add_argument("--ratio", default="6:2")
     args = parser.parse_args()
 
     processes, logs = [], []

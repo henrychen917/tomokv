@@ -7,10 +7,11 @@
 //
 // LoopSignals records operations, nanoseconds and queue entries. Time-weighted busy accounting
 // distinguishes cheap from expensive work; depth_sum/depth_samples describe sampled pressure
-// rather than a single noisy spot depth. Owner-written scheduling counters are plain fields,
-// while socket totals have relaxed atomic load/store updates for concurrent INFO/cron readers.
+// rather than a single noisy spot depth. Each writer publishes its counters with
+// loads and stores, including the time sinks in signalacct.h and Span.
 
 #pragma once
+#include "../base/owner_counter.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include "../exec/exqueue.h"
 #include "../exec/masked_queue.h"
 #include "../net/uring.h"
+#include "command_clock.h"  // now_realtime_ms
 #include "exec1s.h"
 
 namespace tomo {
@@ -36,15 +38,14 @@ inline uint64_t now_ns() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
-// Wall clock in milliseconds. Key deadlines are absolute CLOCK_REALTIME milliseconds, so ANYTHING
-// that will be compared against a deadline must come from here and never from now_ns() above --
-// that one is CLOCK_MONOTONIC, so its "milliseconds" are milliseconds since boot and sit roughly
-// five orders of magnitude below any real deadline. A monotonic value used as an expiry cut does
-// not skew the answer, it disables expiry outright.
-[[gnu::always_inline]] inline int64_t now_realtime_ms() {
-    timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+// Which of two moments came first, also on two CPUs. The unit is the machine's own, and one whose
+// counters are not in step can give a wrong answer, so nothing that has to be right may rest on it.
+inline uint64_t now_ticks() {
+#if defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return now_ns();
+#endif
 }
 
 // Thread CPU time includes completion work that DEFER_TASKRUN performs while waiting on the
@@ -57,51 +58,50 @@ inline uint64_t thread_cpu_ns() {
 
 // Contract: a physical loop updates its own scheduling/TLS counters; roles interpret ops
 // according to their work units. Socket totals use relaxed atomic load/store updates by that IO
-// owner. Plain counters have concurrent diagnostic/controller readers but no race-free C++
-// publication is established for them. Age stamping requires a nonzero configured rate; callers
+// owner. Capture loads the published words individually. Age stamping requires a nonzero configured rate; callers
 // bypass it at zero. Methods allocate nothing and do not provide queue back-pressure
 // themselves.
 struct LoopSignals {
     // ---- work -------------------------------------------------------------------------------
-    uint64_t ops = 0;  // units this loop completed: parsed+dispatched / executed / sent
-    uint64_t iterations = 0;
+    OwnerCounter ops{};  // units this loop completed: parsed+dispatched / executed / sent
+    OwnerCounter iterations{};
 
     // ---- time (ns), time-weighted ------------------------------------------------------------
-    uint64_t busy_ns = 0;  // IO tenure wall minus booked idle; EX productive-pass time
-    uint64_t idle_ns = 0;  // IO park span (includes callbacks/publication); EX empty passes/waits
-    uint64_t cpu_ns = 0;   // thread CPU time; the DEFER_TASKRUN-proof busyness reading
+    uint64_t busy_ns = 0;   // IO tenure wall minus booked idle; EX productive-pass time
+    uint64_t idle_ns = 0;   // IO park span (includes callbacks/publication); EX empty passes/waits
+    OwnerCounter cpu_ns{};  // thread CPU time; the DEFER_TASKRUN-proof busyness reading
 
     // ---- pressure ----------------------------------------------------------------------------
-    uint64_t depth_sum = 0;      // sum of sampled inbound depths, in ENTRIES
-    uint64_t depth_samples = 0;  // divide to get a time-average rather than a spot reading
-    uint64_t full_events = 0;    // outbound push refused: real backpressure, not a guess
+    OwnerCounter depth_sum{};      // sum of sampled inbound depths, in ENTRIES
+    OwnerCounter depth_samples{};  // divide to get a time-average rather than a spot reading
+    OwnerCounter full_events{};    // outbound push refused: real backpressure, not a guess
 
     // Sampled queue/age signals. Timestamps come from the loop's already-paid pass clock;
     // queue-delay observation therefore adds no clock read or atomic to a per-operation path.
-    // EWMAs use x256 fixed point so writers stay plain owner-local uint64 stores.
-    uint64_t queue_delay_samples = 0;
-    uint64_t queue_delay_ewma_x256 = 0;
-    uint64_t oldest_age_us = 0;  // current role-specific gauge at the 100us signal beat
-    uint64_t oldest_age_samples = 0;
-    uint64_t oldest_age_ewma_x256 = 0;
-    uint64_t oldest_age_min_us = 0;
-    uint64_t oldest_age_max_us = 0;
+    // EWMAs use x256 fixed point with owner-only writes.
+    OwnerCounter queue_delay_samples{};
+    OwnerCounter queue_delay_ewma_x256{};
+    OwnerCounter oldest_age_us{};  // current role-specific gauge at the 100us signal beat
+    OwnerCounter oldest_age_samples{};
+    OwnerCounter oldest_age_ewma_x256{};
+    OwnerCounter oldest_age_min_us{};
+    OwnerCounter oldest_age_max_us{};
 
     // ---- signalling --------------------------------------------------------------------------
-    uint64_t wakes_sent = 0;
-    uint64_t wakes_recv = 0;
-    uint64_t spins = 0;
+    OwnerCounter wakes_sent{};
+    OwnerCounter wakes_recv{};
+    OwnerCounter spins{};
 
     // ---- accept / submission health ------------------------------------------------------------
-    uint64_t accepts = 0;       // connections taken
-    uint64_t accept_err = 0;    // accept completions with a negative result
-    uint64_t accept_rearm = 0;  // multishot dropped and had to be re-armed
-    uint64_t sqe_starved = 0;   // get_sqe returned null even after submit: ring saturation
-    uint64_t notify_drop = 0;   // sender post refused; keep the claim and repost
-    uint64_t acl_access_denied_cmd = 0;
-    uint64_t acl_access_denied_key = 0;
-    uint64_t acl_access_denied_channel = 0;
-    uint64_t acl_access_denied_auth = 0;
+    OwnerCounter accepts{};       // connections taken
+    OwnerCounter accept_err{};    // accept completions with a negative result
+    OwnerCounter accept_rearm{};  // multishot dropped and had to be re-armed
+    OwnerCounter sqe_starved{};   // get_sqe returned null even after submit: ring saturation
+    OwnerCounter notify_drop{};   // sender post refused; keep the claim and repost
+    OwnerCounter acl_access_denied_cmd{};
+    OwnerCounter acl_access_denied_key{};
+    OwnerCounter acl_access_denied_channel{};
+    OwnerCounter acl_access_denied_auth{};
 
     // Socket bytes have one IO-owner writer and concurrent INFO/cron readers. Updates use
     // relaxed load/store, preserving the single writer without a shared atomic RMW.
@@ -110,28 +110,28 @@ struct LoopSignals {
 
     // TLS counters are written only by the owning IO thread. With tls-port=0 the clean loop
     // specialization contains no increments or per-operation TLS tests.
-    uint64_t plain_accepts = 0;
-    uint64_t tls_accepts = 0;
-    uint64_t tls_handshakes_started = 0;
-    uint64_t tls_handshakes_completed = 0;
-    uint64_t tls_handshakes_failed = 0;
-    uint64_t tls_connections_freed = 0;
-    uint64_t tls_want_read = 0;
-    uint64_t tls_want_write = 0;
-    uint64_t tls_ciphertext_input_bytes = 0;
-    uint64_t tls_plaintext_input_bytes = 0;
-    uint64_t tls_input_drains = 0;
-    uint64_t tls_ciphertext_output_bytes = 0;
-    uint64_t tls_plaintext_output_bytes = 0;
-    uint64_t tls_zc_suppressed = 0;
-    uint64_t tls_ktls_active = 0;    // current bidirectionally-offloaded connections
-    uint64_t tls_ktls_fallback = 0;  // successful userspace-mode handshakes
+    OwnerCounter plain_accepts{};
+    OwnerCounter tls_accepts{};
+    OwnerCounter tls_handshakes_started{};
+    OwnerCounter tls_handshakes_completed{};
+    OwnerCounter tls_handshakes_failed{};
+    OwnerCounter tls_connections_freed{};
+    OwnerCounter tls_want_read{};
+    OwnerCounter tls_want_write{};
+    OwnerCounter tls_ciphertext_input_bytes{};
+    OwnerCounter tls_plaintext_input_bytes{};
+    OwnerCounter tls_input_drains{};
+    OwnerCounter tls_ciphertext_output_bytes{};
+    OwnerCounter tls_plaintext_output_bytes{};
+    OwnerCounter tls_zc_suppressed{};
+    OwnerCounter tls_ktls_active{};    // current bidirectionally-offloaded connections
+    OwnerCounter tls_ktls_fallback{};  // successful userspace-mode handshakes
 
     // --net-io epoll only. Both stay zero under io_uring, which is what makes them a usable
     // FIRED-MECHANISM proof: a run claiming to be on the epoll engine and reporting
     // epoll_events=0 was not on the epoll engine.
-    uint64_t epoll_events = 0;  // readiness events returned by epoll_wait
-    uint64_t epoll_recvs = 0;   // recv syscalls that returned bytes
+    OwnerCounter epoll_events{};  // readiness events returned by epoll_wait
+    OwnerCounter epoll_recvs{};   // recv syscalls that returned bytes
 
     // Owner-cached producer sampling state. A zero rate takes the direct Channel push path: no
     // stamp writes, countdown work, arrays, or EWMA updates. cached_now_us is refreshed from
@@ -144,22 +144,21 @@ struct LoopSignals {
         age_sample_rate = rate;
         age_sample_countdown = rate;
     }
-    uint32_t next_age_stamp() {
+    uint64_t next_age_stamp() {
         if (--age_sample_countdown != 0) return 0;
         age_sample_countdown = age_sample_rate;
-        const uint32_t low = static_cast<uint32_t>(cached_now_us);
-        return low;  // zero loses one sample per 2^32us; it is the sentinel
+        // Preserve the zero sentinel and sampling cadence. Stop sampling if
+        // the extended carrier can no longer represent the producer clock.
+        if (!uint32_t(cached_now_us) || (cached_now_us >> 32) > UINT16_MAX) return 0;
+        return cached_now_us;
     }
-    bool sampled_age(uint32_t enqueue_us_low, uint64_t& age_us) const {
-        const uint32_t modular = static_cast<uint32_t>(cached_now_us) - enqueue_us_low;
-        // The producer stamped after this consumer cached its current beat. This is the transient
-        // empty-queue/future-stamp sentinel, not a task that waited for roughly UINT32_MAX us.
-        if (static_cast<int32_t>(modular) < 0) return false;
-        age_us = std::min<uint64_t>(modular, kLbAgeSaneMaxUs);
+    bool sampled_age(uint64_t stamp, uint64_t& age_us) const {
+        if (!stamp || stamp > cached_now_us || cached_now_us - stamp > INT32_MAX) return false;
+        age_us = std::min(cached_now_us - stamp, kLbAgeSaneMaxUs);
         return true;
     }
-    bool observe_queue_delay(uint32_t enqueue_us_low, uint64_t& delay) {
-        if (!sampled_age(enqueue_us_low, delay)) return false;
+    bool observe_queue_delay(uint64_t stamp, uint64_t& delay) {
+        if (!sampled_age(stamp, delay)) return false;
         observe_ewma(delay, queue_delay_samples, queue_delay_ewma_x256);
         return true;
     }
@@ -169,8 +168,8 @@ struct LoopSignals {
         if (!oldest_age_samples) {
             oldest_age_min_us = oldest_age_max_us = age_us;
         } else {
-            oldest_age_min_us = std::min(oldest_age_min_us, age_us);
-            oldest_age_max_us = std::max(oldest_age_max_us, age_us);
+            oldest_age_min_us = std::min(oldest_age_min_us.load(), age_us);
+            oldest_age_max_us = std::max(oldest_age_max_us.load(), age_us);
         }
         observe_ewma(age_us, oldest_age_samples, oldest_age_ewma_x256);
     }
@@ -183,7 +182,7 @@ struct LoopSignals {
     }
 
 private:
-    static void observe_ewma(uint64_t sample, uint64_t& samples, uint64_t& ewma_x256) {
+    static void observe_ewma(uint64_t sample, OwnerCounter& samples, OwnerCounter& ewma_x256) {
         const uint64_t scaled = sample << 8;
         if (!samples) {
             ewma_x256 = scaled;
@@ -195,6 +194,28 @@ private:
         samples++;
     }
 };
+
+// StoreLoad order beside an atomic read-modify-write. The C++ model needs a seq_cst fence there:
+// an acquire exchange or a failed CAS orders nothing before it against a later load. On x86 the
+// RMW itself (XCHG, LOCK CMPXCHG) drains the store buffer, so only the compiler must be held.
+[[gnu::always_inline]] inline void fence_beside_rmw() {
+#if defined(__x86_64__)
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// The only place that sends a wake (docs/design/sleep-and-wakeup.md). A worker is reached through its ThreadCtx, which
+// says when: post(), raise(), tell() and knock(). The writers of the log and of a save are reached by
+// their ring alone. A message is never dropped (Ring::msg_to), and every one is counted: the check of a
+// timer return takes the acknowledgements of the own messages out again by this count.
+// Nobody sends one to himself: who runs looks at everything before he sleeps.
+inline void send_wake(Ring& my_ring, LoopSignals& sig, Ring* peer) {
+    if (!peer || peer == &my_ring) return;
+    (void)my_ring.msg_to(*peer, ur_tag(UrKind::Wake, nullptr));
+    sig.wakes_sent++;
+}
 
 // Scoped timer for independent spans, including IO idle. Disjoint spans alone do not
 // conserve a loop wall interval; IO busy accounting uses consecutive cuts in signalacct.h.
@@ -248,13 +269,10 @@ private:
 // before serving and maps slots through its own client table. Clear a slot after ROB quiescence
 // and before reuse so an old completion cannot name a new client. There are no pointer payloads
 // or queue-full failures in the mask. Duplicate sets coalesce and a completion after take sets
-// the bit again; clearing after serving would lose a concurrent completion. set uses a
-// read-first guard and seq_cst fetch_or for a new bit; a true result assigns the caller the
+// the bit again. Every publication joins the release sequence, even on a
+// duplicate. A true result assigns the caller the
 // park wake. take uses acquire exchange. The mask does not replace the ROB's completion
 // publication or the caller's lifetime fences.
-// Callers order Done publication before set with a seq_cst fence (see ex_loop.h's notify path).
-// The read-first path performs no fence: without the caller's fence, a stale set bit can hide
-// a completion that the IO has already missed while consuming the earlier notification.
 class ReadyMask {
 public:
     static constexpr uint32_t kSlots = 1024;
@@ -263,7 +281,6 @@ public:
     bool set(uint32_t slot) {
         const uint64_t bit = 1ull << (slot & 63);
         auto& w = words_[(slot >> 6) % kWords];
-        if (w.load(std::memory_order_relaxed) & bit) return false;
         return (w.fetch_or(bit, std::memory_order_seq_cst) & bit) == 0;
     }
     // Load-first: an exchange is a locked RMW that takes the line exclusive even when the word is
@@ -282,10 +299,11 @@ public:
         const uint64_t bit = 1ull << (slot & 63);
         words_[(slot >> 6) % kWords].fetch_and(~bit, std::memory_order_acq_rel);
     }
+    // Asked between two pieces of long work, mostly for nothing: one test and no branch per word.
     bool any() const {
-        for (uint32_t i = 0; i < kWords; i++)
-            if (words_[i].load(std::memory_order_relaxed)) return true;
-        return false;
+        uint64_t all = 0;
+        for (uint32_t i = 0; i < kWords; i++) all |= words_[i].load(std::memory_order_relaxed);
+        return all != 0;
     }
 
 private:
@@ -304,8 +322,8 @@ public:
     static constexpr uint32_t kWords = kBits / 64;
 
     // Producer/repair side: read first, then seq_cst fetch_or if the bit is absent. Return true
-    // for the caller that sets the bit; that RMW orders its bit store before the blocked_ load
-    // in Channel::wake. If already set, this method performs no fence and owes no new edge
+    // for the caller that sets the bit; that RMW orders its bit store before the look at whether
+    // the owner sleeps. If already set, this method performs no fence and owes no new edge
     // wake. Queue publication must still establish StoreLoad ordering, as publish does
     // unconditionally; a set bit by itself does not publish work added after an earlier
     // notification.
@@ -347,7 +365,12 @@ public:
     // consumer is the running thread, and the park path re-checks masks and depths anyway.
     void restore(uint32_t word, uint64_t bits) {
         words_[word].fetch_or(bits, std::memory_order_seq_cst);
+        restored_ = true;
     }
+    // The bit put back hides the edge of a producer that rings meanwhile, so that producer sends no
+    // message. The check of a timer return has to know (IoLoop::idle_audit_pass).
+    static bool restored() { return restored_; }
+    static void forget_restored() { restored_ = false; }
 
     bool any() const {
         for (uint32_t i = 0; i < kWords; i++)
@@ -357,25 +380,21 @@ public:
 
 private:
     std::atomic<uint64_t> words_[kWords] = {};
+    // Of the consumer alone, which is its thread: so it needs no place in the shared line.
+    static inline constinit thread_local bool restored_ = false;
 };
 
 // Contract: one producer pushes and one consumer pops/retires this directed channel. ExQueue
 // owns inline slots and release/acquire frontiers; payload lifetimes remain the caller's duty.
-// Publish the notify mask between enqueue and wake, with the required StoreLoad ordering. Full
-// pushes return false and increment full_events; retain the item for retry/back-pressure.
-// Retire after processing, and stop producers before relying on quiesced. Normal wake checks
-// blocked_; wake_edge instead retries notification for persistence writers outside ThreadCtx's
-// park.
+// The mask and the wake are not here: ThreadCtx::post writes the item, its door and the message in
+// this order, and the writers of the log and of a save have wake_edge. Full pushes return false and
+// increment full_events; retain the item for retry/back-pressure.
+// Retire after processing, and stop producers before relying on quiesced.
 template <typename T, uint32_t Cap>
 class Channel {
 public:
     // ---- producer side --------------------------------------------------------------------------
-    // A refused push must not be dropped: losing an item can lose a reply and strand its
-    // client. The consumer ring is supplied to wake rather than bound during channel
-    // construction, when the peer ring might not exist. A null peer cannot receive a wake. Push
-    // and wake are separate so the caller publishes the notify mask between them. If wake reads
-    // blocked_ before that publication, a consumer can read an empty mask and park while the
-    // producer reads unblocked; a lone request then has no later notification to rescue it.
+    // A refused push must not be dropped: losing an item can lose a reply and strand its client.
     bool push(T v, LoopSignals& sig) {
         if (!q_.push(v)) {
             sig.full_events++;
@@ -412,28 +431,10 @@ public:
         return q_.newest_nonzero(static_cast<Extract&&>(extract));
     }
 
-    // Call ONLY when the caller performed the mask's empty->flagged transition. That RMW is a full
-    // fence, which is what makes this load safe: without it, store(blocked_)/load(mask) on the
-    // consumer and store(mask)/load(blocked_) here are a Dekker pair, and x86 permits exactly the one
-    // reordering (StoreLoad) that lets both sides miss each other.
-    //
-    // Only pay a syscall if the consumer is actually blocked. Under load it is spinning and will see
-    // the item on its next pass, so the common case costs one relaxed atomic read.
-    void wake(Ring& my_ring, LoopSignals& sig, Ring* peer_ring) {
-        if (peer_ring && blocked_.load(std::memory_order_acquire)) {
-            my_ring.msg_to(*peer_ring, ur_tag(UrKind::Wake, nullptr));
-            sig.wakes_sent++;
-        }
-    }
-
-    // Persistence writers do not arm these channels in ThreadCtx's park. Their
-    // empty->flagged mask edge owns one unconditional wake, amortized per batch.
-    // A failed SQE reservation must not consume that edge without a notification.
+    // For the writers of the log and of a save. The empty->flagged edge of their mask owns one
+    // unconditional message, amortized per batch: they do not say that they sleep.
     void wake_edge(Ring& my_ring, LoopSignals& sig, Ring* peer_ring) {
-        if (!peer_ring || peer_ring == &my_ring) return;
-        while (!my_ring.msg_to(*peer_ring, ur_tag(UrKind::Wake, nullptr)))
-            my_ring.submit_and_reap();
-        sig.wakes_sent++;
+        send_wake(my_ring, sig, peer_ring);
     }
 
     // ---- consumer side --------------------------------------------------------------------------
@@ -443,25 +444,19 @@ public:
     // every teardown, reshard and role conversion must test; depth() == 0 is not the same thing.
     void retire() { q_.retire(); }
     bool quiesced() const { return q_.quiesced(); }
+    uint32_t posted() const { return q_.posted(); }
+    bool finished(uint32_t position) const { return q_.finished(position); }
     uint32_t depth() const { return q_.depth(); }
     uint32_t producer_free_slots() const { return q_.producer_free_slots(); }
 
-    // Declare intent to block, so producers know a wake is worth its syscall. Set it, then re-check
-    // the queue before actually blocking: without that re-check a producer that pushed just before
-    // the flag was set would not have woken us, and we would sleep on a non-empty queue.
-    void arm_blocked() { blocked_.store(true, std::memory_order_release); }
-    void clear_blocked() { blocked_.store(false, std::memory_order_release); }
-
 private:
     ExQueue<T, Cap> q_;
-    std::atomic<bool> blocked_{false};
 };
 
 // Contract: one consumer owns the masked slot array; each producer owns its indexed frontier.
 // MaskedSpscArray supplies slot publication and retirement. The caller serializes each
-// endpoint, uses valid producer ids and changes capacity/masks while quiesced. A shared
-// release-stored blocked flag covers all producer lanes; wake acquire-loads it after mask
-// publication. Full pushes return false and increment full_events; reserved pushes require
+// endpoint, uses valid producer ids and changes capacity/masks while quiesced. ThreadCtx rings.
+// Full pushes return false and increment full_events; reserved pushes require
 // matching credits. This wrapper owns queue storage, not the pointed-to tasks' lifetimes.
 template <typename T, uint32_t MaxProducers>
 class MaskedChannelArray {
@@ -482,6 +477,10 @@ public:
         return q_.grow_quiesced(slots, io, ex);
     }
 
+    bool init_local_fused(uint32_t producers, uint32_t slots) {
+        return q_.init_local_fused(producers, slots);
+    }
+    uint32_t capacity(uint32_t producer) const { return q_.capacity(producer); }
     bool push(uint32_t producer, T value, LoopSignals& sig) {
         if (!q_.push(producer, value)) {
             sig.full_events++;
@@ -503,6 +502,12 @@ public:
             return false;
         }
         return true;
+    }
+    auto fresh_run(uint32_t producer, uint32_t floor, uint32_t wanted) {
+        return q_.fresh_run(producer, floor, wanted);
+    }
+    [[gnu::always_inline]] bool reserve_fresh(uint32_t producer, uint32_t floor) {
+        return q_.reserve_fresh(producer, floor);
     }
     bool reserve(uint32_t producer, uint32_t count) { return q_.reserve(producer, count); }
     void cancel_reservation(uint32_t producer, uint32_t count) {
@@ -564,16 +569,12 @@ public:
         return q_.template fused_private_free_slots<SlotsPerProducer>(producer);
     }
     template <typename Extract>
-    uint32_t newest_nonzero(uint32_t producer, Extract&& extract) const {
+    uint64_t newest_nonzero(uint32_t producer, Extract&& extract) const {
         return q_.newest_nonzero(producer, static_cast<Extract&&>(extract));
     }
-    void wake(Ring& my_ring, LoopSignals& sig, Ring* peer_ring) {
-        if (peer_ring && blocked_.load(std::memory_order_acquire)) {
-            my_ring.msg_to(*peer_ring, ur_tag(UrKind::Wake, nullptr));
-            sig.wakes_sent++;
-        }
-    }
     bool recv(uint32_t producer, T& out) { return q_.pop(producer, out); }
+    const T* front(uint32_t producer) const { return q_.front(producer); }
+    const T& peek(uint32_t producer, uint32_t ahead) const { return q_.peek(producer, ahead); }
     template <uint32_t SlotsPerProducer>
     bool recv_fused_private(uint32_t producer, T& out) {
         return q_.template pop_fused_private_unretired<SlotsPerProducer>(producer, out);
@@ -582,14 +583,19 @@ public:
     void retire(uint32_t producer) { q_.retire(producer); }
     void retire_n(uint32_t producer, uint32_t count) { q_.retire_n(producer, count); }
     bool quiesced(uint32_t producer) const { return q_.quiesced(producer); }
+    uint32_t posted(uint32_t producer) const { return q_.posted(producer); }
+    bool finished(uint32_t producer, uint32_t position) const {
+        return q_.finished(producer, position);
+    }
+    uint32_t left(uint32_t producer, uint32_t position) const {
+        return q_.left(producer, position);
+    }
     bool all_quiesced() const { return q_.all_quiesced(); }
     uint32_t depth(uint32_t producer) const { return q_.depth(producer); }
     uint32_t sample_depth(uint32_t producer) { return q_.sample_depth(producer); }
     uint32_t producer_free_slots(uint32_t producer) const {
         return q_.producer_free_slots(producer);
     }
-    void arm_blocked() { blocked_.store(true, std::memory_order_release); }
-    void clear_blocked() { blocked_.store(false, std::memory_order_release); }
     uint32_t total_slots() const { return q_.total_slots(); }
     size_t reserved_bytes() const { return q_.reserved_bytes(); }
     size_t touched_bytes() const { return q_.touched_bytes(); }
@@ -597,7 +603,6 @@ public:
 
 private:
     MaskedSpscArray<T, MaxProducers> q_;
-    std::atomic<bool> blocked_{false};
 };
 
 }  // namespace tomo

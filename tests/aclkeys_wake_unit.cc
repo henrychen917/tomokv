@@ -27,7 +27,8 @@ static std::string bytes(const Op& op) { return {op.reply.data(), op.reply.size(
 
 int main(int argc, char** argv) {
     require(command_registry_init(false), "command registry initialization");
-    const bool fused = argc > 1 && std::string(argv[1]) == "fused";
+    const std::string mode = argc > 1 ? argv[1] : "fused";
+    require(mode == "fused" || mode == "fused-rl0", "fused ACL wake mode");
     const bool atomic = argc > 2 && std::string(argv[2]) == "1";
     const std::string scenario = argc > 3 ? argv[3] : "window";
     const bool revoke = scenario.ends_with("-denied");
@@ -39,13 +40,11 @@ int main(int argc, char** argv) {
             "known witness scenario");
     Config cfg;
     cfg.shards = 16;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.thread_mode = fused ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.read_local = fused ? 1 : 0;
+    cfg.thread_mode = ThreadMode::Fused;
+    cfg.read_local = mode == "fused";
     cfg.atomic = atomic;
     cfg.databases = kSingleDatabase ? 1 : 16;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.key_lb = cfg.client_lb = 0;
     cfg.save.clear();
     cfg.enable_debug_command = DebugCommandMode::Yes;
     cfg.acl_users = {{"blocked", "on", "nopass", "~block:*", "+@all"}};
@@ -56,7 +55,7 @@ int main(int argc, char** argv) {
     for (int cpu = 0; cpu < CPU_SETSIZE && selected < 8; ++cpu) {
         if (!CPU_ISSET(cpu, &allowed)) continue;
         if (selected) placement += ',';
-        placement += fused || selected < 6 ? "ifid@" : "ex@";
+        placement += "ifid@";
         placement += std::to_string(cpu);
         ++selected;
     }
@@ -65,9 +64,7 @@ int main(int argc, char** argv) {
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "gate geometry initialization");
     for (uint32_t tid = 0; tid < server.nthreads(); ++tid)
-        require(fused ? server.thread(tid).init_task_inbox_local_fused()
-                      : server.thread(tid).init_task_inbox_local(server.placement().ifid_threads(),
-                                                                 server.placement().ex_threads()),
+        require(server.thread(tid).init_task_inbox_local_fused(),
                 "owner task inbox initialization");
     command_bind_server(&server);
     std::string error;
@@ -103,8 +100,9 @@ int main(int argc, char** argv) {
         return bytes(request);
     };
     require(debug({"DEBUG", "aclkeys-unknown"}) ==
-                "-ERR unknown subcommand or wrong number of arguments for 'debug' command\r\n",
-            "existing DEBUG fallback text is unchanged");
+                "-ERR unknown subcommand or wrong number of arguments for "
+                "'aclkeys-unknown'. Try DEBUG HELP.\r\n",
+            "an unknown DEBUG subcommand answers with the text of Redis");
     require(debug({"DEBUG", "XREAD-REGISTRATION-HOLD", "3"}) ==
                 "-ERR value is not an integer or out of range\r\n",
             "reject invalid DEBUG stage");
@@ -149,12 +147,10 @@ int main(int argc, char** argv) {
     Shard& shard = server.shard(sid);
     ThreadCtx& owner = server.thread(server.worker_of_shard(sid));
     const auto execute = [&](const Task& task) {
-        return fused ? blocking_execute_iofused(server, owner, unused_ring, task, shard, *op)
-                     : blocking_execute(server, owner, unused_ring, task, shard, *op);
+        return blocking_execute_iofused(server, owner, unused_ring, task, shard, *op);
     };
     const auto resume = [&]() {
-        return fused ? blocking_resume_move_iofused(server, sender, unused_ring, client, pool)
-                     : blocking_resume_move(server, sender, unused_ring, client, pool);
+        return blocking_resume_move_iofused(server, sender, unused_ring, client, pool);
     };
     client.set_blocked(true);
     client.barrier_acquire(BarrierOwner::Blocking);
@@ -207,27 +203,25 @@ int main(int argc, char** argv) {
                 "IO rejection stage observed");
         require(!sender.ready().any(), "IO has drained the notification");
         if (unblock) {
-            require(blocking_request_unblock(client, true),
-                    "request unblock while the Task is held");
-            require(!blocking_cancel_client(server, sender, unused_ring, client),
-                    "the held owner Task retains cancellation responsibility");
+            require(!blocking_unblock_client(server, sender, unused_ring, client, true),
+                    "the data has won, so UNBLOCK ends nothing");
         }
         require(debug({"DEBUG", "XREAD-REGISTRATION-HOLD", "0"}) == "+OK\r\n", "release last Task");
         require(execute(registration), "last Task departs");
         notified = sender.ready().take(0) == 1;
         std::printf(
             "aclkeys-wake mode=%s atomic=%d db=%u registration=1 last_task=2 io_rejected=3 early_notification=%d final_notification=%d\n",
-            fused ? "fused" : "split", atomic, cfg.databases, early_notification, notified);
+            mode.c_str(), atomic, cfg.databases, early_notification, notified);
     } else {
         notified = sender.ready().take(0) == 1;
         std::printf(
             "aclkeys-wake mode=%s atomic=%d db=%u command=%s parked=1 final_notification=%d\n",
-            fused ? "fused" : "split", atomic, cfg.databases, kind.c_str(), notified);
+            mode.c_str(), atomic, cfg.databases, kind.c_str(), notified);
     }
 
     // Explicit manual IO visit permits cleanup on PRE too. This is not evidence of a wake;
     // only the production ready-mask publication above satisfies the assertion below.
-    if (kind == "XREADGROUP" || unblock) {
+    if (kind == "XREADGROUP") {
         require(op->state.load() == OpState::Done, "direct completion on its owner");
         blocking_retire(server, client, *op, sender);
     } else if (revoke) {
@@ -290,8 +284,7 @@ int main(int argc, char** argv) {
                       nullptr);
     }
     const char* expected =
-        revoke    ? "-NOPERM No permissions to access a key\r\n"
-        : unblock ? "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"
+        revoke ? "-NOPERM No permissions to access a key\r\n"
         : move
             ? "$5\r\nvalue\r\n"
             : "*1\r\n*2\r\n$13\r\nblock:aclkeys\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$5\r\nfield\r\n$5\r\nvalue\r\n";

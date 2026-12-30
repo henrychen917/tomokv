@@ -79,7 +79,7 @@ def run(host, port, expected_mode=None, expected_local=None):
         lane = int(meta["read_local"])
         require(lane in (0, 1) and meta["thread_mode"] == topo.mode, "reported read-local/mode")
         if expected_mode is not None:
-            require(topo.mode == {"split": "2s", "fused": "1s"}[expected_mode] and
+            require(topo.mode == {"fused": "1s"}[expected_mode] and
                     lane == expected_local, "boot did not enable the requested mode/read-local posture")
         require(len(topo.shard_owner) == 16 and len(topo.roles) == 8,
                 "battery requires the gate's 16 shards on eight threads")
@@ -160,6 +160,6 @@ def run(host, port, expected_mode=None, expected_local=None):
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) in (3, 5), "usage: rehash_readonly.py HOST PORT [split|fused 0|1]")
+    require(len(sys.argv) in (3, 5), "usage: rehash_readonly.py HOST PORT [fused 0|1]")
     posture = (sys.argv[3], int(sys.argv[4])) if len(sys.argv) == 5 else (None, None)
     run(sys.argv[1], int(sys.argv[2]), *posture)

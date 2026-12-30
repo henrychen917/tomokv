@@ -62,7 +62,6 @@ def reduce_events(events):
     timers, partial, tls_ids, ssl, tls_inputs = {}, {}, {}, {}, set()
     tracking_pending, tracking_checks = set(), []
     tracking_emitted = 0
-    flip_work, flips = {}, {}
     exec_records, exec_owner = {}, {}
     section = None
     sections = Counter()
@@ -213,27 +212,6 @@ def reduce_events(events):
         elif k == 'snapshot_drain' and e.a > 0:
             if any(0 < len(keys) < total for total, keys in apply.values()):
                 counts['W9'] += 1
-        elif k in ('flip_work', 'flip_work_end'):
-            # Per thread: existing ClientWorkScope epoch (odd = inside client
-            # work), role, and the executor's queued inbox tasks.
-            flip_work.setdefault((k, e.id), {})[e.a] = (e.b, e.c, e.d)
-        elif k == 'flip_begin':
-            flips[e.id] = flip_work.pop(('flip_work', e.id), {})
-        elif k == 'flip_end':
-            begin = flips.pop(e.id, None)
-            end = flip_work.pop(('flip_work_end', e.id), {})
-            if begin is not None:
-                counts['W11.flips'] += 1
-                # Admitted work at the request: an executor inside client work,
-                # or an executor whose inbox held queued tasks.
-                busy = any(epoch & 1 or (role == 2 and queued > 0)
-                           for epoch, role, queued in begin.values())
-                # Client work scopes that closed inside the admitted FLIP window.
-                progressed = sum(max(0, end.get(t, (epoch,))[0] - epoch) // 2
-                                 for t, (epoch, _, _) in begin.items())
-                counts['W11.busy_requests'] += busy
-                if busy and progressed > 0:
-                    counts['W11.loaded'] += 1
         elif k == 'tls_identity':
             tls_ids[e.id] = e.a
         elif k == 'tls_input':
@@ -285,11 +263,6 @@ def reduce_events(events):
             else:
                 counts['W15.mismatch'] += 1
     counts['W1'] = int(bool(checks) and all(checks))
-    # Every applied FLIP in the attempt must have met in-flight client work at
-    # its admitted request and completed client work inside its window. This is
-    # sampled occupancy, not the held-backlog W11 latch (a pause point).
-    counts['W11'] = int(counts['W11.flips'] > 0 and
-                        counts['W11.loaded'] == counts['W11.flips'])
     counts['W13'] = int(bool(tracking_checks) and all(tracking_checks) and not tracking_pending)
     counts['W4'] = int(all(sections[f'expiry_section_{s}'] for s in ('fanout', 'exec', 'script')))
     for name in ('fanout', 'exec', 'script'):

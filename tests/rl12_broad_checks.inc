@@ -10,12 +10,7 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
     command_bind_server(&f.server);
     std::string error;
     require(acl_initialize(f.server, f.server.cfg(), error), "broad default ACL");
-    if (r7) {
-        f.server.reorder_learn_storage_ = std::make_unique<r7::ReorderLearn>(f.server.nthreads());
-        for (unsigned i = 0; i < command_registry_size(); ++i)
-            if (const auto* spec = command_registry_at(i))
-                f.server.reorder_learn_storage_->register_command(*spec);
-    }
+    require(f.server.reorder_learning(), "shared owner cost table from Server::init");
     if constexpr (Fused) {
         f.io.fused_executor_ = &f.loops[f.io_id];
         for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid)
@@ -35,8 +30,6 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
                 loop.bind_fused_completion(nullptr, [](void*, Client*) {});
             }
             f.server.thread(f.io_id).set_read_local_lane_active(true);
-            for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid)
-                f.server.thread(tid).publish_read_local_tick(f.server.read_local_epoch());
             if (r7) f.loops[f.io_id].bind_read_local_demotion(&f.io,
                 [](void* p, Client* c, const uint64_t* ids, const ReadLocalFallbackReason* reasons,
                    uint32_t n, uint32_t& demoted) {
@@ -51,7 +44,13 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
     }
     f.io.refresh_notify_config();
     multi_bind_retry_lane(f.server, f.io_id);
+    require(f.io.ring_.init(8), "broad mailbox initialized");
     std::vector<std::unique_ptr<Client>> clients;
+    // The catalog outlives this server; the next one uses the same connection numbers.
+    struct Leave {
+        std::vector<std::unique_ptr<Client>>& all;
+        ~Leave() { for (auto& c : all) command_client_disconnected(c.get()); }
+    } leave{clients};
     auto connect = [&](uint64_t id) -> Client& {
         clients.push_back(std::make_unique<Client>(-1));
         auto& c = *clients.back(); f.client(c); c.set_id(id);
@@ -88,9 +87,9 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
         if (c.atomic_backpressure()) script_window_resume(f.server, f.io.scatter_pool_, f.io_id, c);
         // Match the production retry tail when the SWAPDB coordinator becomes
         // the sole connection allowed to enter the database publication stage.
-        if (c.flip_backpressure() &&
-            (!f.server.flip_dispatch_paused() || multidb_dispatch_allowed(f.server, c)))
-            c.set_flip_backpressure(false);
+        if (c.boundary_backpressure() &&
+            (!f.server.boundary_dispatch_paused() || multidb_dispatch_allowed(f.server, c)))
+            c.set_boundary_backpressure(false);
         constexpr uint32_t batch = Fused ? kGenthreadIfidBatchOps : 0;
         if constexpr (Fused) if (r7) return f.io.template r7_parse_entry<false, batch>(&c);
         return f.io.template parse_entry<false, batch>(&c);
@@ -111,17 +110,12 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
             // production rotation boundary and owner reclaim pass before asking
             // a database transition to acknowledge owner quiescence.
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid)
-                f.server.thread(tid).publish_read_local_tick(f.server.read_local_epoch());
+                f.server.thread(tid).refresh_read_local_quiescence(f.server.read_local_epoch());
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid)
                 (void)f.loops[tid].read_local_impl().deferred.drain_ready();
         }
         for (auto tid : f.server.placement().ifid_threads())
             (void)(tid == f.io_id ? f.io : boundary_ios[tid]).database_control_pass();
-#if TOMO_SPLIT_BUILD  // split executors' boundary acknowledgement (tomokv-split)
-        if constexpr (!Fused)
-            for (auto tid : f.server.placement().ex_threads())
-                (void)f.loops[tid].flip_control_pass();
-#endif
     };
     auto owners = [&] {
         // The production IO rotation publishes the completed read-cut floor
@@ -136,6 +130,7 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
                 if (loop.xshard_retries_.empty()) loop.service_ordered_deferred();
                 if (loop.xshard_retries_.empty() && loop.ordered_deferred_.empty()) loop.drain_tasks(true);
                 loop.flush_xshard_commits();
+                loop.sweep();  // a FLUSH ends in the owner's upkeep
             }
     };
     auto lane = [&] {
@@ -181,12 +176,12 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
         if (c.rob().quiesced()) c.barrier_release_quiesced();
     };
     auto finish = [&](Client& c) {
-        for (unsigned pass = 0; pass < 128 && (c.rpos() != c.rlen() || !c.rob().quiesced()); ++pass) {
-            if (c.rpos() != c.rlen()) parse(c);
+        for (unsigned pass = 0; pass < 128 && (c.has_input() || !c.rob().quiesced()); ++pass) {
+            if (c.has_input()) parse(c);
             lane(); owners(); multi_owner_pass_entry(f.io); f.io.pubsub_drain_events(); f.io.pubsub_pass_flush(); retire(c);
             boundary();
         }
-        if (c.rpos() != c.rlen() || !c.rob().quiesced()) {
+        if (c.has_input() || !c.rob().quiesced()) {
             std::fprintf(stderr, "broad progress: rpos=%u rlen=%u dispatch=%llu flush=%llu barrier=%d state=%u\n",
                          c.rpos(), c.rlen(), (unsigned long long)c.rob().dispatch_id(),
                          (unsigned long long)c.rob().flush_id(), c.scatter_barrier(),
@@ -198,7 +193,7 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
                          c.rob().at(c.rob().flush_id()).cmd_name().p,
                          (unsigned long long)c.id(), f.io.self_->id());
         }
-        require(c.rpos() == c.rlen() && c.rob().quiesced(), "broad schedule makes bounded progress");
+        require(!c.has_input() && c.rob().quiesced(), "broad schedule makes bounded progress");
     };
 
     auto cleanup = [&] {
@@ -213,6 +208,7 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
         if constexpr (Fused) if (local) {
             for (uint32_t sid = 0; sid < f.server.nshards(); ++sid)
                 f.server.shard(sid).store().hash_view_clear_all();
+            f.leave_read_local();
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
                 f.loops[tid].read_local_impl().deferred.drain_shutdown();
                 for (Shard* shard : f.server.thread(tid).shards()) shard->store().configure_read_local(false, {});
@@ -268,7 +264,7 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
         // Keep ARGV present with numkeys=0. A one-byte argument avoids the
         // unrelated pre-existing unaligned uint32_t load in Lua's murmur32;
         // the live matrix retains a long argument and the UBSAN finding is
-        // recorded in REPORT-rl12broad, not suppressed in the sanitizer build.
+        // recorded in the original test report and kept in the sanitizer build.
         : (name == "EVAL" || name == "EVAL_RO") ? wire({name, "return 1", "0", "x"})
         : (name == "EVALSHA" || name == "EVALSHA_RO" || name == "FCALL" || name == "FCALL_RO")
             ? wire({name, "absent", "0", "argument-is-not-a-key"})
@@ -355,11 +351,11 @@ static void rl12_broad_cycle(const std::string& variant, bool r7, bool local, un
         }
         if (reader.rob().dispatch_id() == first + 1) {
             std::fprintf(stderr, "SWAPDB stage=%u atomic=%llu barriers=%d atomic_wait=%d flip_wait=%d\n",
-                         unsigned(f.server.flip_stage()), (unsigned long long)f.server.atomic_inflight(),
-                         reader.scatter_barrier(), reader.atomic_backpressure(), reader.flip_backpressure());
+                         unsigned(f.server.boundary_stage()), (unsigned long long)f.server.atomic_inflight(),
+                         reader.scatter_barrier(), reader.atomic_backpressure(), reader.boundary_backpressure());
             for (uint32_t tid = 0; tid < f.server.nthreads(); ++tid) {
                 std::fprintf(stderr, "owner=%u quiesced=%d inbound=%d notify=%u", tid,
-                             f.loops[tid].flip_quiesced(), f.server.thread(tid).ex_inbound_quiesced(),
+                             f.loops[tid].owner_quiesced(), f.server.thread(tid).ex_inbound_quiesced(),
                              f.loops[tid].notify_keyless_pending_);
                 if constexpr (Fused) if (local)
                     std::fprintf(stderr, " lane=%u deferred_empty=%d publication=%llu",
@@ -407,7 +403,7 @@ static void rl12_broad_all(const std::string& row) {
                               "EVAL", "PING", "reverse-SCAN", "reverse-KEYS",
                               "admit-ACL", "admit-ASKING", "admit-AUTH", "admit-BGREWRITEAOF",
                               "admit-BGSAVE", "admit-CLIENT", "admit-COMMAND", "admit-DISCARD",
-                              "admit-ECHO", "admit-EXEC", "admit-FAILOVER", "admit-FLIP",
+                              "admit-ECHO", "admit-EXEC", "admit-FAILOVER",
                               "admit-FUNCTION", "admit-HELLO", "admit-LASTSAVE", "admit-LATENCY",
                               "admit-LOLWUT", "admit-MONITOR", "admit-MULTI", "admit-PFSELFTEST",
                               "admit-PSUBSCRIBE", "admit-PUBLISH", "admit-PUBSUB", "admit-PUNSUBSCRIBE",
@@ -417,27 +413,20 @@ static void rl12_broad_all(const std::string& row) {
                               "admit-SSUBSCRIBE", "admit-SUBSCRIBE", "admit-SUNSUBSCRIBE", "admit-TIME",
                               "admit-UNSUBSCRIBE", "admit-UNWATCH", "admit-WAIT", "admit-WAITAOF",
                               "admit-EVALSHA", "admit-EVAL_RO", "admit-EVALSHA_RO", "admit-FCALL", "admit-FCALL_RO"})
-        for (bool split : {false, true}) for (bool r7 : {false, true})
+        for (bool r7 : {false, true})
             for (bool local : {false, true}) for (unsigned atomic : {0u, 1u})
                 for (const char* predecessor : {"read", "write", "demoted", "hash", "mget"})
                     for (uint32_t bytes : {100u, 4096u}) {
-                        if ((split && (local || r7)) || (std::string(predecessor) == "demoted" && !local)) continue;
-#if !TOMO_SPLIT_BUILD
-                        // splitout: a 2s SWAPDB boundary needs the split executors' acknowledgement
-                        // (ExLoop::flip_control_pass), which only tomokv-split's objects carry; these
-                        // 16 schedules run on the split tree's unit (tests/rl12_units.py split-release).
-                        if (split && std::string(route) == "SWAPDB") continue;
-#endif
+                        if ((std::string(predecessor) == "demoted" && !local)) continue;
                         if (std::string(route).starts_with("admit-") &&
                             (bytes != 100 || (std::string(predecessor) != "read" && std::string(predecessor) != "write")))
                             continue;
-                        const std::string id = std::string("rl12broad-") + route + "-" + (split ? "2s" : "1s") +
+                        const std::string id = std::string("rl12broad-") + route + "-" + "1s" +
                             "-" + (r7 ? "r7" : "plain") + "-rl" + std::to_string(local) + "-at" +
                             std::to_string(atomic) + "-" + predecessor + "-" + std::to_string(bytes);
                         if (row != "rl12broad" && row != std::string("rl12broad-") + route && row != id) continue;
                         ran = true;
-                        if (split) rl12_broad_cycle<false>(route, r7, local, atomic, predecessor, bytes);
-                        else rl12_broad_cycle<true>(route, r7, local, atomic, predecessor, bytes);
+                        rl12_broad_cycle<true>(route, r7, local, atomic, predecessor, bytes);
                     }
     require(ran, "select rl12broad, rl12broad-<route>, or a full variant");
 }
@@ -447,15 +436,14 @@ static void rl12_broad2_all(const std::string& row) {
     for (const char* variant : {"pipeline-PING", "pipeline-PUBLISH", "pipeline-EXEC", "pipeline-ECHO",
                                "pipeline-TIME", "pipeline-LOLWUT", "pipeline-COMMAND", "window", "atomic-visible",
                                "wake-read", "wake-write", "wake-demoted", "wake-hash", "wake-mget"})
-        for (bool split : {false, true}) for (bool r7 : {false, true})
+        for (bool r7 : {false, true})
             for (bool local : {false, true}) for (unsigned atomic : {0u, 1u}) {
-                if ((split && (local || r7)) || (std::string(variant) == "wake-demoted" && !local)) continue;
-                const std::string id = std::string("rl12broad2-") + variant + "-" + (split ? "2s" : "1s") +
+                if ((std::string(variant) == "wake-demoted" && !local)) continue;
+                const std::string id = std::string("rl12broad2-") + variant + "-" + "1s" +
                     "-" + (r7 ? "r7" : "plain") + "-rl" + std::to_string(local) + "-at" + std::to_string(atomic);
                 if (row != "rl12broad2" && row != std::string("rl12broad2-") + variant && row != id) continue;
                 ran = true;
-                if (split) rl12_broad_cycle<false>(variant, r7, local, atomic, "read", 100);
-                else rl12_broad_cycle<true>(variant, r7, local, atomic, "read", 100);
+                rl12_broad_cycle<true>(variant, r7, local, atomic, "read", 100);
             }
     require(ran, "select rl12broad2, rl12broad2-<variant>, or a full variant");
 }
@@ -466,15 +454,13 @@ static void rl12pub_all(const std::string& row) {
                                "pub-busy-shutdown", "pub-busy-ordinary-script", "pub-busy-remote-script",
                                "pub-busy-script-strict", "pub-busy-function-strict", "pub-busy-shutdown-strict",
                                "pub-busy-ordinary-script-strict", "pub-busy-remote-script-strict"})
-        for (bool split : {false, true}) for (bool r7 : {false, true})
+        for (bool r7 : {false, true})
             for (bool local : {false, true}) for (unsigned atomic : {0u, 1u}) {
-                if (split && (local || r7)) continue;
-                const std::string id = std::string("rl12pub-") + variant + "-" + (split ? "2s" : "1s") +
+                const std::string id = std::string("rl12pub-") + variant + "-" + "1s" +
                     "-" + (r7 ? "r7" : "plain") + "-rl" + std::to_string(local) + "-at" + std::to_string(atomic);
                 if (row != "rl12pub" && row != std::string("rl12pub-") + variant && row != id) continue;
                 ran = true;
-                if (split) rl12_broad_cycle<false>(variant, r7, local, atomic, "read", 100);
-                else rl12_broad_cycle<true>(variant, r7, local, atomic, "read", 100);
+                rl12_broad_cycle<true>(variant, r7, local, atomic, "read", 100);
             }
     require(ran, "select rl12pub or an exact publication witness");
 }

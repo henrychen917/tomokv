@@ -15,13 +15,6 @@ using namespace tomo;
     extern "C" int name(void*, Client*) asm("_ZN" NSM "6IoLoop18parse_and_dispatchI" args \
                                             "EEENS0_14DispatchResultEPNS_6ClientE")
 PARSER(parse_fused, "Lb0ELj32ELb0");
-PARSER(parse_split, "Lb0ELj0ELb0");
-extern "C" void exec_split(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
-extern "C" void exec_fused(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
-extern "C" unsigned drain_local(void*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE30drain_local_reads_bounded_implILb0EEEjj");
 [[gnu::noinline]] void scope_begin() { asm volatile("" ::: "memory"); }
 [[gnu::noinline]] void scope_end() { asm volatile("" ::: "memory"); }
 
@@ -42,15 +35,12 @@ struct CoreConcurrencyTest {
     struct Fixture {
         Server server;
         std::unique_ptr<FusedExLoop[]> fused = std::make_unique<FusedExLoop[]>(8);
-        std::unique_ptr<ExLoop[]> split = std::make_unique<ExLoop[]>(8);
         IoLoop io;
-        bool one, local;
+        bool local;
         unsigned reader, owner;
         std::string key;
         std::vector<std::unique_ptr<Client>> clients;
-        Fixture(bool one_, bool local_, bool tracking)
-            : one(one_), local(local_), reader(one ? 7 : 0), owner(one ? 0 : 6) {
-            need(one || !local); // split-local execution was removed in 1.1
+        Fixture(bool local_, bool tracking) : local(local_), reader(7), owner(0) {
             cpu_set_t allowed;
             CPU_ZERO(&allowed);
             need(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
@@ -62,16 +52,15 @@ struct CoreConcurrencyTest {
                     domain += std::to_string(cpu);
                 }
             need(count == 8 && server.topo_.declare(domain.c_str()));
-            need(one ? server.placement_.build_fused(server.topo_, nullptr)
-                     : server.placement_.build_even(server.topo_, 6, 2));
-            need(server.placement_.reserve_runtime_roles(8));
+            need(server.placement_.build_fused(server.topo_, nullptr));
+            need(server.placement_.total_threads() == 8);
             Config cfg;
             cfg.shards = 16;
             cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
             cfg.atomic = 1;
             cfg.read_local = local;
-            cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
-            cfg.thread_mode = one ? ThreadMode::Fused : ThreadMode::Split;
+            cfg.key_lb = cfg.client_lb = 0;
+            cfg.thread_mode = ThreadMode::Fused;
             cfg.latency_tracking = tracking;
             cfg.slowlog_log_slower_than = -1;
             cfg.latency_monitor_threshold = 0;
@@ -82,9 +71,7 @@ struct CoreConcurrencyTest {
             need(acl_initialize(server, cfg, error));
             for (unsigned i = 0; i < 8; ++i) {
                 auto& thread = server.thread(i);
-                need(one ? thread.init_task_inbox_local_fused()
-                         : thread.init_task_inbox_local(server.placement().ifid_threads(),
-                                                        server.placement().ex_threads()));
+                need(thread.init_task_inbox_local_fused());
                 auto init = [&](auto& loop) {
                     loop.srv_ = &server;
                     loop.self_ = &thread;
@@ -92,10 +79,7 @@ struct CoreConcurrencyTest {
                     loop.refresh_live_config();
                 };
                 init(fused[i]);
-                init(split[i]);
-                server.bind_owner_notify_pending(i, one || local
-                                                        ? &fused[i].notify_keyless_pending_
-                                                        : &split[i].notify_keyless_pending_);
+                server.bind_owner_notify_pending(i, &fused[i].notify_keyless_pending_);
                 if (local) {
                     auto& loop = fused[i];
                     loop.read_local_.impl = std::make_unique<ReadLocalExImpl>();
@@ -111,11 +95,11 @@ struct CoreConcurrencyTest {
             }
             io.srv_ = &server;
             io.self_ = &server.thread(reader);
-            if (one || local) io.fused_executor_ = &fused[reader];
+            io.fused_executor_ = &fused[reader];
             io.refresh_notify_config();
             if (local) {
                 server.thread(reader).set_read_local_lane_active(true);
-                server.thread(reader).publish_read_local_tick(server.read_local_epoch());
+                server.thread(reader).publish_read_local_parked(server.read_local_epoch());
                 fused[reader].bind_read_local_demotion(
                     &io, [](void* p, Client* c, const uint64_t* ids,
                             const ReadLocalFallbackReason* reasons, uint32_t n, uint32_t& demoted) {
@@ -155,7 +139,7 @@ struct CoreConcurrencyTest {
             io.refresh_notify_config();
         }
         void input(Client& c, const std::string& text) {
-            need(c.rpos() == c.rlen());
+            need(!c.has_input());
             // Published operations may still borrow their arguments. Append the next pass;
             // only a fully retired ROB permits reuse of the previous input storage.
             if (c.rob().in_flight() == 0) c.reset_rbuf_at_quiescence();
@@ -165,13 +149,8 @@ struct CoreConcurrencyTest {
             std::memcpy(c.rbuf() + c.rlen(), text.data(), text.size());
             c.commit_read(text.size());
         }
-        void parse(Client& c) {
-            if (one)
-                parse_fused(&io, &c);
-            else
-                parse_split(&io, &c);
-        }
-        unsigned lane() { return local ? drain_local(&fused[reader], 1024) : 0; }
+        void parse(Client& c) { parse_fused(&io, &c); }
+        unsigned lane() { return local ? fused[reader].drain_local_reads() : 0; }
         unsigned owners() {
             unsigned count = 0;
             for (unsigned i = 0; i < 8; ++i) {
@@ -183,16 +162,14 @@ struct CoreConcurrencyTest {
                 });
                 if (!n) continue;
                 count += n;
-                if (one || local)
-                    exec_fused(&fused[i], tasks, n);
-                else
-                    exec_split(&split[i], tasks, n);
+                fused[i].template exec_batch_prefetched<false>(tasks, n);
             }
             return count;
         }
         std::vector<std::string> replies(Client& c) {
             std::vector<std::string> out;
             c.rob().drain([&](Op& op) {
+                op.finish_output();  // as the sender does
                 std::string s;
                 if (op.direct_len) s.assign(op.direct, op.direct_len);
                 s.append(op.reply.data(), op.reply.size());
@@ -207,12 +184,14 @@ struct CoreConcurrencyTest {
         std::vector<std::string> finish(Client& c) {
             std::vector<std::string> all;
             for (unsigned n = 0; n < 128; ++n) {
-                if (c.rpos() != c.rlen()) parse(c);
+                // A command held behind an MGET can be the last frame.
+                // Its bytes are still pinned even at the end of the buffer.
+                if (c.has_input()) parse(c);
                 lane();
                 owners();
                 auto r = replies(c);
                 all.insert(all.end(), r.begin(), r.end());
-                if (c.rpos() == c.rlen() && c.rob().in_flight() == 0) return all;
+                if (!c.has_input() && c.rob().in_flight() == 0) return all;
             }
             need(false);
             return {};
@@ -230,8 +209,8 @@ struct CoreConcurrencyTest {
             need(replies(c).size() == 1);
         }
     };
-    static void witness(const std::string& name, bool one) {
-        Fixture f(one, true, false);
+    static void witness(const std::string& name) {
+        Fixture f(true, false);
         f.put("old");
         auto& c = f.client();
         f.arm(c);
@@ -268,6 +247,9 @@ struct CoreConcurrencyTest {
             f.tracking(true);
             f.input(c, wire({"SET", f.key, "new-value"}));
             f.parse(c);
+            if (mget)
+                need(c.has_input() && c.rob().in_flight() == 1 &&
+                     c.rob().local_mget_fence_pending());
             f.owners();
             f.lane();
             expected = {mget ? "*1\r\n$3\r\nold\r\n" : "$3\r\nold\r\n", "+OK\r\n"};
@@ -275,11 +257,10 @@ struct CoreConcurrencyTest {
         auto actual = f.finish(c);
         for (const auto& s : actual) std::printf("reply=%s", s.c_str());
         need(actual == expected);
-        std::printf("PASS rlfix5 %s %s: window exercised\n", name.c_str(), one ? "1s" : "2s");
+        std::printf("PASS rlfix5 %s %s: window exercised\n", name.c_str(), "1s");
     }
-    static void count(const std::string& command, bool one, unsigned batch, bool local,
-                      bool tracking) {
-        Fixture f(one, local, tracking);
+    static void count(const std::string& command, unsigned batch, bool local, bool tracking) {
+        Fixture f(local, tracking);
         f.put(command == "INCR" ? "0" : "old");
         auto& c = f.client();
         if (local && !tracking) f.arm(c);
@@ -311,17 +292,17 @@ struct CoreConcurrencyTest {
                                                            : "$6\r\nembstr\r\n";
             need(replies[i] == want);
         }
-        std::printf("PASS scope %s %s p%u rl%d latency%d\n", command.c_str(), one ? "1s" : "2s",
-                    batch, local, tracking);
+        std::printf("PASS scope %s %s p%u rl%d latency%d\n", command.c_str(), "1s", batch, local,
+                    tracking);
     }
 };
 }
 int main(int argc, char** argv) {
-    if (argc != 6 || !command_registry_init(false)) return 2;
+    if (argc != 6 || std::string(argv[2]) != "1s" || !command_registry_init(false)) return 2;
     const std::string name = argv[1];
     if (name.starts_with("witness-"))
-        CoreConcurrencyTest::witness(name.substr(8), std::string(argv[2]) == "1s");
+        CoreConcurrencyTest::witness(name.substr(8));
     else
-        CoreConcurrencyTest::count(name, std::string(argv[2]) == "1s", std::stoul(argv[3]),
-                                   std::stoi(argv[4]), std::stoi(argv[5]));
+        CoreConcurrencyTest::count(name, std::stoul(argv[3]), std::stoi(argv[4]),
+                                   std::stoi(argv[5]));
 }

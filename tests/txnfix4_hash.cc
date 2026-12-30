@@ -75,7 +75,7 @@ int main() {
         normal.init_private(nullptr, 0, TypeLimits{}, StreamLimits{});
         captured.init_private(nullptr, 0, TypeLimits{}, StreamLimits{});
         for (Shard* shard : {&normal, &captured}) {
-            shard->set_cached_now_ms(1000, 0);
+            shard->set_cached_now_ms(1000);
             need(command(*shard, {"HSET", "h", "f", "5", "keep", "live"}) == ":2\r\n", "seed");
             need(command(*shard, {"HPEXPIREAT", "h", "1100", "FIELDS", "1", "f"}) == "*1\r\n:1\r\n",
                  "arm field deadline");
@@ -84,8 +84,8 @@ int main() {
         need(store.snapshot_prepare(1, 1000) == FlatStore::SnapshotWriteResult::Ready &&
                  store.snapshot_mark(0, 1000) && store.snapshot_active(),
              "capture window opened");
-        normal.set_cached_now_ms(1101, 0);
-        captured.set_cached_now_ms(1101, 0);
+        normal.set_cached_now_ms(1101);
+        captured.set_cached_now_ms(1101);
         const std::string expected = command(normal, args), actual = command(captured, args);
         const bool open = store.snapshot_active();
         store.snapshot_cancel();

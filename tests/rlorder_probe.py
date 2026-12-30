@@ -379,6 +379,13 @@ def main():
     # Fresh state between cells, including switching string and hash data on the same names.
     for i in range(0, len(allk), 256):
         adm.call("DEL", *allk[i:i + 256])
+    # Values from zc-min on are lent by the owner and never copied by a reader (READLOCAL.5). A cell
+    # that asks for local reads of such values is about the copy, so nothing is lent while it runs.
+    lent_from = None
+    if a.require_read_local == 1:
+        lent_from = int(adm.call("CONFIG", "GET", "zc-min")[1])
+        if 0 < lent_from <= a.value_size: adm.call("CONFIG", "SET", "zc-min", "0")
+        else: lent_from = None
     # seed
     for g in groups:
         args = ["MSET"]
@@ -446,9 +453,9 @@ def main():
     for pr in procs:
         pr.join()
     after = info(adm)
+    if lent_from is not None: adm.call("CONFIG", "SET", "zc-min", str(lent_from))
     for k in ("read_local_hits", "read_local_hash_hits", "read_local_mget_local_hits", "read_local_mget_fallbacks", "read_local_fallbacks",
-              "read_local_mget_fallback_seq_churn", "read_local_mget_fallback_generation",
-              "read_local_fallback_order_fence", "read_local_order_fence_opens"):
+              "read_local_mget_fallback_seq_churn", "read_local_mget_fallback_generation"):
         try:
             res[k] = int(after.get(k, 0)) - int(before.get(k, 0))
         except ValueError:
@@ -480,8 +487,8 @@ def main():
         print("rlorder probe: VACUOUS: cross-key regressions %d < %d" %
               (res["cross_key_regressions"], a.require_cross_key), file=sys.stderr)
         sys.exit(2)
-    if res["read_local_fallback_order_fence"]:
-        print("rlorder probe: read-local opened a retired connection-wide order fence", file=sys.stderr)
+    if any(name in after for name in ("read_local_fallback_order_fence", "read_local_order_fence_opens")):
+        print("rlorder probe: retired order fence counters present", file=sys.stderr)
         sys.exit(1)
     if res["checked"] < a.min_checked:
         print("rlorder probe: VACUOUS: %d checked < %d in a %.1f s window (ended by %s)"

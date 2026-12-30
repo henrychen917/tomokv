@@ -17,15 +17,15 @@ using namespace tomo;
 #define NSM "4tomo"
 #endif
 extern "C" void production_split(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb0EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" void production_fused(void*, const Task*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
+    "_ZN" NSM "6ExLoop21exec_batch_prefetchedILb0EEEvPKNS_4TaskEj");
 extern "C" int production_fused_parse(void*, Client*) asm(
     "_ZN" NSM "6IoLoop18parse_and_dispatchILb0ELj32ELb0EEENS0_14DispatchResultEPNS_6ClientE");
 extern "C" int production_split_parse(void*, Client*) asm(
     "_ZN" NSM "6IoLoop18parse_and_dispatchILb0ELj0ELb0EEENS0_14DispatchResultEPNS_6ClientE");
 extern "C" unsigned production_local_drain(void*, unsigned) asm(
-    "_ZN" NSM "7ExLoopTILb1EE30drain_local_reads_bounded_implILb0EEEjj");
+    "_ZN" NSM "6ExLoop30drain_local_reads_bounded_implILb0EEEjj");
 struct Region {
     const char* name;
     const void* address;
@@ -61,15 +61,15 @@ struct CoreConcurrencyTest {
         need(Fused ? server.placement_.build_fused(
                          server.topo_,
                          "ifid@48,ifid@49,ifid@50,ifid@51,ifid@52,ifid@53,ifid@54,ifid@55")
-                   : server.placement_.build_even(server.topo_, 6, 2));
-        need(server.placement_.reserve_runtime_roles(8));
+                   : server.placement_.build_fused(server.topo_, nullptr));
+        need(server.placement_.total_threads() == 8);
         Config cfg;
         cfg.databases = TOMO_SINGLE_DATABASE ? 1 : 16;
         cfg.shards = 16;
         cfg.atomic = 1;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
-        cfg.thread_mode = Fused ? ThreadMode::Fused : ThreadMode::Split;
+        cfg.thread_mode = ThreadMode::Fused;
         cfg.read_local = local;
         cfg.slowlog_log_slower_than = -1;
         cfg.latency_monitor_threshold = 0;
@@ -77,7 +77,7 @@ struct CoreConcurrencyTest {
         command_bind_server(&server);
         std::string error;
         need(acl_initialize(server, cfg, error));
-        auto loops = std::make_unique<ExLoopT<Fused>[]>(8);
+        auto loops = std::make_unique<ExLoop[]>(8);
         auto region = [&](const char* name, const void* address, size_t size) {
             need(scope_region_count < std::size(scope_regions));
             scope_regions[scope_region_count++] = {name, address, size};

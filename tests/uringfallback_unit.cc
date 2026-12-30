@@ -68,7 +68,7 @@ int main() {
     assert(live == 0 && fds() == before);
     g_ring_test_fail = 0;
     unsigned worker = 99; const char* role = nullptr;
-    assert(ring_reserve_boot(2, false, worker, role));
+    assert(ring_reserve_boot(2, worker, role));
     assert(live == 4);
     { Ring ex; Ring io;
       assert(ex.init(1024)); assert(io.init(4096)); assert(enables == 2); }
@@ -77,7 +77,7 @@ int main() {
     assert(live == 0);
     attempts.clear(); fail_from = 3;
     // Failure after earlier reservations must close those reservations too.
-    assert(!ring_reserve_boot(2, false, worker, role));
+    assert(!ring_reserve_boot(2, worker, role));
     assert(worker == 1 && std::string(role) == "EX");
     assert(g_ring_boot_fallback && g_ring_boot_errno == EPERM);
     assert(live == 0 && fds() == before && g_boot_rings.rings.empty());
@@ -88,7 +88,7 @@ int main() {
     assert((attempts == std::vector<unsigned>{1024,1024}));
     fail_errno = 0;
     g_ring_test_fail = 1;
-    assert(ring_reserve_boot(1, true, worker, role));
+    assert(ring_reserve_boot(1, worker, role));
     assert(g_ring_boot_reduced_rings == 1);
     { Ring ex; Ring io; ex.track_owned_completions();
       assert(ex.init(1024)); assert(io.init(4096)); }
@@ -100,7 +100,7 @@ int main() {
     int cpu = 0;
     while (!CPU_ISSET(cpu, &original)) ++cpu;
     expected_cpu = cpu;
-    assert(ring_reserve_boot(1, false, worker, role, &cpu));
+    assert(ring_reserve_boot(1, worker, role, &cpu));
     assert(sched_getaffinity(0, sizeof(restored), &restored) == 0);
     assert(CPU_EQUAL(&original, &restored));
     CPU_ZERO(&target);
@@ -110,7 +110,7 @@ int main() {
     assert(g_boot_rings.rings.empty() && live == 0);
     assert(sched_setaffinity(0, sizeof(original), &original) == 0);
     fail_errno = EPERM;
-    assert(!ring_reserve_boot(1, false, worker, role, &cpu));
+    assert(!ring_reserve_boot(1, worker, role, &cpu));
     assert(sched_getaffinity(0, sizeof(restored), &restored) == 0);
     assert(CPU_EQUAL(&original, &restored));
     assert(g_boot_rings.rings.empty() && live == 0 && fds() == before);
@@ -120,7 +120,7 @@ int main() {
         int other = cpu + 1;
         while (!CPU_ISSET(other, &original)) ++other;
         const int cpus[] = {cpu, other};
-        assert(ring_reserve_boot(2, false, worker, role, cpus));
+        assert(ring_reserve_boot(2, worker, role, cpus));
         // Start the second worker first: it must leave the first CPU's
         // reservations intact, rather than taking the first size match.
         CPU_ZERO(&target);

@@ -219,7 +219,6 @@ def main():
     p.add_argument('--case', required=True, choices=('EVAL-ROTATE', 'EVAL-GROW', 'EVAL-ADMISSION', 'CONFIG-OWNER'))
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
     args.output = args.output.resolve()
@@ -233,8 +232,7 @@ def main():
             oracle_result = script_case(c, args.case, True)
     failed = []
     for mode, engine, atomic, read_local, databases in itertools.product(
-            ('1s', '2s'), ('uring', 'epoll'), (0, 1), (0, 1), (1, 16)):
-        if mode == '2s' and read_local: continue
+            ('1s',), ('uring', 'epoll'), (0, 1), (0, 1), (1, 16)):
         label = f'{mode}-{engine}-a{atomic}-r{read_local}-db{databases}'
         print(label, flush=True)
         folder = args.output / label
@@ -244,8 +242,6 @@ def main():
                 '--databases', str(databases), '--save', '', '--appendonly', 'no',
                 '--enable-debug-command', 'yes', '--key-lb', '0', '--client-lb', '0',
                 '--dir', str(folder)]
-        if mode == '2s':
-            argv += ['--ratio', args.ratio]
         try:
             if args.case == 'CONFIG-OWNER':
                 with scheduled_server(argv, args.cores, args.port, folder, databases) as marker:

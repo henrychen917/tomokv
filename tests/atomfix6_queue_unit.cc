@@ -74,7 +74,44 @@ int main() {
     need(queue.oldest().op_id == 4);
     queue.pop_oldest();
     need(queue.empty());
+    // Younger commands take turns of their own: in turns(true) turns of a connection each of its tasks is up,
+    // whichever were taken out before. A part of a group is asked when it runs: refused, it is taken out and put
+    // back in its own turn (`runs`), and must not get the turn of another one for that.
+    for (unsigned n = 0; n < 4000; ++n) {
+        std::vector<int> up(1 + random() % 12);
+        for (size_t i = 0; i < up.size(); ++i)  // equal ids are parts of one command
+            queue.push_back(Task{client(0), 1 + random() % 5, int32_t(i), nullptr});
+        while (!queue.empty()) {
+            for (auto& count : up) count = 0;
+            const uint64_t runs = random() % 64;  // a bit per command
+            const auto look = [&](auto place) {
+                const Task task = *place;
+                ++up[task.shard];
+                if (!(runs >> task.op_id & 1)) return;
+                queue.erase(place);
+                queue.push_back(task);
+            };
+            for (size_t turn = queue.turns(true); turn--;) {
+                const auto oldest = queue.next_oldest();
+                const uint64_t id = oldest->op_id;
+                look(oldest);
+                if (const auto next = queue.younger(client(0)); next != queue.end()) {
+                    need(next->op_id > id);
+                    look(next);
+                }
+            }
+            size_t seen = 0;
+            for (const int count : up) seen += count != 0;
+            need(seen == queue.size());
+            for (size_t out = 1 + random() % 3; out-- && !queue.empty();) {
+                if (random() & 1)
+                    queue.pop_oldest();
+                else if (const auto next = queue.younger(client(0)); next != queue.end())
+                    queue.erase(next);
+            }
+        }
+    }
     std::printf(
-        "atomfix6 index steps=20000 heads=%llu visits=%llu mismatches=0 siblings=pass forwarding=pass\n",
+        "atomfix6 index steps=20000 heads=%llu visits=%llu mismatches=0 siblings=pass forwarding=pass younger=pass\n",
         (unsigned long long)heads, (unsigned long long)visits);
 }

@@ -1,0 +1,11 @@
+# CLIENT TRACKING: the TOUCH waits for the MSET before it, and is registered already. The FLUSHDB of somebody else takes all claims back, and its
+# word goes out before the reply of the TOUCH. Nobody registered it again, and the client was not told of the next MSET.
+# modes: strict strict-reorder default
+# tries: 1500
+# hunt: --cache
+place 1:0 0:1 2:1 0:0
+c1 +0 MULTI ; EXISTS k1 k3 k2 k0 ; TOUCH k3 k1 k2 k0 ; EXISTS k3 k1 k0 ; EXEC
+c1 +0 MSET k0 722 k1 722 k2 722
+c1 +0/1 TOUCH k3 k0
+c2 +0 FLUSHDB
+c2 +0 MSET k3 731 k2 731 k0 731 k1 731

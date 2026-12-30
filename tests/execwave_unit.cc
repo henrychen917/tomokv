@@ -9,8 +9,8 @@ int main(int argc, char** argv) {
     cfg.databases = 1; cfg.shards = 16;
     cfg.enable_debug_command = DebugCommandMode::Yes;
     cfg.thread_mode = argc > 1 && std::string_view(argv[1]) == "2s"
-                         ? ThreadMode::Split : ThreadMode::Fused;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0; cfg.save.clear();
+                         ? ThreadMode::Fused : ThreadMode::Fused;
+    cfg.key_lb = cfg.client_lb = 0; cfg.save.clear();
     if (argc == 4) cfg.atomic = std::strtoul(argv[3], nullptr, 10);
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "wave topology");

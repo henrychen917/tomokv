@@ -1,0 +1,11 @@
+# A script that writes nothing reads the newest values. The GET behind it, on the same connection and the same key, looked at an older
+# moment while other commits were under way, and answered a value from two writes before, or none. Also in 1.2.1.
+# modes: default readlocal reorder one-db
+# tries: 3000
+# open: the next read has to be as new as what the command before it has read
+place 0:0 1:0
+hook ATOMIC-COMMIT-DELAY 388
+c1 +0 MSET k0 11 k1 11 ; MSET k0 12 k1 12 ; MSET k0 13 k1 13 ; MSET k0 14 k1 14
+c2 +0 MSET k0 21 k1 21 ; APPEND k1 22 ; MSET k0 23 k1 23 ; APPEND k1 24
+c3 +0 EVAL @read 1 k1 ; EVAL_RO @read 1 k1 ; EVAL @read 1 k1 ; EVAL_RO @read 1 k1 ; EVAL @read 1 k1 ; EVAL_RO @read 1 k1
+c4 +100 EVAL @read 1 k1 ; GET k1 ; EVAL @read 1 k1 ; GET k1 ; EVAL @read 1 k1 ; GET k1

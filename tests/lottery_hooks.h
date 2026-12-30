@@ -148,7 +148,10 @@ struct Scope {
     uint64_t interval;
     Scope(uint64_t m, const char* begin, const char* finish, uint64_t i, uint64_t x = 0,
           uint64_t y = 0, uint64_t z = 0, uint64_t w = 0)
-        : mask(m), end(finish), id(i), a(x),
+        : mask(m),
+          end(finish),
+          id(i),
+          a(x),
           interval(enabled(m) ? generation.load(std::memory_order_seq_cst) : 0) {
         if (interval) event(m, begin, i, x, y, z, w, interval);
     }

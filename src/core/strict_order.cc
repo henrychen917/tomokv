@@ -5,6 +5,7 @@
 #include "../cmd/notify_batch.h"
 
 namespace tomo {
+#if TOMO_STRICT_BUILD || defined(TOMO_MDBQSBR_TEST)
 #include "strict_order_r7.inc"
 template <bool NoBorrow, uint32_t BatchOps>
 IoLoop::DispatchResult IoLoop::strict_dispatch(Client* c) {
@@ -29,13 +30,15 @@ template IoLoop::DispatchResult IoLoop::parse_and_dispatch<true, 32, true>(Clien
 template IoLoop::DispatchResult IoLoop::r7_parse_and_dispatch<false, 32, true>(Client*);
 template IoLoop::DispatchResult IoLoop::r7_parse_and_dispatch<true, 32, true>(Client*);
 
+#endif
+
 namespace {
 constexpr const char* names[] = {"waits_unfinished", "waits_watermark", "waits_publish",
                                  "local_inline_hits", "local_inline_fallbacks", "waits_ack_watermark"
 #if TOMO_STRICT_BUILD
                                  , "mkread_attempts", "mkread_retries", "mkread_fallbacks"
                                  , "mkread_lean_single", "mkread_lean_remote", "mkread_lean_owner"
-                                 , "mkread_lean_vremote", "lean_window_over"
+                                 , "mkread_lean_vremote"
 #endif
 };
 static_assert(sizeof(names) / sizeof(names[0]) == static_cast<unsigned>(StrictOrderEvent::Count));
@@ -51,6 +54,11 @@ void strict_order_note(Server& server, uint32_t tid, StrictOrderEvent event) {
 void append_strict_order_info(std::string& out, const Server& server) {
     out += "strict_order:1\r\n";
     for (unsigned i = 0; i < static_cast<unsigned>(StrictOrderEvent::Count); ++i) {
+        // Keep the event indices used by DEBUG and the parser fixtures.
+        const auto event = static_cast<StrictOrderEvent>(i);
+        if (event == StrictOrderEvent::Unfinished || event == StrictOrderEvent::Watermark ||
+            event == StrictOrderEvent::InlineHit || event == StrictOrderEvent::InlineFallback)
+            continue;
         uint64_t sum = 0;
         for (uint32_t tid = 0; tid < server.nthreads(); ++tid)
             if (const auto* row = server.strict_order_counters(tid))
@@ -83,7 +91,7 @@ void IoLoop::note_strict_wait(StrictOrderEvent event) {
     strict_order_note(*srv_, self_->id(), event);
 }
 
-#if !TOMO_STRICT_BUILD
+#if !TOMO_STRICT_BUILD && defined(TOMO_MDBQSBR_TEST)
 bool IoLoop::strict_commits_visible() const {
 #ifdef TOMO_STRICT_NC_WATERMARK
     return true;
@@ -117,15 +125,160 @@ bool IoLoop::strict_older_writes_performed(Client& client) {
 }
 #endif
 
+// Must this finished reply wait here for the log? A write and an EXEC were held by the thread that
+// completed them, with everything they show. Of the rest, reads show data, and FUNCTION posts its
+// record from this thread. Nothing else may wait: a receipt can stay open for as long as a script
+// runs, and what clients get meanwhile (BUSY, the commands that stop it, INFO) shows no write.
+static bool reply_needs_cover(const Op& op, bool script_busy) {
+    if (op.has_multi_state() || !op.spec) return false;
+    const uint32_t flags = op.spec->flags;
+    if (flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)) return false;
+    const auto says = [&](std::string_view text) {
+        return op.reply.size() >= text.size() &&
+               !std::memcmp(op.reply.data(), text.data(), text.size());
+    };
+    // The command has not run: it is queued for an EXEC, a busy script was in its way, or its
+    // block timed out and retirement will write that.
+    if (says("+QUEUED") || (script_busy && says("-")) ||
+        (op.has_blocking_state() && !op.replied())) return false;
+    const auto is = [&](const char* name) { return Slice(op.spec->name) == Slice(name); };
+    if ((flags & CmdFlags::Readonly) || ((flags & CmdFlags::ConfigRoute) && is("DBSIZE")))
+        return true;
+    return (flags & CmdFlags::OrderedLocal) && is("FUNCTION") && !script_busy && !says("-");
+}
+
+// Whose data it shows. False: no owner stands for it. A FUNCTION record is posted already, by the
+// thread that ran the command, and it waits for the log alone.
+static bool add_shown_owners(Server& server, const Op& op, AofManager::Owners& owners) {
+    const uint32_t flags = op.spec->flags;
+    if (flags & CmdFlags::OrderedLocal) return false;
+    if (op.has_blocking_state()) {
+        blocking_participants(server, op, owners.words);
+        return true;
+    }
+    if (op.has_scatter_state()) {
+        if (xshard_participants(*op.scatter_state(), owners.words)) return true;
+    } else if ((flags & CmdFlags::MultiShard) && (flags & CmdFlags::ReadLocalEligible)) {
+        // MGET that no owner served in fragments. Its keys stay valid until it retires.
+        for (uint32_t i = 1; i < op.argc(); ++i)
+            owners.add(server.worker_of_shard(
+                server.router().shard_of(FlatStore::hash_key(op.arg(i)))));
+        return true;
+    } else if (op.shard >= 0 && !(flags & (CmdFlags::MultiShard | CmdFlags::AllShards |
+                                           CmdFlags::Blocking | CmdFlags::ConfigRoute))) {
+        owners.add(server.worker_of_shard(op.shard));
+        return true;
+    }
+    owners = AofManager::Owners::all();
+    return true;
+}
+
+bool IoLoop::aof_shows_uncovered(Client& client) const {
+    if (!srv_->aof().holds_replies(self_->id())) return false;
+    AofManager::Owners owners;
+    const auto& rob = client.rob();
+    for (uint64_t id = rob.flush_id(); id != rob.dispatch_id(); ++id)
+        if (reply_needs_cover(rob.at(id), true)) add_shown_owners(*srv_, rob.at(id), owners);
+    return !srv_->aof().covers(owners);
+}
+
+uint32_t IoLoop::aof_gate_replies() {
+    AofManager& aof = srv_->aof();
+    const uint32_t io = self_->id();
+    auto& limits = aof.reply_limits(io);
+    limits.replies.clear();
+    limits.next = 0;
+    const bool gated = aof.gates_replies();
+    const bool script_busy = script_busy_global_->load(std::memory_order_relaxed) != 0;
+    AofManager::Waiters held;
+    const auto release = [&](Client* client, uint64_t end) {
+        limits.replies.emplace_back(client, end);
+        pending_serve_.push_back(client);
+    };
+    // Acquire every finished prefix first. The look at the owners then covers what they can show.
+    for (size_t left = pending_serve_.size(); left; --left) {
+        Client* c = pending_serve_.front();
+        pending_serve_.pop_front();
+        const auto& rob = c->rob();
+        uint64_t end = rob.flush_id();
+        AofManager::Owners owners;
+        // Staged output (pushes, the rest of a long reply) waits for what is posted by now: nobody
+        // knows any more whose data it shows.
+        bool needs_cover = !c->dead() && !c->nothing_to_write();
+        uint64_t sequence = needs_cover && gated ? aof.posted_sequence() : 0;
+        [[maybe_unused]] const bool idle =
+            !c->dead() && !needs_cover && !c->is_tls() && !rob.quiesced();
+        for (; !c->dead() && end != rob.dispatch_id(); ++end) {
+            const Op& op = rob.at(end);
+            if (op.state.load(std::memory_order_acquire) != OpState::Done) break;
+            if (!gated || !reply_needs_cover(op, script_busy)) continue;
+            needs_cover = true;
+            if (!add_shown_owners(*srv_, op, owners)) sequence = aof.posted_sequence();
+        }
+        if (gated && needs_cover) {
+            // out of the ready list, with its pin
+            held.push_back({c, nullptr, end, owners, false, sequence});
+            continue;
+        }
+#if !TOMO_STRICT_BUILD
+        // The limited serve queues a client with unfinished operations again. Their completion
+        // notice brings it back, no pass has to look for it.
+        if (idle && end == rob.flush_id()) {
+            c->set_serve_pending(false);
+            continue;
+        }
+#endif
+        release(c, end);
+    }
+    aof.hold_replies(io, held);
+    for (const auto& reply : held) release(reply.client, reply.end);  // the log closed instead
+    while (aof.take_covered_replies(io, held))
+        for (const auto& reply : held) release(reply.client, reply.end);
+    limits.apply = aof.holds_replies(io);
+    return aof.replies_unposted(io);  // look again soon, no wake follows a publication
+}
+
+uint64_t IoLoop::aof_reply_limit(const Client& client) const {
+    auto& limits = srv_->aof().reply_limits(self_->id());
+    if (!limits.apply) return UINT64_MAX;
+    // The serve visits the ready list in order, so the next entry is this client's, unless a dead
+    // one was skipped. A client that joined since the gate has no entry: nothing leaves.
+    for (size_t at = limits.next; at < limits.replies.size(); ++at)
+        if (limits.replies[at].first == &client) {
+            limits.next = at + 1;
+            return limits.replies[at].second;
+        }
+    return client.rob().flush_id();
+}
+
+void IoLoop::aof_reopen_replies() {
+    AofManager::Waiters replies;
+    while (srv_->aof().take_covered_replies(self_->id(), replies, true))
+        for (const auto& reply : replies) pending_serve_.push_back(reply.client);
+    // Finish local WAITAOF while this log is closed. Before the next ordinary
+    // timer pass another enable can have taken its place. Replica waits keep
+    // their own deadline. Take a copy because completion removes the timer.
+    for (size_t i = 0; i < deferred_timers_.size();) {
+        const auto timer = deferred_timers_[i];
+        if (timer.kind == DeferredTimerKind::WaitZero &&
+            server_tail_wait_ready(timer.client->rob().at(timer.op_id), timer.client))
+            finish_client_timer(i, timer);
+        else
+            ++i;
+    }
+}
+
 // Done can precede global visibility while another commit bracket is open.
 // Acquire each completed slot before drawing an upper bound on its ticket.
 // A fixed prefix also prevents WB from draining a newer Done after this check.
 uint64_t IoLoop::strict_retire_limit(Client& client) {
 #if TOMO_STRICT_BUILD
     auto& rob = client.rob();
-    const uint64_t end = rob.dispatch_id();
+    uint64_t end = rob.dispatch_id();
+    if (__builtin_expect(srv_->aof().configured(), false))
+        end = std::min(end, aof_reply_limit(client));
     uint64_t ready = rob.flush_id();
-    for (; ready != end; ++ready) {
+    for (; ready < end; ++ready) {
         const Op& op = rob.at(ready);
         if (op.state.load(order::acquire) != OpState::Done) break;
 #ifndef TOMO_STRICT3_NO_ACK_M
@@ -142,15 +295,18 @@ uint64_t IoLoop::strict_retire_limit(Client& client) {
     return ready;
 #else
     auto& rob = client.rob();
-    const uint64_t end = rob.dispatch_id();
+    uint64_t end = rob.dispatch_id();
+    if (__builtin_expect(srv_->aof().configured(), false))
+        end = std::min(end, aof_reply_limit(client));
     uint64_t ready = rob.flush_id(), first_write = end;
-    for (; ready != end; ++ready) {
+    for (; ready < end; ++ready) {
         const Op& op = rob.at(ready);
         if (op.state.load(std::memory_order_acquire) != OpState::Done) break;
         if (first_write == end && (op.has_multi_state() ||
             (op.spec && (op.spec->flags & (CmdFlags::Write | CmdFlags::SnapshotWrite)))))
             first_write = ready;
     }
+    if (!strict_order_) return ready;  // appendfsync always: only the log's cut applies
 #ifndef TOMO_STRICT_NC_ACK
     if (first_write != end) {
         const uint64_t drawn = srv_->atomic_commit_drawn();
@@ -164,16 +320,20 @@ uint64_t IoLoop::strict_retire_limit(Client& client) {
 #endif
 }
 
-template <bool HasTls, bool kEp, bool Fused, bool Reordered>
+template <bool HasTls, bool kEp, bool Fused>
 uint32_t IoLoop::strict_serve() {
-    if constexpr (Reordered)
-        return wb_rule::HeldPhase2::serve<HasTls, kEp, IoLoop, Fused, true>(*this);
-    else
-        return wb_rule::Phase2::serve<HasTls, kEp, IoLoop, Fused, true>(*this);
+    return wb_rule::Phase2::serve<HasTls, kEp, IoLoop, Fused, true>(*this);
+}
+template <bool HasTls, bool kEp, bool Fused>
+uint32_t IoLoop::aof_serve() {
+    uint32_t work = aof_gate_replies();
+    if (!pending_serve_.empty()) work += strict_serve<HasTls, kEp, Fused>();
+    srv_->aof().reply_limits(self_->id()).apply = false;  // they belong to this pass
+    return work;
 }
 #define STRICT_SERVE(H, E, F) \
-    template uint32_t IoLoop::strict_serve<H, E, F, false>(); \
-    template uint32_t IoLoop::strict_serve<H, E, F, true>();
+    template uint32_t IoLoop::strict_serve<H, E, F>(); \
+    template uint32_t IoLoop::aof_serve<H, E, F>();
 STRICT_SERVE(false, false, false)
 STRICT_SERVE(false, false, true)
 STRICT_SERVE(false, true, false)
@@ -183,47 +343,6 @@ STRICT_SERVE(true, false, true)
 STRICT_SERVE(true, true, false)
 STRICT_SERVE(true, true, true)
 #undef STRICT_SERVE
-
-#if !TOMO_STRICT_BUILD
-template <bool Fused>
-void ExLoopT<Fused>::strict_local_read_begin() {
-    flush_xshard_commits();  // once per parse pass, before any inline capture
-    // An idle IO can parse immediately after waking, before its next owner
-    // turn refreshes this clock. Inline reads must not accept an expired value
-    // using the timestamp from before that sleep.
-    cached_now_ms_ = realtime_ms();
-}
-
-template <bool Fused>
-ReadLocalFallbackReason ExLoopT<Fused>::strict_local_read(Op& op) {
-    if (__builtin_expect(srv_->climon_armed() & Server::kClimonTracking, false))
-        tracking_observe_local(*srv_, op);
-    const bool special = command_is_read_local_special(*op.spec);
-    const auto prepared = prepare_local_read(op, special ? nullptr : &srv_->shard(op.shard).store(),
-                                              special);
-    if (prepared.fallback != ReadLocalFallbackReason::None) {
-        strict_order_note(*srv_, self_->id(), StrictOrderEvent::InlineFallback);
-        return prepared.fallback;
-    }
-    auto& stats = self_->read_local_stats();
-    ++stats.hits;
-    stats.keyspace_hits += prepared.keyspace_hits;
-    stats.keyspace_misses += prepared.keyspace_misses;
-    if (special) {
-        if (read_local_mget(op)) ++stats.mget_local_hits;
-        else {
-            auto& hits = self_->read_local_hash_stats().hits;
-            hits.store(hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        }
-    }
-    self_->note_command(op.spec->id);
-    strict_order_note(*srv_, self_->id(), StrictOrderEvent::InlineHit);
-    return ReadLocalFallbackReason::None;
-}
-template void ExLoopT<true>::strict_local_read_begin();
-template ReadLocalFallbackReason ExLoopT<true>::strict_local_read(Op&);
-
-#endif
 
 IoLoop::PubSubStartResult IoLoop::pubsub_start_publish_chained(Client* client, Op& op) {
     LatencyTrackingScope latency(self_->id(), op);
@@ -271,6 +390,7 @@ IoLoop::PubSubStartResult IoLoop::pubsub_start_publish_chained(Client* client, O
     if (!client->barrier_held_by(BarrierOwner::Publish)) barrier_arm(client, BarrierOwner::Publish);
 #endif
     client->rob().publish();
+    notify_behind_connection(*client, *chain);
     pubsub_notification_enqueue(std::move(chain));
     return PubSubStartResult::Async;
 }
@@ -278,62 +398,92 @@ IoLoop::PubSubStartResult IoLoop::pubsub_start_publish_chained(Client* client, O
 // Strict tracking stages use the notification FIFO just like keyspace messages.
 // The outstanding count includes forwards created before their parent releases.
 void IoLoop::strict_tracking_send(const std::shared_ptr<PubSubNotificationChain>& chain) {
-    const ClimonIoMask mask = srv_->climon_tracking_io_mask();
-    uint32_t count = 0;
-    for (uint32_t io : srv_->placement().ifid_threads()) if (mask.contains(io)) ++count;
-    chain->tracking_pending.store(count, std::memory_order_relaxed);
-    if (!count) {
-        auto* done = pubsub_new_event(PubSubEventKind::NotificationContinue);
-        done->notification = chain;
-        pubsub_post(self_->id(), done);
-        return;
-    }
+    // One share for this stage itself: it holds the chain until every recipient is posted.
+    chain->tracking_pending.store(1, std::memory_order_relaxed);
+    if (chain->tracking_flush)
+        strict_tracking_flush(srv_->climon_tracking_io_mask(), chain);
+    else
+        tracking_post_keys(chain->tracking_keys, chain->tracking_writer, chain);
+    strict_tracking_done(chain);
+}
+
+// A pass-boundary flush flag carries no acknowledgement. A strict fallback
+// instead sends the same keyless control as FLUSH with a share of the
+// current stage. No key payload enters a full inbox. Only the front stage
+// of each issuer can have controls in flight.
+void IoLoop::strict_tracking_flush(ClimonIoMask targets,
+                                   const std::shared_ptr<PubSubNotificationChain>& chain, bool forwarded) {
+    if (!targets) return;
+    srv_->tracking_flush_requested();
     for (uint32_t io : srv_->placement().ifid_threads()) {
-        if (!mask.contains(io)) continue;
-        auto* event = pubsub_new_event(PubSubEventKind::TrackingInvalidate);
+        if (!targets.contains(io)) continue;
+        ClimonEvent event(*this, PubSubEventKind::TrackingFlush);
         event->origin_io = self_->id();
         event->target_io = io;
-        event->caller_id = chain->tracking_writer;
-        event->route_mask = mask;
-        event->items = chain->tracking_keys;
+        event->route_mask = targets;
+        event->rebind = forwarded;
         event->notification = chain;
-        pubsub_post(io, event);
+        chain->tracking_pending.fetch_add(1, std::memory_order_relaxed);
+        event.post(io);
     }
 }
 
-void IoLoop::strict_tracking_done(PubSubEvent& event) {
-    const auto& chain = event.notification;
+void IoLoop::strict_tracking_done(const std::shared_ptr<PubSubNotificationChain>& chain) {
     if (chain->tracking_pending.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    auto* done = pubsub_new_event(PubSubEventKind::NotificationContinue);
+    ClimonEvent done(*this, PubSubEventKind::NotificationContinue);
     done->notification = chain;
-    pubsub_post(chain->coordinator_io, done);
+    done.post(chain->coordinator_io);
 }
 
 std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_chain(
-    NotifyBatch* batch, uint64_t writer, uint32_t order) {
-    if (!batch || !batch->tracking_stamp) return {};
+    NotifyBatch* batch, uint64_t writer, uint64_t unit) {
+    if (!batch || !batch->tracking_stamp || batch->tracking_lost) return {};
+    auto records = batch->child(unit);
     std::shared_ptr<PubSubNotificationChain> chain;
-    const auto selected = [order](const NotifyRecordImpl& record) {
-        return record.order >= order && record.order - order < 0x10000u &&
-               (record.routes & NOTIFY_TRACKING) && !(record.routes & NOTIFY_TRACKING_SENT) &&
-               record.event != NotifyEventId::Keymiss;
+    const auto selected = [](const auto* record) {
+        return (record->routes & NOTIFY_TRACKING) && !(record->routes & NOTIFY_TRACKING_SENT) &&
+               record->event != NotifyEventId::Keymiss;
     };
-    const auto append = [&](const NotifyRecordImpl& record) {
-        if (!selected(record)) return;
-        if (!chain) chain = std::make_shared<PubSubNotificationChain>();
-        chain->tracking_keys.push_back({0, false, batch->tracking_stamp,
-                                        std::string(record.key.p, record.key.n)});
-    };
-    for (uint32_t i = 0; i < batch->inline_size; ++i) append(batch->inline_records[i]);
-    for (const auto& record : batch->spill) append(record);
+    try {
+        for (const auto* record : records) {
+            if (!selected(record)) continue;
+            if (!chain) chain = std::make_shared<PubSubNotificationChain>();
+            chain->tracking_keys.push_back({0, false, batch->tracking_stamp,
+                                            std::string(record->key.p, record->key.n)});
+        }
+    } catch (const std::bad_alloc&) {
+        batch->tracking_lost = true;  // the stage must cover the entire cache
+        return {};
+    }
     if (!chain) return {};
     chain->tracking_writer = writer;
-    // Leave the original tracking route for local read-enrollment replay.
-    const auto mark = [&](NotifyRecordImpl& record) {
-        if (selected(record)) record.routes |= NOTIFY_TRACKING_SENT;
-    };
-    for (uint32_t i = 0; i < batch->inline_size; ++i) mark(batch->inline_records[i]);
-    for (auto& record : batch->spill) mark(record);
+    for (auto* record : records)
+        if (selected(record)) record->routes |= NOTIFY_TRACKING_SENT;
     return chain;
+}
+
+// All owners have joined. Transfer lost tracking to exactly one ordered
+// stage before exposing any subsequent child. Preserve the batch's other
+// events, and never mutate the shared allocation-failure sentinel.
+std::shared_ptr<PubSubNotificationChain> notify_tracking_multi_stage(
+    std::atomic<NotifyBatch*>& slot, uint64_t writer, uint64_t unit) {
+    auto* batch = slot.load(std::memory_order_acquire);
+    if (!batch) return {};
+    if (batch != notify_lost_batch()) {
+        auto chain = notify_tracking_multi_chain(batch, writer, unit);
+        if (!batch->tracking_lost) return chain;
+    }
+    auto flush = std::make_shared<PubSubNotificationChain>();
+    flush->tracking_flush = true;
+    if (batch == notify_lost_batch()) {
+        slot.store(nullptr, std::memory_order_release);
+    } else {
+        // Also cover a partially copied child. Later children and retirement
+        // must not send a second invalidation for this same committed unit.
+        for (auto* record : batch->range(0, batch->total))
+            if (record->routes & NOTIFY_TRACKING) record->routes |= NOTIFY_TRACKING_SENT;
+        batch->tracking_lost = false;
+    }
+    return flush;
 }
 }  // namespace tomo

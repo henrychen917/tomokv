@@ -10,7 +10,8 @@ action at the instant of publication:
           ASan-poisoned at that instant, so any later read of it by the poster is reported.
 
 Each site is also built with -DTOMO_HANDOFFREAD_OLD_ORDER, which restores the exact pre-lane
-spelling of that block. `controls` requires every control to fail with the ASan report named
+spelling of that block. The four `wake` sites hand over through one function (multi_post_node), so
+there the old order is one of that function: it asks the unit for its IO after the hand-off. `controls` requires every control to fail with the ASan report named
 in the site table (a read or write of freed or poisoned memory), and nothing else.
 
 Leak detection is off (ASAN_OPTIONS=detect_leaks=0): the unit proves only the order of reads
@@ -20,20 +21,18 @@ under ptrace-restricted sandboxes.
 The extracted blocks contain no preprocessor conditionals (checked), so they are the same text
 in both server images; one build covers both.
 """
+import source_tokens as cpp
 import os
 import pathlib
 import subprocess
 import sys
 
-CAPTURE_NOTE = '// The retry consumer may retire the state as soon as it is published.'
 NSUB_NOTE = '// The last post lets the wave complete'
 CLEANUP_NOTE = '// The last owner task of an ownerless unit destroys it'
 
 
 def wake_old(body):
-    old = body.replace('const uint32_t owner_io = state.owner_io;', '')
-    old = old.replace('server, owner_io,', 'server, state.owner_io,')
-    return old.replace('server.thread(owner_io)', 'server.thread(state.owner_io)')
+    return body.replace('server.thread(io)', 'server.thread(node.io)')
 
 
 def nsub_old(var):
@@ -57,21 +56,18 @@ def cleanup_old(body):
 # name, kind, file, anchor (unique in file), start note, end text after the anchor, old order,
 # expected ASan report of the control
 SITES = [
-    ('multi_execute_tail', 'wake', 'multi_execute.inc', 'multi_enqueue_retry(state);',
-     CAPTURE_NOTE, 'sig());', wake_old, ('heap-use-after-free', 'READ of size 4')),
+    ('multi_execute_tail', 'wake', 'multi_execute.inc',
+     '    multi_post_retry(state, owner_thread_id);\n    return MultiTaskResult::Complete;\n}\nreturn MultiTaskResult::Final;',
+     None, 'owner_thread_id);', wake_old, ('heap-use-after-free', 'READ of size 4')),
     ('script_escalate_handoff', 'wake', 'script_escalation.inc',
-     'multi_enqueue_node(server, owner_io, state.group_attempt()->retry);',
-     CAPTURE_NOTE, 'self.sig());', wake_old, ('heap-use-after-free', 'READ of size 4')),
-    ('script_front_run', 'wake', 'scatter_engine.inc',
-     'multi_enqueue_node(server, owner_io, attempt->retry);',
-     CAPTURE_NOTE, 'self.sig());', wake_old, ('heap-use-after-free', 'READ of size 4')),
+     '    multi_post_node(server, self, &ring, state.owner_io, state.group_attempt()->retry);',
+     None, '->retry);', wake_old, ('heap-use-after-free', 'READ of size 4')),
     ('txn_group_retry', 'wake', 'txn_group.inc',
-     'multi_enqueue_node(server, owner_io, state.group_attempt()->retry);',
-     CAPTURE_NOTE, 'self.sig());', wake_old, ('heap-use-after-free', 'READ of size 4')),
+     '    multi_post_node(server, self, &ring, state.owner_io, state.group_attempt()->retry);',
+     None, '->retry);', wake_old, ('heap-use-after-free', 'READ of size 4')),
     ('flush_after_decision', 'wake', 'flush.inc',
-     'multi_enqueue_node(server, owner_io, state.group_attempt()->retry);',
-     CAPTURE_NOTE, '++self.sig().wakes_sent;\n    }', wake_old,
-     ('heap-use-after-free', 'READ of size 4')),
+     '    multi_post_node(server, self, &ring, state.owner_io, state.group_attempt()->retry);',
+     None, '->retry);', wake_old, ('heap-use-after-free', 'READ of size 4')),
     ('ownerless_cleanup_dispatch', 'cleanup', 'multi.inc',
      'const Task task = multi_make_task(nullptr, UINT64_MAX, sid, state);',
      CLEANUP_NOTE, 'loop.pending_multi_cleanups_.pop_front();', cleanup_old,
@@ -90,12 +86,11 @@ SITES = [
 
 
 def extract(filename, anchor, note, end_text):
-    source = (pathlib.Path('src/cmd') / filename).read_text()
+    source = str(cpp.original((pathlib.Path('src/cmd') / filename)))
     if source.count(anchor) != 1:
         raise SystemExit('%s: anchor occurs %d times: %r' % (filename, source.count(anchor), anchor))
     pos = source.index(anchor)
-    start = source.rindex(note, 0, pos)
-    start = source.rindex('\n', 0, start) + 1
+    start = pos if note is None else source.rindex('\n', 0, source.rindex(note, 0, pos)) + 1
     end = source.index(end_text, pos) + len(end_text)
     body = source[start:end]
     if '#if' in body or 'TOMO_SINGLE_DATABASE' in body:
@@ -103,13 +98,22 @@ def extract(filename, anchor, note, end_text):
     return body
 
 
-def production_publish_function():
-    source = pathlib.Path('src/cmd/multi.inc').read_text()
-    head = 'void multi_internal_dispatch_started(MultiExecState* state) {'
+def production_function(head):
+    source = str(cpp.original(pathlib.Path('src/cmd/multi.inc')))
     if source.count(head) != 1:
-        raise SystemExit('multi.inc: multi_internal_dispatch_started not found once')
+        raise SystemExit('multi.inc: not found once: ' + head)
     start = source.index(head)
     return source[start:source.index('\n}\n', start) + 3]
+
+
+def production_functions():
+    post = production_function('void multi_post_node(')
+    old = wake_old(post)
+    if old == post:
+        raise SystemExit('multi_post_node: old-order transform changed nothing')
+    return '\n'.join((production_function('void multi_internal_dispatch_started(MultiExecState* state) {'),
+                      '#ifdef TOMO_HANDOFFREAD_OLD_ORDER', old, '#else', post, '#endif',
+                      production_function('void multi_post_retry(')))
 
 
 def generate():
@@ -117,7 +121,7 @@ def generate():
     for index, (name, kind, filename, anchor, note, end_text, old_order, _) in enumerate(SITES):
         body = extract(filename, anchor, note, end_text)
         old = old_order(body)
-        if old == body:
+        if old == body and kind != 'wake':
             raise SystemExit('%s: old-order transform changed nothing' % name)
         functions.append(
             'void site_%d() {  // %s, src/cmd/%s\n    HANDOFF_PRE_%s\n'
@@ -125,7 +129,7 @@ def generate():
             % (index, name, filename, kind.upper(), old, body, kind.upper()))
         table.append('{"%s", site_%d},' % (name, index))
     template = pathlib.Path('tests/handoffread_unit.cc').read_text()
-    out = template.replace('// HANDOFF_PUBLISH_FUNCTION', production_publish_function())
+    out = template.replace('// HANDOFF_PUBLISH_FUNCTION', production_functions())
     out = out.replace('// HANDOFF_SITES', '\n'.join(functions))
     out = out.replace('// HANDOFF_TABLE', '\n'.join(table))
     pathlib.Path('build').mkdir(exist_ok=True)

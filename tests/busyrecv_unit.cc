@@ -51,8 +51,8 @@ struct ScriptBusyTest {
         Config cfg;
         cfg.shards = 16;
         cfg.databases = kSingleDatabase ? 1 : 16;
-        cfg.even_ifid = cfg.even_ex = 2;
-        cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+
+        cfg.key_lb = cfg.client_lb = 0;
         cfg.save.clear();
         cfg.net_io = NetIoEngine::Epoll;
         cfg.thread_mode = ThreadMode::Fused;
@@ -93,7 +93,7 @@ struct ScriptBusyTest {
         ring->sq.sqes = sqes;
         io.msr_on_ = true;
         io.msr_stats_ = &stats;
-        check(io.msr_ring_.setup(ring, 8, kRecvBufSize) == 0, "provided-buffer setup");
+        check(io.msr_ring_.setup(ring, 8, kRbufInitial) == 0, "provided-buffer setup");
         killer.msr_set(Client::kMsrEligible | Client::kMsrArmed);
         script.msr_set(Client::kMsrEligible | Client::kMsrArmed);
         closing.msr_set(Client::kMsrEligible | Client::kMsrArmed);
@@ -200,13 +200,16 @@ struct ScriptBusyTest {
         check(stats.enobufs == (scenario == "enobufs" ? 1 : 0), "ENOBUFS accounted exactly once");
         check(!killer.msr_held() && io.msr_ring_.pinned() == 0, "parked bytes delivered before rearm");
         unsigned receives = 0, sends = 0;
+        const io_uring_sqe* bridge = nullptr;
         for (unsigned i = 0; i != io.ring_.raw()->sq.sqe_tail; ++i) {
             const auto& sqe = sqes[i];
             if (sqe.opcode == IORING_OP_RECV) {
                 ++receives;
                 check(ur_ptr<Client>(sqe.user_data) == &killer, "receive belongs to killer");
-                check(bool(sqe.ioprio & IORING_RECV_MULTISHOT) == (scenario == "enobufs"),
-                      "busy pass chooses the correct next receive mode");
+                check(!(sqe.ioprio & IORING_RECV_MULTISHOT) &&
+                      ur_kind(sqe.user_data) == UrKind::Recv,
+                      "busy pass chooses a single-shot receive");
+                if (scenario == "enobufs") bridge = &sqe;
             }
             sends += sqe.opcode == IORING_OP_SEND;
         }
@@ -234,6 +237,26 @@ struct ScriptBusyTest {
             }
             check(replies == 1, "one KILL reply submitted");
         } else check(sends == 0 && !server.script_requested(worker), "no invented command bytes");
+        if (scenario == "enobufs") {
+            check(bridge && bridge->addr && bridge->len && killer.msr_single() &&
+                  killer.msr_streak() == kRecvBridgeArmed && !killer.msr_armed(),
+                  "ENOBUFS arms exactly one single-shot bridge");
+            const unsigned next = io.ring_.raw()->sq.sqe_tail;
+            *reinterpret_cast<char*>(bridge->addr) = '*';  // incomplete RESP frame
+            auto& cqe = cqes[cq_tail++];
+            cqe.user_data = bridge->user_data;
+            cqe.res = 1;
+            cqe.flags = 0;
+            pass();
+            check(io.ring_.raw()->sq.sqe_tail == next + 1 &&
+                  sqes[next].opcode == IORING_OP_RECV &&
+                  (sqes[next].ioprio & IORING_RECV_MULTISHOT) &&
+                  sqes[next].user_data == ur_tag(UrKind::RecvMulti, &killer) &&
+                  killer.recv_armed() && killer.msr_armed() && !killer.msr_single() &&
+                  !killer.msr_streak() && killer.rlen() - killer.rpos() == 1 &&
+                  !server.script_requested(worker) && stats.ends == 1 && stats.enobufs == 1,
+                  "bridge byte commits once and restores multishot");
+        }
         unsigned deferred = 0;
         io.ring_.for_each_cqe([&](io_uring_cqe* cqe) {
             check(cqe->user_data == ur_tag(UrKind::RecvMulti, &script) ||

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Rebuild and commit the next null campaign's freeze; never run workloads.
 
-Run this on the landed mainline with tools/nullpublish_refreeze.py. All children
+Run this on the landed maintainer with tools/nullpublish_refreeze.py. All children
 inherit the caller's CPU affinity. A second invocation on a landed, unchanged freeze is a
-no-op. An unlanded refreeze commit still fails the mandatory origin/cpp guard.
+no-op. An unlanded refreeze commit still fails the mandatory origin/HEAD guard.
 """
 import argparse
 import hashlib
@@ -87,7 +87,7 @@ def generate_script(root):
 def check(root, *, current_instrument=None):
     """Serverless campaign preflight; stale bytes must not become a new freeze."""
     freeze = json.loads((root / FREEZE).read_text())
-    require(freeze.get('schema') == 3, 'run tools/nullpublish_refreeze.py on landed mainline first')
+    require(freeze.get('schema') == 3, 'run tools/nullpublish_refreeze.py on landed maintainer first')
     report = (root / REPORT).read_text()
     require(frozen_block(freeze) in report, 'freeze JSON differs from committed report')
     script = campaign(report)
@@ -120,9 +120,9 @@ def refreeze(root, generator):
     require(run(root, 'git', 'symbolic-ref', '--quiet', '--short', 'HEAD').strip(),
             'refreeze requires a branch')
     try:
-        run(root, 'git', 'merge-base', '--is-ancestor', head, 'origin/cpp')
+        run(root, 'git', 'merge-base', '--is-ancestor', head, 'origin/HEAD')
     except subprocess.CalledProcessError as error:
-        raise ValueError('HEAD must be an ancestor of or equal to origin/cpp; land it before re-freezing') from error
+        raise ValueError('HEAD must be an ancestor of or equal to origin/HEAD; land it before re-freezing') from error
     generator = generator.resolve()
     require(generator.is_file() and os.access(generator, os.X_OK), 'memtier must be an executable file')
     report = (root / REPORT).read_text()

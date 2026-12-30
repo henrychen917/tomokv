@@ -7,17 +7,15 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <malloc.h>
 #include "resize_retirement.h"
 
 namespace tomo {
 
 struct KvBlockCache;
 
-// Capacity of the owner's deferred-retire ring (ReadLocalRetireRing, src/core/read_local.h), which
-// static_asserts that it still equals this number. It lives here because the store side derives a
-// bound from it and cannot include a core/ header: the ring already permits exactly this many
-// retired-but-unreclaimed objects to be resident per owner, so it is the natural ceiling for any
-// cache of blocks that ring produces (see KvBlockCache::kMaxBytes).
+// Minimum ring size. Owner-private storage can grow without moving any
+// retirement metadata already named by a store callback.
 inline constexpr uint32_t kReadLocalRetireRingCapacity = 4096;
 
 // Borrows the deferred queue context and its block cache. The shard owner calls retire after
@@ -26,10 +24,6 @@ inline constexpr uint32_t kReadLocalRetireRingCapacity = 4096;
 // is supplied here: the queue seals with Server::advance_read_local_epoch's seq_cst RMW and waits
 // for reader grace. Its full object ring can wait on the writer; available enables preflight.
 // defer must be bound; this wrapper neither validates arguments nor reports failure.
-// Exception to the retiring caller's role: at a quiesced LB/FLIP ownership edge the coordinator
-// can retire a disabled idle clock into the destination queue (adopt_shard_owner_state rebinds
-// the sink before configure_maxmemory -> configure_object_idle(false)). This push relies on
-// executor quiescence; TOMO_RL_CACHE_DEBUG's owner check rejects that cross-thread push.
 struct ReadLocalRetireSink {
     using ReclaimFn = void (*)(void* owner, void* payload, size_t auxiliary);
     using DeferFn = void (*)(void* context, void* owner, void* payload, size_t auxiliary,

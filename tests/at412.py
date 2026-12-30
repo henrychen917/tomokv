@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """AT4.12 directed schedules; errors and unopened windows always fail.
 
-Each invocation owns its boots. No rates are measured. T3/T11a require a
-single IO and multiple owners, and therefore use split 1:7 only.
+Each invocation owns its boots. No rates are measured. T3 puts four
+owner-routed MGETs and a script on a single fused worker.
 
 1.1 (claimfirst, scriptonewave, hardcode): a writing cross-owner script claims every declared
 key first and runs PLACE/RUN/APPLY in one wave. Rival writers wait for its claims, so the serial
 order is "script first, then rival", and SCRIPT-STAGE-DEFER, SCRIPT-STAGE-WATCH and forced
 escalation no longer reach it; SCRIPT-APPLY-DEFER and TXN-PLACE-DEFER hold it instead. The v1.0
-optimistic protocol (PIN/READ/RUN/VALIDATE/APPLY, OCC retries, escalation, the four-slot FIFO)
-still runs for guaranteed read-only forms (EVAL_RO, EVALSHA_RO, FCALL_RO) and for a writing call
-whose IO holds a stale read-only hint for the same script: HINTED's 'read' call teaches its IO
-that hint, the next 'write' call on that connection then runs optimistically. Each row keeps its
-v1.0 schedule on the form that still has the mechanism, and adds the claim-first schedule.
+optimistic read (PIN/READ/RUN and the four-slot FIFO) still runs for guaranteed read-only forms
+and for a call with a stale read-only hint. Since 1.3 a hinted call that writes must run again
+under claims before APPLY. HINTED's 'read' call teaches the hint on that connection.
 """
 import argparse
 import contextlib
@@ -61,10 +59,11 @@ def boot(args, directory, mode, engine, atomic, oracle=False, single=False, aof=
              '--enable-debug-command', 'yes']
     if not oracle:
         flags += ['--shards', '16', '--thread-mode', mode, '--net-io', engine,
-                  '--atomic', str(atomic), '--read-local', '1' if mode == '1s' else '0',
-                  '--key-lb', '0', '--client-lb', '0', '--flip-auto', '0', '--databases', '16']
-        if mode == '2s':
-            flags += ['--ratio', '1:7' if single else '6:2']
+                  '--atomic', str(atomic),
+                  # A local MGET synchronously stalls the worker in this DEBUG hook.
+                  # T3 needs four independently parked owner fragments on one IO.
+                  '--read-local', '0' if args.case == 'T3' else '1',
+                  '--key-lb', '0', '--client-lb', '0', '--databases', '16']
     argv = ['taskset', '-c', args.cores, str(Path(binary).resolve()), *flags]
     if getattr(args, 'debug_stacks', False) and not oracle:
         argv = ['taskset', '-c', args.cores, 'gdb', '-q', '-batch',
@@ -157,7 +156,7 @@ def hinted(c, command, keys, source=HINTED):
 
 def ro_invocation(c, command, keys, source=READ):
     """The guaranteed read-only form of `source`: EVAL_RO, EVALSHA_RO, or FCALL_RO of a function
-    registered with the no-writes flag. 1.1 runs it on the optimistic protocol with a cut slot
+    registered with the no-writes flag. It runs on the optimistic protocol with a cut slot
     and the per-IO FIFO; it never consults or populates the claim-first hint table."""
     if command == 'EVALSHA':
         return ('EVALSHA_RO', c.must('SCRIPT', 'LOAD', source), 2, *keys)
@@ -227,10 +226,8 @@ def settle(c):
 
 
 def conflicts(c, port, keys, call, oracle, aof=False, during=None, seed=None):
-    """T1 (v1.0 schedule, kept on the stale-hint form): nine rival INCRs each land inside an
-    optimistic READ park; eight OCC retries, the ninth conflict escalates, and a tenth rival meets
-    the escalated claims at APPLY and waits. `seed` runs first on the script's connection, so the
-    IO holds a read-only hint and `call` (a writing call) runs optimistically, as in v1.0."""
+    """T1: a rival INCR lands inside the optimistic READ park. The hinted call writes, so it
+    must rerun under claims and see the increment. A second rival meets those claims at APPLY."""
     c.must('MSET', keys[0], 0, keys[1], 0)
     with contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as script:
         if seed is not None:
@@ -238,8 +235,7 @@ def conflicts(c, port, keys, call, oracle, aof=False, during=None, seed=None):
             assert seeded == [b'0', b'0'], ('hint seed', seeded)
         before = stats(c)
         if oracle:
-            for _ in range(9):
-                c.must('INCR', keys[1])
+            c.must('INCR', keys[1])
             reply = script.must(*call)
         else:
             assert seed is not None, '1.1: a cold or writing-hinted call claims first; seed a hint'
@@ -251,15 +247,13 @@ def conflicts(c, port, keys, call, oracle, aof=False, during=None, seed=None):
             optimistic(c, before, 'conflicts')
             if during:
                 during()
-            base = before['script_stage_owner_tasks']
-            for n in range(9):
-                wait(lambda: stats(c).get('script_stage_watch_tasks', 0) >= n+1 if during else
-                     stats(c)['script_stage_owner_tasks'] >= base + 2*n + 1,
-                     f'READ park {n+1} never opened')
-                rival = c.must('INCR', keys[1])
-                assert rival == n+1, ('rival INCR inside READ park', n+1, 'got', rival)
+            wait(lambda: stats(c).get('script_stage_watch_tasks', 0) >= 1 if during else
+                 stats(c)['script_stage_owner_tasks'] > before['script_stage_owner_tasks'],
+                 'READ park never opened')
+            rival = c.must('INCR', keys[1])
+            assert rival == 1, ('rival INCR inside READ park got', rival)
             wait(lambda: stats(c).get('script_escalations', 0) > before.get('script_escalations', 0),
-                 'ninth conflict did not escalate')
+                 'the conflict did not escalate')
             # The escalation counter precedes redispatch and claim acquisition.
             # A writer sent at that counter may legally win the hand-off gap.
             # Park the non-lead APPLY owner and prove E now owns its claims,
@@ -273,30 +267,30 @@ def conflicts(c, port, keys, call, oracle, aof=False, during=None, seed=None):
                 wait(lambda: stats(observer)['atomic_txn_writer_waits'] > armed['atomic_txn_writer_waits'],
                      'W never encountered the escalated claim')
                 reply = script.read()
-                tenth = c.read()
+                second = c.read()
             c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
             c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)
             if during:
                 c.must('DEBUG', 'SCRIPT-STAGE-WATCH', 0)
-        assert reply == [1, 10], reply
+        assert reply == [1, 2], reply
         if oracle:
-            tenth = c.must('INCR', keys[1])
-        assert tenth == 11, tenth
-    exact(c, keys, [1, 11])
+            second = c.must('INCR', keys[1])
+        assert second == 3, second
+    exact(c, keys, [1, 3])
     if not oracle:
         after = stats(c)
         moved = {k: after.get(k, 0) - before.get(k, 0) for k in (
             'script_group_occ_retries', 'script_escalations', 'script_escalated_commits',
             'script_run_attempts', 'script_claim_first_starts')}
-        expected = dict(script_group_occ_retries=8, script_escalations=1, script_escalated_commits=1,
-                        script_run_attempts=10, script_claim_first_starts=0)
+        expected = dict(script_group_occ_retries=1, script_escalations=1, script_escalated_commits=1,
+                        script_run_attempts=2, script_claim_first_starts=0)
         if during:  # T5's read-only holders run Lua too
             del moved['script_run_attempts'], expected['script_run_attempts']
-        assert moved == expected, ('nine-conflict counters', moved)
+        assert moved == expected, ('conflict counters', moved)
     if aof:
         c.must('DEBUG', 'LOADAOF')
-        exact(c, keys, [1, 11])
-    return [reply, 11]
+        exact(c, keys, [1, 3])
+    return [reply, 3]
 
 
 def claimed(c, port, keys, call, oracle, aof=False, rivals=9):
@@ -357,7 +351,7 @@ def combined(c, port, keys, call, command, oracle, mode, seed=None):
     # 1.1: a cold EVAL/EVALSHA/FCALL of READ claims first and takes no cut slot; the read-only
     # form keeps the optimistic READ, its slot and the FIFO.
     held_call = ro_invocation(c, command, held_keys, READ)
-    holders = [Conn('127.0.0.1', port, timeout=5) for _ in range(4*(8 if mode == '1s' else 6)+1)]
+    holders = [Conn('127.0.0.1', port, timeout=5) for _ in range(4*(8)+1)]
     before = stats(c)
     def during():
         c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 800000)
@@ -382,10 +376,28 @@ def combined(c, port, keys, call, command, oracle, mode, seed=None):
 
 def window(c, port, keys, call, oracle, mode, mget=False):
     c.must('MSET', keys[0], 'w', keys[1], 'w')
-    count = 4 if mget else 4 * (8 if mode == '1s' else 6) + 1
-    clients = [Conn('127.0.0.1', port, timeout=5) for _ in range(count)]
+    count = 4 if mget else 4 * (8) + 1
+    clients = []
     bypass = None
     try:
+        if mget and not oracle:
+            worker = c.must('DEBUG', 'IO-THREAD')
+            # Hold misses until balanced accept fills all four places on this IO.
+            spare = []
+            try:
+                for _ in range(256):
+                    candidate = Conn('127.0.0.1', port, timeout=5)
+                    spare.append(candidate)
+                    if candidate.must('DEBUG', 'IO-THREAD') == worker:
+                        clients.append(spare.pop())
+                        if len(clients) == count:
+                            break
+            finally:
+                for candidate in spare:
+                    candidate.close()
+            assert len(clients) == count, ('four MGETs did not reach the script IO', worker)
+        else:
+            clients = [Conn('127.0.0.1', port, timeout=5) for _ in range(count)]
         ids = {x.must('CLIENT', 'ID') for x in clients} if mget else set()
         if not mget and not oracle:
             # 1.1 retired "a writing script queues for a cut slot": it claims first and takes no
@@ -470,68 +482,52 @@ def window(c, port, keys, call, oracle, mode, mget=False):
 
 
 def partial(c, port, keys, call, oracle, seed=None, hinted_call=None):
-    """T4: a parked APPLY never exposes the lead candidate (GET keys[0] stays 0).
-    v1.0 schedule, kept on the stale-hint form (`seed`, `hinted_call`): the optimistic APPLY is
-    parked, a rival INCR of keys[1] lands (1), cancels the optimistic APPLY and the script
-    escalates and re-runs: [1,2]. 1.1 claim-first schedule (`call`): the rival INCR meets the
-    script's claims and waits; the script answers [1,1] first, the rival then 2. Both end [1,2]."""
-    c.must('MSET', keys[0], 0, keys[1], 0)
-    with contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as script:
-        seeded = script.must(*seed)
-        assert seeded == [b'0', b'0'], ('hint seed', seeded)
-        before = stats(c)
-        if oracle:
-            assert (got := c.must('INCR', keys[1])) == 1, ('T4 rival INCR (oracle)', got)
-            reply = script.must(*hinted_call)
-        else:
-            c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 250000)
-            script.send(*hinted_call)
-            optimistic(c, before, 'T4 optimistic')
-            wait(lambda: stats(c)['script_apply_owner_tasks'] > before['script_apply_owner_tasks'],
-                 'lead APPLY did not install')
-            assert pending(script), 'optimistic script replied before its parked APPLY'
-            visible = c.must('GET', keys[0])
-            assert visible == b'0', ('partial candidate visible', visible)
-            rival = c.must('INCR', keys[1])
-            assert rival == 1, ('rival INCR beside the optimistic APPLY', rival)
-            reply = script.read()
-            c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)
-            escalations = stats(c)['script_escalations'] - before.get('script_escalations', 0)
-            assert escalations == 1, ('the optimistic APPLY did not escalate', escalations)
-        assert reply == [1, 2], ('optimistic reply', reply)
-    exact(c, keys, [1, 2])
-    optimistic_result = reply
-    c.must('MSET', keys[0], 0, keys[1], 0)
-    with contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as script, \
-         contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as rival:
-        if oracle:
-            reply = script.must(*call)
-            later = rival.must('INCR', keys[1])
-        else:
-            before = stats(c)
-            c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 250000)
-            try:
-                script.send(*call)
-                claim_first(c, before, 'T4 claim-first')
-                wait(lambda: stats(c)['script_apply_owner_tasks'] > before['script_apply_owner_tasks'],
-                     'claim-first lead APPLY did not install')
-            finally:
-                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)
-            armed = stats(c)
-            assert pending(script), 'claim-first script replied before its parked APPLY'
-            visible = c.must('GET', keys[0])
-            assert visible == b'0', ('partial candidate visible', visible)
-            rival.send('INCR', keys[1])
-            wait(lambda: stats(c)['atomic_txn_writer_waits'] > armed['atomic_txn_writer_waits'],
-                 'rival never met the claim-first claims')
-            reply = script.read()
-            later = rival.read()
-            after = stats(c)
-            assert after['script_escalations'] == before['script_escalations'], 'claim-first script escalated'
-        assert reply == [1, 1], ('claim-first reply', reply)
-        assert later == 2, ('rival after the claim-first script', later)
-    exact(c, keys, [1, 2])
-    return dict(optimistic=optimistic_result, claim_first=[reply, later])
+    """T4: neither a hinted nor a cold writer may expose a partial APPLY.
+    A hinted write now takes claims before APPLY too. A rival must wait in both arms.
+    """
+    results = {}
+    for label, request, learn in (('hinted', hinted_call, True), ('claim_first', call, False)):
+        c.must('MSET', keys[0], 0, keys[1], 0)
+        with contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as script, \
+             contextlib.closing(Conn('127.0.0.1', port, timeout=5)) as rival:
+            if learn:
+                seeded = script.must(*seed)
+                assert seeded == [b'0', b'0'], ('hint seed', seeded)
+            if oracle:
+                reply = script.must(*request)
+                later = rival.must('INCR', keys[1])
+            else:
+                before = stats(c)
+                c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 250000)
+                try:
+                    script.send(*request)
+                    (optimistic if learn else claim_first)(c, before, 'T4 ' + label)
+                    wait(lambda: stats(c)['script_apply_owner_tasks'] > before['script_apply_owner_tasks'],
+                         label + ': lead APPLY did not install')
+                finally:
+                    c.must('DEBUG', 'SCRIPT-APPLY-DEFER', 0)
+                armed = stats(c)
+                assert armed['atomic_txn_intents_live'] > 0, (label, 'no claims at APPLY')
+                assert pending(script), (label, 'script replied before its parked APPLY')
+                visible = c.must('GET', keys[0])
+                assert visible == b'0', (label, 'partial candidate visible', visible)
+                rival.send('INCR', keys[1])
+                wait(lambda: stats(c)['atomic_txn_writer_waits'] > armed['atomic_txn_writer_waits'],
+                     label + ': rival never met the script claims')
+                reply = script.read()
+                later = rival.read()
+                after = stats(c)
+                moved = {k: after[k] - before[k] for k in (
+                    'script_run_attempts', 'script_group_occ_retries', 'script_escalations',
+                    'script_group_commits', 'script_claim_first_commits')}
+                retries = 1 if learn else 0
+                assert moved == dict(script_run_attempts=1 + retries, script_group_occ_retries=retries,
+                                     script_escalations=retries, script_group_commits=1,
+                                     script_claim_first_commits=1 - retries), (label, moved)
+            assert reply == [1, 1] and later == 2, (label, 'script then rival', reply, later)
+            exact(c, keys, [1, 2])
+            results[label] = [reply, later]
+    return results
 
 
 def bgsave_done(c, label):
@@ -694,8 +690,8 @@ def snapshot_batches(c, port, keys, call, oracle, seed=None, claim_keys=None, cl
     Continuous unit traffic across repeated cuts hits the independently reproduced
     SNAP-STORM-1. T11a owns the live SAVE/hand-off overlap; this row checks exact
     script replies and persisted data across repeated, quiescent BGSAVEs.
-    The original storm remains in `git show v1.0:tools/archive/tests/at412_diagnostics.py`, outside the gate.
-    1.1: each batch runs the nine-conflict schedule on the stale-hint form (`seed`, `call`) and
+    The original diagnostic stress case runs outside the gate.
+    1.1: each batch runs the conflict schedule on the stale-hint form (`seed`, `call`) and
     the claim-first schedule (`claim_keys`, `claim_call`); both pairs are persisted and restored.
     """
     replies = []
@@ -708,9 +704,9 @@ def snapshot_batches(c, port, keys, call, oracle, seed=None, claim_keys=None, cl
         assert (got := c.must('BGSAVE')) == b'Background saving started', ('T11b BGSAVE', got)
         bgsave_done(c, 'T11b')
         assert (got := c.must('DEBUG', 'RELOAD')) == b'OK', ('T11b DEBUG RELOAD', got)
-        exact(c, keys, [1, 11])
+        exact(c, keys, [1, 3])
         exact(c, claim_keys, [1, 10])
-    return dict(replies=replies, saves=3, restored=[[1, 11], [1, 10]])
+    return dict(replies=replies, saves=3, restored=[[1, 3], [1, 10]])
 
 
 class WoundNotObserved(AssertionError):
@@ -721,7 +717,7 @@ class BlindWindowNotOpened(AssertionError):
     """T9's blind restart window never opened on this fresh boot in five checked rounds."""
 
 
-def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, refusals=None):
+def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, claims_only=False, refusals=None):
     c.must('MSET', keys[0], 0, keys[1], 0)
     before = stats(c)
     start = threading.Barrier(21)
@@ -731,20 +727,18 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
     errors = []
     # Diagnostic only (never set by the gate): AT412_STORM_MIX=scripts,execs,writers selects
     # which worker classes run; idle workers just wait at the barrier and count nothing.
-    # T10: a connection that ever ran MULTI keeps a session and is never transferable
-    # (migration_protocol_idle; PRE identical), so FLIP would refuse every attempt. The FLIP
-    # storm therefore runs the scripts and plain writers only.
+    # T10 retains the script/writer mix and the four-second client deadline.
     mix = set(os.environ.get('AT412_STORM_MIX',
-                             'scripts,writers' if flip else 'scripts,execs,writers').split(','))
+                             'scripts,writers' if claims_only else 'scripts,execs,writers').split(','))
     # Open T6 with three of the real storm workers. The older EXEC holds keys[0]
     # while its keys[1] placement is deferred (one-shot TXN-PLACE-DEFER). 1.1: the
     # younger script claims first: it places keys[1], waits for the EXEC on keys[0]
     # and must be wounded when the older EXEC resumes (v1.0 needed a forced
     # escalation to reach that state). A plain writer then meets the script's claim
     # on keys[1]. These first operations use the normal counts/attempts and
-    # exact-value oracle. PRE refusal controls, BGSAVE, and FLIP/diagnostic mixes
+    # exact-value oracle. PRE refusal controls, BGSAVE, and T10/diagnostic mixes
     # retain their schedule.
-    arm_wound = (not oracle and refusals is None and not flip and not bgsave and
+    arm_wound = (not oracle and refusals is None and not claims_only and not bgsave and
                  mix == {'scripts', 'execs', 'writers'})
     first_start = {i: threading.Event() for i in (0, 8, 17)} if arm_wound else {}
     first_done = {i: threading.Event() for i in first_start}
@@ -759,7 +753,7 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
     def worker(i):
         try:
             # V16: an observed five-second freeze must exceed the client deadline.
-            with contextlib.closing(Conn('127.0.0.1', port, timeout=4 if flip else 5)) as client:
+            with contextlib.closing(Conn('127.0.0.1', port, timeout=4 if claims_only else 5)) as client:
                 start.wait(timeout=10)
                 if arm_wound:
                     assert first_start.get(i, storm_ready).wait(5), 'wound opening did not start'
@@ -798,11 +792,7 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
         t.start()
     start.wait(timeout=10)
     deadline = time.monotonic() + seconds
-    next_flip = time.monotonic()+1
-    flips = saves = 0
-    flip_target = [4]
-    flip_seconds = []
-    flipper = Conn('127.0.0.1', port, timeout=4) if flip and not oracle else None
+    saves = 0
     try:
         if arm_wound:
             opening_deadline = time.monotonic() + 4
@@ -850,26 +840,6 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
                 assert reply == b'Background saving started' or (
                     isinstance(reply, RespError) and 'Background save already in progress' in str(reply)), reply
                 saves += reply == b'Background saving started'
-            if flip and time.monotonic() >= next_flip:
-                io = flip_target[0]
-                if oracle:
-                    flips += 1
-                else:
-                    # A valid shape must finish while producers remain active.
-                    began = time.monotonic()
-                    try:
-                        reply = flipper.cmd('FLIP', io, 8-io)
-                    except TimeoutError:
-                        stall_info(port)
-                        raise
-                    flip_seconds.append(round(time.monotonic()-began, 3))
-                    if reply == b'OK':
-                        flips += 1
-                        flip_target[0] = 6 if io == 4 else 4  # move only after a real change
-                    else:
-                        assert isinstance(reply, RespError), reply
-                        raise AssertionError(('V16 valid FLIP refused', str(reply)))
-                next_flip += 1
             time.sleep(.1)
     finally:
         stop.set()
@@ -878,26 +848,24 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
             for event in first_start.values():
                 event.set()
         for t in threads:
-            t.join(timeout=16 if flip else 6)
+            t.join(timeout=16 if claims_only else 6)
     if errors or any(t.is_alive() for t in threads):
         stall_info(port)
-        if flip:
-            print('FLIP-LOG', json.dumps(dict(flips=flips, seconds=flip_seconds)), flush=True)
     assert not any(t.is_alive() for t in threads), 'storm workers stuck'
     assert not errors, errors
     both = sum(counts[:16])
     exact(c, keys, [both+sum(counts[16::2]), both+sum(counts[17::2])])
     if mix == {'scripts', 'execs', 'writers'}:
         assert all(attempts) and all(counts[:12]) and all(counts[16:]), (counts, attempts)
-    elif mix == {'scripts', 'writers'} and flip:
+    elif mix == {'scripts', 'writers'} and claims_only:
         assert all(counts[:8]) and all(counts[16:]), (counts, attempts)
     if bgsave:
         assert saves > 0, 'no BGSAVE started'
         wait(lambda: b'rdb_bgsave_in_progress:0' in c.must('INFO', 'persistence'), 'BGSAVE did not finish', 10)
         assert b'rdb_last_bgsave_status:ok' in c.must('INFO', 'persistence')
-    if not oracle and (mix == {'scripts', 'execs', 'writers'} or flip):
+    if not oracle and (mix == {'scripts', 'execs', 'writers'} or claims_only):
         after = stats(c)
-        if refusals is None and not flip:  # PRE controls have no escalated units to wound
+        if refusals is None and not claims_only:  # PRE controls have no escalated units to wound
             if after['atomic_group_wounds'] <= before['atomic_group_wounds']:
                 raise WoundNotObserved('no group wound observed')
             if arm_wound and opening_wounds == 0:
@@ -905,28 +873,20 @@ def storm(c, port, keys, call, oracle, seconds=30, bgsave=False, flip=False, ref
             if arm_wound and opening_script_wounds == 0:
                 raise WoundNotObserved('the directed opening wounded no claim-first script',
                                        opening_wounds, opening_script_wounds)
-        if refusals is None and flip:
+        if refusals is None and claims_only:
             # 1.1: every storm script claims its keys first (v1.0 reached claims by escalating),
-            # so each script commit during the FLIPs is a claim-first commit.
+            # so each script commit in this mix is a claim-first commit.
             committed = after.get('script_claim_first_commits', 0) - before.get('script_claim_first_commits', 0)
             escalated = after.get('script_escalations', 0) - before.get('script_escalations', 0)
             assert committed == sum(counts[:8]) > 0 and escalated == 0, (
-                'FLIP storm scripts not all claim-first (commits, script replies, escalations)',
+                'T10 scripts not all claim-first (commits, script replies, escalations)',
                 committed, sum(counts[:8]), escalated)
-        if flip:
-            flip_delta = {k: after.get(k, 0)-before.get(k, 0) for k in after if k.startswith('flip_')}
-            # The completed/transfer counters witness an actual ownership change.
-            assert flips > 0 and after['flip_completed'] >= before['flip_completed']+flips, (flip_delta, flips, flip_seconds)
-            assert after['flip_clients_transferred'] > before['flip_clients_transferred'], ('no client transferred', flip_delta)
-    if flipper:
-        flipper.close()
-    return dict(counts=counts, attempts=attempts, flips=flips, saves=saves,
-                flip_max_seconds=max(flip_seconds, default=0),
+    return dict(counts=counts, attempts=attempts, saves=saves,
                 **(dict(opening_wounds=opening_wounds, opening_script_wounds=opening_script_wounds,
                         wounds=after['atomic_group_wounds']-before['atomic_group_wounds'])
                    if arm_wound else {}),
                 **(dict(claim_first_commits=after.get('script_claim_first_commits', 0) -
-                        before.get('script_claim_first_commits', 0)) if flip and not oracle else {}),
+                        before.get('script_claim_first_commits', 0)) if claims_only and not oracle else {}),
                 **({} if refusals is None else dict(pre_control_refusals=refusals[0])))
 
 
@@ -1458,26 +1418,34 @@ def disconnect_shutdown(c, port, keys, call, command, oracle, mode):
     episode(c, port, keys, call, oracle, disconnect=True)
     # 1.1: the read-only form keeps the cut slots and the FIFO (a cold READ call claims first).
     ro = ro_invocation(c, command, keys, READ)
-    clients = [Conn('127.0.0.1', port, timeout=5) for _ in range(4*(8 if mode == '1s' else 6)+1)]
+    clients = [Conn('127.0.0.1', port, timeout=5) for _ in range(4*(8)+1)]
     try:
-        before = stats(c)
         if not oracle:
+            # W4 waits twice the last group duration on this worker. Replace the
+            # deliberately delayed EXEC sample with an ordinary read on each IO.
+            wait(lambda: stats(c)['atomic_inflight'] == 0, 'episode did not drain')
+            readers = {x.must('DEBUG', 'IO-THREAD'): x for x in clients}
+            for reader in readers.values():
+                assert reader.must(*ro) == [b'1', b'1'], 'wrong cut after disconnect'
+            before = stats(c)
             c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 300000)
         for x in clients:
             x.send(*ro)
         if not oracle:
             wait(lambda: stats(c)['script_crossshard_window_waits'] > before['script_crossshard_window_waits'], 'disconnect FIFO never queued')
+            assert all(pending(x) for x in clients), 'disconnect missed the held readers'
     finally:
         for x in clients:
             x.close()
     if not oracle:
+        c.must('DEBUG', 'SCRIPT-STAGE-DEFER', 0)
         wait(lambda: stats(c)['atomic_inflight'] == 0 and stats(c)['atomic_txn_intents_live'] == 0,
              'disconnect left credits or claims', 6)
         settle(c)
     exact(c, keys, [1, 1])
     assert (got := c.must('PING')) == b'PONG', ('T15 PING after the disconnects', got)
     # Finish every accepted call before SHUTDOWN: XS-SHUT-1 is the independent
-    # in-flight teardown defect reproduced by `git show v1.0:tools/archive/tests/at412_diagnostics.py`.
+    # in-flight teardown defect.
     peers = [Conn('127.0.0.1', port, timeout=5) for _ in range(8)]
     try:
         for x in peers:
@@ -1541,7 +1509,7 @@ def run_case(args, c, port, oracle, mode, command, atomic=1):
     else:
         assert args.case in ('T6', 'T10')
         result = storm(c, port, keys, call, oracle, args.seconds,
-                       flip=args.case == 'T10',
+                       claims_only=args.case == 'T10',
                        refusals=[0] if args.pre_control else None)
     if not oracle:
         settle(c)
@@ -1556,7 +1524,7 @@ def main():
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--case', choices=[f'T{i}' for i in range(1,17) if i != 11]+['T11a','T11b'], required=True)
-    p.add_argument('--modes', nargs='+', default=['1s','2s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--engines', nargs='+', default=['uring','epoll'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0,1])
     p.add_argument('--commands', nargs='+', default=['EVAL','EVALSHA','FCALL'])
@@ -1571,13 +1539,13 @@ def main():
     single = args.case in ('T3','T11a')
     for oracle in (True, False):
         cells = [('redis','redis',0)] if oracle else [
-            (m,e,a) for m in (['2s'] if single or args.case == 'T10' else args.modes)
+            (m,e,a) for m in (['1s'] if single or args.case == 'T10' else args.modes)
             for e in args.engines for a in args.atomics]
         for mode, engine, atomic in cells:
             for command in args.commands:
                 label = f'{mode}-{engine}-{atomic}-{command}'
                 result = dict(case=args.case, leg=label)
-                # PROJECT.md: a window that never opened is re-rolled on fresh state, bounded.
+                # A window that never opened is re-rolled on fresh state, bounded.
                 # Only T6's wound window, T8's claim contention and T9's blind restart window
                 # qualify (two extra fresh boots); every attempt asserts its window again, and any
                 # other failure, including a torn generation, is never retried.

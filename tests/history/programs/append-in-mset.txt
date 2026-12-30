@@ -1,0 +1,8 @@
+# An APPEND beside MSETs on its key was lost, or an MSET was seen in part (v1.2.1).
+# modes: default readlocal reorder
+# tries: 1000
+place 0:0 1:0 2:0
+c1 +0 MSET k0 714 k1 714
+c1 +0 MSET k2 716 k1 716 k0 716
+c2 +0 MSET k1 732 k0 732
+c2 +0 APPEND k2 37

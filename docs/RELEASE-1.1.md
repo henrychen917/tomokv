@@ -12,9 +12,9 @@ machine; comparisons with other servers are in the paper benchmark.
 | Script commands | More direct single-key and reviewed keyless handlers are callable, including expiry/TTL operations and TIME. TIME is frozen for one activation. Declared keys remain mandatory. | No switch restores the old allowlist. |
 | Functions | FUNCTION LOAD has a fixed 500 ms deadline. RESTORE and first-use library materialization on a thread share that bound in TomoKV; snapshot/AOF boot library loading does not. | No runtime deadline option. |
 | Script placement | Writing cross-shard scripts claim keys before running Lua and retain one-wave placement. Read-only/hinted calls retain an optimistic path. In split mode Lua runs on the connection's IO thread. | Built in; no study switch. |
-| Transactions and reads | EXEC waits for arrival and placement/WATCH validation in both modes. One-owner multi-key write units retain all-or-nothing history for readers holding a cut. | No unit-history switch. `atomic 0` still relaxes ordinary multi-shard writes, including MSET racing a claim-first script; use `atomic 1` to group them. |
+| Transactions and reads | EXEC waits for arrival and placement/WATCH validation in both modes. One-worker multi-key write units retain all-or-nothing history for readers holding a cut. | No unit-history switch. `atomic 0` still relaxes ordinary multi-shard writes, including MSET racing a claim-first script; use `atomic 1` to group them. |
 | Strings | Newly built noninteger strings through 192 bytes embed. Without maxmemory, 193..1024 bytes can embed under the new live `embed-budget` percentage, default 25. Under any memory limit, new strings over 192 bytes are external. OBJECT ENCODING can therefore change after reconstruction or a TTL update. | `embed-budget 0` spends no extra allocation bytes but still allows free embedding; it does not restore the strict unlimited-memory v1.0 cutoff. Existing objects are not eagerly recoded. |
-| Borrowed replies | `zc-min` defaults to 8192 value bytes, formerly 16384. Eligible owner replies borrow; read-local and TLS replies copy. | `zc-min 16384` restores the old threshold; `0` disables these borrows. |
+| Borrowed replies | `zc-min` defaults to 8192 value bytes, formerly 16384. Eligible worker replies borrow; read-local and TLS replies copy. | `zc-min 16384` restores the old threshold; `0` disables these borrows. |
 | Long reads | BITCOUNT yields in slices in both modes; fused SCAN also slices and spreads new walks. `reorder 1` now learns and holds long reads while preserving connection order. Ready sends/wakeups are submitted before long service. | `reorder 0` disables held admission, not the built-in sliced-command service. The former scheduler is gone. |
 | Local reads / reorder | Both options require fused mode. Split boot refuses `read-local 1` or `reorder 1`. | Set both to 0 in split mode, or select `thread-mode 1s`. |
 | Writeback | The ready-output rule uses 512 reply units, each reply capped at 71 bytes, plus a separate 16384-byte escape. | `wb-policy 0` selects flush-all; it does not recreate the former policy-1 byte accounting. |
@@ -22,7 +22,7 @@ machine; comparisons with other servers are in the paper benchmark.
 | Redis configuration | Stock Redis settings have explicit active, stored or inert-only policies. Reusing an arbitrary deployment config can fail or store a setting without implementing it. | Review the complete [compatibility inventory](configuration.md#accepted-redis-compatibility-settings). |
 | Observability | New INFO fields expose busy handling, script placement, long-command service, idle activity, retention, prefetch, embedding budgets and boot fallback. | See [info.md](info.md); diagnostic counters are not performance results. |
 
-Other built-in changes include owner batch prefetch, post-QSBR block reuse,
+Other built-in changes include worker batch prefetch, post-QSBR block reuse,
 lazy channel mappings, transaction setup reuse, a remote SET/MSET prebuild
 boundary above 8192 bytes, and a split executor spin limit of 64 empty passes.
 These do not add configuration switches. The shipped defaults remain `2s`,
@@ -41,7 +41,7 @@ in [tests](../tests).
 - Common expiry-based rate-limit and lock scripts were refused by the old command allowlist.
 - A stock Redis 7.4 configuration could fail boot on recognized-but-unsupported syntax.
 - An io_uring allocation failure could prevent startup instead of selecting epoll.
-- A closed connection could retain a maxclients slot until its IO owner woke again.
+- A closed connection could retain a maxclients slot until its IO worker woke again.
 - A transaction or script could read state after handing its lifetime to another thread.
 - A finite script could be aborted solely for reaching the instruction ceiling.
 - A connection could retain the storage of its largest EXEC or reply until close.
@@ -49,13 +49,13 @@ in [tests](../tests).
 - BLMOVE/BRPOPLPUSH could wait indefinitely behind stale cut-window membership after being woken.
 - Later multi-key commands could overtake the same connection's snapshot-held write, returning stale reads or letting an older SET overwrite a later MSET.
 - Failed expiry-index allocation could acknowledge a deadline that idle expiry would never collect.
-- Woken BLPOP operations after EXEC or a cross-owner script could omit their pop/delete keyspace notifications.
+- Woken BLPOP operations after EXEC or a cross-worker script could omit their pop/delete keyspace notifications.
 - When one EXEC or script readied several keys on one shard, blocked clients could wake in a different ready-key order from Redis.
 - In atomic mode, two consecutive bare MSET or DEL commands of one connection could deadlock behind a transaction on the same keys and hang both connections permanently (pipelines of four or more commands on a small key set).
 - A save (SAVE, BGSAVE, BGREWRITEAOF or the save schedule) that started while an EXEC was admitted but not yet published could stall, and commands sent during a background save could receive a wrong reply.
 - Inside MULTI, a command that Redis refuses for memory at queue time was queued, and the transaction ran or failed only at EXEC.
 - Toggling latency tracking while a script ran could record the script without its nested commands.
-- Moving a shard between owners could race with pending atomic records and leak 16 KiB per move.
+- Moving a shard between workers could race with pending atomic records and leak 16 KiB per move.
 
 ## Stabilization fixes
 
@@ -74,7 +74,7 @@ from the v1.0 defect list.
 
 ## Known limitations
 
-- A command sent before the busy threshold and already waiting on a busy owner can wait silently until the script ends or is killed. Redis answers BUSY at the threshold.
+- A command sent before the busy threshold and already waiting on a busy worker can wait silently until the script ends or is killed. Redis answers BUSY at the threshold.
 - Keyspace-notification order between a waiting rival writer and a script can differ from Redis. Ready-key order across shards is not globally serialized.
 - SLOWLOG order around a woken BLPOP remains unresolved: it can be recorded before an EXEC's queued SLOWLOG RESET and then disappear. fix3a's ordering patch was a candidate, not merged production code.
 - `appendfsync always` does not hold back replies of EXEC with PUBLISH/SPUBLISH/SUBSCRIBE or FUNCTION changes until the corresponding effects are synced; a crash can lose an acknowledged change in that window.

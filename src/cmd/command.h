@@ -15,6 +15,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "../base/geometry.h"
+#include "../core/client_budget.h"
 #include "../base/slice.h"
 
 namespace tomo {
@@ -27,10 +29,8 @@ class Shard;
 class Op;
 class Client;
 
-// Static executor scheduling cost. This is deliberately coarse: the policy needs a cheap verb
-// class, not a runtime estimate from argv or clocks. Point includes GET and unarmed SET; the armed
-// registry promotes writes by one saturated class. SmallMulti is the simple fanout/vector family;
-// Long covers combining, range, scan, and other whole-value work.
+// Rank encoding for the held queue. No registry row assigns a scheduling cost.
+// Active admission uses the owner history, with a separate hazard barrier.
 enum class CommandLengthClass : uint8_t {
     Point = 0,
     SmallMulti = 1,
@@ -82,7 +82,9 @@ struct CmdFlags {
     // populates it had run. Commands carrying this bit wait for the ROB to drain first — the same
     // barrier the blocking lowering uses, and one predicted-false test inside a branch the
     // GET/SET path never enters. Set on SCRIPT and FUNCTION: both read or mutate state that
-    // in-flight EVAL/EVALSHA/FCALL activations on the same connection produce or consume.
+    // in-flight EVAL/EVALSHA/FCALL activations on the same connection produce or consume. Also set
+    // on the commands that can start a save on this stack: it waits for a FLUSH, and that waits for
+    // every older read, so none of this connection may still be open in the parse pass.
     static constexpr uint32_t OrderedLocal = 1u << 18;
     // CLIENT/MONITOR/RESET: connection-control commands whose implementation lives in the cold
     // climon translation unit. Marking them in the registry replaces a name comparison on the
@@ -102,14 +104,14 @@ struct CmdFlags {
     // slot unfinished and completes it from a cold deadline list.  Commands without this bit do
     // not enter that machinery; the test lives inside the already-cold ConnLocal branch.
     static constexpr uint32_t DeferredLocal = 1u << 21;
-    // Administrative execution constraints inherited from the shipped fork's FLIP row. They are
     // named flags (rather than command-name checks) so scripts/MULTI/loading keep one policy gate.
     static constexpr uint32_t NoScript = 1u << 22;
     static constexpr uint32_t NoMulti = 1u << 23;
     static constexpr uint32_t NoAsyncLoading = 1u << 24;
-    // FLIP publishes an unfinished connection-local ROB slot and is completed by IoLoop's staged
-    // coordinator. No other command enters that control path.
-    static constexpr uint32_t FlipAsync = 1u << 25;
+    // A read whose work grows with the object it reads and that can go on in slices once it has
+    // found the object large (cmd/long_yield.h). Unlike YieldEligible the row stays plain: the
+    // parser and the owner ask nothing more of a small read than of any other point command.
+    static constexpr uint32_t Pausable = 1u << 25;
     // Exact hot-decode class for the fused parsing-thread read lane. The flag is deliberately
     // narrower than Readonly: it admits only plain GET and MGET, then applies the remaining
     // connection/store gates to every routed key before either command enters the lane.
@@ -133,7 +135,126 @@ struct CmdFlags {
     static constexpr uint64_t BroadRoute = 1ull << 37;
     static constexpr uint64_t AlwaysBroad = 1ull << 38;
     static constexpr uint64_t Publish = 1ull << 39;
+    // A write without Redis's DENYOOM: never refused for memory, wherever it runs. Stamped from
+    // the generated command metadata.
+    static constexpr uint64_t NeverOom = 1ull << 53;
+    // One key, in the first place, and no flag that asks for special treatment. The parser and the
+    // owner take runs of such commands without the questions that the others need. Stamped once
+    // from the row itself, on clean rows only.
+    static constexpr uint64_t Plain = 1ull << 41;
+    // Takes a list of keys, but is as plain as that when it is given one: DEL, UNLINK, EXISTS.
+    static constexpr uint64_t PlainAlone = 1ull << 42;
+    // Bits 43 to 47 hold the CommandVerb.
+    static constexpr int VerbShift = 43;
+    // Writes a result from other keys into a destination: its sources are read, and their misses
+    // announced, before the destination changes.
+    static constexpr uint64_t StoreResult = 1ull << 49;
+    // Looks up every key before it changes one, so a key it finds expired is gone before its first
+    // event.
+    static constexpr uint64_t ReapsFirst = 1ull << 50;
+    // Takes a whole key, or one element of a list, from one key to another. Keyspace events of the
+    // two keys then come in an order of their own (notify_move_order).
+    static constexpr uint64_t MovesKey = 1ull << 51;
+    static constexpr uint64_t MovesElement = 1ull << 52;
 };
+
+// Every field of CommandSpec::flags. Two that share a bit make one command take itself for another, and
+// two lanes of work can each take the same free bit without a conflict in the text.
+namespace command_flag_fields {
+constexpr uint64_t all[] = {
+    CmdFlags::Write,
+    CmdFlags::Readonly,
+    CmdFlags::Admin,
+    CmdFlags::ConnLocal,
+    CmdFlags::AllShards,
+    CmdFlags::RandomShard,
+    CmdFlags::CursorShard,
+    CmdFlags::ConfigRoute,
+    CmdFlags::DenyOom,
+    CmdFlags::MultiShard,
+    CmdFlags::SnapshotWrite,
+    CmdFlags::ScriptRoute,
+    CmdFlags::PubSub,
+    CmdFlags::Blocking,
+    CmdFlags::Transaction,
+    CmdFlags::AclExempt,
+    CmdFlags::NotifySelected,
+    CmdFlags::StreamRoute,
+    CmdFlags::OrderedLocal,
+    CmdFlags::Climon,
+    CmdFlags::SubcmdRoute,
+    CmdFlags::DeferredLocal,
+    CmdFlags::NoScript,
+    CmdFlags::NoMulti,
+    CmdFlags::NoAsyncLoading,
+    CmdFlags::ReadLocalEligible,
+    CmdFlags::DebugSleep,
+    CmdFlags::ClientCommandName,
+    CmdFlags::PreserveCaching,
+    CmdFlags::Pausable,
+    CmdFlags::YieldEligible,
+    CmdFlags::ReadLocalHash,
+    CmdFlags::BroadRoute,
+    CmdFlags::AlwaysBroad,
+    CmdFlags::Publish,
+    CmdFlags::NeverOom,
+    CmdFlags::Plain,
+    CmdFlags::PlainAlone,
+    CmdFlags::StoreResult,
+    CmdFlags::ReapsFirst,
+    CmdFlags::MovesKey,
+    CmdFlags::MovesElement,
+    31ull << 32,                   // length class
+    1ull << 40,                    // script_allowed
+    31ull << CmdFlags::VerbShift,  // CommandVerb
+    1ull << 48,                    // script_extended
+    255ull << 56,                  // write-back class
+};
+constexpr bool disjoint() {
+    uint64_t seen = 0;
+    for (const uint64_t field : all) {
+        if (!field || (seen & field)) return false;
+        seen |= field;
+    }
+    return true;
+}
+static_assert(disjoint(), "two fields of CommandSpec::flags share a bit");
+}  // namespace command_flag_fields
+
+// The commands that shared code has to tell apart. Stamped into the row once, when the registry is
+// built (command_verb_of), so that no path compares names.
+enum class CommandVerb : uint8_t {
+    Other,
+    Subscribe,
+    Unsubscribe,
+    Psubscribe,
+    Punsubscribe,
+    Ssubscribe,
+    Sunsubscribe,
+    Publish,
+    Spublish,
+    Pubsub,
+    Client,
+    Monitor,
+    Exec,
+    FlushAll,
+    FlushDb,
+    SwapDb,
+    Xgroup,
+    Function,
+    Sort,
+    SortRo,
+    Dbsize,
+    Multi,
+    Discard,
+    Watch,
+    Reset,
+    Quit,
+    Ping,
+    Pfcount,
+    Count
+};
+static_assert(static_cast<int>(CommandVerb::Count) <= 32, "five bits of CommandSpec::flags");
 
 using CmdHandler = void (*)(Shard&, Op&);
 
@@ -154,11 +275,20 @@ struct CommandSpec {
     uint8_t length_class() const { return static_cast<uint8_t>(flags >> 32) & 31; }
     bool script_allowed() const { return flags & (1ull << 40); }
     bool script_extended() const { return flags & (1ull << 48); }
+    CommandVerb verb() const { return static_cast<CommandVerb>(flags >> CmdFlags::VerbShift & 31); }
     uint8_t wb_class() const { return static_cast<uint8_t>(flags >> 56); }
-    void set_length_class(uint8_t value) { flags = (flags & ~(31ull << 32)) | (uint64_t(value) << 32); }
-    void set_script_allowed(bool value) { flags = (flags & ~(1ull << 40)) | (uint64_t(value) << 40); }
-    void set_script_extended(bool value) { flags = (flags & ~(1ull << 48)) | (uint64_t(value) << 48); }
-    void set_wb_class(uint8_t value) { flags = (flags & ~(255ull << 56)) | (uint64_t(value) << 56); }
+    void set_length_class(uint8_t value) {
+        flags = (flags & ~(31ull << 32)) | (uint64_t(value) << 32);
+    }
+    void set_script_allowed(bool value) {
+        flags = (flags & ~(1ull << 40)) | (uint64_t(value) << 40);
+    }
+    void set_script_extended(bool value) {
+        flags = (flags & ~(1ull << 48)) | (uint64_t(value) << 48);
+    }
+    void set_wb_class(uint8_t value) {
+        flags = (flags & ~(255ull << 56)) | (uint64_t(value) << 56);
+    }
     CmdHandler handler;
 
     // Key range within argv: [first_key, last_key] stepping by key_step.
@@ -211,8 +341,8 @@ inline bool command_is_read_local_mget(const CommandSpec& spec) {
 }
 
 inline bool command_is_read_local_special(const CommandSpec& spec) {
-    constexpr uint32_t mask = CmdFlags::ReadLocalEligible | CmdFlags::MultiShard |
-                              CmdFlags::ReadLocalHash;
+    constexpr uint32_t mask =
+        CmdFlags::ReadLocalEligible | CmdFlags::MultiShard | CmdFlags::ReadLocalHash;
     return (spec.flags & mask) != CmdFlags::ReadLocalEligible;
 }
 
@@ -249,6 +379,14 @@ bool command_validate_container_subcommand(Op& op, const CommandSpec& spec, int1
 // before checking authentication, matching Redis's processCommand order.
 bool command_reply_container_subcommand_arity(Op& op, const CommandSpec& spec,
                                               Client* client = nullptr);
+// The error for a name that is no command, with the name and the first arguments cut to Redis's 128
+// bytes. For a container, what Redis says before anything else about a child that does not exist or
+// has the wrong number of arguments; false when there is nothing to say.
+void command_reply_unknown(Op& op);
+bool command_reply_child_error(Op& op, const CommandSpec& spec);
+// "POST" or "Host:" where a command belongs: a browser was made to talk to this port. Redis closes
+// such a connection without a word.
+bool command_is_cross_protocol(const Op& op);
 // Cold Redis subcommand lookup/syntax errors, including bounded binary names.
 void command_reply_subcommand_error(Op& op, const char* container, bool unknown = true);
 void command_reply_subcommand_wrong_args(Op& op, const char* container, const char* subcommand);
@@ -295,8 +433,17 @@ struct alignas(64) HotCommandSpecs {
     const CommandSpec* mget = nullptr;
     const CommandSpec* mset = nullptr;
     const CommandSpec* incr = nullptr;
+    const CommandSpec* hgetall = nullptr;  // not resolved inline: the owner's prefetch asks for it
 };
+static_assert(sizeof(HotCommandSpecs) == 64);
 extern HotCommandSpecs g_hot_command_specs;
+
+// Clean registry rows only: a handler variant takes the full dispatcher. This is also the
+// owner-side plan test.
+[[gnu::always_inline]] inline bool plain_point(const CommandSpec* spec, uint32_t argc) {
+    return spec &&
+           ((spec->flags & CmdFlags::Plain) || ((spec->flags & CmdFlags::PlainAlone) && argc == 2));
+}
 
 // The cold entry: open-addressed probe of the uppercase-normalized name. Callers use
 // command_lookup below, which reaches this only for a name the inline resolve did not claim.
@@ -353,14 +500,20 @@ inline bool command_arity_ok(const CommandSpec& spec, uint32_t argc) {
     return argc >= static_cast<uint32_t>(spec.min_arity) &&
            (spec.max_arity < 0 || argc <= static_cast<uint32_t>(spec.max_arity));
 }
+// Enumeration is dense. Persistence, ACLs, variants and counters use the stable id.
+// Ordinal 199 is permanently unassigned and is never a public registry entry.
+inline constexpr uint16_t kReservedCommandId = 199;
 uint32_t command_registry_size();
-const CommandSpec* command_registry_at(uint32_t id);
+inline uint32_t command_ordinal_extent() { return command_registry_size() + 1; }
+const CommandSpec* command_registry_at(uint32_t index);
 uint64_t command_acl_category_mask(const CommandSpec& spec);
 const CommandSpec* command_notify_variant(const CommandSpec* spec);
 const CommandSpec* command_tls_variant(const CommandSpec* spec);
+// The row has an armed specialization, one that reports what it changes.
+bool command_reports_changes(const CommandSpec& spec);
 // Foreign fused SETs select an alternate handler without changing the owner-only handlers.
 bool l4prebuild_policy(uint32_t bytes);
-void l4prebuild_prepare_set(Op& op);
+void l4prebuild_prepare_set(Op& op, uint32_t producer, uint32_t owner);
 void l4prebuild_discard_set(Op& op);
 const CommandSpec* l4prebuild_notify_spec();
 
@@ -377,7 +530,6 @@ void cmd_bitfield_notify(Shard&, Op&);
 void cmd_bitfield_ro(Shard&, Op&);
 void cmd_bitfield_ro_notify(Shard&, Op&);
 class Server;
-void cmd_flip_unavailable(Shard&, Op&);
 class Client;
 class ThreadCtx;
 struct Op;
@@ -420,16 +572,29 @@ bool command_client_filter_match(const Client& client, const PubSubEvent& event,
 bool command_client_set_name(Client* client, Slice name);
 std::string command_client_name(const Client* client);
 bool command_client_set_info(Client* client, Slice option, Slice value);
-// Compatibility metadata only: reported by CLIENT INFO/LIST, not enforced. Redis applies this to
-// client output-buffer eviction, a mechanism TomoKV does not implement.
+// Eviction by the total of client memory is independent of output limits and data eviction.
+void command_client_storage(Client& client, uint64_t storage, bool eligible);
+// The connection, if the caller has it at hand. Otherwise it is looked up by its id, and the answer
+// is whether there was one to charge.
+bool command_client_arena(uint64_t id, Client* client, uint64_t bytes, bool acquire);
+// Who goes when clients hold too much, for maxmemory-clients or because the system has no memory
+// for replies (ClientBudget::choose). The other two are the steps of a round of that shortage.
+using ClientVictim = ClientBudget<kMaxThreads>::Choice<Client>;
+ClientVictim command_client_victim(Server& server, uint32_t io, Client* confirm = nullptr);
+ClientBudget<kMaxThreads>::Report command_client_report(Server& server, uint32_t io,
+                                                        uint64_t round);
+void command_client_settle(Server& server, uint64_t round, uint64_t can_give);
+void command_client_returned(uint64_t promised);
+void command_client_budget_move(void* catalog, Client& client, uint32_t destination);
 void command_client_set_no_evict(Client* client, bool enabled);
 void command_client_set_no_touch(Client* client, bool enabled);
 void command_client_set_pause_blocked(Client* client, bool enabled);
 void command_client_note_command(Client* client, Op& op, const CommandSpec* spec = nullptr);
 // MONITOR feed lines and CLIENT INFO share the owner-catalog peer address.
 std::string command_client_addr(const Client* client);
-// CLIENT INFO's redir= field is owned by the tracking lane, which lives in the io loop.
-void command_client_set_tracking_view(Client* client, bool on, int64_t redirect);
+// Mirror committed IO state in the same catalog that migrates with the connection.
+void command_client_set_tracking_view(Client* client, int64_t redirect, bool bcast, bool broken);
+void command_client_set_monitor(Client* client, bool enabled);
 void command_client_reset_meta(Client* client);
 // CLIENT subcommand arity error, shared by climon.cc and tracking.cc.
 void climon_wrong_args(Op& op, const char* subcommand);
@@ -445,11 +610,18 @@ bool command_client_directory_find(uint64_t id, uint32_t& io);
 // Redis glob matching is case-sensitive except for the explicitly insensitive command-name
 // filters. ACL and pub/sub callers must keep the default: broadening either match is observable.
 bool command_glob_match(Slice pattern, Slice text, bool nocase = false);
+// A lone "*" names everything. KEYS and the SCAN family of Redis decide that before they ask the
+// matcher, and it is more than a shortcut: the matcher answers false for "*" against the empty
+// string (ours is a port of Redis's and keeps that), so only this test lets the key, field or
+// member with the empty name be listed. Pub/sub and ACL patterns have no such test in Redis.
+inline bool command_glob_all(Slice pattern) { return pattern.n == 1 && pattern.p[0] == '*'; }
 // SCAN-family cursors use Redis's string2ull grammar, not canonical command integers.
 bool command_parse_scan_cursor(Slice text, uint64_t& cursor);
 
 // Special routing helpers. Validation writes a complete error reply into op on failure.
-bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker = UINT32_MAX, uint64_t connection_id = 0);
+// `client` places a script without keys (script_keyless_shard); without it that is shard 0.
+bool command_prepare_scan_route(Server& server, Op& op, uint32_t worker = UINT32_MAX,
+                                uint64_t connection_id = 0, Client* client = nullptr);
 // SubcmdRoute resolution for containers whose generated child row decides whether a key exists.
 // Returns false after writing a complete reply into op — the IO caller then retires it without
 // dispatching.
@@ -471,11 +643,23 @@ bool command_aof_load_truncated(bool boot_value);
 // values, so they are not zeroed in place: INFO subtracts a baseline this call captures. That
 // keeps every counter's single-writer property intact and adds no cross-thread write.
 void command_config_resetstat();
+bool command_flush_options_valid(const Op& op);
 bool command_validate_all_shards(Op& op);
 bool command_config_routes_all_shards(Op& op, bool execution_boundary = false);
 bool command_validate_config_set(Op& op);
 bool command_config_apply_reply(Op& op);
-bool command_prepare_script_route(Server& server, Op& op);
+bool command_config_set_part(Shard&, Op&, bool child);
+// The password of the default user and the channels of new users, unless the CONFIG SET has failed.
+// Inside EXEC they are set in their turn among the ACL, AUTH and HELLO commands, which act behind
+// the data commands.
+void command_config_set_users(const Op& op);
+bool command_prepare_script_route(Server& server, Op& op, Client* client = nullptr,
+                                  uint32_t worker = 0);
+// Where a script without keys runs. It can reach no key, so any shard serves: one of `worker`,
+// which parses the connection and is the calling thread, so that keyless scripts cost the worker
+// whose clients send them. While older frames of the connection are in flight its last choice
+// stands, because two shards would not keep the order of two scripts.
+int32_t script_keyless_shard(Server& server, Client& client, uint32_t worker);
 // Stack-owned route output; the digest prefix is copied before the cache reference expires.
 struct ScriptRouteMetadata {
     bool can_write = false;
@@ -536,8 +720,8 @@ inline uint8_t strict_row_bits(const CommandSpec& spec) {
 }
 inline void strict_reader_classes_build(const CommandSpec* entries, size_t count) {
     static constexpr const char* keyed[] = {
-        "mget", "exists", "touch", "sunion", "sinter", "sdiff", "sintercard", "zunion", "zinter",
-        "zdiff", "zintercard", "lcs", "pfcount"};
+        "mget",   "exists", "touch", "sunion",     "sinter", "sdiff",  "sintercard",
+        "zunion", "zinter", "zdiff", "zintercard", "lcs",    "pfcount"};
     static constexpr const char* whole[] = {"keys", "dbsize", "randomkey", "sort_ro", "scan"};
     for (size_t i = 0; i < count; ++i) {
         const CommandSpec& entry = entries[i];

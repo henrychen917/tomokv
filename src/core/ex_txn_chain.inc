@@ -1,4 +1,4 @@
-// Owner-local transaction boundary and event-driven retry members, included inside ExLoopT
+// Owner-local transaction boundary and event-driven retry members, included inside ExLoop
 // by ex_loop.h in its executor translation units. No namespace or standalone TU is introduced.
 // The chaining flag prevents recursive draining. Polling queues remain the liveness backstop
 // for dependencies that provide no event; a boundary note must never block placed siblings.
@@ -34,7 +34,7 @@ __attribute__((noinline)) bool service_txn_boundary() {
             for (auto* node = head; node;) {
                 auto* next = node->next;
                 if (node->markless) {
-                    notes.push_back(node->task);
+                    notes.push_back(pull::parked(node->task, true));
                     multi_retries_.unlink(*node);
                 }
                 node = next;
@@ -55,12 +55,18 @@ __attribute__((noinline)) bool service_txn_boundary() {
         if (pending[shard->id()] & Shard::TxnServeNote) shard->set_blocking_dirty();
         shard->clear_txn_boundary_notes();
     }
-    if (serves) blocking_owner_cycle(*srv_, *self_, ring_, cached_now_ms_, true);
+    if (serves) blocking_serve_deferred_ready(*self_, ring_);
+    // The caller can be a singleton EXEC with a live CostBatch. A blind
+    // fragment parked before dispatch still gets its first sample draw here,
+    // but belongs to the retry queue, outside that batch's ordinary service.
+    ForcedService forced(Exclusion::Forced);
     for (const Task& task : notes) {
         const int32_t sid = task_shard(task);
         if (sid >= 0 && srv_->worker_of_shard(sid) == self_->id())
             seen[sid] |= multi_task_tagged(task) ? Shard::TxnWatchNote : Shard::TxnBlindNote;
-        if (!execute_resumed<IofusedPrivateQueue>(task)) xshard_retries_.push_back(task);
+        // Among them are parts of groups that have not begun: a save has to take its pictures first.
+        execute_or_retry<IofusedPrivateQueue>(
+            task, snapshot_owner_state_ != SnapshotOwnerState::None, pull::started(task));
     }
     // A note may have crossed a shard transfer before its task is forwarded.
     // Keep that boundary closed until the task reaches the new owner's queue.
@@ -101,6 +107,7 @@ template <bool IofusedPrivateQueue = false>
 __attribute__((noinline)) uint32_t service_multi_chain() {
     if (multi_retries_.chaining || !multi_retries_.ready_head) return 0;
     multi_retries_.chaining = true;
+    pull::Row row;
     uint32_t work = 0;
     while (multi_retries_.ready_head) {
         // Close the boundary before a new unit. Already placed siblings must finish;
@@ -114,7 +121,9 @@ __attribute__((noinline)) uint32_t service_multi_chain() {
             continue;
         }
         const Task next = multi_retries_.pop_runnable();
-        srv_->note_txn(self_->id(), TxnCounter::FastPolls);
+        wait_ended(next);
+        srv_->note_txn_own(self_->id(), TxnCounter::FastPolls);
+        pull::Retry account_retry(&next);
         execute_resumed<IofusedPrivateQueue>(next);
         ++work;
     }

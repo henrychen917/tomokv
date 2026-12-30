@@ -3,8 +3,10 @@
 #include "watch_modified.h"
 // xshard.cc -- arena-backed, owner-only cross-shard execution.
 #include "xshard.h"
+#include "distinct_keys.h"
 #include "lcs.h"
 #include "t_sort.h"
+#include "long_reply.h"
 
 #include <algorithm>
 #include <array>
@@ -54,6 +56,7 @@
 #include "../persist/aof.h"
 #include "../store/kvobj.h"
 
+#include "notify_scope.h"
 #include "scatter_engine.inc"
 #include "xshard_commands.inc"
 #include "xshard_movers.inc"
@@ -64,6 +67,7 @@
 #include "watch_modified.inc"
 #include "flush.inc"
 #include "txn_group.inc"
+#include "txn_pop.inc"
 #include "script_escalation.inc"
 #include "auth.inc"
 #include "notify.inc"

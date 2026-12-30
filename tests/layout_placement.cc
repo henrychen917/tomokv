@@ -24,6 +24,7 @@ static void adjacent(const char* name) {
 int main(int argc, char** argv) {
     const bool op_only = argc == 2 && std::strcmp(argv[1], "op") == 0;
     if (argc > 1 && !op_only) return 2;
+    static_assert(alignof(IoLoop) >= alignof(ThreadCtx));
     if (!op_only) {
         adjacent<IoLoop>("IoLoop vector");
         adjacent<ExLoop>("ExLoop vector");
@@ -39,16 +40,19 @@ int main(int argc, char** argv) {
             }
         check(!overlaps, "StoreSizeState heap", overlaps);
     }
-    static_assert(sizeof(Op) == 384 && sizeof(Client) == 1984 && sizeof(Config) == 624);
+    static_assert(sizeof(Op) == 384 && sizeof(Client) == 2048 && sizeof(Config) == 624);
     adjacent<Op>("Op vector");
     auto heap_op = std::make_unique<Op>();
     Op stack_op;
     check(reinterpret_cast<uintptr_t>(heap_op.get()) % 64 == 0 &&
-          reinterpret_cast<uintptr_t>(&stack_op) % 64 == 0, "Op heap/stack alignment", 0);
+              reinterpret_cast<uintptr_t>(&stack_op) % 64 == 0,
+          "Op heap/stack alignment", 0);
     const auto op_base = reinterpret_cast<uintptr_t>(&stack_op);
-    check(reinterpret_cast<uintptr_t>(&stack_op.wb_dispatch_us) - op_base == 336 &&
-          reinterpret_cast<uintptr_t>(&stack_op.wb_latency_sample) - op_base == 344,
-          "IO timestamps occupy former Op tail padding", 0);
+    // The timestamps are gone. The routing snapshot and the prefix/group cache share the last line.
+    check(reinterpret_cast<uintptr_t>(&stack_op.wb_owners_lo) - op_base == 336 &&
+              reinterpret_cast<uintptr_t>(&stack_op.wb_prefix) - op_base == 352 &&
+              reinterpret_cast<uintptr_t>(&stack_op.wb_owners_hi) - op_base == 376,
+          "IO routing and group cache in Op tail", 0);
     Rob<64> rob;
     unsigned slot_overlaps = 0;
     uintptr_t previous_end = 0;

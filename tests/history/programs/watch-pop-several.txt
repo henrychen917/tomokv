@@ -1,0 +1,9 @@
+# WATCH and a pop from several keys of different shards: the pop took the element of k0 after the WATCH, and the EXEC ran all the same, on the
+# state after it.
+# modes: strict strict-one-db strict-all default
+# tries: 1500
+place 0:0 1:0 2:0
+start RPUSH k0 11
+c1 +46 LMPOP 2 k1 k0 RIGHT COUNT 2
+c2 +0 WATCH k1 k0
+c2 +0 MULTI ; LMPOP 3 k1 k0 k2 RIGHT COUNT 2 ; LMPOP 2 k0 k1 RIGHT COUNT 2 ; LMPOP 3 k0 k1 k2 LEFT COUNT 2 ; LMPOP 2 k1 k0 LEFT ; EXEC

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stall11 S3 candidate (owner decision): blocked clients woken by one EXEC on ONE SHARD are
+"""stall11 S3 candidate: blocked clients woken by one EXEC on ONE SHARD are
 served in the order the keys were made ready, as in Redis (unit/type/list.tcl "BLMPOP with
 multiple blocked clients").
 
@@ -77,8 +77,6 @@ def leg(args, mode):
     cmd = ['taskset', '-c', args.cores, str(args.binary), '--port', str(args.port), '--bind', '127.0.0.1',
            '--dir', str(data), '--save', '', '--appendonly', 'no', '--enable-debug-command', 'yes',
            '--shards', '16', '--key-lb', '0', '--client-lb', '0', '--thread-mode', mode]
-    if mode == '2s':
-        cmd += ['--ratio', args.ratio]
     log = open(args.output / ('server-' + mode + '.log'), 'w')
     server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL='C'))
     try:
@@ -123,14 +121,13 @@ def main():
     p.add_argument('--binary', type=Path, required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--cores', required=True)
-    p.add_argument('--ratio', default='6:2')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--trials', type=int, default=6)
     args = p.parse_args()
     os.environ['LC_ALL'] = 'C'
     args.output.mkdir(parents=True, exist_ok=True)
     failed = []
-    for mode in ('2s', '1s'):
+    for mode in ('1s',):
         try:
             leg(args, mode)
             print('PASS stall11 S3 %s' % mode, flush=True)

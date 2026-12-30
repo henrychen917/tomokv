@@ -42,7 +42,7 @@
   {
     "id": "130",
     "name": "s6 battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "s6",
     "primitives": [
       "W3"
@@ -55,7 +55,7 @@
   {
     "id": "131",
     "name": "multi_exec battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "multi_exec",
     "primitives": [
       "W16"
@@ -68,7 +68,7 @@
   {
     "id": "132",
     "name": "blocking battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "blocking",
     "primitives": [
       "W1",
@@ -83,7 +83,7 @@
   {
     "id": "139",
     "name": "limits battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "limits",
     "primitives": [
       "W5"
@@ -98,7 +98,7 @@
   {
     "id": "149",
     "name": "servertail battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "servertail",
     "primitives": [
       "W1"
@@ -111,7 +111,7 @@
   {
     "id": "159",
     "name": "expwide battery (atomic 0)",
-    "job": "feature-split-0",
+    "job": "feature-owner-0",
     "family": "expwide",
     "primitives": [
       "W4"
@@ -124,7 +124,7 @@
   {
     "id": "164",
     "name": "s6 battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "s6",
     "primitives": [
       "W3"
@@ -137,7 +137,7 @@
   {
     "id": "165",
     "name": "multi_exec battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "multi_exec",
     "primitives": [
       "W16"
@@ -150,7 +150,7 @@
   {
     "id": "166",
     "name": "blocking battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "blocking",
     "primitives": [
       "W1",
@@ -165,7 +165,7 @@
   {
     "id": "173",
     "name": "limits battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "limits",
     "primitives": [
       "W5"
@@ -180,7 +180,7 @@
   {
     "id": "183",
     "name": "servertail battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "servertail",
     "primitives": [
       "W1"
@@ -193,7 +193,7 @@
   {
     "id": "193",
     "name": "expwide battery (atomic 1)",
-    "job": "feature-split-1",
+    "job": "feature-owner-1",
     "family": "expwide",
     "primitives": [
       "W4"
@@ -700,26 +700,13 @@
   {
     "id": "366",
     "name": "partial-frame conn parks (no io spin)",
-    "job": "flip",
+    "job": "fused_partial_frame",
     "family": "spinprobe",
     "primitives": [
       "W10"
     ],
     "requires": [
       "W10"
-    ],
-    "observable": "witness"
-  },
-  {
-    "id": "368",
-    "name": "FLIP applies under saturated load",
-    "job": "flip_saturated",
-    "family": "flip saturated",
-    "primitives": [
-      "W11"
-    ],
-    "requires": [
-      "W11"
     ],
     "observable": "witness"
   },
@@ -754,7 +741,7 @@
   {
     "id": "515",
     "name": "Redis 7.4 differential matrix",
-    "job": "differ-split",
+    "job": "differ-owner",
     "family": "differential matrix",
     "primitives": [
       "W3",

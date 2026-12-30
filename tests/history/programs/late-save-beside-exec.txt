@@ -1,0 +1,16 @@
+# A save waits for its cut inside a command. Its worker did not send what it had said to sleeping workers, and everybody waited for the
+# save until a timer came: 15 to 154 ms in 51 of 2,000 runs (io_uring, both orders).
+# modes: default strict epoll
+# tries: 1500
+place 0:1 0:1 2:1
+hook ATOMIC-COMMIT-DELAY 109
+side +61 bgsave
+start ZADD k1 11 d ; ZADD k0 12 a ; ZADD k1 13 b
+c1 +104 ZRANGE k1 0 -1 WITHSCORES ; BZPOPMIN k1 k0 0.02 ; MULTI ; ZRANGE k2 0 -1 WITHSCORES ; ZUNIONSTORE k0 2 k2 k1 ; ZRANGE k2 0 -1 WITHSCORES ; EXEC
+c2 +0 ZUNIONSTORE k0 1 k2
+c2 +186 ZUNIONSTORE k1 1 k2
+c2 +0 ZUNIONSTORE k0 3 k1 k0 k2
+c3 +0 MULTI ; ZRANGE k0 0 -1 WITHSCORES ; BZPOPMAX k1 k2 0 ; ZUNIONSTORE k2 2 k1 k2 ; ZRANGE k0 0 -1 WITHSCORES ; EXEC ; MULTI ; ZUNIONSTORE k0 3 k2 k1 k0 ; BZPOPMAX k0 k2 0 ; ZUNIONSTORE k1 2 k2 k0 ; ZUNIONSTORE k2 3 k0 k2 k1 ; EXEC ; ZRANGE k2 0 -1 WITHSCORES
+c4 +0 BZPOPMIN k2 0.3
+c4 +0 ZRANGE k2 0 -1 WITHSCORES
+c4 +0 ZUNIONSTORE k0 3 k2 k1 k0

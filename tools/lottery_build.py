@@ -11,6 +11,7 @@ import json
 import os
 import source_tokens as cpp
 from pathlib import Path
+from witness_tree import build_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,15 +33,22 @@ def prepare(output):
     # These observations are C++ only; the copied include is empty for C.
     hooks = b'#ifdef __cplusplus\n' + (ROOT / 'tests/lottery_hooks.h').read_bytes() + b'\n#endif\n'
     staged['tests/lottery_hooks.h'] = (hooks, 0o644)
-    staged['Makefile'] = ((ROOT / 'Makefile').read_bytes(), 0o644)
-    staged['tools/assert_map.py'] = ((ROOT / 'tools/assert_map.py').read_bytes(), 0o644)
+    for relative in build_inputs(ROOT):
+        staged[relative] = ((ROOT / relative).read_bytes(), 0o644)
     changes = []
 
     def patch(path, old, new, count=1):
-        data, mode = staged[path]
-        text = cpp.Source(data.decode(), cpp.read(ROOT / path).aliases) if path.startswith('src/') else data.decode()
-        if text.count(old) != count:
-            raise ValueError(f'{path}: expected {count} anchors, found {text.count(old)}: {old[:80]}')
+        if path.startswith('src/'):
+            file, source = cpp.physical_anchor(ROOT / path, old, count)
+            path = file.relative_to(ROOT).as_posix()
+            # Apply to staged bytes so earlier probes in this file survive.
+            data, mode = staged[path]
+            text = cpp.Source(data.decode(), source.aliases)
+        else:
+            data, mode = staged[path]
+            text = data.decode()
+            if text.count(old) != count:
+                raise ValueError(f'{path}: expected {count} anchors, found {text.count(old)}: {old[:80]}')
         staged[path] = (text.replace(old, new, count).encode(), mode)
         changes.append(dict(path=path, anchor=old, replacement=new, count=count))
 
@@ -101,13 +109,13 @@ def prepare(output):
             lottery::event(lottery::bit(2)|lottery::bit(9)|lottery::bit(16), "exec_decision",
                            lottery::ptr(&epoch), ticket);
             epoch.store(ticket, std::memory_order_release);''')
-    # Current EXEC uses a cancellable CAS. The before-CAS decision stamp is
-    # paired with a commit only on success, after every child decision is set.
+    # Current EXEC uses a cancellable CAS on the one word that decides the whole
+    # unit. The stamp before it is paired with a commit only on success.
     patch('src/core/server.h', '        const bool won = epoch.compare_exchange_strong(', '''
         lottery::event(lottery::bit(2)|lottery::bit(9)|lottery::bit(16), "exec_decision",
                        lottery::ptr(&epoch), ticket);
         const bool won = epoch.compare_exchange_strong(''')
-    after('src/core/server.h', '        if (won) publish_members(ticket);', '''
+    after('src/core/server.h', '        if (won) decided();', '''
         if (won) lottery::event(lottery::bit(2), "commit", 0, ticket, 1);''')
     # v1.1 batches ordinary MSET decisions without calling either single-group
     # publisher above. The shared atomic_commit_batch still stamps commit after
@@ -161,7 +169,7 @@ def prepare(output):
         }''')
     # Existing counters prove RYOW dispatch holds; the trace adds exact pinned
     # read lifetime around FLUSH. No delay is added to either path.
-    after('src/cmd/scatter_engine.inc', 'void xshard_destroy(ScatterState* state, ScatterArenaPool& pool, uint32_t owner_io) {',
+    after('src/cmd/scatter_engine.inc', 'void xshard_destroy(ScatterState* state, ScatterArenaPool& pool, uint32_t owner_io,\n                    Client* client, bool ran) {',
           '    lottery::event(lottery::bit(2)|lottery::bit(6), "read_drop", lottery::ptr(state));')
     after('src/cmd/t_server.cc', 'void cmd_flush(Shard& sh, Op& op) {',
           '    lottery::event(lottery::bit(2), "flush", sh.id());')
@@ -184,13 +192,13 @@ def prepare(output):
                     lottery::event(lottery::bit(6), "move_remove", lottery::ptr(&state));''')
     # A successful source mutation, not merely entry to an OOM/wrong-type path.
     after('src/cmd/t_list.cc',
-          '    reply_int(op.sink(), list.entries());\n    if (shard.has_blocking_waiters()) blocking_publish_list_op(shard, op);', '''
+          '    reply_int(op.sink(), entries);\n    if (shard.has_blocking_waiters()) blocking_publish_list_op(shard, op);', '''
     lottery::event(lottery::bit(6), "push_end", FlatStore::hash_key(op.arg(1)), left);''')
 
     # W5/W7 lifecycle witnesses include exact client and deadline identities.
-    after('src/cmd/blocking.inc', '                        blocking_reply_timeout(op, state.kind);', '''
-                        lottery::event(lottery::bit(5), "block_timeout", state.client->id(),
-                            state.op_id, state.deadline_ms, now_ms);''')
+    after('src/cmd/blocking.inc', 'void blocking_time_out(BlockingState& state) {', '''
+    lottery::event(lottery::bit(5), "block_timeout", state.client->id(),
+        state.op_id, state.deadline_ms, now_realtime_ms());''')
     after('src/core/io_loop.h', '        srv_->blocking_client_parked();', '''
         lottery::event(lottery::bit(7), "timer_start", client->id(),
                        uint64_t(kind), self_->id(), deadline_ms);''')
@@ -211,7 +219,7 @@ def prepare(output):
                 cached_now_s_ - c->last_interaction_s() > timeout)
                 lottery::event(lottery::bit(5), "cron_exempt", c->id(), timeout,
                     c->last_interaction_s(), cached_now_s_);''')
-    after('src/core/io_loop.h', '                cached_now_s_ - c->last_interaction_s() > timeout) {', '''
+    after('src/core/io_loop.h', '                cached_now_s_ - c->last_interaction_s() > timeout && !waits_for_server(c)) {', '''
                 lottery::event(lottery::bit(5), "idle_close", c->id(), timeout,
                     c->last_interaction_s(), cached_now_s_);''')
 
@@ -240,7 +248,7 @@ def prepare(output):
     after('src/snapshot/snapshot.cc', '            error = "placement transition is in progress";',
           '            lottery::event(lottery::bit(14), "save_placement_busy");')
     after('src/snapshot/snapshot.cc', '            error = "Background save already in progress";',
-          '            lottery::event(lottery::bit(14), "save_snapshot_busy");')
+          '            lottery::event(lottery::bit(14), "save_snapshot_busy");', count=2)
 
     after('src/cmd/t_stream.cc', '        if (id_zero(result)) result.seq = 1;', '''
         lottery::event(lottery::bit(15), "stream_clock", shard.id(), now,
@@ -298,11 +306,11 @@ def prepare(output):
                 lottery::event(lottery::bit(2)|lottery::bit(9), "exec_decision",
                                lottery::ptr(&state->epoch), ticket + stored);
                 state->epoch.store(ticket + stored, std::memory_order_release);''')
-    patch('src/cmd/atomics_glue.inc', '    if (own_undecided) return true;', '''
-    if (own_undecided) {
-        lottery::event(lottery::bit(2), "ryow_defer", origin_conn_id, op.hash, task.op_id);
-        return true;
-    }''')
+    patch('src/cmd/atomics_glue.inc', '        if (own_undecided) return step_wait_known = true;', '''
+        if (own_undecided) {
+            lottery::event(lottery::bit(2), "ryow_defer", origin_conn_id, op.hash, task.op_id);
+            return step_wait_known = true;
+        }''')
     after('src/store/flatstore.h',
           '    bool deadline_elapsed(uint64_t h, const KvObj* object, int64_t now_ms) const {\n        const int64_t at = deadline(h, object);', '''
         if (at >= 0 && at > now_ms)
@@ -313,32 +321,8 @@ def prepare(output):
             event->kind == PubSubEventKind::TrackingDeliver)
             lottery::event(lottery::bit(13), "tracking_post", lottery::ptr(event), target_io);''')
     after('src/cmd/tracking.cc',
-          'void IoLoop::tracking_emit_invalidation(Client* target, bool redirected, Slice key, bool flush,\n                                       uint64_t source_id, uint64_t generation, bool batched) {',
+          'void IoLoop::tracking_emit_invalidation(Client* target, bool redirected, Slice key, bool flush,\n                                       bool batched) {',
           '    lottery::event(lottery::bit(13), "tracking_emit", target->id());')
-    # W11 reads EXISTING per-thread state at the admitted FLIP request and at
-    # its completion: the ClientWorkScope epoch (odd = inside client work) and
-    # the executor inbox occupancy (relaxed loads of each lane's producer tail
-    # and consumer head, as the queue's own const depth() does). Cold FLIP
-    # bodies only; nothing is added to execute() or to any queue operation.
-    after('src/core/thread.h', '    LoopSignals& sig() { return sig_; }', '''
-    uint64_t lottery_task_depth() const {
-        uint64_t depth = 0;
-        if (task_in_)
-            for (uint32_t producer = 0; producer < nchan_; ++producer)
-                depth += task_in_->depth(producer);
-        return depth;
-    }''')
-    for anchor, kind, done in (
-            ('        const uint32_t live_io = role_count(Role::Ifid);', 'flip_work', 'flip_begin'),
-            ('        flip_last_transfers_.store(flip_active_transfers_.load(std::memory_order_relaxed),\n                                   std::memory_order_relaxed);',
-             'flip_work_end', 'flip_end')):
-        after('src/core/server.h', anchor, f'''
-        if (lottery::enabled(lottery::bit(11)))
-            for (uint32_t lottery_tid = 0; lottery_tid < nthreads(); ++lottery_tid)
-                lottery::event(lottery::bit(11), "{kind}", flip_completed(), lottery_tid,
-                    client_work_epoch(lottery_tid), uint64_t(thread(lottery_tid).role()),
-                    thread(lottery_tid).lottery_task_depth());
-        lottery::event(lottery::bit(11), "{done}", flip_completed());''')
     after('src/net/tls.cc', '    const int result = SSL_accept(ssl_);', '''
     lottery::event(lottery::bit(12), "ssl_handshake", lottery::ptr(this),
                    BIO_number_read(SSL_get_rbio(ssl_)), result == 1,

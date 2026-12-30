@@ -5,7 +5,7 @@
 first on sys.path. Nothing here starts a server. Readiness takes an endpoint and,
 optionally, the already launched child; command helpers take a live connection.
 
-House rules this module encodes (they are rules, not preferences -- see AUDIT-TESTS.md):
+House rules this module encodes:
 
   * DETERMINISTIC hooks over timing luck. `armed()` arms a DEBUG window hook and ALWAYS disarms
     it, and refuses to proceed if the arm did not answer OK (an unarmed "deterministic" arm is a
@@ -14,16 +14,14 @@ House rules this module encodes (they are rules, not preferences -- see AUDIT-TE
     is inferred from key names or from the default shard-home map (the hash seed is drawn from the
     kernel at every boot, and the balancer can move shards).
   * "Owner" means the thread that owns a shard -- the `shard <sid> <owner_tid>` rows of DEBUG
-    LBSIGNALS -- never the `ex` role label. Under --thread-mode 1s every thread is labelled `fused`;
-    ownership still comes from shard rows. Every helper here behaves identically in 1s and 2s.
+    LBSIGNALS. Every worker serves clients. A worker can have no shards.
   * A skip is visible and carries a reason. `Report.skip(..., strict=True)` marks a skip that
     means "the mechanism could not be armed" (a DEBUG hook denied, a knob absent); under
     TOMO_GATE_STRICT=1 -- exported by tests/gate.sh -- such a skip fails the battery, so a gate row
     can never turn green by silently skipping the arm it exists for. A probabilistic discovery arm
     that found no window is `strict=False`: it is reported, never a failure.
-  * `skip_all(reason)` exits 3 when a whole battery cannot apply to this boot (a 2s-only feature on
-    a 1s boot). The gate's `py()` wrapper paints exit 3 red: a row that cannot run is a gate
-    defect, not a pass.
+  * `skip_all(reason)` exits 3 when a battery cannot apply to this boot. The gate counts exit 3
+    as a failed row.
 """
 
 import contextlib
@@ -75,6 +73,15 @@ def encode(*args):
     return b"".join(parts)
 
 
+def own_port(port):
+    """A test of the gate stays on the ports of its slot: another one of the gate's belongs to a server of a
+    neighbour. Two tests that stepped too far found its data there, and it their load."""
+    first, last, mine, count = (int(os.environ.get('GATE_' + name) or 0) for name in ('PORT_FIRST', 'PORT_LAST', 'PORT', 'SLOT_PORTS'))
+    if count and first <= port <= last and not mine <= port < mine + count:
+        raise AssertionError(f'port {port} belongs to another slot of the gate: this one has {mine}-{mine + count - 1}')
+    return port
+
+
 class Conn:
     """A blocking RESP2/RESP3 connection with a complete reader.
 
@@ -87,8 +94,8 @@ class Conn:
     _read_deadline = None
 
     def __init__(self, host, port, timeout=30.0, nodelay=True, rcvbuf=None, buffering=1 << 20):
-        self.host, self.port = host, int(port)
-        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.host, self.port = host, own_port(int(port))
+        self.sock = socket.create_connection((host, self.port), timeout=timeout)
         self.sock.settimeout(timeout)
         if nodelay:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -216,7 +223,7 @@ def wait_ready(host, port, *, timeout=30.0, process=None, log_path=None, pid=Non
 
     A supplied fresh child log must contain its exact ready banner before the
     first connect. Callers create/truncate that log before spawning the child.
-    Mainline loads before listening; exact LOADING is accepted only as a retry
+    The server loads before listening; exact LOADING is accepted only as a retry
     for compatible peers, never as readiness. No application command is retried.
     An owned child must identify itself. Shell callers may supply their $! as pid.
     """
@@ -404,9 +411,9 @@ def info_int(conn, section, key):
 
 
 def thread_mode(conn):
-    """'1s' (fused) or '2s' (split), from INFO server."""
+    """'1s' (fused), from INFO server."""
     mode = info(conn, "server").get("thread_mode")
-    if mode not in ("1s", "2s"):
+    if mode != "1s":
         raise AssertionError("INFO server has no thread_mode field (got %r)" % (mode,))
     return mode
 
@@ -458,12 +465,12 @@ def lbsignals(conn):
 
 
 def topology(conn):
-    """Who owns which shard, from the SHARD rows (true in 1s and 2s alike).
+    """Who owns which shard, from the SHARD rows (true on fused workers).
 
     roles:       {tid: 'io'|'ex'|'fused'} -- informational; never select owners by it
     shard_owner: {sid: owner_tid}
     owners:      sorted distinct owner tids (the concurrency units for cross-owner races)
-    mode:        '1s' | '2s'
+    mode:        '1s'
     """
     snap = lbsignals(conn)
     if not snap.shards:
@@ -471,9 +478,35 @@ def topology(conn):
     roles = {t.tid: t.role for t in snap.threads}
     shard_owner = {s.sid: s.owner for s in snap.shards}
     mode = snap.derived.get("thread_mode")
-    if mode not in ("1s", "2s"):
+    if mode != "1s":
         raise AssertionError("DEBUG LBSIGNALS has no derived thread_mode (got %r)" % (mode,))
     return Topology(roles, shard_owner, sorted(set(shard_owner.values())), mode)
+
+
+def landed(connect, thread, wanted, count=1, limit=None):
+    """`count` connections from connect() whose thread(conn) is `wanted`, a value or a predicate.
+
+    The worker with the fewest connections gets the next one, so the others stay open until all are
+    found. Closing each at once would bring back the same worker forever. And a connection prefers the
+    worker on whose core its packets arrive (core/accept_place.h), over loopback the core that this
+    thread runs on: so it goes round the CPUs it may use. A list for count > 1.
+    """
+    hit = wanted if callable(wanted) else lambda tid: tid == wanted
+    found, others = [], []
+    cpus = sorted(os.sched_getaffinity(0))
+    try:
+        for attempt in range(limit or 512 + 64 * count):
+            os.sched_setaffinity(0, {cpus[attempt % len(cpus)]})
+            conn = connect()
+            (found if hit(thread(conn)) else others).append(conn)
+            if len(found) == count:
+                return found if count > 1 else found[0]
+    finally:
+        os.sched_setaffinity(0, cpus)
+        for conn in others:
+            conn.close()
+    raise AssertionError(f'{len(found)} of {count} connections found their worker in '
+                         f'{len(found) + len(others)} attempts')
 
 
 def shard_of(conn, key):
@@ -487,9 +520,9 @@ def shard_of(conn, key):
 def shards_of(conn, keys):
     """[(shard, owner_tid), ...] for keys, preserving input order in one DEBUG reply.
 
-    This is deliberately not a placement transaction: if a FLIP overlaps the command, each row is
-    truthful when read but one reply may span old and new placements. Callers needing a coherent
-    topology must quiesce FLIP and compare owners with a fresh LBSIGNALS shard-row map.
+    A shard move can overlap the command. Each row gives its owner at the instant of the read.
+    For a coherent topology, wait for key balancing to settle and compare owners against a fresh
+    LBSIGNALS shard-row map.
     """
     keys = list(keys)
     if not keys:
@@ -597,13 +630,8 @@ def same_shard_pair(conn, prefix, limit=8000, topo=None):
 # ------------------------------------------------------------------------------------------------
 
 
-def wait_flip_idle(conn, timeout=30.0):
-    """Wait for the runtime-load admission guard, without disabling FLIP or either balancer.
-
-    INFO SERVER's flip_in_progress reads the actual FlipStage, unlike the controller's learning
-    phase. loading_begin() also refuses a non-idle LbStage with the SAME error text, including
-    with flip-auto=0 and in fused mode. Require both witnesses; missing fields cannot mean idle.
-    """
+def wait_placement_idle(conn, timeout=30.0):
+    """Require a real idle LB stage. Dispatch of the probe also passes the DB barrier."""
     deadline = time.monotonic() + timeout
     original_timeout = conn.sock.gettimeout()
     last = {}
@@ -611,7 +639,7 @@ def wait_flip_idle(conn, timeout=30.0):
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
-            raise AssertionError("FLIP/key-LB did not become idle within %.3fs: %r" %
+            raise AssertionError("placement did not become idle within %.3fs: %r" %
                                  (timeout, last))
         return left
 
@@ -620,18 +648,14 @@ def wait_flip_idle(conn, timeout=30.0):
             left = remaining()
             conn.sock.settimeout(left if original_timeout is None else min(left, original_timeout))
             fields = info(conn, "SERVER", "LB")
-            last = {key: fields.get(key) for key in
-                    ("thread_mode", "flip_available", "flip_in_progress", "tomokv_keylb_stage")}
-            mode, moving, lb_stage = (last[key] for key in
-                                     ("thread_mode", "flip_in_progress", "tomokv_keylb_stage"))
-            if mode == "1s" and last["flip_available"] == "0":
-                moving = "0"  # Fused has no FLIP transaction, but key-LB can still be moving.
-            elif mode != "2s" or moving not in ("0", "1"):
-                raise AssertionError("INFO cannot establish FLIP state: %r" % last)
+            last = {key: fields.get(key) for key in ('thread_mode', 'tomokv_keylb_stage')}
+            if last['thread_mode'] != '1s':
+                raise AssertionError('missing fused INFO witness: %r' % last)
+            lb_stage = last['tomokv_keylb_stage']
             if lb_stage is None or not lb_stage.isdecimal():
                 raise AssertionError("INFO cannot establish key-LB state: %r" % last)
             left = remaining()
-            if moving == "0" and lb_stage == "0":
+            if lb_stage == "0":
                 return
             time.sleep(min(0.05, left))
     finally:
@@ -649,10 +673,10 @@ def debug_load(conn, subcommand="RELOAD", timeout=30.0):
         raise ValueError("debug_load only accepts RELOAD or LOADAOF")
     deadline = time.monotonic() + timeout
     for attempt in range(2):
-        wait_flip_idle(conn, max(0.0, deadline - time.monotonic()))
+        wait_placement_idle(conn, max(0.0, deadline - time.monotonic()))
         reply = call(conn, "DEBUG", subcommand)
         if (attempt == 0 and isinstance(reply, Exception) and
-                str(reply) == "ERR loading is not allowed while FLIP is in progress"):
+                str(reply) == "ERR loading is not allowed during a placement transition"):
             continue
         if reply not in (b"OK", "OK"):
             raise AssertionError("DEBUG %s required for persistence round-trip: %r" %
@@ -752,3 +776,15 @@ class Report:
             self.tag, verdict, self.checks, len(self.skips) + len(self.strict_skips),
             " strict" if strict_mode() else ""), flush=True)
         sys.exit(1 if self.failures else 0)
+
+
+# What still holds the worker of a key from its first to its last moment. Long commands (SORT, big ranges) make
+# room for others in between, a script does not.
+HOLD = "local x = 0 for i = 1, tonumber(ARGV[1]) do x = x + i % 7 end return redis.call('EXISTS', KEYS[1])"
+
+
+def hold_loops(conn, key, seconds):
+    """How many rounds of HOLD take so long here: EVAL HOLD 1 key rounds."""
+    began = time.monotonic()
+    conn.must('EVAL', HOLD, 1, key, 4000000)
+    return int(4000000 * seconds / (time.monotonic() - began))

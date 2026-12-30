@@ -34,6 +34,7 @@ static_assert(sizeof(LiveConfigSnapshot) == 64,
 struct ClientLimitsConfigSnapshot {
     uint64_t version = 0;
     uint32_t timeout = 0;
+    uint32_t zc_min = 0;  // previously alignment padding
     ClientBufferLimit normal{};
     ClientBufferLimit pubsub{};
 };

@@ -9,10 +9,9 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.databases = kSingleDatabase ? 1 : 16;
     cfg.shards = 16;
-    cfg.thread_mode = std::string(argv[1]) == "1s" ? ThreadMode::Fused : ThreadMode::Split;
-    cfg.even_ifid = 6;
-    cfg.even_ex = 2;
-    cfg.key_lb = cfg.client_lb = cfg.flip_auto = 0;
+    cfg.thread_mode = ThreadMode::Fused;
+
+    cfg.key_lb = cfg.client_lb = 0;
     Server server;
     require(server.prepare_boot(cfg) && server.init(cfg), "serverless owners");
     command_bind_server(&server);
@@ -70,11 +69,13 @@ int main(int argc, char** argv) {
             "refused, still parked");
     require(shard.blocking_waiters() == 1 && state->refs.load() == 2,
             "refused serve retains its registry entry and lifetime pin");
-    require(shard.take_blocking_dirty(), "refused serve rearms dirty probe");
+    require(registry->pending(shard) && !shard.blocking_dirty_pending(),
+            "refused serve leaves its key, and no other, a further turn");
     exec->decision.epoch.store(server.atomic_commit());
     shard.watch_finish_unit(exec->claims[0], exec.get());
     require(shard.watch_write_ready(slice(key)), "EXEC released the key");
-    registry->sweep(shard, shard.now_ms(), true, self, ring);
+    (void)shard.take_blocking_dirty();  // the key's own turn has to be enough
+    require(registry->visit_one(shard, self, ring), "the key gets its turn");
     require(state->phase.load() == BlockingPhase::Completed, "same waiter served on retry");
     require(std::string(op->reply.data(), op->reply.size()) ==
                 "*2\r\n$" + std::to_string(key.size()) + "\r\n" + key + "\r\n$5\r\nvalue\r\n",

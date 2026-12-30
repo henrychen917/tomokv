@@ -152,7 +152,7 @@ def main(args):
         server_cpus, load_cpus = sorted(server_physical + server_smt), sorted(load_physical + load_smt)
         args.port, permitted_ports = abba.select_port(args.ports, args.port)
         os.sched_setaffinity(0, load_cpus)
-        split_ratio = abba.selected_split_ratio(args, len(server_cpus))
+        split_ratio = abba.placement_ratio_metadata(len(server_cpus))
         placement = dict(server_physical=server_physical, server_smt=server_smt,
             load_physical=load_physical, load_smt=load_smt, split_ratio=split_ratio)
         inventory = abba.read_cells(args.cells, placement=placement)
@@ -178,7 +178,7 @@ def main(args):
             load_cpus=load_cpus, load_instance_ceiling=min(args.max_instances, len(load_physical)),
             port=args.port, permitted_ports=permitted_ports, keys=abba.workload_keys(cells),
             data_bytes=abba.workload_data_bytes(cells), key_pattern="P:P",
-            atomic="per-cell", split_flip_auto=0, population_by_arm={"B": "wire"},
+            atomic="per-cell", population_by_arm={"B": "wire"},
             python_runtime=report["instrument_fingerprint"]["python"], memtier_path=args.memtier,
             measurements_sha256=abba.sha256(abba.ROOT / "tests/gate_measurements.json"),
             memtier_sha256=abba.sha256(Path(args.memtier)),

@@ -1,0 +1,11 @@
+# WATCH, and a FLUSHALL beside a DEL of the watched key: the FLUSHALL called the DEL off, took its deletion for done and told nobody that
+# the key is gone, and the DEL found nothing when it started over. So the EXEC ran.
+# modes: strict strict-one-db strict-all default
+# tries: 1500
+place 1:1 0:0 2:0 3:0
+start MSET k0 1 k1 1 k2 1
+c1 +0 WATCH k0
+c1 +250 MULTI ; SET k3 5 ; EXEC
+c2 +60 FLUSHALL
+c3 +60 DEL k0 k1
+end

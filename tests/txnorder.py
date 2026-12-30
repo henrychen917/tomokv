@@ -66,7 +66,7 @@ class OrderBattery(Battery):
                 if k.startswith(("atomic_txn_", "atomic_group_"))}
 
     def delta(self, before, name):
-        return self.counter(name) - before.get(name, 0)
+        return self.counter(name) - before[name]
 
     def clean(self, before):
         if not self.args.pre:
@@ -79,7 +79,7 @@ class OrderBattery(Battery):
 
     def report(self, label, before, **values):
         values.update(row=label, mode=self.args.mode, atomic=self.atomic,
-                      counters={k: v - before.get(k, 0) for k, v in self.snapshot().items()})
+                      counters={k: v - before[k] for k, v in self.snapshot().items()})
         print(json.dumps(values, sort_keys=True), flush=True)
 
     def owner_keys(self, count, per_owner=1):
@@ -250,12 +250,19 @@ class OrderBattery(Battery):
                     f.result(timeout=6)
         assert len(latencies) >= min_bystander_samples and max(latencies) < .2, latencies[-10:]
         assert self.admin.must("MGET", *quiet) == [str(len(latencies)).encode()] * len(quiet)
+        after = self.snapshot()
         if not self.args.pre:
-            assert self.delta(before, "atomic_txn_executed") == completed_execs[0] + len(latencies) + 1
+            # The exclusive fallback was removed. Every write EXEC in this
+            # storm must finish through placement, including all its retries.
+            assert "atomic_txn_exclusive" not in before and "atomic_txn_exclusive" not in after
+            executed = after["atomic_txn_executed"] - before["atomic_txn_executed"]
+            assert executed == completed_execs[0] + len(latencies) + 1
+            retries = after["atomic_txn_retries"] - before["atomic_txn_retries"]
+            assert after["atomic_txn_attempts"] - before["atomic_txn_attempts"] == executed + retries
+        elif "atomic_txn_exclusive" in before or "atomic_txn_exclusive" in after:
+            assert after["atomic_txn_exclusive"] == before["atomic_txn_exclusive"]
         assert self.admin.must("MGET", *keys) == [str(counts[k]).encode() for k in keys], counts
         self.clean(before)
-        after = self.snapshot()
-        assert after.get("atomic_txn_exclusive", 0) - before.get("atomic_txn_exclusive", 0) == 0
         self.report("b1", before, victim_seconds=elapsed, victim_attempts=attempts,
                     bystander_max_seconds=max(latencies), bystander_samples=len(latencies),
                     storm_executions=completed_execs[0], owners=self.args.owners)
@@ -530,7 +537,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
     parser.add_argument("port", type=int)
-    parser.add_argument("--mode", choices=("1s", "2s"), required=True)
+    parser.add_argument("--mode", choices=('1s',), required=True)
     parser.add_argument("--owners", type=int, default=4)
     parser.add_argument("--only")
     parser.add_argument("--pre", action="store_true")
@@ -538,7 +545,7 @@ def main():
     battery = OrderBattery(args)
     try:
         assert _lib.thread_mode(battery.admin) == args.mode
-        for knob in ("key-lb", "client-lb", "flip-auto"):
+        for knob in ("key-lb", "client-lb"):
             assert battery.admin.must("CONFIG", "GET", knob)[1] == b"0", knob
         if args.mode == "1s":
             assert battery.admin.must("CONFIG", "GET", "read-local")[1] == b"1"

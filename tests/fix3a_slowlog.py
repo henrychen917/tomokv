@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """D4 candidate: a woken BLPOP's original command survives its waker's SLOWLOG RESET.
 
-The stall11 r3_repro.py schedule, with a mandatory blocked-client witness and exact checks.
+The slowlog regression schedule, with a mandatory blocked-client witness and exact checks.
 No timing tolerance or optional arm: every fresh key must park and every log must match Redis.
 """
 import argparse
@@ -57,7 +57,7 @@ def main():
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--trials', type=int, default=40)
-    p.add_argument('--modes', nargs='+', default=['2s', '1s'])
+    p.add_argument('--modes', nargs='+', default=['1s'])
     p.add_argument('--atomics', nargs='+', type=int, default=[0, 1])
     args = p.parse_args()
     args.stall = 10

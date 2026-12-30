@@ -6,12 +6,12 @@ import _lib
 
 
 host, port, engine, atomic = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-mode = sys.argv[5] if len(sys.argv) > 5 else "2s"
-if mode not in ("1s", "2s"):
-    raise ValueError("geometry mode must be 1s or 2s")
+mode = sys.argv[5] if len(sys.argv) > 5 else "1s"
+if mode != "1s":
+    raise ValueError("geometry mode must be 1s")
 retired = (
     "read-local-prefetch-capture", "read-local-atomic-filter", "read-local-interleave",
-    "flip-auto-band", "l3-domains", "smt-mode", "genthread-schedule",
+    "ratio", "flip-auto", "flip-auto-band", "l3-domains", "smt-mode", "genthread-schedule",
     "atomic-window", "persist-io", "lru-clock-shift", "script-crossshard-max-bytes",
     "script-crossshard-workbench-bytes", "script-crossshard-conflict-retries",
     "script-crossshard-cut-slots", "tls-ktls", "lb", "flip-work-window",
@@ -21,6 +21,8 @@ retired = (
     "set-max-compact-value",
     "lb-sample-rate", "lb-age-sample-rate", "lb-tick-ms", "lb-imbalance-pct",
     "lb-move-cap", "lb-cooldown-ms", "ex-sched", "x-ex-sched", "overlap", "x-overlap", "thread-pipeline",
+    "accept-balance", "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll", "wb-policy", "wb-small-pipe",
+    "wb-complete-visits", "wb-complete-wait-us", "key-lb-damping",
 )
 conn = _lib.Conn(host, port)
 try:
@@ -58,7 +60,7 @@ try:
                 raise AssertionError("query-buffer error grammar: " + repr(spelling))
             if conn.must("CONFIG", "GET", query_name) != before:
                 raise AssertionError("rejected query-buffer SET changed the limit")
-        # Exact Redis 7.4 oracle reply (`git show v1.0:docs/netfix/evidence/oracle-knobs-duplicate.log`).
+        # Exact Redis 7.4 oracle reply.
         if conn.cmd("CONFIG", "SET", query_name, "1mb", query_name, "2mb") != _lib.RespError(
                 prefix + "duplicate parameter"):
             raise AssertionError("duplicate query-buffer SET accepted")
@@ -67,17 +69,11 @@ try:
     finally:
         conn.must("CONFIG", "SET", query_name, values[query_name.encode()])
     for name, expected in (("thread-mode", mode), ("net-io", engine), ("read-local", "0"),
-                           ("atomic", atomic), ("key-lb", "1"), ("client-lb", "0"),
-                           ("accept-balance", "1"), ("net-incoming-cpu", "1"),
-                           ("net-busy-poll-us", "0"), ("net-prefer-busy-poll", "0"),
-                           ("flip-auto", "0"), ("reorder", "0"),
-                           ("wb-policy", "2"), ("wb-small-pipe", "64"),
-                           ("wb-complete-visits", "3"), ("wb-complete-wait-us", "-1"), ("key-lb-damping", "-1")):
+                           ("atomic", atomic), ("key-lb", "1"), ("client-lb", "1"),
+                           ("reorder", "0")):
         if values.get(name.encode()) != expected.encode():
             raise AssertionError("CONFIG %s differs: %r" % (name, values.get(name.encode())))
-    for name in ("read-local", "key-lb", "client-lb", "accept-balance", "key-lb-damping", "flip-auto", "net-io", "reorder", "wb-policy",
-                 "wb-small-pipe", "wb-complete-visits", "wb-complete-wait-us",
-                 "net-incoming-cpu", "net-busy-poll-us", "net-prefer-busy-poll",
+    for name in ("read-local", "key-lb", "client-lb", "net-io", "reorder",
                  "hll-sparse-max-bytes", "unixsocketperm", "unixsocket",
                  "daemonize", "logfile", "syslog-enabled", "syslog-ident", "syslog-facility", "pidfile", "supervised"):
         result = conn.cmd("CONFIG", "SET", name, values[name.encode()])
@@ -99,22 +95,20 @@ try:
             raise AssertionError("AOF recovery policy did not change at runtime")
     conn.must("CONFIG", "SET", "aof-load-truncated", values[b"aof-load-truncated"])
     writeback = _lib.info(conn, "WRITEBACK")
-    for name, expected in (("wb_policy", "2"), ("wb_small_pipe", "64"), ("wb_complete_visits", "3"), ("wb_complete_wait_us", "-1"),
-                           ("wb_complete_wait_auto_cap_us", "4000"),
-                           ("wb_complete_wait_auto_floor_us", "1000"),
-                           ("wb_complete_wait_basis", "oldest_incomplete_op_age")):
-        if writeback.get(name) != expected:
-            raise AssertionError("INFO WRITEBACK %s differs: %r" % (name, writeback))
+    if "wb_rule" in writeback:
+        raise AssertionError("retired writeback rule label still reported")
+    for name in ("wb_groups_formed", "wb_group_requests"):
+        if not writeback.get(name, "").isdigit():
+            raise AssertionError("missing or invalid INFO WRITEBACK %s" % name)
     napi = _lib.info(conn, "NAPI")
-    for name, expected in (("net_incoming_cpu", "1"), ("net_busy_poll_us", "0"),
-                           ("net_prefer_busy_poll", "0")):
-        if napi.get(name) != expected:
+    for name in ("net_incoming_cpu_selector_failures", "net_incoming_cpu_selector_errno"):
+        if napi.get(name) != "0":
             raise AssertionError("INFO NAPI %s differs: %r" % (name, napi.get(name)))
     server = _lib.info(conn, "server")
     for name, expected in (("thread_mode", mode), ("shards", "16"),
                            ("read_local", "0"), ("atomic", atomic), ("reorder", "0"),
-                           ("key_lb", "1"), ("client_lb", "0"), ("flip_auto", "0"),
-                           ("flip_fingerprint_window", "0"), ("net_io", engine), ("hash", "mix64"),
+                           ("key_lb", "1"), ("client_lb", "1"),
+                           ("net_io", engine), ("hash", "mix64"),
                            ("zc_min", values[b"zc-min"].decode()),
                            ("multiplexing_api", "epoll" if engine == "epoll" else "io_uring")):
         if server.get(name) != expected:
@@ -133,7 +127,7 @@ try:
             raise AssertionError("INFO %s names a non-executor" % field)
     lb = _lib.info(conn, "lb")
     if (lb.get("tomokv_keylb_enabled") != "1" or
-            lb.get("tomokv_clientlb_enabled") != "0" or "tomokv_lb_enabled" in lb):
+            lb.get("tomokv_clientlb_enabled") != "1" or "tomokv_lb_enabled" in lb):
         raise AssertionError("INFO LB does not report the independent switches")
     if mode == "1s":
         if not snapshot.threads or any(t.role != "fused" for t in snapshot.threads):
@@ -143,9 +137,6 @@ try:
             raise AssertionError("INFO fused role counts differ from actual thread inventory")
         if "io_threads" in server or "ex_threads" in server:
             raise AssertionError("fused INFO exposes split role counts")
-    elif (sum(t.role == "io" for t in snapshot.threads) != int(server["io_threads"]) or
-          sum(t.role == "ex" for t in snapshot.threads) != int(server["ex_threads"])):
-        raise AssertionError("INFO role counts differ from actual thread inventory")
     # A boot-only echo would pass the initial comparison. Prove INFO follows a completed live
     # update too, including zero-copy's zero/off arm, and restore the caller's setting.
     original_zc = values[b"zc-min"].decode()

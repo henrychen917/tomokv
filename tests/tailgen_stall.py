@@ -135,7 +135,7 @@ def self_test():
             import tempfile
             gate = Path(__file__).with_name("gate.sh").read_text()
             begin = gate.index('# One correctness row, before the quick exit.')
-            end = gate.index('if [ "$TIER" = quick ]; then', begin)
+            end = gate.index('\nset_slot 0\n', begin) + len('\nset_slot 0\n')
             row = gate[begin:end]
             stub = r'''set -u
 PERF_SERVER_CORES=0-31; PERF_LOAD_CORES=32-63
